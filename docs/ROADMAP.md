@@ -132,8 +132,9 @@ unless sample rows are ticked, "What is sent", nothing run by itself):
   or a rename reaches is not listed (the confirmation says so); before 9.6 there is no lock waits list (the
   classic self-join of `pg_locks` would give one); before 10 a sequence's last value is not read (it sits in each
   sequence's own relation). The default local client is the newest, not the newest that reads an old server
-  (pg_dump 15 and later refuse servers before 9.2: the backup says so and names one that works). The data
-  transfer maps JSON to `jsonb` on any PostgreSQL target; the FDW dialog's `IMPORT FOREIGN SCHEMA` needs 9.5 and
+  (pg_dump 15 and later refuse servers before 9.2: the backup says so and names one that works, while "Local
+  client…" still lists them as usable). A copy from MySQL or MariaDB maps JSON to `jsonb` on any PostgreSQL
+  target; the FDW dialog's `IMPORT FOREIGN SCHEMA` needs 9.5 and
   is not gated; event triggers (9.3) are not listed on any release. 9.3 to 9.5, 10, 11 and 13 to 16 are not run.
 
 ## From the competitors' issues (triage of 2026-11-14): not now

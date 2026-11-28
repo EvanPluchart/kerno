@@ -2156,11 +2156,12 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   ORDINALITY`, subqueries for `LATERAL`), the rest branch in one place each. M12's K84, D-150.
 - Four containers in the compose file's `legacy` profile, Docker's official images pinned by digest:
   `kerno-pg91` (amd64, emulated), `kerno-pg92`, `kerno-pg96`, `kerno-pg12`; 9.x seeded with the new
-  `tests/fixtures/postgres-legacy`, 12 with the main fixture. 9.0 and 8.4 no longer pull (schema 1
-  manifests): 9.1 is the oldest release, and older ones are refused at connect in words.
+  `tests/fixtures/postgres-legacy`, 12 with the main fixture. 9.0 and 8.4 are schema 1 manifests, which
+  recent Docker no longer pulls (not tried): 9.1 is the oldest release, older ones are refused at connect.
 - Before 9.4 a server's TLS has no ECDHE: "prefer" now connects without TLS, as libpq does, and the strict
   modes say why. pg_dump 15 and later refuse a server before 9.2: the backup says so before it runs and names
   a client that works. The server is named "PostgreSQL 9.2.23" rather than by its whole banner.
-- Ten driver tests in `kerno-postgres/tests/legacy.rs`, two UI tests in `ui_tests/legacy.rs`, unit tests at
-  each release boundary; each seen failing with its part taken out. The PostgreSQL 17 suites unchanged and
-  green. No GUI was opened: the UI tests run in GPUI's test context.
+- Fourteen driver tests in `kerno-postgres/tests/legacy.rs` (edits, import and export, test data, both
+  compares and a table copy among them), three UI tests in `ui_tests/legacy.rs`, unit tests at each release
+  boundary; each seen failing with its part taken out. The PostgreSQL 17 suites unchanged and green. No GUI
+  was opened: the UI tests run in GPUI's test context.

@@ -9,8 +9,13 @@
 
 mod common;
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+use futures_util::FutureExt as _;
 
 use common::{exec_ok, run, scalar};
 use kerno_core::config::{ConnectParams, ConnectionConfig, Engine, Secret, TlsConfig, TlsMode};
@@ -48,16 +53,41 @@ fn legacy_fixture(session: &Arc<dyn Session>) -> bool {
     release(session) < (10, 0)
 }
 
-/// A scratch schema for one test, dropped and created again.
-async fn scratch(session: &Arc<dyn Session>, test: &str) -> String {
-    let schema = format!("kerno_test_k84_{test}");
-    exec_ok(session, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE")).await;
-    exec_ok(session, &format!("CREATE SCHEMA {schema}")).await;
-    schema
-}
-
-async fn drop_schema(session: &Arc<dyn Session>, schema: &str) {
-    exec_ok(session, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE")).await;
+/// Runs `body` with the scratch schemas `kerno_test_k84_<test>` made on the
+/// server of `params`, then drops them on a session of its own, whether
+/// `body` passed or panicked (a panic inside a transaction leaves the
+/// test's session unusable).
+async fn in_scratch<F: Future<Output = ()>>(
+    params: &ConnectParams,
+    tests: &[&str],
+    body: impl FnOnce(Vec<String>) -> F,
+) {
+    let schemas: Vec<String> = (tests.iter())
+        .map(|test| format!("kerno_test_k84_{test}"))
+        .collect();
+    let admin = common::connect(params).await.unwrap();
+    let cleanup: Vec<String> = (schemas.iter())
+        .map(|schema| format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .collect();
+    for (sql, schema) in cleanup.iter().zip(&schemas) {
+        exec_ok(&admin, sql).await;
+        exec_ok(&admin, &format!("CREATE SCHEMA {schema}")).await;
+    }
+    let outcome = AssertUnwindSafe(body(schemas)).catch_unwind().await;
+    let mut left = Vec::new();
+    for sql in &cleanup {
+        if let Err(error) = run(&admin, sql).await {
+            left.push(format!("{sql}: {error}"));
+        }
+    }
+    admin.close().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(
+        left.is_empty(),
+        "the scratch schemas were not dropped: {left:?}"
+    );
 }
 
 /// K84: an old server connects, says what it is ("PostgreSQL 9.2.23"), and
@@ -498,19 +528,31 @@ async fn the_catalog_is_read_on_every_legacy_server() {
 }
 
 /// K84: every type an old server has is read and written back through the
-/// edit statements, in a transaction.
+/// edit statements, in a transaction: an update of every column, an insert
+/// of a whole row, its delete.
 #[tokio::test]
 async fn every_type_round_trips_through_an_edit() {
-    for (name, _, session) in servers().await {
+    for (name, params, session) in servers().await {
         eprintln!("--- {name}");
-        let schema = scratch(&session, "types").await;
+        let session = &session;
+        in_scratch(&params, &["types"], |schemas| async move {
+            every_type_in(name, session, &schemas[0]).await;
+        })
+        .await;
+        session.close().await;
+    }
+}
+
+async fn every_type_in(name: &str, session: &Arc<dyn Session>, schema: &str) {
+    {
+        let schema = schema.to_string();
         exec_ok(
-            &session,
+            session,
             &format!("CREATE TABLE {schema}.all_types (LIKE public.all_types INCLUDING ALL)"),
         )
         .await;
         exec_ok(
-            &session,
+            session,
             &format!("INSERT INTO {schema}.all_types SELECT * FROM public.all_types"),
         )
         .await;
@@ -559,15 +601,45 @@ async fn every_type_round_trips_through_an_edit() {
             }];
             let statements =
                 edit_statements(session.dialect(), &table, &structure.columns, &changes).unwrap();
-            apply_edits(&session, &statements)
+            apply_edits(session, &statements)
                 .await
                 .unwrap_or_else(|failure| panic!("{name}: {failure}\n{}", statements.join("\n")));
             let copied = read(2).await;
             assert_eq!(&copied[1..], &original[1..], "{name}: row {source}");
             assert_eq!(session.tx_state(), TxState::Idle);
         }
-        drop_schema(&session, &schema).await;
-        session.close().await;
+        // A whole row inserted, then deleted by its key.
+        let original = read(1).await;
+        let values: Vec<(String, CellValue)> = (original.iter().cloned())
+            .map(|(n, v)| {
+                let v = if n == "id" {
+                    CellValue::Text("4".into())
+                } else {
+                    v
+                };
+                (n, v)
+            })
+            .collect();
+        let key = vec![("id".into(), CellValue::Text("4".into()))];
+        for (changes, rows) in [
+            (vec![RowChange::Insert { values }], "4"),
+            (vec![RowChange::Delete { key }], "3"),
+        ] {
+            let statements =
+                edit_statements(session.dialect(), &table, &structure.columns, &changes).unwrap();
+            apply_edits(session, &statements)
+                .await
+                .unwrap_or_else(|failure| panic!("{name}: {failure}\n{}", statements.join("\n")));
+            let count = format!("SELECT count(*) FROM {schema}.all_types");
+            assert_eq!(scalar(session, &count).await, rows, "{name}");
+            if rows == "4" {
+                assert_eq!(
+                    &read(4).await[1..],
+                    &original[1..],
+                    "{name}: the inserted row"
+                );
+            }
+        }
     }
 }
 
@@ -713,11 +785,22 @@ async fn what_a_drop_reaches_or_words_where_the_server_cannot_say() {
 /// `rename_enum_value_sql` removed (9.x: the rename is written).
 #[tokio::test]
 async fn the_structure_editor_writes_what_the_server_takes() {
-    for (name, _, session) in servers().await {
+    for (name, params, session) in servers().await {
         eprintln!("--- {name}");
-        let schema = scratch(&session, "alter").await;
+        let session = &session;
+        in_scratch(&params, &["alter"], |schemas| async move {
+            structure_editor_in(name, session, &schemas[0]).await;
+        })
+        .await;
+        session.close().await;
+    }
+}
+
+async fn structure_editor_in(name: &str, session: &Arc<dyn Session>, schema: &str) {
+    {
+        let schema = schema.to_string();
         let dialect = session.dialect();
-        let identity = release(&session) >= (10, 0);
+        let identity = release(session) >= (10, 0);
         let column = |name: &str, data_type: &str, auto_increment: bool| ColumnDraft {
             original: None,
             name: name.into(),
@@ -734,7 +817,7 @@ async fn the_structure_editor_writes_what_the_server_takes() {
             invisible: false,
         };
         let json = dialect.type_for(TypeKind::Json);
-        let expected = match release(&session) {
+        let expected = match release(session) {
             (9, 1) => "text",
             (9, 2..=3) => "json",
             _ => "jsonb",
@@ -760,7 +843,7 @@ async fn the_structure_editor_writes_what_the_server_takes() {
             "{statements:?}"
         );
         for sql in &statements {
-            exec_ok(&session, sql).await;
+            exec_ok(session, sql).await;
         }
         let structure = session.table_structure(&table).await.unwrap();
         let generation = if identity {
@@ -777,7 +860,7 @@ async fn the_structure_editor_writes_what_the_server_takes() {
             )
             .unwrap();
         for sql in &added {
-            exec_ok(&session, sql).await;
+            exec_ok(session, sql).await;
         }
         let a = structure
             .columns
@@ -800,7 +883,7 @@ async fn the_structure_editor_writes_what_the_server_takes() {
             Ok(statements) => {
                 assert!(identity, "{name}: {statements:?}");
                 for sql in &statements {
-                    exec_ok(&session, sql).await;
+                    exec_ok(session, sql).await;
                 }
             }
             Err(Error::Unsupported(message)) => {
@@ -812,21 +895,21 @@ async fn the_structure_editor_writes_what_the_server_takes() {
 
         let ty = TableRef::new(schema.clone(), "mood");
         exec_ok(
-            &session,
+            session,
             &dialect
                 .create_enum_sql(&ty, &["sad".into(), "ok".into()])
                 .unwrap(),
         )
         .await;
         exec_ok(
-            &session,
+            session,
             &dialect.add_enum_value_sql(&ty, "happy", None).unwrap(),
         )
         .await;
         match dialect.rename_enum_value_sql(&ty, "ok", "fine") {
             Ok(sql) => {
                 assert!(identity, "{name}");
-                exec_ok(&session, &sql).await;
+                exec_ok(session, &sql).await;
             }
             Err(Error::Unsupported(message)) => {
                 assert!(!identity, "{name}");
@@ -844,19 +927,314 @@ async fn the_structure_editor_writes_what_the_server_takes() {
         };
         let target = ObjectRef::Relation(table.clone(), RelationKind::Table);
         let plain = dialect.maintenance_sql(&vacuum(false), &target).unwrap();
-        exec_ok(&session, &plain.sql).await;
+        exec_ok(session, &plain.sql).await;
         match dialect.maintenance_sql(&vacuum(true), &target) {
             Ok(sql) => {
-                assert!(release(&session) >= (12, 0), "{name}");
-                exec_ok(&session, &sql.sql).await;
+                assert!(release(session) >= (12, 0), "{name}");
+                exec_ok(session, &sql.sql).await;
             }
             Err(Error::Unsupported(message)) => {
-                assert!(release(&session) < (12, 0), "{name}");
+                assert!(release(session) < (12, 0), "{name}");
                 assert!(message.contains("PostgreSQL 12 or later"), "{message}");
             }
             Err(other) => panic!("{name}: {other}"),
         }
-        drop_schema(&session, &schema).await;
+    }
+}
+
+/// K84: a CSV imported into a new table, its types as the dialect gives them
+/// for that release (JSON as `text` on 9.1, `json` on 9.2), then exported.
+#[tokio::test]
+async fn a_csv_import_and_an_export_run_on_every_legacy_server() {
+    use kerno_core::export::{DelimitedOptions, ExportFormat};
+    use kerno_core::export_file::{Encoding, ExportJob, export_to_file};
+    use kerno_core::import::{CsvOptions, ImportJob, ImportReport, Target, import_csv, preview};
+    for (name, params, session) in servers().await {
+        eprintln!("--- {name}");
+        let session = &session;
+        in_scratch(&params, &["import"], |schemas| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rows.csv");
+            std::fs::write(
+                &path,
+                "id,amount,flag,day,doc\n1,12.50,true,2024-02-29,\"{\"\"a\"\": 1}\"\n\
+                 2,,false,,\n3,-0.5,true,1999-12-31,[]\n",
+            )
+            .unwrap();
+            let options = CsvOptions {
+                delimiter: ',',
+                header: true,
+                null_text: String::new(),
+                encoding: Encoding::Utf8,
+            };
+            let preview = preview(&path, &options, 50).unwrap();
+            assert_eq!(preview.guessed[4], TypeKind::Json, "{name}");
+            let columns: Vec<(String, String)> = (preview.headers.iter())
+                .zip(&preview.guessed)
+                .map(|(n, kind)| (n.clone(), session.dialect().type_for(*kind).to_string()))
+                .collect();
+            let table = TableRef::new(schemas[0].clone(), "imported");
+            let job = ImportJob {
+                path: path.clone(),
+                options,
+                target: Target::New {
+                    table: table.clone(),
+                    columns,
+                },
+                mapping: preview.headers.iter().cloned().map(Some).collect(),
+                batch_rows: 2,
+            };
+            let report = import_csv(session.clone(), Vec::new(), job, |_| {}, Arc::default())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                report,
+                ImportReport {
+                    inserted: 3,
+                    failed: None
+                }
+            );
+            let doc = session.table_structure(&table).await.unwrap().columns[4].clone();
+            assert_eq!(
+                doc.data_type,
+                session.dialect().type_for(TypeKind::Json),
+                "{name}"
+            );
+            let out = dir.path().join("out.csv");
+            let job = ExportJob {
+                sql: format!("SELECT * FROM {}.imported ORDER BY id", schemas[0]),
+                format: ExportFormat::Delimited(DelimitedOptions::csv()),
+                encoding: Encoding::Utf8,
+                path: out.clone(),
+            };
+            let progress = export_to_file(session.clone(), job, |_| {}, Arc::default())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(progress.rows, 3, "{name}");
+            let written = std::fs::read_to_string(&out).unwrap();
+            assert!(written.starts_with("id,amount,flag,day,doc"), "{written}");
+            assert!(written.contains("2024-02-29"), "{written}");
+        })
+        .await;
+        session.close().await;
+    }
+}
+
+/// K84: test data fills a table with a key, a unique column, an enum and a
+/// foreign key on every release, and keeps every rule.
+#[tokio::test]
+async fn test_data_fills_a_table_on_every_legacy_server() {
+    use kerno_core::test_data::{self, Plan, Settings};
+    for (name, params, session) in servers().await {
+        eprintln!("--- {name}");
+        let session = &session;
+        in_scratch(&params, &["test_data"], |schemas| async move {
+            let s = &schemas[0];
+            for sql in [
+                format!("CREATE TYPE {s}.mood AS ENUM ('sad', 'ok', 'happy')"),
+                format!(
+                    "CREATE TABLE {s}.parent (id integer PRIMARY KEY, code text UNIQUE NOT NULL)"
+                ),
+                format!("INSERT INTO {s}.parent SELECT n, 'p' || n FROM generate_series(1, 5) n"),
+                format!(
+                    "CREATE TABLE {s}.child (id serial PRIMARY KEY, email varchar(120) NOT NULL \
+                     UNIQUE, price numeric(8,2), flag boolean NOT NULL, born date, \
+                     at timestamptz, u uuid NOT NULL, mood {s}.mood NOT NULL, tags text[], \
+                     data bytea, parent_id integer NOT NULL REFERENCES {s}.parent (id))"
+                ),
+            ] {
+                exec_ok(session, &sql).await;
+            }
+            let facts = test_data::read(session.clone(), &TableRef::new(s.clone(), "child"))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let settings = Settings {
+                rows: 200,
+                seed: 84,
+                columns: test_data::guess(&facts),
+            };
+            let plan = Plan::new(&facts, &settings).unwrap();
+            let report = test_data::insert(session.clone(), plan, |_| {}, Arc::default())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(report.failed, None, "{name}");
+            assert_eq!(report.inserted, 200, "{name}");
+            let count = format!("SELECT count(DISTINCT email) FROM {s}.child");
+            assert_eq!(scalar(session, &count).await, "200", "{name}");
+        })
+        .await;
+        session.close().await;
+    }
+}
+
+/// K84: the data compare finds the rows that differ between two tables of
+/// an old server and its script makes them equal; the schema compare finds
+/// what differs between two schemas and its script brings the target to the
+/// source.
+#[tokio::test]
+async fn the_compares_run_on_every_legacy_server() {
+    use kerno_core::compare::{self, State};
+    use kerno_core::data_compare::{self, Limits, Plan, Request, Shape};
+    use kerno_core::sql::split_statements;
+    for (name, params, session) in servers().await {
+        eprintln!("--- {name}");
+        let session = &session;
+        let params = &params;
+        in_scratch(params, &["cmp_a", "cmp_b"], |schemas| async move {
+            let (a, b) = (&schemas[0], &schemas[1]);
+            for sql in [
+                format!(
+                    "CREATE TABLE {a}.t (id integer PRIMARY KEY, name text NOT NULL, note text)"
+                ),
+                format!("CREATE INDEX t_name_idx ON {a}.t (name)"),
+                format!("CREATE VIEW {a}.v AS SELECT id, name FROM {a}.t"),
+                format!("CREATE TABLE {b}.t (id integer PRIMARY KEY, name text)"),
+                format!("INSERT INTO {a}.t VALUES (1, 'one', 'n'), (2, 'two', NULL)"),
+                format!("INSERT INTO {b}.t VALUES (1, 'uno'), (3, 'three')"),
+            ] {
+                exec_ok(session, &sql).await;
+            }
+            // The rows first, on the columns both tables have.
+            let (source, target) = (TableRef::new(a.clone(), "t"), TableRef::new(b.clone(), "t"));
+            let sa = session.table_structure(&source).await.unwrap();
+            let sb = session.table_structure(&target).await.unwrap();
+            let shape = Shape::of(&sa, &sb).unwrap();
+            let request = Request {
+                source,
+                target,
+                key: shape.keys[0].clone(),
+                columns: shape.shared.iter().map(|c| c.name.clone()).collect(),
+            };
+            let plan = Plan::new(&request, &sa, &sb).unwrap();
+            let compare_rows = || async {
+                let sessions = [
+                    common::connect(params).await.unwrap(),
+                    common::connect(params).await.unwrap(),
+                ];
+                let outcome = data_compare::run(
+                    sessions.clone(),
+                    &plan,
+                    Limits::default(),
+                    |_| {},
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+                for side in sessions {
+                    side.close().await;
+                }
+                outcome
+            };
+            let found = compare_rows().await;
+            assert_eq!(
+                found.rows.len(),
+                3,
+                "{name}: one changed, one added, one removed"
+            );
+            let script = data_compare::script(&plan, &found, session.dialect(), true).unwrap();
+            for statement in split_statements(&script, session.dialect().lex_rules()) {
+                exec_ok(session, statement.text(&script)).await;
+            }
+            assert!(compare_rows().await.rows.is_empty(), "{name}: {script}");
+
+            // Then the schemas, each read on a session that is in it.
+            let read = |schema: String| async move {
+                let side = common::connect(params).await.unwrap();
+                exec_ok(&side, &format!("SET search_path TO {schema}, public")).await;
+                let loaded = compare::load(side.clone(), &schema, |_| {}, &AtomicBool::new(false))
+                    .await
+                    .unwrap_or_else(|error| panic!("{schema}: {error}"));
+                (side, loaded)
+            };
+            let compared = || async {
+                let (source, a_side) = read(a.clone()).await;
+                let (target, b_side) = read(b.clone()).await;
+                let items = compare::compare(&a_side, &b_side, source.dialect(), target.dialect());
+                source.close().await;
+                target.close().await;
+                items
+            };
+            let items = compared().await;
+            let state = |object: &str| {
+                (items.iter())
+                    .find(|item| item.name == object)
+                    .map(|item| item.state)
+            };
+            assert_eq!(state("t"), Some(State::Different), "{name}: {items:#?}");
+            assert_eq!(state("v"), Some(State::OnlyInSource), "{name}");
+            let script = compare::script(&items, |_| true, true);
+            let runner = common::connect(params).await.unwrap();
+            exec_ok(&runner, &format!("SET search_path TO {b}, public")).await;
+            for statement in split_statements(&script, runner.dialect().lex_rules()) {
+                let sql = statement.text(&script);
+                if let Err(error) = run(&runner, sql).await {
+                    panic!("{name}: {sql}: {error}\nin\n{script}");
+                }
+            }
+            runner.close().await;
+            let left: Vec<_> = (compared().await.into_iter())
+                .filter(|item| item.state != State::Same)
+                .map(|item| (item.name, item.differences))
+                .collect();
+            assert!(left.is_empty(), "{name}: {left:#?}\n{script}");
+        })
+        .await;
+        session.close().await;
+    }
+}
+
+/// K84: the copy of a table to another schema of the same old server (the
+/// data transfer, J13) creates it with the server's types and copies every
+/// row.
+#[tokio::test]
+async fn a_table_is_copied_on_every_legacy_server() {
+    use kerno_core::transfer::{self, TableTransfer, TransferPlan};
+    for (name, params, session) in servers().await {
+        eprintln!("--- {name}");
+        let session = &session;
+        let params = &params;
+        in_scratch(params, &["copy_a", "copy_b"], |schemas| async move {
+            let (a, b) = (&schemas[0], &schemas[1]);
+            exec_ok(
+                session,
+                &format!(
+                    "CREATE TABLE {a}.t (id serial PRIMARY KEY, name text NOT NULL, \
+                     price numeric(8,2), at timestamptz, u uuid, data bytea, tags text[])"
+                ),
+            )
+            .await;
+            exec_ok(
+                session,
+                &format!(
+                    "INSERT INTO {a}.t (name, price, at, u, data, tags) \
+                     SELECT 'n' || g, g * 1.5, '2024-01-01 00:00:00+00', \
+                            md5(g::text)::uuid, decode(md5(g::text), 'hex'), ARRAY['x', 'y'] \
+                     FROM generate_series(1, 250) g"
+                ),
+            )
+            .await;
+            let source = TableRef::new(a.clone(), "t");
+            let structure = session.table_structure(&source).await.unwrap();
+            let table = TableTransfer::new(Engine::Postgres, Engine::Postgres, source, &structure);
+            let plan = TransferPlan::new(vec![table], b.clone());
+            let (from, to) = (
+                common::connect(params).await.unwrap(),
+                common::connect(params).await.unwrap(),
+            );
+            let report = transfer::run(from.clone(), to.clone(), plan, |_| {}, Arc::default())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(report.succeeded(), "{name}: {report:?}");
+            from.close().await;
+            to.close().await;
+            let same = format!(
+                "SELECT count(*) FROM {a}.t s JOIN {b}.t d ON d.id = s.id \
+                 AND d.name = s.name AND d.price = s.price AND d.u = s.u AND d.data = s.data \
+                 AND d.tags = s.tags"
+            );
+            assert_eq!(scalar(session, &same).await, "250", "{name}");
+        })
+        .await;
         session.close().await;
     }
 }

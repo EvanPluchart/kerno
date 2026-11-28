@@ -4482,9 +4482,9 @@ for MySQL 5.1 to 5.7; this is the same for PostgreSQL.
   `pg_class` and `information_schema.sequences` without their last value, and their DDL has no `AS`; before 9.2
   the sessions list reads `procpid` and `current_query` and derives the state (`<IDLE>`, `<IDLE> in
   transaction`, else active).
-- **Oldest release: 9.1 (9.1.24 tested).** Older images no longer pull: `postgres:9.0` and `8.4` are Docker's
-  schema 1 manifests (seen with `docker buildx imagetools inspect`), which Docker 29 refuses; building 8.4 from
-  source under emulation is not cheap, as the task allows only then. 9.0 has no collations (`pg_collation`,
+- **Oldest release: 9.1 (9.1.24 tested).** `postgres:9.0` and `8.4` are Docker's schema 1 manifests (seen with
+  `docker buildx imagetools inspect`), a format recent Docker releases no longer pull; the pull itself was not
+  tried here. Building 8.4 from source under emulation is not cheap, as the task allows only then. 9.0 has no collations (`pg_collation`,
   which the columns read), no extensions and no `client_hostname`: it is refused at connect, by its version,
   in words ("PostgreSQL 9.0.23 is older than Kerno supports." / "Kerno works with PostgreSQL 9.1 and later.
   Connect to a newer server, or use a client made for this release."); 8.4 and older refuse the
@@ -4522,10 +4522,14 @@ for MySQL 5.1 to 5.7; this is the same for PostgreSQL.
   reproduced with 15.20 and 17.12 on 9.1.24; 14.25 dumps it): a backup or global backup says so before it runs
   and does not start, naming a client found from the server's release to 14 (`tools::pg_dump_client_problem`, the
   K63 slot). pg_restore and psql are not refused: they connect to old servers.
-- **Not done.** The default local client is still the newest one, not the newest that reads the server; the
-  data transfer still maps JSON to `jsonb` for a PostgreSQL target whatever its release (the mapping is
-  editable; the server refuses the type); the FDW dialog's `IMPORT FOREIGN SCHEMA` (9.5) is not gated; event
-  triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
+- **Also run on every legacy server**: inserts and deletes of every type, a CSV import into a new table
+  and an export, test data, the schema compare and the data compare with their scripts, and a copy of a table
+  between two schemas (PostgreSQL to PostgreSQL keeps the source's types).
+- **Not done.** The default local client is still the newest one, not the newest that reads the server; a
+  copy from MySQL or MariaDB still maps JSON to `jsonb` whatever the PostgreSQL target's release (the mapping
+  is editable; a server before 9.4 refuses the type); "Local client…" still lists a pg_dump 15+ as usable for
+  a server before 9.2, which the backup then refuses; the FDW dialog's `IMPORT FOREIGN SCHEMA` (9.5) is not
+  gated; event triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
 
 ## D-148 — A time with a zone is read in the computer's zone, beside the value, never instead (K82; 2026-11-26)
 
