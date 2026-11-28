@@ -11,7 +11,7 @@ use crate::config::Engine;
 use crate::sql::{LexRules, StatementClass, TokenKind, lex};
 
 /// Why the guard refuses a statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     /// Not known to be a read, and `--write` was not given.
     MayWrite,
@@ -22,6 +22,8 @@ pub enum Refused {
     /// A comment MySQL or MariaDB runs (`/*! … */`, `/*M! … */`), or a
     /// hint that changes a setting (`/*+ SET_VAR(…) */`).
     ServerComment,
+    /// A call of a function on [`side_effect`]'s list (its name).
+    SideEffect(String),
 }
 
 /// What a statement the guard lets run does.
@@ -34,11 +36,12 @@ pub enum Access {
     Write,
 }
 
-/// A meaningful token: its kind, its text in upper case, its depth in
-/// parentheses.
+/// A meaningful token: its kind, its text in upper case and as written,
+/// its depth in parentheses.
 struct Word {
     kind: TokenKind,
     text: String,
+    raw: String,
     depth: usize,
 }
 
@@ -49,13 +52,15 @@ fn words(statement: &str, rules: LexRules) -> Vec<Word> {
         if token.kind.is_trivia() || token.kind == TokenKind::Semicolon {
             continue;
         }
-        let text = statement[token.range].to_uppercase();
+        let raw = statement[token.range].to_string();
+        let text = raw.to_uppercase();
         if token.kind == TokenKind::Punct && text == ")" {
             depth = depth.saturating_sub(1);
         }
         words.push(Word {
             kind: token.kind,
             text: text.clone(),
+            raw,
             depth,
         });
         if token.kind == TokenKind::Punct && text == "(" {
@@ -141,9 +146,11 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
     };
     let holds = |list: &[&str]| words.iter().any(|word| list.iter().any(|w| word.is(w)));
     match first.text.as_str() {
-        "SELECT" | "VALUES" | "TABLE" | "WITH" | "EXPLAIN" | "DESCRIBE" | "DESC" | "SHOW" => {
+        "SELECT" | "VALUES" | "TABLE" | "WITH" | "EXPLAIN" | "DESCRIBE" | "DESC" => {
             !class.writes && !holds(&NOT_IN_A_READ)
         }
+        // No `SHOW` writes; `SHOW CREATE TABLE` names CREATE and only reads.
+        "SHOW" => !class.writes,
         // The classifier counts a pragma as a write: it does not know them.
         "PRAGMA" if engine == Engine::Sqlite => {
             let pragma = match &words[1..] {
@@ -188,6 +195,119 @@ fn server_comment(statement: &str, rules: LexRules) -> bool {
     })
 }
 
+/// Functions that act outside the rows a statement reads or writes: a
+/// server file read or written, a sequence moved, a session ended or
+/// signalled, a lock taken, a wait, a setting changed, SQL text run out of
+/// sight. Refused with and without `--write`, matched as a name followed by
+/// `(`, in a schema or quoted too; `*` ends a family's prefix. A guard, not
+/// a proof: a function of the database's own (a `SYS_EXEC`-style UDF, a
+/// procedure that writes) cannot be known, which is why the command line
+/// is best given an account that may only read.
+const POSTGRES_SIDE_EFFECTS: &[&str] = &[
+    "PG_READ_FILE",
+    "PG_READ_BINARY_FILE",
+    "PG_LS_*",
+    "PG_STAT_FILE",
+    "PG_FILE_*",
+    "LO_*",
+    "LOREAD",
+    "LOWRITE",
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_ROTATE_LOGFILE",
+    "PG_SWITCH_WAL",
+    "PG_SWITCH_XLOG",
+    "PG_CREATE_RESTORE_POINT",
+    "PG_ADVISORY_*",
+    "PG_TRY_ADVISORY_*",
+    "PG_SLEEP*",
+    "SET_CONFIG",
+    "DBLINK*",
+    "PG_NOTIFY",
+    "NEXTVAL",
+    "SETVAL",
+    "TXID_CURRENT*",
+    "PG_CURRENT_XACT_ID*",
+    "QUERY_TO_XML*",
+    "CURSOR_TO_XML*",
+    "TS_STAT",
+    "PG_STAT_RESET*",
+    "PG_PROMOTE",
+    "PG_BACKUP_*",
+    "PG_START_BACKUP",
+    "PG_STOP_BACKUP",
+    "PG_CREATE_PHYSICAL_REPLICATION_SLOT",
+    "PG_CREATE_LOGICAL_REPLICATION_SLOT",
+    "PG_DROP_REPLICATION_SLOT",
+    "PG_LOGICAL_EMIT_MESSAGE",
+];
+const MYSQL_SIDE_EFFECTS: &[&str] = &[
+    "LOAD_FILE",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "RELEASE_ALL_LOCKS",
+    "SLEEP",
+    "BENCHMARK",
+    "MASTER_POS_WAIT",
+    "SOURCE_POS_WAIT",
+    "WAIT_FOR_EXECUTED_GTID_SET",
+    "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
+    "NEXTVAL",
+    "SETVAL",
+    "LASTVAL",
+];
+const SQLITE_SIDE_EFFECTS: &[&str] = &["LOAD_EXTENSION", "READFILE", "WRITEFILE", "EDIT"];
+
+/// The first function of the engine's list that `words` call, by name.
+fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
+    let list = match engine {
+        Engine::Postgres => POSTGRES_SIDE_EFFECTS,
+        Engine::MySql | Engine::MariaDb => MYSQL_SIDE_EFFECTS,
+        Engine::Sqlite => SQLITE_SIDE_EFFECTS,
+    };
+    let listed = |name: &str| {
+        list.iter().any(|entry| match entry.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == *entry,
+        })
+    };
+    // MariaDB's `NEXT VALUE FOR s` moves a sequence without a call.
+    let next_value = words.windows(3).any(|three| {
+        matches!(three, [next, value, r#for] if next.is("NEXT") && value.is("VALUE") && r#for.is("FOR"))
+    });
+    if next_value && matches!(engine, Engine::MySql | Engine::MariaDb) {
+        return Some("next value for".into());
+    }
+    words
+        .windows(3)
+        .find_map(|three| {
+            let [before, name, open] = three else {
+                return None;
+            };
+            // A table or an index named like one, with its columns after it.
+            let named = ["INTO", "TABLE", "REFERENCES", "ON"]
+                .iter()
+                .any(|w| before.is(w));
+            let bare = name.text.trim_matches(['"', '`']);
+            let call = open.kind == TokenKind::Punct && open.text == "(";
+            let name_kind = matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdent);
+            (call && name_kind && !named && listed(bare)).then(|| bare.to_lowercase())
+        })
+        .or_else(|| {
+            // A call as the very first words (`pg_sleep(1)` alone is no SQL, but
+            // a window of three misses the first name).
+            match words {
+                [name, open, ..]
+                    if open.text == "(" && listed(name.text.trim_matches(['"', '`'])) =>
+                {
+                    Some(name.text.trim_matches(['"', '`']).to_lowercase())
+                }
+                _ => None,
+            }
+        })
+}
+
 /// Checks `statement` (one statement, read with `class` and `rules`) for
 /// the command line: what it does when it may run with `write` as given.
 pub fn check(
@@ -203,6 +323,9 @@ pub fn check(
         return Err(Refused::ServerComment);
     }
     let words = words(statement, rules);
+    if let Some(name) = side_effect(&words, engine) {
+        return Err(Refused::SideEffect(name));
+    }
     if is_read(&words, class, engine) {
         return Ok(Access::Read);
     }
@@ -240,6 +363,161 @@ pub fn check(
         return Err(Refused::EveryRow);
     }
     Ok(Access::Write)
+}
+
+/// A write whose rows the command line counts before it keeps them: an
+/// `UPDATE`, a `DELETE`, a `MERGE`, a `REPLACE` (SQLite's `INSERT OR
+/// REPLACE` too), an `INSERT … SELECT`, a `CREATE TABLE … AS SELECT`. An
+/// `INSERT … VALUES` changes the rows it lists, and is not counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counted {
+    /// What it may change, `(schema, name)` as written: every name in its
+    /// table clause, aliases and column names included (a name that is no
+    /// table is not found, and so harmless); for MySQL's check that each
+    /// can be rolled back.
+    pub targets: Vec<(Option<String>, String)>,
+    /// A `CREATE TABLE … AS SELECT`: MySQL commits it at once.
+    pub creates: bool,
+}
+
+/// Words of a table clause that name no table.
+const CLAUSE_WORDS: &[&str] = &[
+    "FROM",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "CROSS",
+    "NATURAL",
+    "STRAIGHT_JOIN",
+    "ON",
+    "USING",
+    "AS",
+    "LOW_PRIORITY",
+    "QUICK",
+    "IGNORE",
+    "INTO",
+    "ONLY",
+    "LATERAL",
+    "IF",
+    "NOT",
+    "EXISTS",
+    "OR",
+    "REPLACE",
+    "DELAYED",
+    "HIGH_PRIORITY",
+    "USE",
+    "FORCE",
+    "INDEX",
+    "KEY",
+    "FOR",
+    "PARTITION",
+    "AND",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "UNLOGGED",
+    "GLOBAL",
+    "LOCAL",
+];
+
+/// Whether `statement` (a write the guard let through) is one whose rows
+/// are counted, and what it may change.
+pub fn counted(statement: &str, rules: LexRules) -> Option<Counted> {
+    let words = words(statement, rules);
+    let top = |word: &Word, list: &[&str]| word.depth == 0 && list.iter().any(|w| word.is(w));
+    let first = words.first()?.text.as_str();
+    let after = |start: &str| {
+        let at = words.iter().position(|word| top(word, &[start]))?;
+        Some(&words[at + 1..])
+    };
+    // The table clause, up to the first of `ends` (or of a column list's
+    // `(` after `INTO`); what parentheses hold (a derived table, a
+    // condition) is no table the statement changes, and is skipped.
+    let clause = |span: &[Word], ends: &[&str], columns: bool| {
+        let end = span
+            .iter()
+            .position(|word| top(word, ends) || (columns && word.depth == 0 && word.text == "("))
+            .unwrap_or(span.len());
+        names(&span[..end])
+    };
+    let until = |span: &[Word], ends: &[&str]| clause(span, ends, false);
+    let selects = words
+        .iter()
+        .skip(1)
+        .any(|word| top(word, &["SELECT", "WITH", "TABLE"]));
+    let filled = || {
+        let ends = ["VALUES", "SELECT", "WITH", "TABLE", "SET", "DEFAULT"];
+        after("INTO").map(|span| clause(span, &ends, true))
+    };
+    let (targets, creates) = match first {
+        "UPDATE" => (until(&words[1..], &["SET"]), false),
+        "DELETE" => (
+            until(&words[1..], &["WHERE", "ORDER", "LIMIT", "RETURNING"]),
+            false,
+        ),
+        "MERGE" => (after("INTO").map(|span| until(span, &["USING"]))?, false),
+        "REPLACE" => (
+            filled().unwrap_or_else(|| until(&words[1..], &["VALUES", "SELECT", "SET"])),
+            false,
+        ),
+        "INSERT"
+            if words.get(1).is_some_and(|w| w.is("OR"))
+                && words.get(2).is_some_and(|w| w.is("REPLACE")) =>
+        {
+            (filled()?, false)
+        }
+        "INSERT" if selects => (filled()?, false),
+        "CREATE" => {
+            let object = words
+                .iter()
+                .skip(1)
+                .find(|word| !CREATE_MODIFIERS.contains(&word.text.as_str()))?;
+            let copies = words.iter().any(|word| top(word, &["SELECT"]))
+                || words.windows(2).any(|pair| {
+                    top(&pair[0], &["AS"]) && top(&pair[1], &["SELECT", "WITH", "TABLE", "VALUES"])
+                });
+            if !object.is("TABLE") || !copies {
+                return None;
+            }
+            (
+                after("TABLE").map(|span| clause(span, &["AS", "SELECT"], true))?,
+                true,
+            )
+        }
+        _ => return None,
+    };
+    Some(Counted { targets, creates })
+}
+
+/// The names in a table clause, outside parentheses, `schema.name` read as
+/// one.
+fn names(span: &[Word]) -> Vec<(Option<String>, String)> {
+    let bare = |word: &Word| word.raw.trim_matches(['"', '`']).to_string();
+    let named = |word: &Word| {
+        word.depth == 0
+            && matches!(word.kind, TokenKind::Word | TokenKind::QuotedIdent)
+            && !CLAUSE_WORDS.contains(&word.text.as_str())
+    };
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < span.len() {
+        let word = &span[at];
+        let qualified = span.get(at + 1).is_some_and(|dot| dot.text == ".")
+            && span.get(at + 2).is_some_and(named);
+        if named(word) && qualified {
+            found.push((Some(bare(word)), bare(&span[at + 2])));
+            at += 3;
+        } else {
+            if named(word) {
+                found.push((None, bare(word)));
+            }
+            at += 1;
+        }
+    }
+    found
 }
 
 /// Whether the top-level `WHERE` obviously holds for every row: one of its
@@ -322,7 +600,7 @@ mod tests {
     }
 
     use Gets::{Read, Refused as No, Write};
-    use Refused::{EveryRow, NotUnderstood, ServerComment};
+    use Refused::{EveryRow, NotUnderstood, ServerComment, SideEffect};
 
     /// For every engine.
     const ALL: &[(&str, Gets)] = &[
@@ -385,6 +663,70 @@ mod tests {
         ("frobnicate the database", No(NotUnderstood)),
     ];
 
+    /// Which writes are counted before they are kept, and the tables each
+    /// may change (MySQL checks that each can be rolled back).
+    #[test]
+    fn writes_that_change_rows_are_counted() {
+        let rules = LexRules::MYSQL;
+        let targets = |sql: &str| counted(sql, rules).map(|counted| counted.targets);
+        let has = |sql: &str, schema: Option<&str>, name: &str| {
+            let found = targets(sql).unwrap_or_else(|| panic!("not counted: {sql}"));
+            let wanted = (schema.map(str::to_string), name.to_string());
+            assert!(found.contains(&wanted), "{sql}: {found:?}");
+        };
+        has("update t set a = 1 where id = 2", None, "t");
+        has(
+            "update `kerno`.`t1` a join (select id from t3) d on a.id = d.id join t2 on 1 = 1 set t2.x = 1 where a.y = 2",
+            Some("kerno"),
+            "t1",
+        );
+        has(
+            "update t1 a join (select id from t3) d on a.id = d.id join t2 on 1 = 1 set t2.x = 1 where a.y = 2",
+            None,
+            "t2",
+        );
+        has("delete from t where id = 2", None, "t");
+        has(
+            "delete t1, t2 from t1 join t2 on t1.id = t2.id where t1.a = 1",
+            None,
+            "t2",
+        );
+        has("replace into t (id) values (1)", None, "t");
+        has("replace t values (1)", None, "t");
+        has("insert into t (a) select a from u", None, "t");
+        has("insert or replace into t values (1)", None, "t");
+        has("create table t2 as select * from t", None, "t2");
+        has("create table t2 select * from t", None, "t2");
+        let pg = |sql: &str| counted(sql, LexRules::POSTGRES);
+        assert!(
+            pg("merge into t using u on t.id = u.id when matched then update set a = 1").is_some()
+        );
+        assert!(
+            counted("create table t2 as select 1", rules)
+                .unwrap()
+                .creates
+        );
+        assert!(
+            !counted("update t set a = 1 where id = 1", rules)
+                .unwrap()
+                .creates
+        );
+        for not_counted in [
+            "insert into t (a) values (1), (2)",
+            "insert into t values ((select 1))",
+            "insert into t (id) values (1) on conflict (id) do update set a = 2",
+            "create table t (id int)",
+            "create view v as select 1",
+            "create index i on t (a)",
+        ] {
+            assert_eq!(pg(not_counted), None, "{not_counted}");
+        }
+        // Names inside parentheses, aliases' columns: not the derived table.
+        let found =
+            targets("update t1 join (select id from t3) d on t1.id = d.id set t1.a = 1").unwrap();
+        assert!(!found.contains(&(None, "t3".to_string())), "{found:?}");
+    }
+
     #[test]
     fn every_engine_reads_and_writes_only_what_is_known() {
         for engine in Engine::ALL {
@@ -425,6 +767,9 @@ mod tests {
             (pg, "lock table t", No(NotUnderstood)),
             (pg, "vacuum t", No(NotUnderstood)),
             (my, "show tables", Read),
+            (my, "show create table t", Read),
+            (maria, "show create view v", Read),
+            (my, "show create procedure p", Read),
             (my, "describe t", Read),
             (my, "select 1 into @x", No(NotUnderstood)),
             (
@@ -444,7 +789,8 @@ mod tests {
                 Write,
             ),
             (my, "handler t open", No(NotUnderstood)),
-            (my, "do sleep(1)", No(NotUnderstood)),
+            (my, "do sleep(1)", No(SideEffect("sleep".into()))),
+            (my, "do 1", No(NotUnderstood)),
             // What the server runs in a comment is never read as a comment.
             (my, "select * from t /*! for update */", No(ServerComment)),
             (my, "select 1 /*!50000 into @x */", No(ServerComment)),
@@ -474,6 +820,87 @@ mod tests {
             (my, "select /*+ MAX_EXECUTION_TIME(100) */ 1", Read),
             (my, "select /* ! */ 1 # a note", Read),
             (my, "update t set a = 1 where id = 2 -- the end", Write),
+            // Functions that act outside the rows, with and without --write,
+            // in a schema, quoted, anywhere in the statement.
+            (pg, "select pg_sleep(1)", No(SideEffect("pg_sleep".into()))),
+            (
+                pg,
+                "select pg_catalog.pg_sleep_for('1s')",
+                No(SideEffect("pg_sleep_for".into())),
+            ),
+            (
+                pg,
+                "select \"pg_sleep\"(1)",
+                No(SideEffect("pg_sleep".into())),
+            ),
+            (
+                pg,
+                "select * from pg_ls_dir('/tmp')",
+                No(SideEffect("pg_ls_dir".into())),
+            ),
+            (
+                pg,
+                "select lo_import('/tmp/x')",
+                No(SideEffect("lo_import".into())),
+            ),
+            (
+                pg,
+                "select pg_try_advisory_lock(1)",
+                No(SideEffect("pg_try_advisory_lock".into())),
+            ),
+            (
+                pg,
+                "select set_config('a.b', 'c', false)",
+                No(SideEffect("set_config".into())),
+            ),
+            (
+                pg,
+                "select query_to_xml('delete from t', true, false, '')",
+                No(SideEffect("query_to_xml".into())),
+            ),
+            (
+                pg,
+                "insert into t values (nextval('s'))",
+                No(SideEffect("nextval".into())),
+            ),
+            (
+                pg,
+                "update t set a = (select count(*) from pg_terminate_backend(0)) where id = 1",
+                No(SideEffect("pg_terminate_backend".into())),
+            ),
+            (my, "select sleep(1)", No(SideEffect("sleep".into()))),
+            (my, "select `sleep`(1)", No(SideEffect("sleep".into()))),
+            (
+                my,
+                "select load_file('/tmp/x')",
+                No(SideEffect("load_file".into())),
+            ),
+            (
+                my,
+                "update t set a = sleep(2) where id = 1",
+                No(SideEffect("sleep".into())),
+            ),
+            (
+                maria,
+                "select next value for s",
+                No(SideEffect("next value for".into())),
+            ),
+            (
+                maria,
+                "select get_lock('a', 1)",
+                No(SideEffect("get_lock".into())),
+            ),
+            (
+                lite,
+                "select load_extension('x')",
+                No(SideEffect("load_extension".into())),
+            ),
+            // Names that only look like one: a table, an index, a column.
+            (pg, "insert into lo_things (a) values (1)", Write),
+            (pg, "create table pg_sleeping (a int)", Write),
+            (pg, "create index i on lo_things (a)", Write),
+            (pg, "select lo_size, sleep from t", Read),
+            (my, "select sleep from t", Read),
             // PostgreSQL and SQLite do not run them.
             (pg, "select 1 /*! for update */", Read),
             (lite, "select 1 /*! for update */", Read),

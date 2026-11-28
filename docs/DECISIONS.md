@@ -4767,6 +4767,53 @@ The command line comes first; an MCP server over the same core is next (K86).
 - **Not chosen.** A palette action that installs the command (optional in the task): the GUIDE gives the one-line
   link into a folder of the user's `PATH` instead. The tree's per-folder filters in `kerno schema`: an agent asks
   for a level and gets all of it; "Databases shown" is applied, as it decides which databases the account sees.
+- **After the second review, the coordinator's decisions (2026-11-28, night).**
+  - *Rows counted, not WHERE shapes guessed.* The review found `WHERE 2 > 1`, `id > 0`, `id is not null`,
+    `not (1 = 0)`, `1 in (1)`, `coalesce(null, true)` and `id = any(…every id…)` all let through. Instead of
+    listing more shapes: with `--write`, an `UPDATE`, `DELETE`, `MERGE`, `REPLACE` (SQLite's `INSERT OR REPLACE`
+    too), `INSERT … SELECT` or `CREATE TABLE … AS SELECT` runs in a transaction (`BEGIN`, `START TRANSACTION`)
+    and is rolled back and refused when it changed more than `--max-changes` rows (100 by default; `0` is a dry
+    run that says the count). The trivially-true check stays as the first line. `INSERT … VALUES` is not counted:
+    it changes the rows it lists. A table made from a `SELECT` is counted by its rows inside the transaction,
+    since SQLite does not count them as changes. On MySQL and MariaDB the tables the write may change (every
+    name of its table clause, read by `cli::guard::counted`; a name that is no table is not found and harmless)
+    are looked up in `information_schema.TABLES` and `ENGINES`: a view (its tables cannot be told cheaply) or an
+    engine without transactions (MyISAM, MEMORY, ARCHIVE, CSV) is refused before anything runs, and so is
+    `CREATE TABLE … SELECT`, which they commit at once. A temporary table is not in `information_schema`: not
+    checked. JSON gains `rows_changed`.
+  - *Functions with side effects, by name.* Refused with and without `--write` when called (a name then `(`, in
+    a schema or quoted): on PostgreSQL the file readers (`pg_read_file`, `pg_read_binary_file`, `pg_ls_*`,
+    `pg_stat_file`, `pg_file_*`), large objects (`lo_*`, `loread`, `lowrite`), `pg_terminate_backend`,
+    `pg_cancel_backend`, `pg_reload_conf`, `pg_rotate_logfile`, `pg_switch_wal`/`_xlog`,
+    `pg_create_restore_point`, the advisory locks, `pg_sleep*`, `set_config`, `dblink*`, `pg_notify`, `nextval`,
+    `setval`, `txid_current*`, `pg_current_xact_id*`, the functions that run SQL text (`query_to_xml*`,
+    `cursor_to_xml*`, `ts_stat`), the statistics resets, backups, promotion and replication slots; on MySQL and
+    MariaDB `LOAD_FILE`, `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `SLEEP`, `BENCHMARK`, the
+    replication waits, MariaDB's sequences (`NEXTVAL`, `SETVAL`, `LASTVAL`, `NEXT VALUE FOR`); on SQLite
+    `load_extension` and the shell's `readfile`, `writefile`, `edit`. A name after `INTO`, `TABLE`, `ON` or
+    `REFERENCES` is a table or an index, not a call. `nextval` in an `INSERT` is refused with `--write` too (a
+    column's `DEFAULT` still calls it): a decision the owner could take back. A function of the database's own
+    (a `SYS_EXEC`-style UDF, a procedure) cannot be known: the help and the GUIDE say to give the command line
+    an account that may only read. The tests that needed a slow or a writing read now use a scratch SQL
+    function that calls `pg_sleep` or `nextval`, which is exactly what the list cannot see, and the server's
+    read-only session still refuses the writing one.
+  - *MySQL before 5.6.5* (and MariaDB before 10.0) has no read-only session: each run says so on standard error
+    (`run::no_read_only_session`), the guard and the server's one-statement check still apply.
+  - *A URL that reaches saved connections* (`instance::same_target`): one brings its rules (read-only flag,
+    environment) and the URL's password is the one used (`password_source` set to stored for the run, so a
+    saved password command is not run); several are refused, naming them. A password on standard input is used
+    the same way.
+  - *The store is only read.* `Storage::open_read_only` (read-only flags, no migration, no backup, no journal
+    mode set) and `Storage::is_current`; an older store is refused ("open Kerno once"), a newer one too; a
+    missing one is not created, and `kerno connections` says where it looked, the home folder written `~`.
+    `secrets::read_only_store` reads where Settings ▸ Passwords keeps a secret, Kerno's file first, then the
+    system store for a key the file has never seen, and never moves, marks or removes one. SQLite may make the
+    `-shm` file of a WAL database to read it: that is not the store's content.
+  - *Also*: every `SHOW` is a read (`SHOW CREATE TABLE` was refused for its `CREATE`); a `--database` that does
+    not exist is named in the error; the `schema --table` header line escapes a break or a control character.
+  - *Known limits, left as they are*: the table format draws NULL and the text `NULL` alike (JSON, CSV and TSV
+    tell them apart); rows are kept before they are printed (`--max-rows 1000000` of the 1M-row table peaked at
+    467 MB); a password command's standard error is printed, escaped, when it fails.
 
 ## D-148 — A time with a zone is read in the computer's zone, beside the value, never instead (K82; 2026-11-26)
 

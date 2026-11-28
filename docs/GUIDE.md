@@ -259,24 +259,34 @@ lists both), or a connection URL. `kerno help` and `kerno <command> --help` say 
 more:
 
 - The session is **read-only on the server**, as for a connection flagged read-only (PostgreSQL, MySQL from
-  5.6.5, MariaDB, and SQLite's file opened read-only). Without `--write`, only what Kerno knows to be a read
+  5.6.5, MariaDB, and SQLite's file opened read-only). An older MySQL has no read-only session: each run says
+  so on standard error, and only Kerno's own checks apply. Without `--write`, only what Kerno knows to be a read
   runs: `SELECT`, `VALUES`, `WITH` that hold no `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `FOR UPDATE` or
   DDL; `SHOW`; `EXPLAIN` and `DESCRIBE` of a read; SQLite's pragmas that only read. Everything else (`CALL`,
   `DO`, `EXECUTE`, `PREPARE`, `SET`, `COPY`, `LOAD`, a transaction command, anything unknown) is refused as one
   that may write. A function with side effects called from a `SELECT` cannot be seen: the server's read-only
   session is there for that, and a read stays read-only with `--write` too. It stops a function that writes
-  data (`nextval`, `lo_import`), not one that reads a file on the server (`pg_read_file`, `LOAD_FILE`), sends
-  a notification, ends or cancels another session, takes a lock or sleeps, where the account is allowed to:
-  give the command line an account that may only read.
+  data, not one that reads a file on the server, sends a notification, ends or cancels another session, takes a
+  lock or sleeps, where the account is allowed to. Those Kerno knows are refused by name, with `--write` too:
+  `pg_read_file`, `pg_ls_dir` and their family, `lo_*`, `pg_sleep`, `pg_terminate_backend`, `pg_advisory_lock`,
+  `nextval`, `setval`, `set_config`, `dblink`, `query_to_xml`, `LOAD_FILE`, `SLEEP`, `GET_LOCK`, `BENCHMARK`,
+  SQLite's `load_extension`, and others. That list is a guard, not a proof: a function of the database's own
+  can do the same. Give the command line an account that may only read.
 - What a server could read otherwise than Kerno is refused: a comment MySQL runs (`/*! … */`, `/*M! … */`), a
   hint that sets a variable (`/*+ SET_VAR(…) */`), a control character outside a string (MySQL ends a `--`
-  comment at one, PostgreSQL at a carriage return; the `\r\n` of Windows line ends is fine), and SQL that the server's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
-  `standard_conforming_strings = off`) would read as several statements or as a write.
+  comment at one, PostgreSQL at a carriage return; the `\r\n` of Windows line ends is fine), and SQL that the
+  server's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's `standard_conforming_strings = off`)
+  would read as several statements or as a write.
 - With `--write`, only the writes Kerno understands run: `INSERT` (an upsert too), `UPDATE` and `DELETE` with a
   `WHERE`, `MERGE`, `CREATE` of a table, an index, a view, a sequence or a schema. Anything else is refused:
   "Kerno cannot tell what this statement changes: run it in Kerno". A `WHERE` that obviously holds for every row
-  (`WHERE true`, `WHERE 1 = 1`, `WHERE id = id`) is refused too. These checks read the statement's words: they
-  are a guard, not a proof.
+  (`WHERE true`, `WHERE 1 = 1`, `WHERE id = id`) is refused too.
+- With `--write`, what changes rows is **counted before it is kept**: an `UPDATE`, a `DELETE`, a `MERGE`, a
+  `REPLACE`, an `INSERT … SELECT` or a `CREATE TABLE … AS SELECT` runs in a transaction, and when it changed
+  more rows than `--max-changes` (100 unless given) it is rolled back and refused, saying how many it changed
+  and how to allow them. `--max-changes 0` says how many a statement would change, and keeps none. JSON says
+  `rows_changed`. On MySQL and MariaDB a change to a view, or to a table that cannot roll back (MyISAM,
+  MEMORY…), is refused before it runs, and so is `CREATE TABLE … SELECT`, which they keep at once.
 - With `--write` too, a **read-only connection** refuses, and so does a connection whose **environment asks
   before statements run** (confirm every execution, or ask twice before a write; the built-in Production always):
   run those in Kerno. Reads still run there, read-only.
@@ -289,8 +299,13 @@ more:
   password each time cannot ask here: give it on standard input with `--password-stdin` (its first line), for
   example `op read op://vault/db/password | kerno query shop --password-stdin "select 1"`. A password written in
   a URL on the command line is readable by other programs of your user (`ps`): leave it out and use
-  `--password-stdin`. An SSH server Kerno does not know yet is not trusted here: connect once in the app, which
+  `--password-stdin`. A password given (on standard input or in the URL) is the one used, not the connection's
+  password command. An SSH server Kerno does not know yet is not trusted here: connect once in the app, which
   shows its key and asks.
+- A **URL** that reaches a saved connection (same server, port, user and database) brings that connection's
+  rules: read-only, environment. When it reaches several, it is refused, naming them: use one of the names.
+- **Kerno's data is only read**: the command line never writes it. If it was written by an older Kerno, open
+  Kerno once (it updates it); if there is none, `kerno connections` says where it looked and lists nothing.
 - **What it prints goes to whoever runs it.** An agent that runs `kerno query` sends what it printed, rows
   included, to its model; that is the agent's doing, not Kerno's, and it is why the row cap is on by default.
   Kerno itself sends nothing anywhere: it reads your saved connections and settings, keeps no history of what

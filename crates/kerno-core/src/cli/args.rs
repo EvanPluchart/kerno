@@ -58,6 +58,8 @@ pub struct QueryArgs {
     pub target: Target,
     pub format: Format,
     pub max_rows: u64,
+    /// `--max-changes`: the most rows a counted write may change.
+    pub max_changes: u64,
     pub timeout: Option<Duration>,
     pub sql: Sql,
     /// `--write`: the session is not read-only and a statement that writes
@@ -79,6 +81,9 @@ pub enum Command {
 
 /// The rows `kerno query` prints when `--max-rows` is not given.
 pub const DEFAULT_MAX_ROWS: u64 = 1000;
+
+/// The rows a counted write may change when `--max-changes` is not given.
+pub const DEFAULT_MAX_CHANGES: u64 = 100;
 
 /// The subcommands, as the first argument.
 pub const SUBCOMMANDS: [&str; 3] = ["connections", "schema", "query"];
@@ -143,6 +148,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--database",
             "--format",
             "--max-rows",
+            "--max-changes",
             "--timeout",
             "--file",
             "--write",
@@ -202,6 +208,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         target,
         format: options.format.unwrap_or(Format::Table),
         max_rows: options.max_rows.unwrap_or(DEFAULT_MAX_ROWS),
+        max_changes: options.max_changes.unwrap_or(DEFAULT_MAX_CHANGES),
         timeout: options.timeout,
         sql,
         write: options.write,
@@ -209,12 +216,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 7] = [
+const VALUED: [&str; 8] = [
     "--database",
     "--schema",
     "--table",
     "--format",
     "--max-rows",
+    "--max-changes",
     "--timeout",
     "--file",
 ];
@@ -231,6 +239,7 @@ struct Options {
     table: Option<String>,
     format: Option<Format>,
     max_rows: Option<u64>,
+    max_changes: Option<u64>,
     timeout: Option<Duration>,
     file: Option<PathBuf>,
 }
@@ -246,6 +255,7 @@ impl Options {
             "--table",
             "--format",
             "--max-rows",
+            "--max-changes",
             "--timeout",
             "--file",
         ];
@@ -287,6 +297,10 @@ impl Options {
             "--max-rows" => match value.parse::<u64>() {
                 Ok(rows) if rows > 0 => self.max_rows = Some(rows),
                 _ => return Err(format!("--max-rows is a whole number above 0, not {value}")),
+            },
+            "--max-changes" => match value.parse::<u64>() {
+                Ok(rows) => self.max_changes = Some(rows),
+                _ => return Err(format!("--max-changes is a whole number, not {value}")),
             },
             _ => match value.parse::<f64>() {
                 Ok(seconds) if seconds > 0.0 && seconds <= 86_400.0 => {
@@ -380,6 +394,11 @@ mod tests {
         ]);
         assert_eq!(full.format, Format::NdJson);
         assert_eq!(full.max_rows, 5);
+        assert_eq!(full.max_changes, DEFAULT_MAX_CHANGES);
+        assert_eq!(
+            query(&["query", "local", "x", "--max-changes", "0"]).max_changes,
+            0
+        );
         assert_eq!(full.timeout, Some(Duration::from_millis(1500)));
         assert_eq!(full.sql, Sql::File("a.sql".into()));
         assert!(full.write);
@@ -400,6 +419,8 @@ mod tests {
             &["query", "local", "select", "1"],
             &["query", "local", "select 1", "--max-rows", "0"],
             &["query", "local", "select 1", "--max-rows", "many"],
+            &["query", "local", "select 1", "--max-changes", "-1"],
+            &["schema", "local", "--max-changes", "5"],
             &["query", "local", "select 1", "--timeout", "-1"],
             &["query", "local", "select 1", "--timeout"],
             &["query", "local", "select 1", "--format", "xml"],

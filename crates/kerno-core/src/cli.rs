@@ -103,6 +103,10 @@ file, or from standard input (-).
   --max-rows N      Print at most N rows (default 1000). When rows were left
                     out, JSON says so in \"truncated\", other formats in a
                     line on standard error.
+  --max-changes N   With --write, the most rows an UPDATE, DELETE, MERGE,
+                    REPLACE, INSERT ... SELECT or CREATE TABLE ... AS SELECT
+                    may change (default 100). It runs in a transaction: past
+                    N it is rolled back and refused, saying how many.
   --timeout SECONDS Stop the statement on the server after this long.
   --write           Allow a statement that changes data (see below).
   --password-stdin  The password is the first line of standard input (for a
@@ -119,7 +123,11 @@ Safety:
     --write too: PostgreSQL, MySQL (5.6.5 and later), MariaDB, and SQLite
     (the file opened read-only). That stops a function that writes data; it
     does not stop one that reads a file on the server, sends a signal, ends
-    another session, takes a lock or sleeps, where the account may do so.
+    another session, takes a lock or sleeps, where the account may do so:
+    such functions are refused by name (pg_read_file, pg_sleep, nextval,
+    set_config, dblink, LOAD_FILE, SLEEP, GET_LOCK and their families), with
+    --write too. A guard, not a proof: a function of the database's own can
+    do the same. Give the command line an account that may only read.
   - What a server could read otherwise than Kerno is refused: a comment
     MySQL runs (/*! ... */, /*M! ... */), a hint that sets a variable
     (SET_VAR), a control character outside a string, and SQL that the
@@ -129,8 +137,10 @@ Safety:
   - With --write only the writes Kerno understands run: INSERT (an upsert
     too), UPDATE and DELETE with a WHERE, MERGE, and CREATE of a table, an
     index, a view, a sequence or a schema. A WHERE that obviously holds for
-    every row (WHERE true, WHERE 1 = 1, WHERE id = id) is refused. These
-    checks read the statement's words: they are a guard, not a proof.
+    every row (WHERE true, WHERE 1 = 1, WHERE id = id) is refused, and what
+    changes rows is counted against --max-changes. On MySQL and MariaDB a
+    change to a view or to a table that cannot roll back (MyISAM, MEMORY…)
+    is refused, and so is CREATE TABLE ... SELECT (kept at once).
   - With --write too, a read-only connection refuses, and so does a
     connection whose environment asks before statements run (production
     does): run those in Kerno.
@@ -194,6 +204,11 @@ pub fn main(args: &[String], drivers: &[Arc<dyn Driver>]) -> i32 {
 
 fn execute(command: Command, drivers: &[Arc<dyn Driver>]) -> Result<(), Failure> {
     let kerno = Kerno::open()?;
+    if kerno.no_store && matches!(command, Command::Connections { .. }) {
+        let place = home_relative(&kerno.paths.data_dir, crate::home::dir().as_deref());
+        let said = format!("Kerno has no data in {place} yet: no connection is saved there.");
+        eprintln!("kerno: {}", print::for_terminal(&said, true));
+    }
     match command {
         Command::Connections { json } => printed(print::connections(
             &mut io::stdout().lock(),
@@ -204,6 +219,15 @@ fn execute(command: Command, drivers: &[Arc<dyn Driver>]) -> Result<(), Failure>
         Command::Schema(schema) => run_schema(&kerno, drivers, schema),
         Command::Query(query) => run_query(&kerno, drivers, query),
         Command::Help(_) => Ok(()),
+    }
+}
+
+/// `path` with the home folder written `~`, so the user's own name is not
+/// printed (what the command line prints goes to an agent's model).
+fn home_relative(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => std::path::Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
     }
 }
 
@@ -334,8 +358,8 @@ async fn bounded<T>(
 }
 
 fn run_schema(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: SchemaArgs) -> Result<(), Failure> {
-    let target = kerno.find(&args.target.connection)?;
-    let secrets = kerno.secrets(&target, password(args.target.password_stdin)?)?;
+    let mut target = kerno.find(&args.target.connection)?;
+    let secrets = kerno.secrets(&mut target, password(args.target.password_stdin)?)?;
     let request = SchemaRequest {
         database: args.target.database.clone(),
         schema: args.schema,
@@ -345,6 +369,7 @@ fn run_schema(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: SchemaArgs) -> R
         let database = request.database.as_deref();
         let opening = kerno.connect(drivers, &target, secrets, false, database);
         let open = bounded(opening, interrupt.clone(), None).await?;
+        say_unguarded(&open.session, false);
         let answer = tokio::select! {
             answer = run::schema(&open.session, &target, &request) => answer,
             () = interrupt.heard() => Err(Failure::Failed("Cancelled.".into())),
@@ -356,7 +381,7 @@ fn run_schema(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: SchemaArgs) -> R
 }
 
 fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Result<(), Failure> {
-    let target = kerno.find(&args.target.connection)?;
+    let mut target = kerno.find(&args.target.connection)?;
     // Refused before anything is read or sent.
     if args.write
         && let Some(refusal) = kerno.write_refusal(&target)
@@ -380,9 +405,10 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
         }
     };
     let checked = run::statement(&sql, target.saved.config.engine, args.write)?;
-    let secrets = kerno.secrets(&target, password(args.target.password_stdin)?)?;
+    let secrets = kerno.secrets(&mut target, password(args.target.password_stdin)?)?;
     let deadline = deadline(args.timeout);
     let request = QueryRequest {
+        changes: (checked.counted.clone()).map(|counted| (args.max_changes, counted)),
         sql: checked.sql,
         max_rows: args.max_rows,
         deadline,
@@ -394,6 +420,7 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
         // A read opens read-only, with --write too.
         let opening = kerno.connect(drivers, &target, secrets, checked.writes, database);
         let open = bounded(opening, interrupt.clone(), deadline).await?;
+        say_unguarded(&open.session, checked.writes);
         let outcome = run::query(&open.session, &request, interrupt.heard()).await;
         let outcome = outcome.and_then(|rows| {
             let mut out = io::stdout().lock();
@@ -411,6 +438,14 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
         open.session.close().await;
         outcome
     })
+}
+
+/// On standard error, at each run: a session that should be read-only on
+/// the server and cannot be.
+fn say_unguarded(session: &Arc<dyn crate::driver::Session>, writes: bool) {
+    if let Some(said) = run::no_read_only_session(session, writes) {
+        eprintln!("kerno: {}", print::for_terminal(&said, true));
+    }
 }
 
 /// What the rows' format does not hold, on standard error: rows left out,

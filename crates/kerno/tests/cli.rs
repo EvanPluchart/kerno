@@ -315,6 +315,161 @@ fn connections_are_listed_without_a_secret() {
     assert_eq!(list[1]["host"], Value::Null);
 }
 
+/// The command line never writes Kerno's data: no store made where there is
+/// none, an older one refused rather than brought up to date, the store's
+/// bytes the same after a run.
+#[test]
+fn kerno_s_data_is_only_read() {
+    let empty = Home::new();
+    let listed = empty.run(&["connections"]).ok();
+    assert_eq!(listed.stdout, "No saved connections.\n");
+    assert!(listed.stderr.contains("has no data in"), "{listed:?}");
+    assert!(!empty.paths().data_dir.exists(), "a data folder was made");
+
+    let home = Home::new();
+    home.sqlite("Notes");
+    let store = home.paths().database();
+    let before = std::fs::read(&store).unwrap();
+    home.run(&["connections"]).ok();
+    home.run(&["query", "Notes", "select 1"]).ok();
+    assert_eq!(
+        std::fs::read(&store).unwrap(),
+        before,
+        "the store was written"
+    );
+
+    // An older store: refused, as it was, no copy taken.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let params = kerno_core::config::ConnectParams {
+            engine: Engine::Sqlite,
+            file: Some(store.clone()),
+            ..testing::params(Engine::Postgres)
+        };
+        let session = driver(Engine::Sqlite).connect(&params).await.unwrap();
+        let version = exec::collect(session.clone(), "PRAGMA user_version")
+            .await
+            .unwrap();
+        let version: i64 = version.results[0].rows()[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        exec::collect(
+            session.clone(),
+            &format!("PRAGMA user_version = {}", version - 1),
+        )
+        .await
+        .unwrap();
+        session.close().await;
+    });
+    let before = std::fs::read(&store).unwrap();
+    home.run(&["connections"])
+        .failed(1, "must be updated first");
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    assert!(!home.paths().data_dir.join("backups").exists());
+}
+
+/// A URL that reaches saved connections: one brings its rules and its URL
+/// password is the one used (not the saved password command); several are
+/// refused, each named.
+#[test]
+fn a_url_reaching_saved_connections() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    let failing = ConnectionConfig {
+        name: "Fails".into(),
+        read_only: true,
+        password_source: kerno_core::config::PasswordSource::Command {
+            program: "false".into(),
+            args: Vec::new(),
+            timeout_secs: 5,
+        },
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&failing, None);
+    let url = format!("postgres://kerno:{DB_PASSWORD}@127.0.0.1:55432/kerno");
+    let read = home
+        .run(&["query", &url, "select 1 as one", "--format", "csv"])
+        .ok();
+    assert_eq!(read.stdout, "one\r\n1\r\n");
+    // Its rules: read-only refuses --write.
+    home.run(&[
+        "query",
+        &url,
+        "insert into kerno_test_k83_none values (1)",
+        "--write",
+    ])
+    .failed(1, "Connection “Fails” is read-only");
+    let twin = ConnectionConfig {
+        name: "Twin".into(),
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&twin, Some(DB_PASSWORD));
+    let several = home
+        .run(&["query", &url, "select 1"])
+        .failed(1, "use one of these names");
+    assert!(several.stderr.contains("Fails") && several.stderr.contains("Twin"));
+    assert!(!several.stderr.contains(DB_PASSWORD), "{several:?}");
+}
+
+/// What the command line still says or refuses on what a server lacks or
+/// was asked for: MySQL before 5.6.5 has no read-only session (said at each
+/// run), a `--database` that does not exist is named, a function on the
+/// list is refused on each engine.
+#[test]
+fn what_a_server_lacks_and_what_acts_outside_the_rows() {
+    let home = Home::new();
+    for (name, params) in testing::legacy_mysql() {
+        let config = ConnectionConfig {
+            name: name.into(),
+            port: params.port,
+            ..testing::config(Engine::MySql)
+        };
+        home.save(&config, Some(DB_PASSWORD));
+        let run = home.run(&["query", name, "select 1"]).ok();
+        let said = run.stderr.contains("has no read-only sessions");
+        let old = matches!(name, "kerno-mysql51" | "kerno-mysql55");
+        assert_eq!(said, old, "{name}: {run:?}");
+    }
+    for engine in servers() {
+        let label = engine.label();
+        home.server(engine, label);
+        let sleep = match engine {
+            Engine::Postgres => "select pg_sleep(0)",
+            _ => "select sleep(0)",
+        };
+        home.run(&["query", label, sleep])
+            .failed(1, "sleep(), which acts outside");
+        home.run(&["query", label, sleep, "--write"])
+            .failed(1, "sleep(), which acts outside");
+        let run = home
+            .run(&[
+                "query",
+                label,
+                "--database",
+                "kerno_test_k83_nowhere",
+                "select 1",
+            ])
+            .failed(1, "kerno_test_k83_nowhere");
+        assert!(!run.stderr.contains("“kerno”"), "{label}: {run:?}");
+        if engine != Engine::Postgres {
+            let shown = home
+                .run(&["query", label, "show create table customers"])
+                .ok();
+            assert!(shown.stdout.contains("CREATE TABLE"), "{label}: {shown:?}");
+        }
+    }
+    home.sqlite("Notes");
+    home.run(&["query", "Notes", "select load_extension('x')"])
+        .failed(1, "load_extension(), which acts outside");
+}
+
 #[test]
 fn unknown_and_ambiguous_names_and_usage_errors() {
     let home = Home::new();
@@ -588,6 +743,143 @@ fn writes_need_write_and_destruction_is_refused() {
     }
 }
 
+/// With --write, what changes rows is counted in a transaction: past
+/// --max-changes it is rolled back and refused, saying how many; within it,
+/// kept, JSON saying `rows_changed`. On MySQL and MariaDB a table that cannot
+/// roll back, a view, and CREATE TABLE … SELECT are refused before they run.
+#[test]
+fn changes_past_the_limit_are_rolled_back() {
+    let home = Home::new();
+    let mut targets: Vec<(Option<Engine>, String)> = Vec::new();
+    for engine in servers() {
+        home.server(engine, engine.label());
+        targets.push((Some(engine), engine.label().to_string()));
+    }
+    home.sqlite("Notes");
+    targets.push((None, "Notes".into()));
+    const TABLE: &str = "kerno_test_k83_changes";
+    const COPY: &str = "kerno_test_k83_changes_copy";
+    for (engine, name) in &targets {
+        let name = name.as_str();
+        let _scratch = engine.map(|engine| Scratch::new(engine, TABLE));
+        let _copy = engine.map(|engine| Scratch::new(engine, COPY));
+        let _made = engine.map(|engine| Scratch::new(engine, "kerno_test_k83_changes_copy_2"));
+        let run = |args: &[&str]| home.run(&[&["query", name], args].concat());
+        run(&[
+            &format!("create table {TABLE} (id int primary key, a int)"),
+            "--write",
+        ])
+        .ok();
+        let values: Vec<String> = (1..=150).map(|id| format!("({id}, 0)")).collect();
+        let fill = format!("insert into {TABLE} values {}", values.join(", "));
+        run(&[&fill, "--write"]).ok();
+        let total = || {
+            run(&[
+                &format!("select sum(a) as s, count(*) as n from {TABLE}"),
+                "--format",
+                "csv",
+            ])
+            .ok()
+            .stdout
+        };
+        let untouched = total();
+        assert_eq!(untouched, "s,n\r\n0,150\r\n", "{name}");
+        let every = format!("update {TABLE} set a = 1 where id > 0");
+        let refused = run(&[&every, "--write"])
+            .failed(1, "changed 150 rows, more than --max-changes allows (100)");
+        assert!(
+            refused.stderr.contains("--max-changes 150"),
+            "{name}: {refused:?}"
+        );
+        assert_eq!(total(), untouched, "{name}: the change was kept");
+        // Asked for: kept, and said.
+        let kept = run(&[
+            &every,
+            "--write",
+            "--max-changes",
+            "150",
+            "--format",
+            "json",
+        ])
+        .ok();
+        assert_eq!(kept.json()["rows_changed"], 150, "{name}: {kept:?}");
+        assert_eq!(total(), "s,n\r\n150,150\r\n", "{name}");
+        // A dry run: --max-changes 0 says how many, keeps none.
+        run(&[
+            &format!("delete from {TABLE} where id <= 5"),
+            "--write",
+            "--max-changes",
+            "0",
+        ])
+        .failed(1, "changed 5 rows");
+        run(&[&format!("delete from {TABLE} where id <= 5"), "--write"]).ok();
+        let copy = format!("insert into {COPY} select * from {TABLE}");
+        let create_copy = format!("create table {COPY} (id int primary key, a int)");
+        run(&[&create_copy, "--write"]).ok();
+        run(&[&copy, "--write"]).failed(1, "changed 145 rows");
+        let copied = run(&[
+            &format!("select count(*) as n from {COPY}"),
+            "--format",
+            "csv",
+        ])
+        .ok();
+        assert_eq!(copied.stdout, "n\r\n0\r\n", "{name}");
+        let as_select = format!("create table {COPY}_2 as select * from {TABLE}");
+        match engine {
+            Some(Engine::MySql | Engine::MariaDb) => {
+                run(&[&as_select, "--write"]).failed(1, "CREATE TABLE … SELECT at once");
+            }
+            _ => {
+                run(&[&as_select, "--write"]).failed(1, "changed 145 rows");
+                // Rolled back: the table was not made either.
+                run(&[&format!("select 1 from {COPY}_2")]).failed(1, "");
+            }
+        }
+    }
+    // MySQL and MariaDB: a table that cannot roll back, and a view.
+    for engine in servers()
+        .into_iter()
+        .filter(|engine| *engine != Engine::Postgres)
+    {
+        let name = engine.label();
+        const PLAIN: &str = "kerno_test_k83_myisam";
+        const VIEW: &str = "kerno_test_k83_view";
+        let _plain = Scratch::new(engine, PLAIN);
+        let _view = Scratch::of(engine, "VIEW", VIEW);
+        on_server(
+            engine,
+            &format!("CREATE TABLE {PLAIN} (id int primary key, a int) ENGINE=MyISAM"),
+        );
+        on_server(
+            engine,
+            &format!("INSERT INTO {PLAIN} VALUES (1, 0), (2, 0)"),
+        );
+        on_server(
+            engine,
+            &format!("CREATE VIEW {VIEW} AS SELECT id, a FROM {PLAIN}"),
+        );
+        for target in [PLAIN, VIEW] {
+            home.run(&[
+                "query",
+                name,
+                &format!("update {target} set a = 1 where id = 1"),
+                "--write",
+            ])
+            .failed(1, "could not be undone");
+        }
+        let rows = on_server(engine, &format!("SELECT sum(a) FROM {PLAIN}"));
+        assert_eq!(rows[0][0].as_deref(), Some("0"), "{name}");
+        // An INSERT … VALUES is not counted: it runs on such a table.
+        home.run(&[
+            "query",
+            name,
+            &format!("insert into {PLAIN} values (3, 0)"),
+            "--write",
+        ])
+        .ok();
+    }
+}
+
 /// A function that writes, which the client cannot see: the server's
 /// read-only session refuses it, with `--write` too, since a read never
 /// opens a session that writes.
@@ -610,10 +902,22 @@ fn the_session_is_read_only_on_the_server() {
     assert_eq!(shown.stdout, "transaction_read_only\r\non\r\n");
     let _scratch = Scratch::of(Engine::Postgres, "SEQUENCE", "kerno_test_k83_seq");
     on_server(Engine::Postgres, "CREATE SEQUENCE kerno_test_k83_seq");
+    // `nextval` itself is on the command line's list...
     let next = "select nextval('kerno_test_k83_seq') as n";
-    home.run(&["query", "pg", next])
-        .failed(1, "read-only transaction");
     home.run(&["query", "pg", next, "--write"])
+        .failed(1, "calls nextval()");
+    // ...but a function of the database's own that calls it is not: the
+    // server's read-only session refuses it, with --write too.
+    let _function = Scratch::of(Engine::Postgres, "FUNCTION", "kerno_test_k83_bump");
+    on_server(
+        Engine::Postgres,
+        "CREATE FUNCTION kerno_test_k83_bump() RETURNS bigint LANGUAGE sql \
+         AS $$ SELECT nextval('kerno_test_k83_seq') $$",
+    );
+    let bump = "select kerno_test_k83_bump() as n";
+    home.run(&["query", "pg", bump])
+        .failed(1, "read-only transaction");
+    home.run(&["query", "pg", bump, "--write"])
         .failed(1, "read-only transaction");
     let untouched = "select last_value as n, is_called from kerno_test_k83_seq";
     let read = home
@@ -962,7 +1266,8 @@ fn a_timeout_leaves_no_statement_running() {
     let home = Home::new();
     home.server(Engine::Postgres, "pg");
     let marker = "kerno_test_k83_timeout";
-    let sql = format!("select pg_sleep(30), '{marker}'");
+    let _nap = nap("kerno_test_k83_nap_timeout");
+    let sql = format!("select kerno_test_k83_nap_timeout(30), '{marker}'");
     let started = Instant::now();
     let child = home.start(
         env!("CARGO_BIN_EXE_kerno"),
@@ -989,7 +1294,10 @@ fn a_capped_read_is_stopped_on_the_server() {
     let home = Home::new();
     home.server(Engine::Postgres, "pg");
     let marker = "kerno_test_k83_cap";
-    let sql = format!("select g, pg_sleep(0.01), '{marker}' from generate_series(1, 3000) g");
+    let _nap = nap("kerno_test_k83_nap_cap");
+    let sql = format!(
+        "select g, kerno_test_k83_nap_cap(0.01), '{marker}' from generate_series(1, 3000) g"
+    );
     let started = Instant::now();
     let run = home
         .run(&["query", "pg", &sql, "--max-rows", "5", "--format", "csv"])
@@ -1002,6 +1310,22 @@ fn a_capped_read_is_stopped_on_the_server() {
         started.elapsed()
     );
     assert_eq!(active_with(marker), 0);
+}
+
+/// A function of the test's own that waits on the PostgreSQL server, as long
+/// as it is told, dropped when the test ends. The command line refuses
+/// `pg_sleep` by name, not a function of the database's own (D-149: the
+/// list is a guard, not a proof), which is what these tests need.
+fn nap(name: &'static str) -> Scratch {
+    let scratch = Scratch::of(Engine::Postgres, "FUNCTION", name);
+    on_server(
+        Engine::Postgres,
+        &format!(
+            "CREATE FUNCTION {name}(seconds float8) RETURNS void LANGUAGE sql \
+             AS $$ SELECT pg_sleep(seconds) $$"
+        ),
+    );
+    scratch
 }
 
 /// Waits until a statement holding `marker` runs on the PostgreSQL server.
@@ -1025,7 +1349,8 @@ fn ctrl_c_stops_the_statement_on_the_server() {
     let home = Home::new();
     home.server(Engine::Postgres, "pg");
     let marker = "kerno_test_k83_interrupt";
-    let sql = format!("select pg_sleep(30), '{marker}'");
+    let _nap = nap("kerno_test_k83_nap_interrupt");
+    let sql = format!("select kerno_test_k83_nap_interrupt(30), '{marker}'");
     let child = home.start(env!("CARGO_BIN_EXE_kerno"), &["query", "pg", &sql], None);
     let pid = child.id().to_string();
     let waiting = Instant::now();
@@ -1047,9 +1372,10 @@ fn term_and_hangup_stop_the_statement_on_the_server() {
     }
     let home = Home::new();
     home.server(Engine::Postgres, "pg");
+    let _nap = nap("kerno_test_k83_nap_signal");
     for signal in ["-TERM", "-HUP"] {
         let marker = format!("kerno_test_k83_signal{signal}");
-        let sql = format!("select pg_sleep(30), '{marker}'");
+        let sql = format!("select kerno_test_k83_nap_signal(30), '{marker}'");
         let child = home.start(env!("CARGO_BIN_EXE_kerno"), &["query", "pg", &sql], None);
         let pid = child.id().to_string();
         wait_until_active(&marker);

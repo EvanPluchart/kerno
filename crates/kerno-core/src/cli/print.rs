@@ -379,7 +379,13 @@ fn schema_into(out: &mut dyn Write, answer: &SchemaAnswer, json: bool) -> io::Re
                 });
                 return writeln!(out, "{}", to_json(&answer));
             }
-            writeln!(out, "{}.{}", table.schema, table.name)?;
+            // One line, whatever the names hold (a break would forge a row).
+            writeln!(
+                out,
+                "{}.{}",
+                for_terminal(&table.schema, false),
+                for_terminal(&table.name, false)
+            )?;
             let columns: Vec<Vec<String>> = (structure.columns.iter())
                 .map(|column| {
                     vec![
@@ -505,6 +511,7 @@ fn rows_into(
                 "truncated": truncated,
                 "rows_left_out": left_out,
                 "rows_affected": rows.rows_affected,
+                "rows_changed": rows.rows_changed,
                 "notices": notices,
             });
             // The envelope's other fields, after the rows.
@@ -567,6 +574,7 @@ mod tests {
             kept: 2,
             left_out: Some(left_out),
             rows_affected: Some(3),
+            rows_changed: Some(3),
             notices: Vec::new(),
         }
     }
@@ -613,6 +621,7 @@ mod tests {
             kept: 1,
             left_out: Some(LeftOut::Nothing),
             rows_affected: Some(1),
+            rows_changed: None,
             notices: Vec::new(),
         }
     }
@@ -648,11 +657,29 @@ mod tests {
         assert_eq!(for_terminal("plain", false), "plain");
     }
 
+    /// A table's name holding a break or an escape cannot forge a line of
+    /// `kerno schema --table` (the header line included).
+    #[test]
+    fn a_table_s_names_print_on_their_own_line() {
+        let table = crate::schema::TableRef::new("s\u{1b}[2J", "t\nCOLUMN  fake");
+        let structure = crate::schema::TableStructure::default();
+        let answer = SchemaAnswer::Table { table, structure };
+        let mut out = Vec::new();
+        schema(&mut out, &answer, false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out.lines().next(),
+            Some("s\\x1b[2J.t\\nCOLUMN  fake"),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn json_counts_what_a_write_left_out() {
         let json: Value =
             serde_json::from_str(&printed(&sample(LeftOut::Counted(1)), Format::Json)).unwrap();
         assert_eq!(json["rows_left_out"], json!(1));
+        assert_eq!(json["rows_changed"], json!(3));
         let all: Value =
             serde_json::from_str(&printed(&sample(LeftOut::Nothing), Format::Json)).unwrap();
         assert_eq!(all["truncated"], json!(false));

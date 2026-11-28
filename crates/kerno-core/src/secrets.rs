@@ -398,6 +398,68 @@ impl SecretStore for ChosenStore {
     }
 }
 
+/// The store [`app_store`] gives, read only (the command line, K83): a
+/// secret is read where Settings ▸ Passwords keeps it, Kerno's file first,
+/// then the system store for a key the file has never seen, and never
+/// moved, marked or deleted. Writing fails.
+pub fn read_only_store(choice: StoreChoice, dir: &Path) -> Arc<dyn SecretStore> {
+    match std::env::var("KERNO_SECRET_STORE").as_deref() {
+        Ok("memory") => return memory(),
+        Ok("file") => return Arc::new(FileSecretStore::new(dir)),
+        Ok("keychain") => return system().unwrap_or_else(memory),
+        _ => {}
+    }
+    let system = match choice {
+        StoreChoice::File => Some(SYSTEM.clone()),
+        StoreChoice::Keychain => system(),
+    };
+    Arc::new(ReadOnlyStore {
+        file: FileSecretStore::new(dir),
+        system,
+    })
+}
+
+/// See [`read_only_store`].
+struct ReadOnlyStore {
+    file: FileSecretStore,
+    system: Option<Arc<dyn SecretStore>>,
+}
+
+impl SecretStore for ReadOnlyStore {
+    fn get(&self, key: &str) -> Result<Option<Secret>> {
+        match self.file.lookup(key)? {
+            // With the system store chosen, a secret still in the file is the
+            // newer one (the app moves it on its next read).
+            Lookup::Value(secret) => Ok(Some(secret)),
+            Lookup::Gone => Ok(None),
+            Lookup::Unknown => match &self.system {
+                Some(system) => system.get(key),
+                None => Ok(None),
+            },
+        }
+    }
+
+    fn set(&self, _: &str, _: &Secret) -> Result<()> {
+        Err(Error::Unsupported(
+            "the command line saves no secret".into(),
+        ))
+    }
+
+    fn delete(&self, _: &str) -> Result<()> {
+        Err(Error::Unsupported(
+            "the command line removes no secret".into(),
+        ))
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        self.file.name()
+    }
+}
+
 /// The system store, read once per key per run and shared by every store
 /// the app builds in a run: switching the setting back and forth does not
 /// read a key again. Creating it touches nothing; the first read does.
@@ -1048,6 +1110,40 @@ mod tests {
         assert!(!dir.path().join(SECRETS_FILE).exists());
         save_password(&store, "d", &Secret::new("pw")).unwrap();
         assert!(has_secrets(&store, "d").unwrap());
+    }
+
+    /// The command line's store reads where the app's would and writes
+    /// nothing: no move, no mark, no removal (K83).
+    #[test]
+    fn the_read_only_store_reads_and_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileSecretStore::new(dir.path());
+        file.put("in-file", &Secret::new("from the file")).unwrap();
+        file.mark_gone("removed").unwrap();
+        let system = Arc::new(MemorySecretStore::default());
+        system
+            .set("in-system", &Secret::new("from the system"))
+            .unwrap();
+        system.set("removed", &Secret::new("stale")).unwrap();
+        let store = ReadOnlyStore {
+            file: FileSecretStore::new(dir.path()),
+            system: Some(system.clone()),
+        };
+        let before = std::fs::read(dir.path().join(SECRETS_FILE)).unwrap();
+        let got = |key: &str| store.get(key).unwrap().map(|s| s.expose().to_string());
+        assert_eq!(got("in-file").as_deref(), Some("from the file"));
+        assert_eq!(got("in-system").as_deref(), Some("from the system"));
+        assert_eq!(got("removed"), None);
+        assert_eq!(got("nowhere"), None);
+        assert!(store.set("in-file", &Secret::new("x")).is_err());
+        assert!(store.delete("in-file").is_err());
+        // The file is as it was: nothing moved into it, nothing marked gone.
+        assert_eq!(
+            std::fs::read(dir.path().join(SECRETS_FILE)).unwrap(),
+            before
+        );
+        assert!(matches!(file.lookup("in-system").unwrap(), Lookup::Unknown));
+        assert!(system.get("removed").unwrap().is_some());
     }
 
     /// Writes to, reads from and cleans up the real OS secret store. Opt-in

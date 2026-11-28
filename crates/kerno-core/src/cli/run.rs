@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::guard::{Access, Refused};
-use crate::config::{Engine, Secret, Secrets, folder_path, parse_connection_url};
+use crate::config::{Engine, PasswordSource, Secret, Secrets, folder_path, parse_connection_url};
 use crate::connector::{Connector, HostKeyStore};
 use crate::driver::{Driver, Session};
 use crate::environment::{self, EnvironmentDef};
@@ -52,6 +52,8 @@ pub enum Refusal {
     Unknown(String),
     /// Several saved connections have this name: their names and ids.
     Ambiguous(String, Vec<(String, String)>),
+    /// Several saved connections reach the URL's server and database.
+    SameServer(Vec<(String, String)>),
     /// The SQL holds this many statements.
     Several(usize),
     /// The statement is not known to be a read, and `--write` was not given.
@@ -72,6 +74,15 @@ pub enum Refusal {
     ServerComment,
     /// A control character a server may read otherwise than Kerno.
     ControlCharacter,
+    /// A call of a function that acts outside the rows (its name).
+    SideEffect(String),
+    /// A counted write changed this many rows, more than allowed: rolled
+    /// back.
+    TooManyChanges { changed: u64, allowed: u64 },
+    /// A counted write on a table that cannot be rolled back (its name, why).
+    NoRollback(String, String),
+    /// MySQL's `CREATE TABLE … SELECT`, committed at once.
+    CommitsAtOnce,
 }
 
 impl std::fmt::Display for Refusal {
@@ -86,6 +97,17 @@ impl std::fmt::Display for Refusal {
                 write!(
                     f,
                     "Several saved connections are named “{name}”: give the id of the one you mean."
+                )?;
+                for (name, id) in found {
+                    write!(f, "\n  {name}  {id}")?;
+                }
+                Ok(())
+            }
+            Self::SameServer(found) => {
+                write!(
+                    f,
+                    "Several saved connections reach this server and database, each with its own \
+                     rules: use one of these names (or ids) instead of the URL."
                 )?;
                 for (name, id) in found {
                     write!(f, "\n  {name}  {id}")?;
@@ -148,6 +170,33 @@ impl std::fmt::Display for Refusal {
                  that changes a setting (/*+ SET_VAR(…) */): the command line does not run it.\n\
                  Write it without that comment, or run it in Kerno."
             ),
+            Self::SideEffect(name) => write!(
+                f,
+                "This statement calls {name}(), which acts outside the rows it reads or writes (a \
+                 file on the server, a sequence, a lock, a wait, another session, a setting, SQL \
+                 run out of sight): the command line does not run it, with --write either.\n\
+                 Run it in Kerno. This list is a guard, not a proof (a function of the database's \
+                 own can do the same): give the command line an account that may only read."
+            ),
+            Self::TooManyChanges { changed, allowed } => write!(
+                f,
+                "This statement changed {changed} rows, more than --max-changes allows \
+                 ({allowed}): it was rolled back, and nothing changed.\n\
+                 If all of them are meant, run it again with --max-changes {changed}."
+            ),
+            Self::NoRollback(table, why) => write!(
+                f,
+                "This statement changes {table}, {why}: a change past --max-changes could not \
+                 be undone, so the command line does not run it.\n\
+                 Run it in Kerno, which shows it and asks."
+            ),
+            Self::CommitsAtOnce => write!(
+                f,
+                "MySQL and MariaDB keep a CREATE TABLE … SELECT at once, so the command line \
+                 cannot count its rows first.\n\
+                 Create the table, then fill it with INSERT … SELECT (counted, and undone past \
+                 --max-changes)."
+            ),
             Self::ControlCharacter => write!(
                 f,
                 "The SQL holds a control character (other than a tab or a line break) outside a \
@@ -175,17 +224,18 @@ impl std::fmt::Display for Failure {
 }
 
 /// What the command line reads of Kerno's data: the saved connections, the
-/// environments, the secret store. It saves nothing of its own there, but
-/// opening the store does what it does for the app (created on a first run,
-/// an older one brought up to date, with its backup), and reading a secret
-/// may move it between Kerno's file and the system's store as Settings ▸
-/// Passwords says, as the app does.
+/// environments, the secret store. It never writes them: the store is
+/// opened read-only, never created or brought up to date (the app may be
+/// running an older version on it), and a secret is read where it is,
+/// never moved between Kerno's file and the system's store.
 pub struct Kerno {
     pub paths: AppPaths,
     pub connections: Vec<SavedConnection>,
     pub environments: Vec<EnvironmentDef>,
     /// What the table format prints for NULL (Settings ▸ Grid).
     pub null_text: String,
+    /// Kerno has no data there yet: nothing is saved, and nothing was made.
+    pub no_store: bool,
     store: Arc<dyn SecretStore>,
 }
 
@@ -205,8 +255,38 @@ impl Kerno {
             Failure::Failed(format!("Kerno's data could not be read ({what}).\n{error}"))
         };
         let paths = AppPaths::locate().map_err(|error| failed("no data folder", &error))?;
-        let storage = Storage::open(&paths.database())
+        if !paths.database().exists() {
+            return Ok(Self {
+                store: secrets::read_only_store(StoreChoice::default(), &paths.data_dir),
+                environments: environment::builtin_environments(),
+                connections: Vec::new(),
+                null_text: "NULL".into(),
+                no_store: true,
+                paths,
+            });
+        }
+        let storage = Storage::open_read_only(&paths.database())
             .map_err(|error| failed("its database did not open", &error))?;
+        match storage
+            .is_current()
+            .map_err(|error| failed("its version", &error))?
+        {
+            std::cmp::Ordering::Less => {
+                return Err(Failure::Failed(
+                    "Kerno's data must be updated first, and the command line never changes it.\n\
+                     Open Kerno once (it updates its data), then run this again."
+                        .into(),
+                ));
+            }
+            std::cmp::Ordering::Greater => {
+                return Err(Failure::Failed(
+                    "Kerno's data was written by a newer Kerno than this command line.\n\
+                     Run the `kerno` of that newer Kerno, or update this one."
+                        .into(),
+                ));
+            }
+            std::cmp::Ordering::Equal => {}
+        }
         let connections = storage
             .connections()
             .map_err(|error| failed("the saved connections", &error))?;
@@ -221,10 +301,11 @@ impl Kerno {
             false => settings.null_text,
         };
         Ok(Self {
-            store: secrets::app_store(settings.secret_store, &paths.data_dir),
+            store: secrets::read_only_store(settings.secret_store, &paths.data_dir),
             environments: environment::with_builtins(settings.environments),
             connections,
             null_text,
+            no_store: false,
             paths,
         })
     }
@@ -238,22 +319,30 @@ impl Kerno {
             let url =
                 parse_connection_url(wanted).map_err(|error| Failure::Usage(error.to_string()))?;
             let (unsaved, url_secrets) = crate::instance::unsaved_connection(&url);
-            let saved = self
-                .connections
-                .iter()
-                .find(|saved| crate::instance::same_target(&saved.config, &unsaved.config));
-            return Ok(match saved {
-                Some(saved) => Target {
-                    saved: saved.clone(),
-                    unsaved: false,
-                    url_password: url_secrets.password,
-                },
-                None => Target {
+            // The most protective reading: a saved connection to the same
+            // server and database brings its rules (read-only, environment);
+            // several are refused rather than one picked.
+            let saved: Vec<&SavedConnection> = (self.connections.iter())
+                .filter(|saved| crate::instance::same_target(&saved.config, &unsaved.config))
+                .collect();
+            return match saved.as_slice() {
+                [] => Ok(Target {
                     saved: unsaved,
                     unsaved: true,
                     url_password: url_secrets.password,
-                },
-            });
+                }),
+                [saved] => Ok(Target {
+                    saved: (*saved).clone(),
+                    unsaved: false,
+                    url_password: url_secrets.password,
+                }),
+                several => Err(Refusal::SameServer(
+                    (several.iter())
+                        .map(|saved| (saved.config.name.clone(), saved.id.clone()))
+                        .collect(),
+                )
+                .into()),
+            };
         }
         let found = |saved: &SavedConnection| Target {
             saved: saved.clone(),
@@ -305,7 +394,15 @@ impl Kerno {
     /// The secrets `target` connects with: a password given on standard
     /// input, else its URL's, else the saved ones (read once). Refused when
     /// the connection asks for its password each time and none was given.
-    pub fn secrets(&self, target: &Target, password: Option<Secret>) -> Result<Secrets, Failure> {
+    ///
+    /// A password given (on standard input, or in the URL) is the one used:
+    /// the connection's own source (a command, a password file) is not run
+    /// for it.
+    pub fn secrets(
+        &self,
+        target: &mut Target,
+        password: Option<Secret>,
+    ) -> Result<Secrets, Failure> {
         let mut secrets = match target.unsaved {
             true => Secrets::default(),
             false => {
@@ -319,6 +416,7 @@ impl Kerno {
         };
         if let Some(password) = password.or_else(|| target.url_password.clone()) {
             secrets.password = Some(password);
+            target.saved.config.password_source = PasswordSource::Stored;
         }
         if target.saved.config.asks_for_password(&secrets) {
             return Err(Refusal::AsksPassword(target.saved.config.name.clone()).into());
@@ -367,10 +465,31 @@ impl Kerno {
             let session = connector.session(database).await?;
             Ok::<_, Error>(Open { connector, session })
         };
+        // The failure names the database asked for (`--database`), not the
+        // connection's own.
+        let mut asked = target.saved.clone();
+        if let Some(database) = database {
+            asked.config.database = Some(database.to_string());
+        }
         opened
             .await
-            .map_err(|error| connect_failure(&error, &target.saved))
+            .map_err(|error| connect_failure(&error, &asked))
     }
+}
+
+/// What to say when `session` should be read-only on the server and its
+/// server has no such thing: MySQL before 5.6.5, MariaDB before 10.0 (no
+/// read-only transactions). Kerno's own checks still apply.
+pub fn no_read_only_session(session: &Arc<dyn Session>, writes: bool) -> Option<String> {
+    let mysql = matches!(session.engine(), Engine::MySql | Engine::MariaDb);
+    let lacks = mysql && session.dialect().read_only_session_sql().is_none();
+    (lacks && !writes).then(|| {
+        format!(
+            "{} has no read-only sessions: only Kerno's own checks (one statement, known \
+             reads, no function on its list) keep this from writing.",
+            session.server().named(session.engine())
+        )
+    })
 }
 
 /// A connection to run a command on.
@@ -487,9 +606,19 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Fail
     for rules in readings(engine) {
         writes |= checked_as(text, engine, rules, write)? == Access::Write;
     }
+    let counted = writes
+        .then(|| super::guard::counted(text, LexRules::of(engine)))
+        .flatten();
+    // MySQL commits a CREATE TABLE … SELECT at once: no rollback to count it.
+    if counted.as_ref().is_some_and(|counted| counted.creates)
+        && matches!(engine, Engine::MySql | Engine::MariaDb)
+    {
+        return Err(Refusal::CommitsAtOnce.into());
+    }
     Ok(Checked {
         sql: text.to_string(),
         writes,
+        counted,
     })
 }
 
@@ -502,6 +631,9 @@ pub struct Checked {
     /// the server, with `--write` too, so that a function it calls cannot
     /// write either.
     pub writes: bool,
+    /// A write whose rows are counted before they are kept: it runs in a
+    /// transaction, rolled back past `--max-changes`.
+    pub counted: Option<super::guard::Counted>,
 }
 
 /// The ways a server may read a statement: the engine's rules, and those
@@ -565,6 +697,7 @@ fn checked_as(text: &str, engine: Engine, rules: LexRules, write: bool) -> Resul
         Refused::NotUnderstood => Refusal::NotUnderstood,
         Refused::EveryRow => Refusal::EveryRow,
         Refused::ServerComment => Refusal::ServerComment,
+        Refused::SideEffect(name) => Refusal::SideEffect(name),
     };
     super::guard::check(text, &class, engine, rules, write)
         .map_err(|refused| refusal(refused).into())
@@ -688,6 +821,10 @@ pub struct QueryRequest {
     pub max_rows: u64,
     /// When the statement is cancelled on the server.
     pub deadline: Option<Instant>,
+    /// For a counted write ([`Checked::counted`]): the most rows it may
+    /// change and what it may change. It runs in a transaction, rolled back
+    /// and refused when it changed more.
+    pub changes: Option<(u64, super::guard::Counted)>,
 }
 
 /// How many rows a result left out.
@@ -715,6 +852,8 @@ pub struct Rows {
     pub left_out: Option<LeftOut>,
     /// The count the server reported (rows changed, for a write).
     pub rows_affected: Option<u64>,
+    /// For a write, the rows it changed (and kept).
+    pub rows_changed: Option<u64>,
     pub notices: Vec<Notice>,
 }
 
@@ -765,65 +904,194 @@ pub async fn query(
         true => RowLimit::All,
         false => RowLimit::Rows(request.max_rows.saturating_add(1)),
     };
+    // A counted write: what it changes must be undone if it changes too
+    // much, so it runs in a transaction (MySQL: on tables that can roll back).
+    if let Some((_, counted)) = &request.changes {
+        no_rollback(session, counted).await?;
+        exec::collect(session.clone(), begin(session.engine()))
+            .await
+            .map_err(|error| sql_failure(&error))?;
+    }
     let mut execution = exec::run(session.clone(), request.sql.clone(), limit);
-    let mut rows = Rows::default();
-    let mut first_done = false;
-    let mut seen: u64 = 0;
-    loop {
-        let event = tokio::select! {
-            event = execution.next() => event,
-            () = &mut cancel => {
-                stop(session, &mut execution).await;
-                return Err(Failure::Failed(
-                    "Cancelled: the statement was stopped on the server.".into(),
-                ));
-            }
-            () = &mut deadline => {
-                stop(session, &mut execution).await;
-                return Err(Failure::Failed(
-                    "The statement ran past --timeout and was stopped on the server.\n\
-                     Give a longer --timeout, or make the statement do less."
-                        .into(),
-                ));
-            }
-        };
-        match event {
-            None => break,
-            Some(ExecEvent::Columns(columns)) if !first_done => rows.columns = columns,
-            Some(ExecEvent::Rows(batch)) if !first_done => {
-                let count = batch.row_count() as u64;
-                let before = seen;
-                seen += count;
-                if before < request.max_rows {
-                    rows.batches.push(batch);
-                }
-                rows.kept = seen.min(request.max_rows);
-                if !writes && seen > request.max_rows {
-                    rows.left_out = Some(LeftOut::More);
+    let streamed: Result<Rows, Failure> = async {
+        let mut rows = Rows::default();
+        let mut first_done = false;
+        let mut seen: u64 = 0;
+        loop {
+            let event = tokio::select! {
+                event = execution.next() => event,
+                () = &mut cancel => {
                     stop(session, &mut execution).await;
+                    return Err(Failure::Failed(
+                        "Cancelled: the statement was stopped on the server.".into(),
+                    ));
+                }
+                () = &mut deadline => {
+                    stop(session, &mut execution).await;
+                    return Err(Failure::Failed(
+                        "The statement ran past --timeout and was stopped on the server.\n\
+                         Give a longer --timeout, or make the statement do less."
+                            .into(),
+                    ));
+                }
+            };
+            match event {
+                None => break,
+                Some(ExecEvent::Columns(columns)) if !first_done => rows.columns = columns,
+                Some(ExecEvent::Rows(batch)) if !first_done => {
+                    let count = batch.row_count() as u64;
+                    let before = seen;
+                    seen += count;
+                    if before < request.max_rows {
+                        rows.batches.push(batch);
+                    }
+                    rows.kept = seen.min(request.max_rows);
+                    if !writes && seen > request.max_rows {
+                        rows.left_out = Some(LeftOut::More);
+                        stop(session, &mut execution).await;
+                        break;
+                    }
+                }
+                Some(ExecEvent::Complete { rows_affected }) if !first_done => {
+                    rows.rows_affected = rows_affected;
+                    first_done = true;
+                }
+                // Later result sets (a procedure's) are not kept.
+                Some(ExecEvent::Columns(_) | ExecEvent::Rows(_) | ExecEvent::Complete { .. }) => {}
+                Some(ExecEvent::Notice(notice)) => rows.notices.push(notice),
+                Some(ExecEvent::Finished(result)) => {
+                    result.map_err(|error| sql_failure(&error))?;
                     break;
                 }
             }
-            Some(ExecEvent::Complete { rows_affected }) if !first_done => {
-                rows.rows_affected = rows_affected;
-                first_done = true;
-            }
-            // Later result sets (a procedure's) are not kept.
-            Some(ExecEvent::Columns(_) | ExecEvent::Rows(_) | ExecEvent::Complete { .. }) => {}
-            Some(ExecEvent::Notice(notice)) => rows.notices.push(notice),
-            Some(ExecEvent::Finished(result)) => {
-                result.map_err(|error| sql_failure(&error))?;
-                break;
-            }
         }
+        if rows.left_out.is_none() {
+            rows.left_out = Some(match seen.saturating_sub(request.max_rows) {
+                0 => LeftOut::Nothing,
+                more => LeftOut::Counted(more),
+            });
+        }
+        Ok(rows)
     }
-    if rows.left_out.is_none() {
-        rows.left_out = Some(match seen.saturating_sub(request.max_rows) {
-            0 => LeftOut::Nothing,
-            more => LeftOut::Counted(more),
+    .await;
+    let Some((allowed, counted)) = &request.changes else {
+        return streamed.map(|mut rows| {
+            rows.rows_changed = writes.then(|| rows.rows_affected.unwrap_or(0));
+            rows
         });
+    };
+    // A table made from a SELECT is counted by its rows: SQLite does not
+    // count them as changes. Not counted is not kept.
+    let mut streamed = streamed;
+    if let Ok(rows) = &mut streamed
+        && counted.creates
+    {
+        rows.rows_affected = Some(made_rows(session, counted).await.unwrap_or(u64::MAX));
     }
+    let changed = streamed
+        .as_ref()
+        .map(|rows| rows.rows_affected.unwrap_or(0));
+    let keep = changed.as_ref().is_ok_and(|changed| changed <= allowed);
+    let ended = exec::collect(session.clone(), if keep { "COMMIT" } else { "ROLLBACK" }).await;
+    let mut rows = streamed?;
+    let changed = rows.rows_affected.unwrap_or(0);
+    if !keep {
+        return Err(Refusal::TooManyChanges {
+            changed,
+            allowed: *allowed,
+        }
+        .into());
+    }
+    ended.map_err(|error| sql_failure(&error))?;
+    rows.rows_changed = Some(changed);
     Ok(rows)
+}
+
+/// The rows of the table a `CREATE TABLE … AS SELECT` made, in its
+/// transaction.
+async fn made_rows(session: &Arc<dyn Session>, counted: &super::guard::Counted) -> Option<u64> {
+    let (schema, name) = counted.targets.first()?;
+    let dialect = session.dialect();
+    let table = match schema {
+        Some(schema) => format!(
+            "{}.{}",
+            dialect.quote_ident(schema),
+            dialect.quote_ident(name)
+        ),
+        None => dialect.quote_ident(name),
+    };
+    let found = exec::collect(
+        session.clone(),
+        format!("SELECT count(*) FROM {table}").as_str(),
+    )
+    .await
+    .ok()?;
+    let rows = found.results.first()?.rows();
+    rows.first()?.first()?.as_deref()?.parse().ok()
+}
+
+/// How a transaction begins on `engine`.
+fn begin(engine: Engine) -> &'static str {
+    match engine {
+        Engine::MySql | Engine::MariaDb => "START TRANSACTION",
+        Engine::Postgres | Engine::Sqlite => "BEGIN",
+    }
+}
+
+/// On MySQL and MariaDB, refused when a table the write may change cannot
+/// be rolled back: a view (its tables are not known here) or a table whose
+/// engine has no transactions (MyISAM, MEMORY, ARCHIVE…). Elsewhere every
+/// change rolls back.
+async fn no_rollback(
+    session: &Arc<dyn Session>,
+    counted: &super::guard::Counted,
+) -> Result<(), Failure> {
+    if !matches!(session.engine(), Engine::MySql | Engine::MariaDb) || counted.targets.is_empty() {
+        return Ok(());
+    }
+    let dialect = session.dialect();
+    let wanted: Vec<String> = (counted.targets.iter())
+        .map(|(schema, name)| {
+            let schema = schema
+                .as_deref()
+                .map_or("DATABASE()".to_string(), |schema| {
+                    dialect.quote_string(schema)
+                });
+            format!(
+                "(t.TABLE_SCHEMA = {schema} AND t.TABLE_NAME = {})",
+                dialect.quote_string(name)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT t.TABLE_NAME, t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
+         FROM information_schema.TABLES t \
+         LEFT JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE WHERE {}",
+        wanted.join(" OR ")
+    );
+    let found = exec::collect(session.clone(), sql.as_str())
+        .await
+        .map_err(|error| sql_failure(&error))?;
+    let rows = found
+        .results
+        .first()
+        .map(|result| result.rows())
+        .unwrap_or_default();
+    for row in rows {
+        let cell = |at: usize| row.get(at).cloned().flatten().unwrap_or_default();
+        let (name, kind, engine, transactions) = (cell(0), cell(1), cell(2), cell(3));
+        let why = match () {
+            () if kind != "BASE TABLE" => {
+                "a view: the command line cannot tell whether its tables roll back".to_string()
+            }
+            () if !transactions.eq_ignore_ascii_case("YES") => {
+                format!("a table of the {engine} engine, which has no transactions")
+            }
+            () => continue,
+        };
+        return Err(Refusal::NoRollback(format!("“{name}”"), why).into());
+    }
+    Ok(())
 }
 
 /// Stops the running statement on the server and waits until the driver
@@ -860,6 +1128,7 @@ mod tests {
             connections,
             environments: environment::builtin_environments(),
             null_text: "NULL".into(),
+            no_store: false,
             store: Arc::new(secrets::MemorySecretStore::default()),
         }
     }
@@ -915,19 +1184,21 @@ mod tests {
         let found = kerno.find("postgres://ada@localhost:5432/shop").unwrap();
         assert_eq!(found.saved.id, "1");
         assert!(!found.unsaved);
-        let other = kerno
+        let mut other = kerno
             .find("postgres://ada:pw@localhost:5432/other")
             .unwrap();
         assert!(other.unsaved);
-        let secrets = kerno.secrets(&other, None).unwrap();
+        let secrets = kerno.secrets(&mut other, None).unwrap();
         assert_eq!(secrets.password.as_ref().map(Secret::expose), Some("pw"));
         // Without a password, the URL's connection asks for one.
-        let asking = kerno.find("postgres://ada@localhost/other").unwrap();
+        let mut asking = kerno.find("postgres://ada@localhost/other").unwrap();
         assert!(matches!(
-            refused(kerno.secrets(&asking, None)),
+            refused(kerno.secrets(&mut asking, None)),
             Refusal::AsksPassword(_)
         ));
-        let given = kerno.secrets(&asking, Some(Secret::new("typed"))).unwrap();
+        let given = kerno
+            .secrets(&mut asking, Some(Secret::new("typed")))
+            .unwrap();
         assert_eq!(given.password.as_ref().map(Secret::expose), Some("typed"));
         assert!(matches!(
             kerno.find("ftp://host/db"),
@@ -935,17 +1206,56 @@ mod tests {
         ));
     }
 
+    /// A URL that reaches saved connections: one brings its rules and the
+    /// URL's password is the one used (not its password command); several
+    /// are refused, named, rather than one picked.
+    #[test]
+    fn a_url_reaching_saved_connections_reads_the_most_carefully() {
+        let mut shop = saved("1", "Shop");
+        shop.config.database = Some("shop".into());
+        shop.config.read_only = true;
+        shop.config.password_source = PasswordSource::Command {
+            program: "op".into(),
+            args: vec!["read".into()],
+            timeout_secs: 10,
+        };
+        let kerno = kerno(vec![shop.clone()]);
+        let mut found = kerno
+            .find("postgres://ada:typed@localhost:5432/shop")
+            .unwrap();
+        assert!(found.saved.config.read_only);
+        let secrets = kerno.secrets(&mut found, None).unwrap();
+        assert_eq!(secrets.password.as_ref().map(Secret::expose), Some("typed"));
+        assert!(found.saved.config.password_source.is_stored());
+        // Without a password in the URL, the saved source stays.
+        let mut plain = kerno.find("postgres://ada@localhost:5432/shop").unwrap();
+        kerno.secrets(&mut plain, None).unwrap();
+        assert!(!plain.saved.config.password_source.is_stored());
+        let mut twin = shop.clone();
+        twin.id = "2".into();
+        twin.config.name = "Shop again".into();
+        twin.config.read_only = false;
+        let two = self::kerno(vec![shop, twin]);
+        assert_eq!(
+            refused(two.find("postgres://ada@localhost:5432/shop")),
+            Refusal::SameServer(vec![
+                ("Shop".into(), "1".into()),
+                ("Shop again".into(), "2".into())
+            ])
+        );
+    }
+
     #[test]
     fn asks_each_time_is_refused_without_a_password() {
         let mut asking = saved("1", "Asking");
         asking.config.save_password = false;
         let kerno = kerno(vec![asking]);
-        let target = kerno.find("Asking").unwrap();
+        let mut target = kerno.find("Asking").unwrap();
         assert_eq!(
-            refused(kerno.secrets(&target, None)),
+            refused(kerno.secrets(&mut target, None)),
             Refusal::AsksPassword("Asking".into())
         );
-        assert!(kerno.secrets(&target, Some(Secret::new("pw"))).is_ok());
+        assert!(kerno.secrets(&mut target, Some(Secret::new("pw"))).is_ok());
     }
 
     #[test]
@@ -1047,7 +1357,7 @@ mod tests {
     #[test]
     fn only_a_write_opens_a_session_that_writes() {
         let writes = |sql: &str, engine| statement(sql, engine, true).unwrap().writes;
-        assert!(!writes("select nextval('s')", Engine::Postgres));
+        assert!(!writes("select my_function()", Engine::Postgres));
         assert!(!writes("pragma table_info(t)", Engine::Sqlite));
         assert!(!writes("select 1", Engine::MySql));
         assert!(writes("insert into t values (1)", Engine::Postgres));

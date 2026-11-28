@@ -348,6 +348,28 @@ impl Storage {
         Self::prepare(connection, Some(&parent.join(BACKUPS_DIR)))
     }
 
+    /// Opens an existing store to read it, writing nothing: no file or
+    /// folder created, no migration, no backup, no journal mode set. The
+    /// command line reads Kerno's data this way (K83, D-149); a store of
+    /// another version is refused by the caller ([`Self::is_current`]).
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags).map_err(storage_error)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// The store's schema against this build's: `Less` when an older Kerno
+    /// wrote it (the app would update it), `Greater` when a newer one did.
+    pub fn is_current(&self) -> Result<std::cmp::Ordering> {
+        let version: i64 =
+            self.with(|c| c.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+        Ok(usize::try_from(version.max(0))
+            .unwrap_or(0)
+            .cmp(&MIGRATIONS.len()))
+    }
+
     /// A store that lives in memory, for tests.
     pub fn in_memory() -> Result<Self> {
         Self::prepare(Connection::open_in_memory().map_err(storage_error)?, None)
@@ -1596,6 +1618,41 @@ impl AppPaths {
 mod tests {
     use super::*;
     use crate::config::{Engine, SshAuth, SshClient, SshConfig};
+
+    /// The command line's way in (K83): read, never written, its version
+    /// told against this build's.
+    #[test]
+    fn a_store_opened_read_only_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kerno.db");
+        let id = Storage::open(&path)
+            .unwrap()
+            .save_connection(None, &config("Shop"))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let store = Storage::open_read_only(&path).unwrap();
+        assert_eq!(store.is_current().unwrap(), std::cmp::Ordering::Equal);
+        assert_eq!(store.connections().unwrap()[0].id, id);
+        assert!(store.save_connection(None, &config("Other")).is_err());
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // An older store is told, and stays as it is: no migration, no copy.
+        let older = MIGRATIONS.len() as i64 - 1;
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", older)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let store = Storage::open_read_only(&path).unwrap();
+        assert_eq!(store.is_current().unwrap(), std::cmp::Ordering::Less);
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!dir.path().join(BACKUPS_DIR).exists());
+        // Nothing is created where there is no store.
+        let missing = dir.path().join("none").join("kerno.db");
+        assert!(Storage::open_read_only(&missing).is_err());
+        assert!(!dir.path().join("none").exists());
+    }
 
     fn config(name: &str) -> ConnectionConfig {
         let mut config = ConnectionConfig::new(Engine::Postgres);

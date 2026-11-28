@@ -2246,4 +2246,9 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   return outside a string is refused (PostgreSQL ends a `--` comment there). Findings on the app's own reading
   of the same texts are listed in M12 (K83) for a decision. SIGTERM and SIGHUP now stop the statement on the
   server as Ctrl-C does; before, they left it running, with OpenSSH's `ssh` and its folder behind.
+- Then the coordinator's decisions on the review's list (D-149): with `--write`, what changes rows runs in a
+  transaction and is rolled back past `--max-changes` (100); the functions that act outside the rows are refused
+  by name; MySQL before 5.6.5 is said to have no read-only session; a URL reaching several saved connections is
+  refused; Kerno's data is only read (no store made or brought up to date, no secret moved); `SHOW CREATE` reads;
+  a missing `--database` is named. Rebased onto K84, run by hand on PostgreSQL 9.1.
 
