@@ -263,7 +263,14 @@ more:
   DDL; `SHOW`; `EXPLAIN` and `DESCRIBE` of a read; SQLite's pragmas that only read. Everything else (`CALL`,
   `DO`, `EXECUTE`, `PREPARE`, `SET`, `COPY`, `LOAD`, a transaction command, anything unknown) is refused as one
   that may write. A function with side effects called from a `SELECT` cannot be seen: the server's read-only
-  session is there for that.
+  session is there for that, and a read stays read-only with `--write` too. It stops a function that writes
+  data (`nextval`, `lo_import`), not one that reads a file on the server (`pg_read_file`, `LOAD_FILE`), sends
+  a notification, ends or cancels another session, takes a lock or sleeps, where the account is allowed to:
+  give the command line an account that may only read.
+- What a server could read otherwise than Kerno is refused: a comment MySQL runs (`/*! … */`, `/*M! … */`), a
+  hint that sets a variable (`/*+ SET_VAR(…) */`), a control character outside a string (MySQL ends a `--`
+  comment at one), and SQL that the server's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
+  `standard_conforming_strings = off`) would read as several statements or as a write.
 - With `--write`, only the writes Kerno understands run: `INSERT` (an upsert too), `UPDATE` and `DELETE` with a
   `WHERE`, `MERGE`, `CREATE` of a table, an index, a view, a sequence or a schema. Anything else is refused:
   "Kerno cannot tell what this statement changes: run it in Kerno". A `WHERE` that obviously holds for every row

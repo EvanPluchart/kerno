@@ -2234,4 +2234,10 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   characters in values, names and server messages are shown as escapes in the table, TSV and on stderr; JSON
   writes them as `\u` escapes; CSV stays exact. 18 unit tests and 16 runs of the binary, each seen failing under
   a mutation.
+- A second, independent review the same night broke it five ways against the test servers and fixed each: a
+  read opens read-only with `--write` too; MySQL's executable comments and `SET_VAR` hints are refused; the
+  text is checked again under the readings the server's settings allow (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`,
+  `standard_conforming_strings = off`), which also refuses a `DELIMITER` holding two statements; a control
+  character outside a string is refused; SQLite's pragmas that set in brackets are refused. 2 new unit tests,
+  1 new run of the binary, 2 runs that encoded the read-write session corrected (D-149, K83).
 

@@ -115,8 +115,17 @@ Safety:
     only read. Everything else (CALL, DO, EXECUTE, PREPARE, SET, COPY, LOAD,
     a transaction command, anything unknown) is refused as one that may write.
   - A function with side effects called from a SELECT cannot be seen. The
-    session is therefore also read-only on the server: PostgreSQL, MySQL
-    (5.6.5 and later), MariaDB, and SQLite (the file opened read-only).
+    session is therefore also read-only on the server, for a read given
+    --write too: PostgreSQL, MySQL (5.6.5 and later), MariaDB, and SQLite
+    (the file opened read-only). That stops a function that writes data; it
+    does not stop one that reads a file on the server, sends a signal, ends
+    another session, takes a lock or sleeps, where the account may do so.
+  - What a server could read otherwise than Kerno is refused: a comment
+    MySQL runs (/*! ... */, /*M! ... */), a hint that sets a variable
+    (SET_VAR), a control character outside a string, and SQL that the
+    server's settings (NO_BACKSLASH_ESCAPES, ANSI_QUOTES, PostgreSQL's
+    standard_conforming_strings = off) would read as several statements or
+    as a write.
   - With --write only the writes Kerno understands run: INSERT (an upsert
     too), UPDATE and DELETE with a WHERE, MERGE, and CREATE of a table, an
     index, a view, a sequence or a schema. A WHERE that obviously holds for
@@ -339,11 +348,11 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
             text
         }
     };
-    let sql = run::statement(&sql, target.saved.config.engine, args.write)?;
+    let checked = run::statement(&sql, target.saved.config.engine, args.write)?;
     let secrets = kerno.secrets(&target, password(args.target.password_stdin)?)?;
     let deadline = deadline(args.timeout);
     let request = QueryRequest {
-        sql,
+        sql: checked.sql,
         max_rows: args.max_rows,
         deadline,
     };
@@ -351,7 +360,8 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
     let null_text = kerno.null_text.clone();
     with_runtime(async |interrupt| {
         let database = args.target.database.as_deref();
-        let opening = kerno.connect(drivers, &target, secrets, args.write, database);
+        // A read opens read-only, with --write too.
+        let opening = kerno.connect(drivers, &target, secrets, checked.writes, database);
         let open = bounded(opening, interrupt.clone(), deadline).await?;
         let outcome = run::query(&open.session, &request, interrupt.heard()).await;
         let outcome = outcome.and_then(|rows| {

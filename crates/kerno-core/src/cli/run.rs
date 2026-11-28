@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::guard::{Access, Refused};
 use crate::config::{Engine, Secret, Secrets, folder_path, parse_connection_url};
 use crate::connector::{Connector, HostKeyStore};
 use crate::driver::{Driver, Session};
@@ -28,7 +29,7 @@ use crate::password::PasswordEnv;
 use crate::result::{Column, RowBatch};
 use crate::schema::{DatabaseInfo, RelationInfo, SchemaInfo, TableRef, TableStructure};
 use crate::secrets::{self, SecretStore, StoreChoice};
-use crate::sql::{LexRules, classify, split_statements};
+use crate::sql::{LexRules, TokenKind, classify, lex, split_statements};
 use crate::ssh::SshError;
 use crate::storage::{AppPaths, SETTINGS_KEY, SavedConnection, Storage};
 
@@ -67,6 +68,10 @@ pub enum Refusal {
     Environment(String),
     /// The connection asks for its password each time.
     AsksPassword(String),
+    /// A comment MySQL or MariaDB runs, or a hint that changes a setting.
+    ServerComment,
+    /// A control character a server may read otherwise than Kerno.
+    ControlCharacter,
 }
 
 impl std::fmt::Display for Refusal {
@@ -136,6 +141,19 @@ impl std::fmt::Display for Refusal {
                  ask.\n\
                  Give it on standard input with --password-stdin (the first line), or save it in \
                  the connection's settings in Kerno."
+            ),
+            Self::ServerComment => write!(
+                f,
+                "This statement holds a comment the server runs (/*! … */, /*M! … */) or a hint \
+                 that changes a setting (/*+ SET_VAR(…) */): the command line does not run it.\n\
+                 Write it without that comment, or run it in Kerno."
+            ),
+            Self::ControlCharacter => write!(
+                f,
+                "The SQL holds a control character (other than a tab or a line break) outside a \
+                 string, which a server may read otherwise than Kerno does: MySQL ends a `--` \
+                 comment at one.\n\
+                 Remove it, or run the statement in Kerno."
             ),
         }
     }
@@ -451,27 +469,96 @@ impl ConnectionSummary {
 /// the flags), when it is not known to be a read without `write`, and when
 /// it is not a write the command line understands with it
 /// ([`super::guard`]). Read with the engine's own rules, as the app reads
+/// it, and with each of [`readings`]: it runs only when every reading lets
 /// it.
-pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<String, Failure> {
-    let rules = LexRules::of(engine);
-    let spans = split_statements(sql, rules);
+pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Failure> {
+    let spans = split_statements(sql, LexRules::of(engine));
     let span = match spans.as_slice() {
         [] => return Err(Failure::Usage("the SQL holds no statement".into())),
         [span] => span,
         several => return Err(Refusal::Several(several.len()).into()),
     };
     let text = span.text(sql);
+    let mut writes = false;
+    for rules in readings(engine) {
+        writes |= checked_as(text, engine, rules, write)? == Access::Write;
+    }
+    Ok(Checked {
+        sql: text.to_string(),
+        writes,
+    })
+}
+
+/// A statement the command line may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// The statement, as it is sent.
+    pub sql: String,
+    /// It writes: the session opens read-write. A read opens read-only on
+    /// the server, with `--write` too, so that a function it calls cannot
+    /// write either.
+    pub writes: bool,
+}
+
+/// The ways a server may read a statement: the engine's rules, and those
+/// its settings make, which the command line cannot see before it runs
+/// (PostgreSQL's `standard_conforming_strings = off`, MySQL's
+/// `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`, set for the server or in the
+/// connection's options). Under one of them a quote Kerno reads as escaped
+/// ends a string, and the rest of the text is SQL to the server.
+fn readings(engine: Engine) -> Vec<LexRules> {
+    let rules = LexRules::of(engine);
+    let escapes = |backslash_escapes| LexRules {
+        backslash_escapes,
+        ..rules
+    };
+    let names = |rules: LexRules| LexRules {
+        double_quoted_strings: false,
+        ..rules
+    };
+    match engine {
+        Engine::Postgres => vec![rules, escapes(true)],
+        Engine::MySql | Engine::MariaDb => {
+            vec![rules, escapes(false), names(rules), names(escapes(false))]
+        }
+        Engine::Sqlite => vec![rules],
+    }
+}
+
+/// [`statement`]'s checks of `text`, one statement already, read with
+/// `rules`.
+fn checked_as(text: &str, engine: Engine, rules: LexRules, write: bool) -> Result<Access, Failure> {
+    // Several statements after all (`DELIMITER` kept them in one, or this
+    // reading ends a string where Kerno's does not): the drivers send the
+    // text whole, and the server runs every one.
+    let statements = split_statements(text, rules).len();
+    if statements > 1 {
+        return Err(Refusal::Several(statements).into());
+    }
+    // Outside a string or a quoted name, servers read a control character
+    // otherwise than Kerno: MySQL ends a `--` comment at one, PostgreSQL
+    // and MySQL take a vertical tab for a space.
+    let control = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+    let raw = lex(text, rules).into_iter().any(|token| {
+        !matches!(token.kind, TokenKind::String | TokenKind::QuotedIdent)
+            && text[token.range].chars().any(control)
+    });
+    if raw {
+        return Err(Refusal::ControlCharacter.into());
+    }
     let class = classify(text, rules);
     if class.destructive {
         return Err(Refusal::Destructive.into());
     }
     // The command line's own rule, stricter than the app's (which asks).
-    match super::guard::check(text, &class, engine, write) {
-        Ok(()) => Ok(text.to_string()),
-        Err(super::guard::Refused::MayWrite) => Err(Refusal::Writes.into()),
-        Err(super::guard::Refused::NotUnderstood) => Err(Refusal::NotUnderstood.into()),
-        Err(super::guard::Refused::EveryRow) => Err(Refusal::EveryRow.into()),
-    }
+    let refusal = |refused| match refused {
+        Refused::MayWrite => Refusal::Writes,
+        Refused::NotUnderstood => Refusal::NotUnderstood,
+        Refused::EveryRow => Refusal::EveryRow,
+        Refused::ServerComment => Refusal::ServerComment,
+    };
+    super::guard::check(text, &class, engine, rules, write)
+        .map_err(|refused| refusal(refused).into())
 }
 
 /// What `kerno schema` is asked: each level needs the ones above it, the
@@ -882,7 +969,7 @@ mod tests {
     #[test]
     fn statements_are_checked_before_anything_is_sent() {
         let ok = |sql: &str, write| statement(sql, Engine::Postgres, write);
-        assert_eq!(ok("  select 1 ;\n", false).unwrap(), "select 1");
+        assert_eq!(ok("  select 1 ;\n", false).unwrap().sql, "select 1");
         assert_eq!(
             refused(ok("select 1; select 2", false)),
             Refusal::Several(2)
@@ -923,6 +1010,86 @@ mod tests {
             )),
             Refusal::Writes
         );
+    }
+
+    /// A read is sent to a read-only session, with `--write` too: only a
+    /// write the guard understands opens one that writes.
+    #[test]
+    fn only_a_write_opens_a_session_that_writes() {
+        let writes = |sql: &str, engine| statement(sql, engine, true).unwrap().writes;
+        assert!(!writes("select nextval('s')", Engine::Postgres));
+        assert!(!writes("pragma table_info(t)", Engine::Sqlite));
+        assert!(!writes("select 1", Engine::MySql));
+        assert!(writes("insert into t values (1)", Engine::Postgres));
+        assert!(writes("delete from t where id = 1", Engine::MariaDb));
+        assert!(
+            !statement("select 1", Engine::Postgres, false)
+                .unwrap()
+                .writes
+        );
+    }
+
+    /// A text Kerno reads as one statement that a server runs as several,
+    /// or reads otherwise: refused.
+    #[test]
+    fn what_a_server_may_read_otherwise_is_refused() {
+        let refusal = |sql: &str, engine, write| refused(statement(sql, engine, write));
+        let (pg, my, maria) = (Engine::Postgres, Engine::MySql, Engine::MariaDb);
+        // `DELIMITER` keeps a `;` inside one statement; the server runs both.
+        let delimited = "DELIMITER //\ninsert into t values (1); rename table t to u //";
+        assert_eq!(refusal(delimited, my, true), Refusal::Several(2));
+        assert_eq!(
+            refusal(
+                "DELIMITER //\nselect 1; set autocommit = 0 //",
+                maria,
+                false
+            ),
+            Refusal::Several(2)
+        );
+        // Under NO_BACKSLASH_ESCAPES the string ends at `\'`.
+        let escaped = "select 'a\\'; delete from t where id = 2; -- '";
+        assert_eq!(refusal(escaped, my, false), Refusal::Several(2));
+        assert_eq!(
+            refusal("delete from t where id = 'a\\' or 1 = 1 -- '", maria, true),
+            Refusal::EveryRow
+        );
+        // Under ANSI_QUOTES `"…"` is a name, with no backslash escapes.
+        assert_eq!(
+            refusal(
+                "select \"a\\\"; delete from t where id = 2; -- \"",
+                my,
+                false
+            ),
+            Refusal::Several(2)
+        );
+        // PostgreSQL with standard_conforming_strings = off.
+        assert_eq!(
+            refusal("select 'a\\'b'; delete from t; --'", pg, false),
+            Refusal::Several(2)
+        );
+        // MySQL ends `--` at a control character: the WHERE is a comment.
+        for control in ["\u{b}", "\u{1}", "\0", "\u{7f}", "\u{85}"] {
+            let sql = format!("update t set a = 9 --{control} where id = 3");
+            assert_eq!(refusal(&sql, my, true), Refusal::ControlCharacter);
+        }
+        // A vertical tab is a space to the server, not to the guard's `=`.
+        assert_eq!(
+            refusal("delete from t where id\u{b}=\u{b}id", pg, true),
+            Refusal::ControlCharacter
+        );
+        assert!(statement("select 1\t+\r\n1", pg, false).is_ok());
+        // In a string or a quoted name it is data.
+        assert!(statement("select '\u{1b}[2J\0' as \"x\u{1b}\"", pg, false).is_ok());
+        assert!(statement("select '\u{1b}' as `x\u{7}`", my, false).is_ok());
+        // Backslashes the other readings agree on still run.
+        for (sql, engine) in [
+            ("select 'it\\'s'", my),
+            ("select 'C:\\temp'", pg),
+            ("select * from t where name like 'a\\_%'", maria),
+            ("select \"a\" from t", pg),
+        ] {
+            assert!(statement(sql, engine, false).is_ok(), "{sql}");
+        }
     }
 
     /// What the app asks the user, the command line says how to give.

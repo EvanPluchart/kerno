@@ -19,6 +19,19 @@ pub enum Refused {
     NotUnderstood,
     /// An `UPDATE` or `DELETE` whose `WHERE` holds for every row.
     EveryRow,
+    /// A comment MySQL or MariaDB runs (`/*! … */`, `/*M! … */`), or a
+    /// hint that changes a setting (`/*+ SET_VAR(…) */`).
+    ServerComment,
+}
+
+/// What a statement the guard lets run does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// It only reads: the session stays read-only on the server, with
+    /// `--write` too.
+    Read,
+    /// A write the command line understands, with `--write`.
+    Write,
 }
 
 /// A meaningful token: its kind, its text in upper case, its depth in
@@ -65,8 +78,25 @@ const NOT_IN_A_READ: [&str; 11] = [
     "REVOKE", "INTO",
 ];
 
-/// SQLite's pragmas that only read, when given no value.
-const READ_PRAGMAS: [&str; 20] = [
+/// SQLite's pragmas that only read when given their name alone: with a
+/// value, in brackets too (`user_version(5)`), most of them set it.
+const READ_PRAGMAS: [&str; 10] = [
+    "DATABASE_LIST",
+    "COLLATION_LIST",
+    "FUNCTION_LIST",
+    "PRAGMA_LIST",
+    "COMPILE_OPTIONS",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "ENCODING",
+    "USER_VERSION",
+    "SCHEMA_VERSION",
+];
+
+/// SQLite's pragmas that only read, alone or with one argument in brackets
+/// that picks what is read: a table, an index, a schema, or how many
+/// problems a check lists.
+const PICKING_PRAGMAS: [&str; 10] = [
     "TABLE_INFO",
     "TABLE_XINFO",
     "TABLE_LIST",
@@ -75,18 +105,8 @@ const READ_PRAGMAS: [&str; 20] = [
     "INDEX_XINFO",
     "FOREIGN_KEY_LIST",
     "FOREIGN_KEY_CHECK",
-    "DATABASE_LIST",
-    "COLLATION_LIST",
-    "FUNCTION_LIST",
-    "PRAGMA_LIST",
-    "COMPILE_OPTIONS",
     "INTEGRITY_CHECK",
     "QUICK_CHECK",
-    "PAGE_COUNT",
-    "PAGE_SIZE",
-    "ENCODING",
-    "USER_VERSION",
-    "SCHEMA_VERSION",
 ];
 
 /// The words a write the command line runs never holds but as its own
@@ -113,7 +133,8 @@ const CREATE_MODIFIERS: [&str; 7] = [
 /// Whether the statement is a read the command line knows: a `SELECT`,
 /// `VALUES`, `TABLE` or `WITH` that holds no writing word, `SHOW`,
 /// `EXPLAIN` (with `ANALYZE` only of a read), `DESCRIBE`, and on SQLite the
-/// pragmas of [`READ_PRAGMAS`] without a value.
+/// pragmas of [`READ_PRAGMAS`] alone and of [`PICKING_PRAGMAS`] alone or
+/// with one argument in brackets, in a schema (`main.`) or not.
 fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
     let Some(first) = words.first() else {
         return false;
@@ -125,31 +146,65 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
         }
         // The classifier counts a pragma as a write: it does not know them.
         "PRAGMA" if engine == Engine::Sqlite => {
-            let given = words.iter().any(|word| word.text == "=");
-            let name = words
-                .iter()
-                .skip(1)
-                .take_while(|word| word.text != "(")
-                .filter(|word| word.kind == TokenKind::Word)
-                .last();
-            !given && name.is_some_and(|name| READ_PRAGMAS.contains(&name.text.as_str()))
+            let pragma = match &words[1..] {
+                [_, dot, rest @ ..] if dot.text == "." => rest,
+                rest => rest,
+            };
+            let named = |name: &Word, list: &[&str]| {
+                name.kind == TokenKind::Word && list.contains(&name.text.as_str())
+            };
+            match pragma {
+                [name] => named(name, &READ_PRAGMAS) || named(name, &PICKING_PRAGMAS),
+                [name, open, argument, close] => {
+                    named(name, &PICKING_PRAGMAS)
+                        && open.text == "("
+                        && close.text == ")"
+                        && matches!(
+                            argument.kind,
+                            TokenKind::Word
+                                | TokenKind::QuotedIdent
+                                | TokenKind::String
+                                | TokenKind::Number
+                        )
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
 }
 
-/// Checks `statement` (one statement, read with `class`) for the command
-/// line: `Ok` when it may run with `write` as given.
+/// Whether `statement` holds a comment MySQL or MariaDB runs (`/*! … */`,
+/// `/*!50000 … */`, `/*M! … */`, unterminated too) or an optimizer hint
+/// that sets a variable for the statement (`/*+ SET_VAR(foreign_key_checks
+/// = OFF) */`). Other hints only steer the plan.
+fn server_comment(statement: &str, rules: LexRules) -> bool {
+    lex(statement, rules).into_iter().any(|token| {
+        let text = statement[token.range].to_uppercase();
+        token.kind == TokenKind::BlockComment
+            && (text.starts_with("/*!")
+                || text.starts_with("/*M!")
+                || (text.starts_with("/*+") && text.contains("SET_VAR")))
+    })
+}
+
+/// Checks `statement` (one statement, read with `class` and `rules`) for
+/// the command line: what it does when it may run with `write` as given.
 pub fn check(
     statement: &str,
     class: &StatementClass,
     engine: Engine,
+    rules: LexRules,
     write: bool,
-) -> Result<(), Refused> {
-    let rules = LexRules::of(engine);
+) -> Result<Access, Refused> {
+    // Kerno reads such a comment both ways (C21); the command line, which
+    // cannot ask, does not run it at all.
+    if matches!(engine, Engine::MySql | Engine::MariaDb) && server_comment(statement, rules) {
+        return Err(Refused::ServerComment);
+    }
     let words = words(statement, rules);
     if is_read(&words, class, engine) {
-        return Ok(());
+        return Ok(Access::Read);
     }
     if !write {
         return Err(Refused::MayWrite);
@@ -184,7 +239,7 @@ pub fn check(
     if matches!(first, "UPDATE" | "DELETE") && every_row(&words) {
         return Err(Refused::EveryRow);
     }
-    Ok(())
+    Ok(Access::Write)
 }
 
 /// Whether the top-level `WHERE` obviously holds for every row: one of its
@@ -251,20 +306,23 @@ mod tests {
     }
 
     fn gets(sql: &str, engine: Engine) -> Gets {
-        let class = classify(sql, LexRules::of(engine));
+        let rules = LexRules::of(engine);
+        let class = classify(sql, rules);
         match (
-            check(sql, &class, engine, false),
-            check(sql, &class, engine, true),
+            check(sql, &class, engine, rules, false),
+            check(sql, &class, engine, rules, true),
         ) {
-            (Ok(()), _) => Gets::Read,
-            (Err(Refused::MayWrite), Ok(())) => Gets::Write,
+            (Ok(Access::Read), Ok(Access::Read)) => Gets::Read,
+            (Err(Refused::MayWrite), Ok(Access::Write)) => Gets::Write,
             (Err(Refused::MayWrite), Err(why)) => Gets::Refused(why),
+            // Refused whatever the flags.
+            (Err(why), Err(again)) if why == again => Gets::Refused(why),
             other => panic!("{sql}: {other:?}"),
         }
     }
 
     use Gets::{Read, Refused as No, Write};
-    use Refused::{EveryRow, NotUnderstood};
+    use Refused::{EveryRow, NotUnderstood, ServerComment};
 
     /// For every engine.
     const ALL: &[(&str, Gets)] = &[
@@ -387,12 +445,57 @@ mod tests {
             ),
             (my, "handler t open", No(NotUnderstood)),
             (my, "do sleep(1)", No(NotUnderstood)),
+            // What the server runs in a comment is never read as a comment.
+            (my, "select * from t /*! for update */", No(ServerComment)),
+            (my, "select 1 /*!50000 into @x */", No(ServerComment)),
+            (
+                my,
+                "update t set a = 1 /*! where 1 = 1 */",
+                No(ServerComment),
+            ),
+            (
+                my,
+                "update t set a = 1 where id = 2 /*!50000 or 1 = 1 */",
+                No(ServerComment),
+            ),
+            (my, "select 1 /*! for update", No(ServerComment)),
+            (maria, "select 1 /*M! for update */", No(ServerComment)),
+            (
+                maria,
+                "select 1 /*m!100100 for update */",
+                No(ServerComment),
+            ),
+            (
+                my,
+                "delete /*+ SET_VAR(foreign_key_checks = OFF) */ from t where id = 1",
+                No(ServerComment),
+            ),
+            // Hints that steer the plan, and plain comments, are no harm.
+            (my, "select /*+ MAX_EXECUTION_TIME(100) */ 1", Read),
+            (my, "select /* ! */ 1 # a note", Read),
+            (my, "update t set a = 1 where id = 2 -- the end", Write),
+            // PostgreSQL and SQLite do not run them.
+            (pg, "select 1 /*! for update */", Read),
+            (lite, "select 1 /*! for update */", Read),
             (maria, "analyze select 1", No(NotUnderstood)),
             (maria, "show databases", Read),
             (lite, "pragma table_info(t)", Read),
             (lite, "pragma main.index_list('t')", Read),
+            (lite, "pragma \"main\".table_xinfo(\"t\")", Read),
+            (lite, "pragma integrity_check(10)", Read),
+            (lite, "pragma quick_check", Read),
             (lite, "pragma user_version", Read),
+            (lite, "pragma main.page_size", Read),
             (lite, "pragma user_version = 3", No(NotUnderstood)),
+            // The bracket form sets the value too.
+            (lite, "pragma user_version(5)", No(NotUnderstood)),
+            (lite, "pragma main.schema_version(99)", No(NotUnderstood)),
+            (lite, "pragma page_size(8192)", No(NotUnderstood)),
+            (lite, "pragma encoding('UTF-16')", No(NotUnderstood)),
+            (lite, "pragma table_info(t) x", No(NotUnderstood)),
+            (lite, "pragma table_info(t, u)", No(NotUnderstood)),
+            (lite, "pragma query_only(0)", No(NotUnderstood)),
+            (lite, "pragma writable_schema(1)", No(NotUnderstood)),
             (lite, "pragma journal_mode", No(NotUnderstood)),
             (lite, "attach database '/tmp/x' as x", No(NotUnderstood)),
             (lite, "vacuum", No(NotUnderstood)),

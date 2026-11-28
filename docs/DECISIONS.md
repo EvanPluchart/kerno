@@ -4675,6 +4675,25 @@ The command line comes first; an MCP server over the same core is next (K86).
   `x = x`, `1 <> 2`, in any `OR` branch) is refused. The obvious forms only: the guard reads words, it is not a
   proof, and the help and the GUIDE say so. A guard that refuses a harmless statement (a column named like a
   keyword) errs on the side the task asked for.
+- **What the server reads otherwise is refused (a second review, 2026-11-28, evening).** Each was run against
+  the test servers before it was fixed. (1) A read opens read-only on the server with `--write` too: only a
+  write the guard understands opens a session that writes (`run::Checked::writes`, which K86 must use), since
+  `--write "select nextval(…)"`, `lo_from_bytea` and SQLite's `pragma schema_version(99)` wrote. (2) On MySQL
+  and MariaDB a comment the server runs (`/*! … */`, `/*!50000 … */`, `/*M! … */`, unterminated too) is
+  refused with and without `--write`: the guard did not read inside it, and `update … set a = 1 /*! where 1 =
+  1 */` changed every row. Optimizer hints stay allowed, but one holding `SET_VAR` is refused
+  (`SET_VAR(foreign_key_checks = OFF)` is accepted by MySQL 8.4). (3) The text is checked again, split and
+  guarded, under each way the server's settings may read it: MySQL with `NO_BACKSLASH_ESCAPES` and with
+  `ANSI_QUOTES`, PostgreSQL with `standard_conforming_strings = off`. The drivers send a statement's text whole
+  and both servers run several statements in it: on a connection whose `sql_mode` held `NO_BACKSLASH_ESCAPES`,
+  `select 'a\'; set session transaction read write; delete … ; -- '` deleted a row without `--write`. The same
+  re-split refuses a `DELIMITER` that kept `insert …; rename table …` in one statement (the rename ran).
+  (4) A control character outside a string or a quoted name is refused: MySQL ends a `--` comment at any
+  control character and Kerno's reading at a space, so `update … set a = 9 --\v where id = 3` changed every
+  row. (5) SQLite's pragmas: those that read with their name alone, and those whose one argument in brackets
+  picks what is read (`table_info(t)`, `integrity_check(10)`); `user_version(5)` sets in brackets as with `=`.
+  The app's classifier and lexer are unchanged; where the app reads the same text the same way, it is written
+  down for a decision (K83 in M12).
 - **Nothing reaches a terminal raw (the same review).** A value, a column name, an identifier, a connection's
   name or a server's message can hold control characters that rewrite the screen, the window's title or the
   clipboard, or hide text from whoever reads. The table, TSV and every message on standard error show each C0

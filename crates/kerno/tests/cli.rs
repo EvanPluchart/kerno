@@ -589,7 +589,8 @@ fn writes_need_write_and_destruction_is_refused() {
 }
 
 /// A function that writes, which the client cannot see: the server's
-/// read-only session refuses it.
+/// read-only session refuses it, with `--write` too, since a read never
+/// opens a session that writes.
 #[test]
 fn the_session_is_read_only_on_the_server() {
     if !servers().contains(&Engine::Postgres) {
@@ -612,13 +613,17 @@ fn the_session_is_read_only_on_the_server() {
     let next = "select nextval('kerno_test_k83_seq') as n";
     home.run(&["query", "pg", next])
         .failed(1, "read-only transaction");
-    let written = home
-        .run(&["query", "pg", next, "--write", "--format", "csv"])
+    home.run(&["query", "pg", next, "--write"])
+        .failed(1, "read-only transaction");
+    let untouched = "select last_value as n, is_called from kerno_test_k83_seq";
+    let read = home
+        .run(&["query", "pg", untouched, "--format", "csv"])
         .ok();
-    assert_eq!(written.stdout, "n\r\n1\r\n");
+    assert_eq!(read.stdout, "n,is_called\r\n1,f\r\n");
 }
 
-/// MySQL and MariaDB: the session is read-only on the server too.
+/// MySQL and MariaDB: the session is read-only on the server too, for a
+/// read with `--write` as well; only a write opens one that writes.
 #[test]
 fn mysql_sessions_are_read_only_on_the_server() {
     let home = Home::new();
@@ -634,8 +639,96 @@ fn mysql_sessions_are_read_only_on_the_server() {
         let write = home
             .run(&["query", name, sql, "--format", "csv", "--write"])
             .ok();
-        assert_eq!(write.stdout, "ro\r\n0\r\n", "{name}");
+        assert_eq!(write.stdout, "ro\r\n1\r\n", "{name}");
+        const TABLE: &str = "kerno_test_k83_rw";
+        let _scratch = Scratch::new(engine, TABLE);
+        on_server(engine, &format!("CREATE TABLE {TABLE} (ro int)"));
+        let insert = format!("insert into {TABLE} values (@@session.transaction_read_only)");
+        home.run(&["query", name, &insert, "--write"]).ok();
+        let written = format!("select ro from {TABLE}");
+        let written = home.run(&["query", name, &written, "--format", "csv"]).ok();
+        assert_eq!(written.stdout, "ro\r\n0\r\n", "{name}");
     }
+}
+
+/// What a server runs or reads otherwise than Kerno's reading of the text
+/// (review of K83): a comment MySQL runs, a `--` that a control character
+/// ends, a `DELIMITER`, a quote that `NO_BACKSLASH_ESCAPES` does not
+/// escape, a SQLite pragma that sets in brackets.
+#[test]
+fn what_a_server_reads_otherwise_is_refused() {
+    let home = Home::new();
+    const TABLE: &str = "kerno_test_k83_otherwise";
+    let rows = |engine| on_server(engine, &format!("SELECT id, a FROM {TABLE} ORDER BY id"));
+    for engine in servers() {
+        if engine == Engine::Postgres {
+            continue;
+        }
+        let name = engine.label();
+        home.server(engine, name);
+        let plain = ConnectionConfig {
+            name: format!("{name} plain"),
+            options: [("sql_mode".to_string(), "NO_BACKSLASH_ESCAPES".to_string())].into(),
+            ..testing::config(engine)
+        };
+        home.save(&plain, Some(DB_PASSWORD));
+        let _scratch = Scratch::new(engine, TABLE);
+        // What the `DELIMITER` below would rename it to.
+        let _renamed = Scratch::new(engine, "kerno_test_k83_otherwise_2");
+        on_server(
+            engine,
+            &format!("CREATE TABLE {TABLE} (id int primary key, a int)"),
+        );
+        on_server(
+            engine,
+            &format!("INSERT INTO {TABLE} VALUES (1, 0), (2, 0), (3, 0)"),
+        );
+        let before = rows(engine);
+        for (sql, says) in [
+            (
+                format!("update {TABLE} set a = 1 /*! where 1 = 1 */"),
+                "comment the server runs",
+            ),
+            (
+                format!("update {TABLE} set a = 1 where id = 1 /*!50000 or 1 = 1 */"),
+                "comment the server runs",
+            ),
+            (
+                format!("update {TABLE} set a = 9 --\u{b} where id = 3"),
+                "control character",
+            ),
+            (
+                format!(
+                    "DELIMITER //\ninsert into {TABLE} values (4, 0); rename table {TABLE} to {TABLE}_2 //"
+                ),
+                "holds 2 statements",
+            ),
+        ] {
+            home.run(&["query", name, &sql, "--write"]).failed(1, says);
+        }
+        // Without --write, on a session whose quotes the backslash does not
+        // escape: the rest of the text would run, read-write.
+        let hidden = format!(
+            "select 'a\\'; set session transaction read write; delete from {TABLE} where id = 2; -- '"
+        );
+        let plain = format!("{name} plain");
+        home.run(&["query", &plain, &hidden])
+            .failed(1, "holds 3 statements");
+        home.run(&["query", &plain, &hidden, "--write"])
+            .failed(1, "holds 3 statements");
+        assert_eq!(rows(engine), before, "{name}");
+    }
+    let file = home.sqlite("Notes");
+    for setter in ["pragma user_version(5)", "pragma main.schema_version(99)"] {
+        home.run(&["query", "Notes", setter, "--write"])
+            .failed(1, "cannot tell what this statement changes");
+    }
+    let version = home
+        .run(&["query", "Notes", "pragma user_version", "--format", "csv"])
+        .ok();
+    assert_eq!(version.stdout, "user_version\r\n0\r\n");
+    home.run(&["query", "Notes", "pragma table_info(t)"]).ok();
+    assert!(file.exists());
 }
 
 /// The command line's guard, through the binary: what it cannot tell is
