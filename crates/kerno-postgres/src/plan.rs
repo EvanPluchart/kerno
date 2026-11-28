@@ -49,7 +49,10 @@ pub(crate) fn parse(output: &str) -> Result<Plan> {
     Ok(Plan {
         root: node(root.ok_or_else(|| shape("no \"Plan\" object"))?)?,
         planning_ms: statement.get("Planning Time").and_then(Json::as_f64),
-        execution_ms: statement.get("Execution Time").and_then(Json::as_f64),
+        // "Total Runtime" before PostgreSQL 9.4 (K84).
+        execution_ms: (statement.get("Execution Time"))
+            .or_else(|| statement.get("Total Runtime"))
+            .and_then(Json::as_f64),
     })
 }
 
@@ -108,7 +111,7 @@ mod tests {
     }
 
     fn parsed(name: &str) -> Plan {
-        PgDialect
+        PgDialect::new()
             .parse_plan(
                 &fixture(&format!("{name}.json")),
                 name.ends_with("_analyze"),
@@ -290,13 +293,13 @@ mod tests {
                 "\"Node Type\"",
             ),
         ] {
-            let error = PgDialect.parse_plan(output, false).unwrap_err();
+            let error = PgDialect::new().parse_plan(output, false).unwrap_err();
             assert!(matches!(error, Error::Protocol(_)), "{output}: {error:?}");
             assert!(error.to_string().contains(message), "{output}: {error}");
         }
         // A single object, without the array, is read too; unknown keys
         // become details.
-        let plan = PgDialect
+        let plan = PgDialect::new()
             .parse_plan(
                 "{\"Plan\": {\"Node Type\": \"Result\", \"New Key\": 1}}",
                 false,

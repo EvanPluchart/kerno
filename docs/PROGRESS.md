@@ -2145,3 +2145,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   the posts, with what to redo after each release.
 - At the owner's word the same day: the site was published (the live window as a small real client, the
   page's search metadata), this branch merged, and the description and topics set on GitHub.
+
+## 2026-11-28 — Old PostgreSQL servers
+
+- The owner's request of the day: more databases, DBeaver's "PostgreSQL (Old)" shown. As D-094 did for MySQL
+  5.x, one PostgreSQL engine reads the release at connect and uses what it has (`Capabilities`, 21 facts from
+  9.2 to 14): the catalog, the DDL, the administration lists, plans, edits and the tools work on 9.1.24,
+  9.2.23, 9.6.24 and 12.22, and what a release lacks is said in words naming the release it needs. Most
+  queries moved to forms every release runs (`array_agg` for `json_agg`, `generate_subscripts` for `WITH
+  ORDINALITY`, subqueries for `LATERAL`), the rest branch in one place each. M12's K84, D-150.
+- Four containers in the compose file's `legacy` profile, Docker's official images pinned by digest:
+  `kerno-pg91` (amd64, emulated), `kerno-pg92`, `kerno-pg96`, `kerno-pg12`; 9.x seeded with the new
+  `tests/fixtures/postgres-legacy`, 12 with the main fixture. 9.0 and 8.4 no longer pull (schema 1
+  manifests): 9.1 is the oldest release, and older ones are refused at connect in words.
+- Before 9.4 a server's TLS has no ECDHE: "prefer" now connects without TLS, as libpq does, and the strict
+  modes say why. pg_dump 15 and later refuse a server before 9.2: the backup says so before it runs and names
+  a client that works. The server is named "PostgreSQL 9.2.23" rather than by its whole banner.
+- Ten driver tests in `kerno-postgres/tests/legacy.rs`, two UI tests in `ui_tests/legacy.rs`, unit tests at
+  each release boundary; each seen failing with its part taken out. The PostgreSQL 17 suites unchanged and
+  green. No GUI was opened: the UI tests run in GPUI's test context.

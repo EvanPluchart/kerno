@@ -36,10 +36,11 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 
 ## Supported servers
 
-PostgreSQL (tested on 17), MySQL from 5.1 (tested on 5.1.73, 5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB
-(tested on 11). There is one MySQL engine to pick, whatever the release: Kerno reads the server's version when
-it connects ("Connected to MySQL 5.1.73") and uses what that release has (D-094). Where an old release lacks
-something Kerno offers, Kerno says so in words that name the release it needs, instead of a syntax error:
+PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
+5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). There is one MySQL engine to pick, whatever the
+release: Kerno reads the server's version when it connects ("Connected to MySQL 5.1.73") and uses what that
+release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
+release it needs, instead of a syntax error:
 
 | What | MySQL 5.1 | 5.5 | 5.6 | 5.7 | What Kerno does without it |
 | --- | --- | --- | --- | --- | --- |
@@ -65,6 +66,30 @@ something Kerno offers, Kerno says so in words that name the release it needs, i
 MariaDB releases before 11 share some of these gaps (database comments 10.5, `RENAME COLUMN` 10.5.2, check
 constraints with their table 10.3.10, JSON columns 10.4.3, `information_schema.SYSTEM_VARIABLES` 10.1.1): Kerno
 uses the same facts for them, but only MariaDB 11 is tested. MySQL 5.0 and older are not supported.
+
+PostgreSQL works the same way from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17): one PostgreSQL
+engine to pick, the release read at connect ("Connected to PostgreSQL 9.2.23"), what it lacks said (D-150).
+PostgreSQL 9.0 and older are refused when they connect: "PostgreSQL 9.0.23 is older than Kerno supports."
+
+| What | PostgreSQL 9.1 | 9.2 | 9.6 | 12 | What Kerno does without it |
+| --- | --- | --- | --- | --- | --- |
+| TLS that Kerno accepts (an ECDHE key exchange, 9.4) | no | no | yes | yes | SSL mode "prefer" connects without TLS; "require" and "verify-*" refuse with "This server only offers an old TLS that Kerno does not accept." and the next step |
+| `json`, the range types (9.2), `jsonb` (9.4) | none | `json`, ranges | all | all | Columns of these types are read and edited where they exist; a JSON column Kerno creates (import, table form) is `text` on 9.1, `json` on 9.2 and 9.3 |
+| Materialized views (9.3) | no | no | yes | yes | None to list |
+| What a drop or a rename reaches (9.3) | no | no | yes | yes | The confirmation says "Listing what a change reaches needs PostgreSQL 9.3 or later; this server is PostgreSQL 9.2.23." and still shows the SQL and asks |
+| Sessions: `pid`, `state`, `query` (9.2), wait events (9.6) | none | `state` | all | all | 9.1's `procpid` and `current_query` are read, the state taken from them (idle, idle in transaction, active); before 9.6 "Waiting on" says Lock when the session waits for one |
+| Lock waits, `pg_blocking_pids` (9.6); how long a lock waited (14) | no | no | yes, no | yes, no | Before 9.6 the list says the server has no such list; before 14 the time waited is empty |
+| Row-level security, `pending_restart` (9.5) | no | no | yes | yes | Left out of the roles, the table's properties and the settings |
+| Identity columns, partitions, `pg_sequences` (10) | no | no | no | yes | A new column that numbers its rows is a `serial` (`bigserial`, `smallserial` from 9.2); making an existing column do so is refused in words; sequences are listed from `information_schema` without their last value, their DDL without `AS` |
+| Procedures, `prokind` (11) | no | no | no | yes | Functions, aggregates and window functions are told apart by `proisagg` and `proiswindow` |
+| Generated columns (12) | no | no | no | yes | None to list |
+| Renaming an enum value (10) | no | no | no | yes | Refused in words; adding one works everywhere |
+| VACUUM's DISABLE_PAGE_SKIPPING (9.6), SKIP_LOCKED and INDEX_CLEANUP (12); REFRESH … CONCURRENTLY (9.4); CREATE EXTENSION … CASCADE (9.6) | none | none | all but 12's | all | Refused in words naming the release, before anything runs |
+| Backups with a `pg_dump` 15 or later | no | yes | yes | yes | `pg_dump` and `pg_dumpall` 15 and later stop at once on a server before 9.2: the backup says so before it runs and does not start; choose a client from the server's release to 14 with “Local client…” (it names one found). Before that, Kerno's own warning stays: a client older than the server is refused |
+
+The sign-in methods of these releases (md5, `password`, `trust`, a client certificate) work as on 17; SCRAM came
+with 10. Releases between the tested ones (9.3 to 9.5, 10, 11, 13 to 16) use the same facts, proved by unit
+tests only.
 
 ## SQLite
 
@@ -1121,7 +1146,9 @@ Details in [CONTRIBUTING.md](../CONTRIBUTING.md).
 user and password, seeded with `tests/fixtures/mysql-legacy`. The 5.x images are amd64 only and run under
 emulation on Apple Silicon; 5.1 has no image of its own and is built by `tests/fixtures/mysql51/Dockerfile` from
 Oracle's archived binaries, checked against Oracle's MD5. `scripts/check.sh` starts them; their tests are in
-`crates/kerno-mysql/tests/legacy.rs`.
+`crates/kerno-mysql/tests/legacy.rs`. The same profile holds the old PostgreSQL servers: `kerno-pg91` (55491,
+amd64 only), `kerno-pg92` (55492), `kerno-pg96` (55496), seeded with `tests/fixtures/postgres-legacy`, and
+`kerno-pg12` (55412), seeded as `kerno-postgres`; their tests are in `crates/kerno-postgres/tests/legacy.rs`.
 
 ## Keyboard shortcuts
 

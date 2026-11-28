@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn a_tool_is_found_whatever_its_options() {
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let table = ObjectRef::Relation(TableRef::new("s", "t"), RelationKind::Table);
         let tools = pg.maintenance_tools(&table);
         let truncate = Maintenance::Truncate(kerno_core::maintenance::TruncateOptions {

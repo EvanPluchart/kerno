@@ -4457,6 +4457,76 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-150 — Old PostgreSQL servers: one engine that adapts to the server's release, from 9.1 (K84; 2026-11-28)
+
+The owner wants Kerno to cover more databases, and showed DBeaver's "PostgreSQL (Old)" entry. D-094 did this
+for MySQL 5.1 to 5.7; this is the same for PostgreSQL.
+
+- **One engine, no "PostgreSQL (Old)".** DBeaver's old entry exists for its JDBC driver; Kerno's client library
+  (`tokio-postgres`) speaks the protocol of every release Kerno connects to, and nothing has to be chosen before
+  the connection exists. `PgSession::connect` already read `server_version_num` (8.2+); the dialect now carries
+  what that release has: `Capabilities` (`crates/kerno-postgres/src/capabilities.rs`) names each fact that came
+  with a release (21: `smallserial`, `json` and ranges, `pg_stat_activity.pid`/`state`/`query` 9.2;
+  materialized views and LATERAL with `pg_identify_object` 9.3; `jsonb` 9.4; row security, `pending_restart`
+  9.5; wait events and `pg_blocking_pids` 9.6; identity columns, partitions, `pg_sequences`, `backend_type`,
+  collation providers, `RENAME VALUE` 10; `prokind`, `conparentid`, `indnkeyatts` 11; generated columns 12;
+  trusted extensions 13; `pg_locks.waitstart` 14), each tested at its boundary. `PgDialect::for_server` holds
+  it; `PgDialect::new()` (and `Default`) is a current server, for the app's offline uses. The one version check
+  the driver had (trusted extensions) moved into it.
+- **Portable SQL first, a branch only where none exists.** `json_agg` (9.3) became `array_agg(…)::text`, read by
+  a small parser of PostgreSQL's array text (`introspect::array_items`, unit-tested); `unnest … WITH ORDINALITY`
+  (9.4) `generate_subscripts` or a set-returning function in a subquery's select list; `array_position` (9.5) a
+  `CASE`; the `LATERAL` and comma-joined `aclexplode` of the administration lists (9.3) subqueries. These forms
+  run on every release, 17 included, and the 17 suites stayed green on them. What has no portable form branches
+  in one place per query (`introspect::when`, `prokind`, `declared_constraint`): before 10 sequences come from
+  `pg_class` and `information_schema.sequences` without their last value, and their DDL has no `AS`; before 9.2
+  the sessions list reads `procpid` and `current_query` and derives the state (`<IDLE>`, `<IDLE> in
+  transaction`, else active).
+- **Oldest release: 9.1 (9.1.24 tested).** Older images no longer pull: `postgres:9.0` and `8.4` are Docker's
+  schema 1 manifests (seen with `docker buildx imagetools inspect`), which Docker 29 refuses; building 8.4 from
+  source under emulation is not cheap, as the task allows only then. 9.0 has no collations (`pg_collation`,
+  which the columns read), no extensions and no `client_hostname`: it is refused at connect, by its version,
+  in words ("PostgreSQL 9.0.23 is older than Kerno supports." / "Kerno works with PostgreSQL 9.1 and later.
+  Connect to a newer server, or use a client made for this release."); 8.4 and older refuse the
+  `application_name` Kerno sends at startup with a FATAL before any version is read, and that error is told
+  the same way ("This server (PostgreSQL 8.4 or older) …"). Neither is tested against a server.
+- **Tested servers**, Docker's official images pinned by digest, in the compose profile `legacy` with the MySQL
+  ones (`scripts/test-env.sh up --legacy`, CI's Linux job unchanged): `kerno-pg91` (9.1.24, amd64 only,
+  `sha256:491c6fb5…`, emulated on Apple Silicon), `kerno-pg92` (9.2.23, the last image of 9.2,
+  `sha256:c712120f…`), `kerno-pg96` (9.6.24, `sha256:caddd35b…`), `kerno-pg12` (12.22, `sha256:2f2a8c2a…`), host
+  ports 55491, 55492, 55496, 55412. 9.1 to 9.6 are seeded with `tests/fixtures/postgres-legacy` (the names of
+  the main fixture, with what 9.1 has, and DO blocks for what came later); 12 takes the main fixture as it is.
+  9.4, 9.5, 10, 11, 13 to 16 are not run: their boundaries are proved by the unit tests only.
+- **TLS on servers before 9.4.** They set no ECDH curve, so their OpenSSL offers DHE and RSA key exchanges only,
+  which rustls does not implement: the handshake ends with a handshake-failure alert. `prefer` now goes on
+  without TLS then, as libpq's `prefer` does and as D-094 does for MySQL 5.x (`connect::old_server_tls`, the same
+  typed errors); the cancel request takes the same route. `require` and `verify-*` refuse with D-094's "This
+  server only offers an old TLS that Kerno does not accept." No weaker TLS is enabled for any server.
+- **Authentication.** md5 (every release), `password` and `trust` sign in as they do on 17 (tested with two
+  roles of the legacy fixture); SCRAM from 10. Nothing changed for them.
+- **Said, not failed.** Before 9.3 what a drop or a rename reaches cannot be read: `dependents` answers
+  `Error::Unsupported` with "Listing what a change reaches needs PostgreSQL 9.3 or later; this server is
+  PostgreSQL 9.2.23.", and the confirmation, which showed nothing for an unsupported read, now shows such a
+  sentence (one holding `kerno_core::error::LATER_RELEASE`, which MySQL's sentences hold too) as a warning; it
+  still shows the SQL and asks. The lock waits list is `None` before 9.6 and said missing, naming the server.
+  Refused in words: making an existing column number its rows (identity, 10), renaming an enum value (10),
+  VACUUM's DISABLE_PAGE_SKIPPING (9.6), SKIP_LOCKED and INDEX_CLEANUP (12), REFRESH … CONCURRENTLY (9.4),
+  CREATE EXTENSION … CASCADE (9.6). A new column that numbers its rows is a `serial`/`bigserial` before 10
+  (`smallserial` from 9.2), as anyone would write it there. JSON made by Kerno is `text` on 9.1, `json` on 9.2
+  and 9.3. Lists without a column the release lacks leave it out (row security, `pending_restart`) or say it
+  empty (how long a lock has waited before 14).
+- **The server's name.** `ServerInfo::named` now gives PostgreSQL's banner without its build ("PostgreSQL
+  9.2.23", "PostgreSQL 12.22") instead of the whole banner: the status, the administration tab's sentences and
+  the AI context read it; another product's banner stays as it is. The connection test already shortened it.
+- **pg_dump 15 and later refuse a server before 9.2** ("aborting because of server version mismatch",
+  reproduced with 15.20 and 17.12 on 9.1.24; 14.25 dumps it): a backup or global backup says so before it runs
+  and does not start, naming a client found from the server's release to 14 (`tools::pg_dump_client_problem`, the
+  K63 slot). pg_restore and psql are not refused: they connect to old servers.
+- **Not done.** The default local client is still the newest one, not the newest that reads the server; the
+  data transfer still maps JSON to `jsonb` for a PostgreSQL target whatever its release (the mapping is
+  editable; the server refuses the type); the FDW dialog's `IMPORT FOREIGN SCHEMA` (9.5) is not gated; event
+  triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
+
 ## D-148 — A time with a zone is read in the computer's zone, beside the value, never instead (K82; 2026-11-26)
 
 The owner asked to see a time in his own zone in the value viewer when the value has a zone.

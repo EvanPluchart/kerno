@@ -250,38 +250,30 @@ pub(crate) async fn open(
         config.options(settings.join(" "));
     }
 
+    if params.tunnel.is_none() {
+        config
+            .host(&params.host)
+            .port(params.port)
+            .connect_timeout(timeout)
+            .keepalives(true)
+            .keepalives_idle(Duration::from_secs(60));
+    }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let gone = Gone::default();
-    let client = match &params.tunnel {
-        None => {
-            config
-                .host(&params.host)
-                .port(params.port)
-                .connect_timeout(timeout)
-                .keepalives(true)
-                .keepalives_idle(Duration::from_secs(60));
-            let (client, connection) = config.connect(tls.clone()).await.map_err(connect_error)?;
-            tokio::spawn(drive(connection, events_tx, gone.clone()));
-            client
+    let client = match dial(params, &config, &tls, timeout, &events_tx, &gone).await? {
+        Ok(client) => client,
+        // `prefer` checks no certificate and goes on without TLS when the
+        // server offers none, as libpq does: a server whose TLS Kerno cannot
+        // use (before 9.4 a server offers no ECDHE key exchange, which
+        // rustls requires) is the same case, and the plain connection is no
+        // weaker than the one `prefer` already accepts (K84, as D-094).
+        Err(error) if params.tls.mode == TlsMode::Prefer && old_server_tls(&error) => {
+            config.ssl_mode(SslMode::Disable);
+            dial(params, &config, &tls, timeout, &events_tx, &gone)
+                .await?
+                .map_err(connect_error)?
         }
-        Some(tunnel) => {
-            let stream = tunnel.open_stream(&params.host, params.port).await?;
-            let connect = tls_connect_for::<TunnelStream>(&tls, &params.host)?;
-            let (client, connection) =
-                tokio::time::timeout(timeout, config.connect_raw(stream, connect))
-                    .await
-                    .map_err(|_| {
-                        Error::Connect(format!(
-                            "no answer from {}:{} after {} s",
-                            params.host,
-                            params.port,
-                            timeout.as_secs()
-                        ))
-                    })?
-                    .map_err(connect_error)?;
-            tokio::spawn(drive(connection, events_tx, gone.clone()));
-            client
-        }
+        Err(error) => return Err(connect_error(error)),
     };
 
     let route = CancelRoute {
@@ -292,6 +284,87 @@ pub(crate) async fn open(
         port: params.port,
     };
     Ok((client, events_rx, route, gone))
+}
+
+/// One attempt at the connection `config` describes, directly or through
+/// the tunnel, starting the task that drives it. The outer error is
+/// Kerno's (the tunnel, a timeout); the inner one the client library's.
+async fn dial(
+    params: &ConnectParams,
+    config: &tokio_postgres::Config,
+    tls: &MakeRustlsConnect,
+    timeout: Duration,
+    events: &mpsc::UnboundedSender<ConnectionEvent>,
+    gone: &Gone,
+) -> Result<std::result::Result<Client, tokio_postgres::Error>> {
+    let Some(tunnel) = &params.tunnel else {
+        return Ok(match config.connect(tls.clone()).await {
+            Ok((client, connection)) => {
+                tokio::spawn(drive(connection, events.clone(), gone.clone()));
+                Ok(client)
+            }
+            Err(error) => Err(error),
+        });
+    };
+    let stream = tunnel.open_stream(&params.host, params.port).await?;
+    let connect = tls_connect_for::<TunnelStream>(tls, &params.host)?;
+    let attempt = tokio::time::timeout(timeout, config.connect_raw(stream, connect))
+        .await
+        .map_err(|_| {
+            Error::Connect(format!(
+                "no answer from {}:{} after {} s",
+                params.host,
+                params.port,
+                timeout.as_secs()
+            ))
+        })?;
+    Ok(match attempt {
+        Ok((client, connection)) => {
+            tokio::spawn(drive(connection, events.clone(), gone.clone()));
+            Ok(client)
+        }
+        Err(error) => Err(error),
+    })
+}
+
+/// The TLS library's own error inside a failed connection, if that is
+/// what failed: as itself, or inside the I/O error the handshake gives.
+fn rustls_error(error: &tokio_postgres::Error) -> Option<&rustls::Error> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(tls) = (cause.downcast_ref::<std::io::Error>())
+            .and_then(|io| io.get_ref())
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            return Some(tls);
+        }
+        source = cause.source();
+    }
+    None
+}
+
+/// Whether the TLS handshake failed because the server's TLS is older than
+/// what Kerno's TLS library accepts (K84): TLS 1.0 or 1.1 only, or TLS 1.2
+/// without an ECDHE key exchange (PostgreSQL before 9.4 sets no curve, so
+/// OpenSSL offers DHE and RSA key exchanges only and ends the handshake).
+/// The cases of kerno-mysql's `old_server_tls` (D-094).
+fn old_server_tls(error: &tokio_postgres::Error) -> bool {
+    use rustls::{AlertDescription, InvalidMessage};
+    matches!(
+        rustls_error(error),
+        Some(
+            rustls::Error::PeerIncompatible(_)
+                | rustls::Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion)
+                | rustls::Error::AlertReceived(
+                    AlertDescription::HandshakeFailure
+                        | AlertDescription::ProtocolVersion
+                        | AlertDescription::InsufficientSecurity
+                )
+        )
+    )
 }
 
 /// Startup options are split on spaces; a backslash protects a space or a
@@ -347,6 +420,13 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
 
 fn connect_error(error: tokio_postgres::Error) -> Error {
     if let Some(db) = error.as_db_error() {
+        // PostgreSQL before 9.0 does not know the application name Kerno
+        // sends at startup, and refuses the connection for it (K84).
+        if db.code().code() == "42704" && db.message().contains("application_name") {
+            return Error::Connect(crate::session::too_old(
+                "This server (PostgreSQL 8.4 or older)",
+            ));
+        }
         // Wrong password, unknown database, pg_hba rejection: the server's
         // own sentence is the useful one.
         return Error::Connect(format!("{} [{}]", db.message(), db.code().code()));
@@ -356,6 +436,9 @@ fn connect_error(error: tokio_postgres::Error) -> Error {
     // the settings carry none.
     if text.contains("password missing") {
         return Error::PasswordRequired;
+    }
+    if old_server_tls(&error) {
+        return Error::Tls(format!("{}: {text}", kerno_core::error::OLD_SERVER_TLS));
     }
     if text.contains("TLS") || text.contains("certificate") {
         Error::Tls(text)

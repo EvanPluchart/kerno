@@ -215,6 +215,68 @@ services:
       - ./tests/fixtures/generated/tls:/kerno-tls:ro
     healthcheck: *legacy-health
 
+  # Legacy PostgreSQL servers (K84), in the `legacy` profile too. Docker's
+  # official images, pinned by digest; 9.1 is amd64 only (emulated on Apple
+  # Silicon), the others are multi-arch. 9.1 to 9.6 are seeded with
+  # tests/fixtures/postgres-legacy, 12 with the fixture of kerno-postgres.
+  # No data volume: a new container seeds itself again.
+  pg91:
+    profiles: [legacy]
+    image: postgres:9.1@sha256:491c6fb57d6f3858e8b50466463ae05149de0d0d07de3d434a7fdcfca719d5b8
+    platform: linux/amd64
+    container_name: kerno-pg91
+    environment: &pg-legacy-env
+      POSTGRES_USER: kerno
+      POSTGRES_PASSWORD: kerno_test_pw
+      POSTGRES_DB: kerno
+    ports:
+      - "127.0.0.1:55491:5432"
+    volumes:
+      - ./tests/fixtures/postgres-legacy:/docker-entrypoint-initdb.d:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck: &pg-legacy-health
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U kerno -d kerno -Atc 'select 1 from public.kerno_seed_done' | grep -q 1"]
+      interval: 3s
+      timeout: 5s
+      retries: 100
+      start_period: 5s
+
+  pg92:
+    profiles: [legacy]
+    image: postgres:9.2@sha256:c712120f62628c9afce0152bc9e60a257e4e8ca3ab5c7c166dad2315e882cd06
+    container_name: kerno-pg92
+    environment: *pg-legacy-env
+    ports:
+      - "127.0.0.1:55492:5432"
+    volumes:
+      - ./tests/fixtures/postgres-legacy:/docker-entrypoint-initdb.d:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck: *pg-legacy-health
+
+  pg96:
+    profiles: [legacy]
+    image: postgres:9.6@sha256:caddd35b05cdd56c614ab1f674e63be778e0abdf54e71a7507ff3e28d4902698
+    container_name: kerno-pg96
+    environment: *pg-legacy-env
+    ports:
+      - "127.0.0.1:55496:5432"
+    volumes:
+      - ./tests/fixtures/postgres-legacy:/docker-entrypoint-initdb.d:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck: *pg-legacy-health
+
+  pg12:
+    profiles: [legacy]
+    image: postgres:12@sha256:2f2a8c2a7d10862e7fba2602e304523554f9df8244c632dafe2628ccb398fb5c
+    container_name: kerno-pg12
+    environment: *pg-legacy-env
+    ports:
+      - "127.0.0.1:55412:5432"
+    volumes:
+      - ./tests/fixtures/postgres:/docker-entrypoint-initdb.d:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck: *pg-legacy-health
+
 volumes:
   kerno_postgres_data:
   kerno_mysql_data:

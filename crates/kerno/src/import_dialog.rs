@@ -1416,7 +1416,7 @@ mod tests {
         let path = file(&dir, "n.csv", b"a,b,c,d\n\"\",,NULL,\"NULL\"\n");
         let (a, b, c, d) = (column("a"), column("b"), column("c"), column("d"));
         let targets = [(0, &a), (1, &b), (2, &c), (3, &d)];
-        let dialect = kerno_postgres::PgDialect;
+        let dialect = kerno_postgres::PgDialect::new();
         let rows = |null_text: &str| {
             let options = CsvOptions {
                 null_text: null_text.into(),

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Manage the kerno-* test containers.
 #   scripts/test-env.sh up [--legacy]  generate test certificates/keys, start, wait until seeded;
-#                                      --legacy adds the MySQL 5.1-5.7 servers (K22)
+#                                      --legacy adds the MySQL 5.1-5.7 servers (K22) and
+#                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84)
 #   scripts/test-env.sh down    stop and remove the containers (data volumes are kept)
 #   scripts/test-env.sh reset   down, and delete the data volumes (forces a re-seed)
 #   scripts/test-env.sh status  show the containers
@@ -82,7 +83,7 @@ case "${1:-}" in
     generate
     ;;
   *)
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

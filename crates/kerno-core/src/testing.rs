@@ -5,7 +5,7 @@
 //! down, after printing why. With `KERNO_REQUIRE_CONTAINERS=1` (set by `scripts/check.sh`) a
 //! missing container fails the test instead; `KERNO_REQUIRE_SERVERS` does so for the containers it
 //! names, comma-separated (the Windows runner's `kerno-postgres,kerno-mysql`, which has no MariaDB,
-//! SSH or legacy MySQL server: K68).
+//! SSH or legacy MySQL and PostgreSQL server: K68).
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
@@ -69,7 +69,11 @@ fn check(name: &str, port: u16) -> bool {
     if reachable(port) {
         return true;
     }
-    let legacy = if LEGACY_MYSQL.iter().any(|(legacy, _)| *legacy == name) {
+    let legacy = if LEGACY_MYSQL
+        .iter()
+        .chain(&LEGACY_POSTGRES)
+        .any(|(legacy, _)| *legacy == name)
+    {
         " --legacy"
     } else {
         ""
@@ -124,6 +128,37 @@ pub fn legacy_mysql() -> Vec<(&'static str, ConnectParams)> {
                 ConnectParams {
                     port,
                     ..params(Engine::MySql)
+                },
+            )
+        })
+        .collect()
+}
+
+/// The legacy PostgreSQL servers of the compose file's `legacy` profile
+/// (K84), oldest first: container name and host port. Same `kerno` user,
+/// password and database as [`config`]; 9.1 to 9.6 are seeded with
+/// `tests/fixtures/postgres-legacy`, 12 with the fixture of `kerno-postgres`.
+pub const LEGACY_POSTGRES: [(&str, u16); 4] = [
+    ("kerno-pg91", 55491),
+    ("kerno-pg92", 55492),
+    ("kerno-pg96", 55496),
+    ("kerno-pg12", 55412),
+];
+
+/// The legacy PostgreSQL servers that are up, with the parameters that
+/// reach them directly without TLS. Prints a `SKIPPED` line for each one
+/// that is down (start them with `scripts/test-env.sh up --legacy`).
+pub fn legacy_postgres() -> Vec<(&'static str, ConnectParams)> {
+    exclusive_run();
+    LEGACY_POSTGRES
+        .into_iter()
+        .filter(|(name, port)| check(name, *port))
+        .map(|(name, port)| {
+            (
+                name,
+                ConnectParams {
+                    port,
+                    ..params(Engine::Postgres)
                 },
             )
         })

@@ -112,8 +112,9 @@ enum Reached {
         slow: bool,
     },
     /// The engine reads nothing for this statement ([`Error::Unsupported`]):
-    /// nothing is shown.
-    Unread,
+    /// nothing is shown, unless the server's release is what lacks it (K84):
+    /// then that is said.
+    Unread(Option<String>),
     Read(Vec<Dependent>),
     Failed(String),
 }
@@ -511,7 +512,10 @@ impl ReachView {
                 if let Some(reach) = &mut this.reach {
                     reach.state = match outcome {
                         Ok(found) => Reached::Read(found),
-                        Err(Error::Unsupported(_)) => Reached::Unread,
+                        Err(Error::Unsupported(why)) => Reached::Unread(
+                            why.contains(kerno_core::error::LATER_RELEASE)
+                                .then_some(why),
+                        ),
                         Err(error) => Reached::Failed(describe(&error).to_string()),
                     };
                 }
@@ -542,7 +546,8 @@ impl ReachView {
     fn render(&self, cx: &App) -> Option<gpui_kit::AnyElement> {
         let theme = cx.theme();
         let (lines, copied) = match &self.state {
-            Reached::Unread => return None,
+            Reached::Unread(None) => return None,
+            Reached::Unread(Some(why)) => (vec![Line::Warning(why.clone())], None),
             Reached::Reading { .. } if !self.waits => return None,
             Reached::Reading { slow: false } => {
                 (vec![Line::Note("Reading what depends on it…".into())], None)

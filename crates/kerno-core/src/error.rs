@@ -305,6 +305,17 @@ const TIMED_OUT: [&str; 11] = [
 /// Kerno accepts (MySQL 5.x, K22); read by [`explain`].
 pub const OLD_SERVER_TLS: &str = "the server's TLS is older than Kerno accepts";
 
+/// Part of every [`Error::Unsupported`] sentence that says a feature came
+/// with a later release than the server's (`… needs PostgreSQL 9.3 or
+/// later; this server is PostgreSQL 9.2.23.`, MySQL's alike): where the
+/// app would otherwise show nothing, it shows that sentence (K84).
+pub const LATER_RELEASE: &str = " or later; this server is ";
+
+/// Part of the driver's message when the server's release is older than
+/// the oldest Kerno supports (PostgreSQL before 9.1, K84): `<server>
+/// <this>: <what Kerno works with>`; read by [`explain`].
+pub const SERVER_TOO_OLD: &str = "is older than Kerno supports";
+
 /// Part of the driver's message when an account's password has MySQL's
 /// pre-4.1 hash (K22); read by [`explain`].
 pub const OLD_PASSWORD_HASH: &str = "has a pre-4.1 password hash";
@@ -462,6 +473,19 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
             "Choose SSL mode “prefer” (Kerno then connects without TLS) or “disable” on the SSL \
              tab, on a network you trust or through an SSH tunnel; or update the server's TLS."
                 .to_string(),
+        )
+    } else if let Some(at) = raw.find(SERVER_TOO_OLD) {
+        let server = raw[..at].trim();
+        let server = server.rsplit(": ").next().unwrap_or(server);
+        let supported = raw[at + SERVER_TOO_OLD.len()..]
+            .trim_start_matches(':')
+            .trim();
+        (
+            FailureKind::Other,
+            format!("{server} {SERVER_TOO_OLD}."),
+            format!(
+                "{supported}. Connect to a newer server, or use a client made for this release."
+            ),
         )
     } else if raw.contains(OLD_PASSWORD_HASH) {
         (
@@ -1109,6 +1133,19 @@ mod tests {
                 Authentication,
                 "The account “evan” has an old password hash that Kerno does not accept.",
             ),
+            // K84: a PostgreSQL release older than Kerno supports.
+            (
+                "could not connect: PostgreSQL 9.0.23 is older than Kerno supports: Kerno works \
+                 with PostgreSQL 9.1 and later",
+                Other,
+                "PostgreSQL 9.0.23 is older than Kerno supports.",
+            ),
+            (
+                "could not connect: This server (PostgreSQL 8.4 or older) is older than Kerno \
+                 supports: Kerno works with PostgreSQL 9.1 and later",
+                Other,
+                "This server (PostgreSQL 8.4 or older) is older than Kerno supports.",
+            ),
             // SSH: a refused port inside the reason is still the SSH server's.
             (
                 "SSH tunnel: could not reach the SSH server bastion:2222: Connection refused \
@@ -1166,6 +1203,17 @@ mod tests {
             assert_eq!(explained.headline, *headline, "{raw}");
             assert!(!explained.next_step.is_empty(), "{raw}");
         }
+        // K84: what Kerno works with, then what to do.
+        let explained = explain(
+            "could not connect: PostgreSQL 9.0.23 is older than Kerno supports: Kerno works with \
+             PostgreSQL 9.1 and later",
+            &config(),
+        );
+        assert_eq!(
+            explained.next_step,
+            "Kerno works with PostgreSQL 9.1 and later. Connect to a newer server, or use a client \
+             made for this release."
+        );
     }
 
     /// J2: `ssh`'s messages (OpenSSH 10 on macOS, from the `kerno-ssh*`

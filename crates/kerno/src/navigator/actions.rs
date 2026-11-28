@@ -1155,7 +1155,7 @@ mod tests {
 
     #[test]
     fn a_qualified_name_is_quoted_only_where_it_has_to_be() {
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let mysql = kerno_mysql::MysqlDialect::new(kerno_core::Engine::MySql);
         let table = |schema: &str, name: &str| {
             ObjectRef::Relation(TableRef::new(schema, name), RelationKind::Table)
@@ -1267,7 +1267,7 @@ mod tests {
         use kerno_core::maintenance::{
             RefreshOptions, RepairOptions, TruncateOptions, VacuumOptions,
         };
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let mysql = kerno_mysql::MysqlDialect::new(kerno_core::Engine::MySql);
         let orders = TableRef::new("shop", "orders");
         let relation = |kind| NodeKind::Object(ObjectRef::Relation(orders.clone(), kind));
@@ -1353,7 +1353,7 @@ mod tests {
 
     #[test]
     fn the_tools_submenu_follows_the_engine_and_the_kind_of_node() {
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let mysql = kerno_mysql::MysqlDialect::new(kerno_core::Engine::MySql);
         let orders = TableRef::new("shop", "orders");
         let relation = |kind| node(NodeKind::Object(ObjectRef::Relation(orders.clone(), kind)));
@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn create_entries_write_a_template_per_engine() {
         use Action::*;
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let mysql = kerno_mysql::MysqlDialect::new(kerno_core::Engine::MySql);
         let orders = TableRef::new("shop", "orders");
         let template = |action, dialect: &dyn Dialect, table| {
@@ -1572,7 +1572,7 @@ mod tests {
                 vec![Refresh]
             ]
         );
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         assert!(tool_labels(Some(&closed), &pg).is_empty());
     }
 }

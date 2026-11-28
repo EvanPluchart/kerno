@@ -536,7 +536,10 @@ fn create_index_sql<D: Dialect + ?Sized>(
 }
 
 /// What [`Dialect::create_table_sql`] writes by default.
-fn default_create_table_sql<D: Dialect + ?Sized>(dialect: &D, draft: &TableDraft) -> Vec<String> {
+pub fn default_create_table_sql<D: Dialect + ?Sized>(
+    dialect: &D,
+    draft: &TableDraft,
+) -> Vec<String> {
     let table = &draft.table;
     let mut items: Vec<String> = draft
         .columns
@@ -589,7 +592,7 @@ fn default_create_table_sql<D: Dialect + ?Sized>(dialect: &D, draft: &TableDraft
 }
 
 /// What [`Dialect::alter_table_sql`] writes by default.
-pub(crate) fn default_alter_table_sql<D: Dialect + ?Sized>(
+pub fn default_alter_table_sql<D: Dialect + ?Sized>(
     dialect: &D,
     table: &TableRef,
     changes: &[TableChange],

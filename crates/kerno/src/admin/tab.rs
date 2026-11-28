@@ -361,7 +361,7 @@ impl AdminTab {
 
     /// The server as its status names it ("MySQL 5.1.73"), else "This
     /// server".
-    fn server_name(&self, cx: &App) -> String {
+    pub(crate) fn server_name(&self, cx: &App) -> String {
         self.connections
             .read(cx)
             .meta_session(&self.target.connection)

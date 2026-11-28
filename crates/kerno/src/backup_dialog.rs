@@ -3594,22 +3594,27 @@ fn examine(job: Job) -> Examined {
                     job.server_version,
                 ),
                 ignored: pick.ignored,
-                // An old server needs an old client (K63): said before any
-                // backup runs, with a client found that works.
-                refused: (job.mode == Mode::Backup)
+                // An old server needs an old client (K63, K84): said before
+                // any backup runs, with a client found that works.
+                refused: matches!(job.mode, Mode::Backup | Mode::GlobalBackup)
                     .then(|| {
                         let found: Vec<(PathBuf, tools::ToolVersion)> = detected
                             .iter()
+                            .filter(|install| install.family == pick.install.family)
                             .filter_map(|install| {
                                 Some((install.dir.clone(), install.version.clone()?))
                             })
                             .collect();
-                        mysql_folder::dump_client_problem(
-                            pick.install.version.as_ref(),
-                            job.engine,
-                            job.server_version,
-                            &found,
-                        )
+                        let client = pick.install.version.as_ref();
+                        let (engine, server) = (job.engine, job.server_version);
+                        let mysql = (job.mode == Mode::Backup)
+                            .then(|| {
+                                mysql_folder::dump_client_problem(client, engine, server, &found)
+                            })
+                            .flatten();
+                        mysql.or_else(|| {
+                            tools::pg_dump_client_problem(client, engine, server, &found)
+                        })
                     })
                     .flatten(),
             },

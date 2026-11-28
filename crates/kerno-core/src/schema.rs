@@ -643,12 +643,19 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
-    /// The server as people name it (K22): PostgreSQL's banner as it is
-    /// (`PostgreSQL 17.2 on …`); `MySQL 5.1.73` or `MariaDB 11.8.9` for a
+    /// The server as people name it (K22): `PostgreSQL 9.2.23` for
+    /// PostgreSQL's banner without its build (`PostgreSQL 9.2.23 on …`,
+    /// `PostgreSQL 17.2 (Debian …) on …`, K84), another banner that names
+    /// its product as it is; `MySQL 5.1.73` or `MariaDB 11.8.9` for a
     /// version string that names no product first (`5.1.73`,
     /// `11.8.9-MariaDB-ubu2404`); `MySQL 8.0` for one that gives no patch
     /// number (`8.0.mysql_aurora.3.05.2`).
     pub fn named(&self, engine: crate::config::Engine) -> String {
+        if let Some(rest) = self.version.strip_prefix("PostgreSQL ")
+            && let Some(release) = rest.split([' ', ',']).next().filter(|r| !r.is_empty())
+        {
+            return format!("PostgreSQL {release}");
+        }
         if !self.version.starts_with(|c: char| c.is_ascii_digit()) {
             return self.version.clone();
         }
@@ -729,8 +736,31 @@ mod tests {
             server("8.0.mysql_aurora.3.05.2", (8, 0, 0)).named(Engine::MySql),
             "MySQL 8.0"
         );
-        let banner = "PostgreSQL 17.2 on aarch64-unknown-linux-gnu";
-        assert_eq!(server(banner, (17, 2, 0)).named(Engine::Postgres), banner);
+        // K84: PostgreSQL's banner without its build, whatever the release.
+        for (banner, named) in [
+            (
+                "PostgreSQL 17.2 on aarch64-unknown-linux-gnu",
+                "PostgreSQL 17.2",
+            ),
+            (
+                "PostgreSQL 12.22 (Debian 12.22-1.pgdg120+1) on aarch64-unknown-linux-gnu, \
+                 compiled by gcc (Debian 12.2.0-14) 12.2.0, 64-bit",
+                "PostgreSQL 12.22",
+            ),
+            (
+                "PostgreSQL 9.2.23 on x86_64-unknown-linux-gnu, compiled by gcc 4.9.2, 64-bit",
+                "PostgreSQL 9.2.23",
+            ),
+            (
+                "PostgreSQL 14.1, compiled by Visual C++ build 1914, 64-bit",
+                "PostgreSQL 14.1",
+            ),
+        ] {
+            assert_eq!(server(banner, (0, 0, 0)).named(Engine::Postgres), named);
+        }
+        // Another product's banner is its own name.
+        let other = "CockroachDB CCL v23.1.11 (aarch64-apple-darwin21.2, built 2023/09/27)";
+        assert_eq!(server(other, (13, 0, 0)).named(Engine::Postgres), other);
     }
 
     fn column(name: &str, nullable: bool, pk: Option<u32>) -> ColumnInfo {

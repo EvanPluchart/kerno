@@ -90,6 +90,12 @@ impl PgSession {
         };
         let database = row.get(2).unwrap_or_default().to_string();
         let schema = row.get(3).map(str::to_string);
+        let dialect = PgDialect::for_server(server.version_number);
+        if server.version_number < crate::capabilities::OLDEST {
+            // Said now, not as a catalog error later (K84).
+            drop(client);
+            return Err(Error::Connect(too_old(&dialect.caps().server())));
+        }
         Ok(Self {
             link: Mutex::new(Link {
                 client: Some(client),
@@ -102,8 +108,13 @@ impl PgSession {
             server,
             database,
             schema: std::sync::Mutex::new(schema),
-            dialect: PgDialect,
+            dialect,
         })
+    }
+
+    /// What the server can do, by its release (K84).
+    pub(crate) fn caps(&self) -> &crate::capabilities::Capabilities {
+        self.dialect.caps()
     }
 
     /// Runs a metadata query and returns its rows as text.
@@ -257,6 +268,16 @@ impl PgSession {
         }
         Ok(())
     }
+}
+
+/// The refusal of a server older than Kerno supports, `server` as it is
+/// named (`PostgreSQL 9.0.23`); read by `kerno_core::error::explain`.
+pub(crate) fn too_old(server: &str) -> String {
+    let (major, minor, _) = crate::capabilities::OLDEST;
+    format!(
+        "{server} {}: Kerno works with PostgreSQL {major}.{minor} and later",
+        kerno_core::error::SERVER_TOO_OLD
+    )
 }
 
 fn closed() -> Error {
@@ -599,7 +620,7 @@ impl Session for PgSession {
     }
 
     fn admin_query(&self, view: AdminView) -> Option<String> {
-        Some(admin::query(view).to_string())
+        admin::query(view, self.caps())
     }
 
     async fn cancel_session(&self, id: &str) -> Result<()> {
@@ -615,6 +636,29 @@ impl Session for PgSession {
 mod tests {
     use super::*;
     use kerno_core::DbError;
+
+    /// K84: a server older than 9.1 is refused at connect in words naming
+    /// both releases, as `explain` reads them (no such server is tested:
+    /// 9.0 and older images no longer pull).
+    #[test]
+    fn a_server_older_than_kerno_supports_is_said_so() {
+        assert!((9, 0, 23) < crate::capabilities::OLDEST);
+        assert!((9, 1, 0) >= crate::capabilities::OLDEST);
+        let raw = Error::Connect(too_old("PostgreSQL 9.0.23")).to_string();
+        let config = kerno_core::config::ConnectionConfig::new(Engine::Postgres);
+        let explained = kerno_core::error::explain(&raw, &config);
+        assert_eq!(
+            explained.headline,
+            "PostgreSQL 9.0.23 is older than Kerno supports."
+        );
+        assert!(
+            explained
+                .next_step
+                .starts_with("Kerno works with PostgreSQL 9.1 and later."),
+            "{}",
+            explained.next_step
+        );
+    }
 
     #[test]
     fn bytea_hex_and_escape_formats() {

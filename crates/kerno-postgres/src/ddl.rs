@@ -18,7 +18,7 @@ use crate::dialect::PgDialect;
 use crate::introspect::{self, flag, lit, opt, text};
 use crate::session::PgSession;
 
-const D: PgDialect = PgDialect;
+const D: PgDialect = PgDialect::new();
 
 fn not_found(what: &str) -> Error {
     Error::Db(Box::new(DbError::message(format!("{what} does not exist"))))
@@ -118,8 +118,9 @@ fn terminated(sql: String) -> String {
     format!("{};", sql.trim_end().trim_end_matches(';'))
 }
 
-/// One column line of `CREATE TABLE`.
-fn column_line(column: &ColumnInfo) -> String {
+/// One column line of `CREATE TABLE`, for a server that has `smallserial`
+/// (9.2) or not.
+fn column_line(column: &ColumnInfo, smallserial: bool) -> String {
     let mut line = D.quote_ident(&column.name);
     line.push(' ');
     // `serial` is shorthand for a NOT NULL integer column fed by a sequence
@@ -127,7 +128,7 @@ fn column_line(column: &ColumnInfo) -> String {
     // nextval(). A nullable one is not what `serial` would create.
     let serial = match (&column.generation, column.data_type.as_str()) {
         _ if column.nullable => None,
-        (Some(ColumnGeneration::AutoIncrement), "smallint") => Some("smallserial"),
+        (Some(ColumnGeneration::AutoIncrement), "smallint") if smallserial => Some("smallserial"),
         (Some(ColumnGeneration::AutoIncrement), "integer") => Some("serial"),
         (Some(ColumnGeneration::AutoIncrement), "bigint") => Some("bigserial"),
         _ => None,
@@ -189,11 +190,16 @@ async fn table(session: &PgSession, table: &TableRef) -> Result<String> {
     let structure = introspect::table_structure(session, table).await?;
     let name = D.table_name(table);
 
+    // Partitions came with PostgreSQL 10: none before.
+    let partition = if session.caps().partitions() {
+        "c.relispartition, pg_catalog.pg_get_expr(c.relpartbound, c.oid), \
+         CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END"
+    } else {
+        "false, NULL, NULL"
+    };
     let facts = session
         .query(&format!(
-            "SELECT c.relkind, c.relpersistence, c.relispartition, \
-                    pg_catalog.pg_get_expr(c.relpartbound, c.oid), \
-                    CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END, \
+            "SELECT c.relkind, c.relpersistence, {partition}, \
                     (SELECT pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname) \
                      FROM pg_catalog.pg_inherits i \
                      JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
@@ -225,15 +231,20 @@ async fn table(session: &PgSession, table: &TableRef) -> Result<String> {
             text(facts, 3),
         ));
     } else {
-        let mut lines: Vec<String> = structure.columns.iter().map(column_line).collect();
+        let smallserial = session.caps().smallserial();
+        let mut lines: Vec<String> = (structure.columns.iter())
+            .map(|column| column_line(column, smallserial))
+            .collect();
         // Constraints in the order pg_dump uses: key, unique, exclusion,
         // check, then foreign keys.
         let constraint_rows = session
             .query(&format!(
                 "SELECT c.conname, pg_catalog.pg_get_constraintdef(c.oid, true) \
                  FROM pg_catalog.pg_constraint c \
-                 WHERE c.conrelid = {oid} AND c.contype IN ('p', 'u', 'x', 'c', 'f') AND c.conparentid = 0 \
-                 ORDER BY pg_catalog.array_position(ARRAY['p', 'u', 'x', 'c', 'f']::\"char\"[], c.contype), c.conname"
+                 WHERE c.conrelid = {oid} AND c.contype IN ('p', 'u', 'x', 'c', 'f') AND {} \
+                 ORDER BY CASE c.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'x' THEN 3 \
+                          WHEN 'c' THEN 4 ELSE 5 END, c.conname",
+                introspect::declared_constraint(session),
             ))
             .await?;
         lines.extend(constraint_rows.iter().map(|row| {
@@ -293,9 +304,15 @@ async fn table(session: &PgSession, table: &TableRef) -> Result<String> {
 async fn view(session: &PgSession, view: &TableRef, materialized: bool) -> Result<String> {
     let (oid, _, comment) = introspect::relation_oid(session, view).await?;
     let name = D.table_name(view);
+    // relispopulated came with materialized views (9.3).
+    let populated = if session.caps().materialized_views() {
+        "c.relispopulated"
+    } else {
+        "true"
+    };
     let rows = session
         .query(&format!(
-            "SELECT pg_catalog.pg_get_viewdef({oid}, true), c.relispopulated \
+            "SELECT pg_catalog.pg_get_viewdef({oid}, true), {populated} \
              FROM pg_catalog.pg_class c WHERE c.oid = {oid}"
         ))
         .await?;
@@ -361,10 +378,11 @@ async fn routine(
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
          WHERE n.nspname = {} AND p.proname = {} \
-           AND pg_catalog.pg_get_function_identity_arguments(p.oid) = {} AND p.prokind <> 'a'",
+           AND pg_catalog.pg_get_function_identity_arguments(p.oid) = {} AND {} <> 'a'",
         lit(schema),
         lit(name),
         lit(identity_arguments),
+        introspect::prokind(session),
     );
     single(
         session,
@@ -376,20 +394,35 @@ async fn routine(
 }
 
 async fn sequence(session: &PgSession, sequence: &TableRef) -> Result<String> {
-    let sql = format!(
-        "SELECT s.data_type::text, s.increment_by, s.min_value, s.max_value, s.start_value, s.cache_size, s.cycle \
-         FROM pg_catalog.pg_sequences s WHERE s.schemaname = {} AND s.sequencename = {}",
-        lit(&sequence.schema),
-        lit(&sequence.name),
-    );
+    // Before PostgreSQL 10 a sequence is a bigint, its settings a row of
+    // its own relation, and `CREATE SEQUENCE` has no `AS`.
+    let catalog = session.caps().sequence_catalog();
+    let sql = if catalog {
+        format!(
+            "SELECT s.data_type::text, s.increment_by, s.min_value, s.max_value, s.start_value, s.cache_size, s.cycle \
+             FROM pg_catalog.pg_sequences s WHERE s.schemaname = {} AND s.sequencename = {}",
+            lit(&sequence.schema),
+            lit(&sequence.name),
+        )
+    } else {
+        format!(
+            "SELECT 'bigint', increment_by, min_value, max_value, start_value, cache_value, is_cycled \
+             FROM {}",
+            D.table_name(sequence)
+        )
+    };
     let rows = session.query(&sql).await?;
     let row = rows
         .first()
         .ok_or_else(|| not_found(&format!("sequence {}", D.table_name(sequence))))?;
+    let data_type = if catalog {
+        format!("\n    AS {}", text(row, 0))
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "CREATE SEQUENCE {}\n    AS {}\n    INCREMENT BY {}\n    MINVALUE {}\n    MAXVALUE {}\n    START WITH {}\n    CACHE {}\n    {};",
+        "CREATE SEQUENCE {}{data_type}\n    INCREMENT BY {}\n    MINVALUE {}\n    MAXVALUE {}\n    START WITH {}\n    CACHE {}\n    {};",
         D.table_name(sequence),
-        text(row, 0),
         text(row, 1),
         text(row, 2),
         text(row, 3),
@@ -479,13 +512,16 @@ mod tests {
 
     #[test]
     fn column_lines() {
-        assert_eq!(column_line(&column("notes", "text")), "\"notes\" text");
+        assert_eq!(
+            column_line(&column("notes", "text"), true),
+            "\"notes\" text"
+        );
 
         let mut c = column("price", "numeric(10,2)");
         c.nullable = false;
         c.default = Some("0".into());
         assert_eq!(
-            column_line(&c),
+            column_line(&c, true),
             "\"price\" numeric(10,2) DEFAULT 0 NOT NULL"
         );
 
@@ -493,7 +529,7 @@ mod tests {
         c.nullable = false;
         c.generation = Some(ColumnGeneration::IdentityAlways);
         assert_eq!(
-            column_line(&c),
+            column_line(&c, true),
             "\"id\" bigint GENERATED ALWAYS AS IDENTITY NOT NULL"
         );
 
@@ -501,27 +537,27 @@ mod tests {
         c.nullable = false;
         c.generation = Some(ColumnGeneration::AutoIncrement);
         c.default = Some("nextval('t_id_seq'::regclass)".into());
-        assert_eq!(column_line(&c), "\"id\" serial");
+        assert_eq!(column_line(&c, true), "\"id\" serial");
 
         // Nullable with an owned sequence: not what `serial` means.
         let mut c = column("id", "integer");
         c.generation = Some(ColumnGeneration::AutoIncrement);
         c.default = Some("nextval('t_id_seq'::regclass)".into());
         assert_eq!(
-            column_line(&c),
+            column_line(&c, true),
             "\"id\" integer DEFAULT nextval('t_id_seq'::regclass)"
         );
 
         let mut c = column("total", "numeric");
         c.generation = Some(ColumnGeneration::Stored("(price * qty)".into()));
         assert_eq!(
-            column_line(&c),
+            column_line(&c, true),
             "\"total\" numeric GENERATED ALWAYS AS ((price * qty)) STORED"
         );
 
         let mut c = column("name", "text");
         c.collation = Some("C".into());
-        assert_eq!(column_line(&c), "\"name\" text COLLATE \"C\"");
+        assert_eq!(column_line(&c, true), "\"name\" text COLLATE \"C\"");
     }
 
     #[test]

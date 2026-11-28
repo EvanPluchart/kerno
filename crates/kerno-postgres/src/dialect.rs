@@ -6,11 +6,73 @@ use kerno_core::dialect::{
 use kerno_core::maintenance::{Maintenance, MaintenanceSql};
 use kerno_core::schema::{ObjectRef, RelationKind, RoutineKind, TableRef};
 use kerno_core::sql::LexRules;
+use kerno_core::table_draft::{AutoIncrement, ColumnDraft, TableChange, TableDraft};
 use kerno_core::{Engine, Error, Plan, Result, TypeKind};
 
-/// The PostgreSQL dialect.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PgDialect;
+use crate::capabilities::Capabilities;
+
+/// The PostgreSQL dialect, for one server's release (K84).
+#[derive(Debug, Clone, Copy)]
+pub struct PgDialect {
+    caps: Capabilities,
+}
+
+/// A current server: what the app writes before or without a connection.
+impl Default for PgDialect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PgDialect {
+    /// The dialect of a current server; see [`PgDialect::default`].
+    pub const fn new() -> Self {
+        Self {
+            caps: Capabilities::current(),
+        }
+    }
+
+    /// The dialect of a server of this version, `(major, minor, patch)` as
+    /// [`kerno_core::schema::ServerInfo::version_number`] holds it.
+    pub fn for_server(version: (u32, u32, u32)) -> Self {
+        Self {
+            caps: Capabilities::of(version),
+        }
+    }
+
+    pub(crate) fn caps(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// Before PostgreSQL 10 a column that numbers its rows is a `serial`:
+    /// there are no identity columns. An integer column becomes the
+    /// `serial` of its size; any other is refused in words.
+    fn as_serial(&self, column: &ColumnDraft) -> Result<ColumnDraft> {
+        if self.caps.identity_columns() || !column.auto_increment.is_on() {
+            return Ok(column.clone());
+        }
+        let serial = match column.data_type.trim().to_ascii_lowercase().as_str() {
+            "smallint" | "int2" if self.caps.smallserial() => "smallserial",
+            "integer" | "int" | "int4" => "serial",
+            "bigint" | "int8" => "bigserial",
+            _ => {
+                return Err(Error::Unsupported(self.caps.needs(
+                    &format!(
+                        "Numbering the rows of a {} column (an identity column)",
+                        column.data_type.trim()
+                    ),
+                    (10, 0, 0),
+                )));
+            }
+        };
+        Ok(ColumnDraft {
+            data_type: serial.into(),
+            auto_increment: AutoIncrement::Off,
+            default: None,
+            ..column.clone()
+        })
+    }
+}
 
 /// `<kind> <name>` for the objects `ALTER` and `DROP` do not name the
 /// standard way: a trigger is named within its table, and an aggregate
@@ -93,7 +155,8 @@ impl Dialect for PgDialect {
             TypeKind::Date => "date",
             TypeKind::DateTime | TypeKind::DateTimeTz => "timestamptz",
             TypeKind::Uuid => "uuid",
-            TypeKind::Json => "jsonb",
+            TypeKind::Json if self.caps.jsonb() => "jsonb",
+            TypeKind::Json if self.caps.json_and_ranges() => "json",
             TypeKind::Binary => "bytea",
             _ => "text",
         }
@@ -205,8 +268,18 @@ impl Dialect for PgDialect {
             ObjectRef::Database(_) => Ok(String::new()),
             _ => Err(unsupported()),
         };
+        let caps = &self.caps;
         let sql = match (tool, target) {
             (Maintenance::Vacuum(o), _) => {
+                if o.disable_page_skipping {
+                    caps.require("VACUUM's DISABLE_PAGE_SKIPPING", (9, 6, 0))?;
+                }
+                if o.skip_locked {
+                    caps.require("VACUUM's SKIP_LOCKED", (12, 0, 0))?;
+                }
+                if o.index_cleanup {
+                    caps.require("VACUUM's INDEX_CLEANUP", (12, 0, 0))?;
+                }
                 let options: Vec<&str> = [
                     (o.full, "FULL"),
                     (o.freeze, "FREEZE"),
@@ -230,6 +303,9 @@ impl Dialect for PgDialect {
                 Maintenance::RefreshMaterializedView(o),
                 ObjectRef::Relation(view, MaterializedView),
             ) => {
+                if o.concurrently {
+                    caps.require("REFRESH MATERIALIZED VIEW CONCURRENTLY", (9, 4, 0))?;
+                }
                 format!(
                     "REFRESH MATERIALIZED VIEW {}{} WITH {}DATA",
                     if o.concurrently { "CONCURRENTLY " } else { "" },
@@ -300,6 +376,42 @@ impl Dialect for PgDialect {
         }
     }
 
+    /// The standard statements; before PostgreSQL 10 a new column that
+    /// numbers its rows is a `serial` (`PgDialect::as_serial`).
+    fn create_table_sql(&self, draft: &TableDraft) -> Result<Vec<String>> {
+        let draft = TableDraft {
+            columns: (draft.columns.iter())
+                .map(|column| self.as_serial(column))
+                .collect::<Result<_>>()?,
+            ..draft.clone()
+        };
+        Ok(kerno_core::dialect::default_create_table_sql(self, &draft))
+    }
+
+    /// The standard statements. Before PostgreSQL 10 an added column that
+    /// numbers its rows is a `serial`; an existing column cannot be made to
+    /// (a `serial` is a type, given when the column is made).
+    fn alter_table_sql(&self, table: &TableRef, changes: &[TableChange]) -> Result<Vec<String>> {
+        let mut written = Vec::with_capacity(changes.len());
+        for change in changes {
+            written.push(match change {
+                TableChange::AddColumn(column) => TableChange::AddColumn(self.as_serial(column)?),
+                TableChange::AlterColumn { from, to, .. }
+                    if !self.caps.identity_columns()
+                        && to.auto_increment.is_on()
+                        && !ColumnDraft::from(from).auto_increment.is_on() =>
+                {
+                    return Err(Error::Unsupported(self.caps.needs(
+                        "Making an existing column number its rows (an identity column)",
+                        (10, 0, 0),
+                    )));
+                }
+                other => other.clone(),
+            });
+        }
+        kerno_core::dialect::default_alter_table_sql(self, table, &written)
+    }
+
     fn create_extension_sql(
         &self,
         name: &str,
@@ -315,6 +427,8 @@ impl Dialect for PgDialect {
             sql += &format!(" VERSION {}", self.quote_string(version));
         }
         if cascade {
+            self.caps
+                .require("Installing what an extension requires (CASCADE)", (9, 6, 0))?;
             sql += " CASCADE";
         }
         Ok(sql)
@@ -367,6 +481,11 @@ impl Dialect for PgDialect {
     }
 
     fn rename_enum_value_sql(&self, ty: &TableRef, from: &str, to: &str) -> Result<String> {
+        if !self.caps.rename_enum_value() {
+            return Err(Error::Unsupported(
+                self.caps.needs("Renaming a value of an enum", (10, 0, 0)),
+            ));
+        }
         Ok(format!(
             "ALTER TYPE {} RENAME VALUE {} TO {}",
             self.table_name(ty),
@@ -405,8 +524,12 @@ impl Dialect for PgDialect {
     /// the operating system's (`libc` collations), each for one encoding or
     /// for any; `pg_global` holds shared catalogs, not databases.
     fn database_options_sql(&self) -> Option<&'static str> {
-        Some(
-            "\
+        // Before PostgreSQL 10 every collation is libc's: there is no
+        // `collprovider` to filter on.
+        macro_rules! options {
+            ($libc:literal) => {
+                concat!(
+                    "\
 SELECT 'owner' AS field, r.rolname::text AS value, NULL::text AS applies_to
 FROM pg_catalog.pg_roles r
 WHERE r.rolname !~ '^pg_'
@@ -420,18 +543,33 @@ UNION ALL
 SELECT DISTINCT 'collation', c.collcollate,
        CASE WHEN c.collencoding >= 0 THEN pg_catalog.pg_encoding_to_char(c.collencoding) END
 FROM pg_catalog.pg_collation c
-WHERE c.collprovider = 'c' AND c.collcollate IS NOT NULL
+WHERE ",
+                    $libc,
+                    "c.collcollate IS NOT NULL
 UNION ALL
 SELECT 'tablespace', t.spcname::text, NULL
 FROM pg_catalog.pg_tablespace t
 WHERE t.spcname <> 'pg_global'
-ORDER BY 1, 2",
-        )
+ORDER BY 1, 2"
+                )
+            };
+        }
+        Some(if self.caps.collation_provider() {
+            options!("c.collprovider = 'c' AND ")
+        } else {
+            options!("")
+        })
     }
 
     /// From `pg_class` and the statistics collector. PostgreSQL does not
     /// record when a table was created or altered.
     fn properties_sql(&self, table: &TableRef, _kind: RelationKind) -> Option<String> {
+        // Row-level security came with PostgreSQL 9.5: no row before.
+        let row_security = if self.caps.row_security() {
+            "       c.relrowsecurity AS \"Row-level security\",\n"
+        } else {
+            ""
+        };
         Some(format!(
             "\
 SELECT pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\",
@@ -446,8 +584,7 @@ SELECT pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\",
        CASE WHEN c.relkind <> 'v' THEN pg_catalog.pg_table_size(c.oid) END AS \"Table size\",
        CASE WHEN c.relkind <> 'v' THEN pg_catalog.pg_indexes_size(c.oid) END AS \"Index size\",
        CASE WHEN c.relkind <> 'v' THEN pg_catalog.pg_total_relation_size(c.oid) END AS \"Total size\",
-       c.relrowsecurity AS \"Row-level security\",
-       pg_catalog.array_to_string(c.reloptions, ', ') AS \"Options\",
+{row_security}       pg_catalog.array_to_string(c.reloptions, ', ') AS \"Options\",
        date_trunc('second', GREATEST(s.last_vacuum, s.last_autovacuum)) AS \"Last vacuum\",
        date_trunc('second', GREATEST(s.last_analyze, s.last_autoanalyze)) AS \"Last analyze\",
        c.oid AS \"OID\",
@@ -546,7 +683,7 @@ mod tests {
 
     #[test]
     fn isolation_is_set_for_the_session_s_transactions() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(
             d.isolation_levels(),
             [
@@ -564,7 +701,7 @@ mod tests {
 
     #[test]
     fn identifiers_are_always_quoted() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(d.quote_ident("orders"), "\"orders\"");
         assert_eq!(d.quote_ident("select"), "\"select\"");
         assert_eq!(d.quote_ident("Weird \"Name\""), "\"Weird \"\"Name\"\"\"");
@@ -576,7 +713,7 @@ mod tests {
 
     #[test]
     fn strings_escape_quotes_and_backslashes() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(d.quote_string(""), "''");
         assert_eq!(d.quote_string("it's"), "'it''s'");
         assert_eq!(d.quote_string(r"a\b'c"), r"E'a\\b''c'");
@@ -585,7 +722,7 @@ mod tests {
 
     #[test]
     fn bytes_and_paging() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(
             d.quote_bytes(&[0xde, 0xad, 0x00]),
             "decode('dead00', 'hex')"
@@ -598,7 +735,7 @@ mod tests {
     #[test]
     fn the_row_estimate_is_read_from_the_catalog() {
         assert_eq!(
-            PgDialect.estimated_rows_sql(&TableRef::new("shop", "it's")),
+            PgDialect::new().estimated_rows_sql(&TableRef::new("shop", "it's")),
             "SELECT c.reltuples::bigint FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = 'shop' AND c.relname = 'it''s'"
@@ -693,7 +830,7 @@ mod tests {
 
     #[test]
     fn rename_and_drop_name_every_kind_of_object() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         for (object, target) in objects() {
             assert_eq!(
                 d.rename_sql(&object, "Weird \"name\"").unwrap(),
@@ -710,7 +847,7 @@ mod tests {
 
     #[test]
     fn scheduled_events_do_not_exist() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         let event = ObjectRef::Event(TableRef::new("shop", "nightly"));
         for result in [d.rename_sql(&event, "x"), d.drop_sql(&event)] {
             let error = result.unwrap_err();
@@ -724,7 +861,7 @@ mod tests {
 
     #[test]
     fn signals_name_a_backend_by_its_number_only() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(
             d.cancel_session_sql(" 4242 ").unwrap(),
             "SELECT pg_catalog.pg_cancel_backend(4242)"
@@ -742,7 +879,7 @@ mod tests {
 
     #[test]
     fn truncate_and_create_statements() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(
             d.truncate_sql(&TableRef::new("shop", "order items")),
             "TRUNCATE TABLE \"shop\".\"order items\""
@@ -793,7 +930,7 @@ mod tests {
     #[test]
     fn table_ddl_from_a_draft() {
         use kerno_core::table_draft::{ColumnDraft, TableChange, TableDraft};
-        let d = PgDialect;
+        let d = PgDialect::new();
         let t = TableRef::new("shop", "order items");
         let mut draft = TableDraft::new(t.clone());
         draft.comment = Some(r"C:\orders".into());
@@ -837,7 +974,7 @@ mod tests {
 
     #[test]
     fn source_scripts_replace_what_the_driver_printed() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         let t = TableRef::new("shop", "v");
         // What `ddl` prints, already `CREATE OR REPLACE`: kept as it is.
         let view = "CREATE OR REPLACE VIEW \"shop\".\"v\" AS\n SELECT 1 AS a;";
@@ -885,7 +1022,7 @@ mod tests {
 
     #[test]
     fn extension_and_enum_statements() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         // K27: at the server's defaults; in a schema, at a version, with
         // what it requires; names quoted, the version a string.
         assert_eq!(
@@ -949,7 +1086,7 @@ mod tests {
 
     #[test]
     fn explain_forms() {
-        let d = PgDialect;
+        let d = PgDialect::new();
         assert_eq!(
             d.explain("select 1", false),
             "EXPLAIN (FORMAT JSON) select 1"
@@ -977,7 +1114,7 @@ mod tests {
         }
 
         fn sql(tool: Maintenance, target: &ObjectRef) -> String {
-            let out = PgDialect.maintenance_sql(&tool, target).unwrap();
+            let out = PgDialect::new().maintenance_sql(&tool, target).unwrap();
             assert!(!out.returns_rows, "{}", out.sql);
             assert_eq!(
                 out.autocommit,
@@ -1058,7 +1195,7 @@ mod tests {
             let truncate = |o| sql(Maintenance::Truncate(o), &table);
             assert_eq!(
                 truncate(TruncateOptions::default()),
-                PgDialect.truncate_sql(&odd())
+                PgDialect::new().truncate_sql(&odd())
             );
             assert_eq!(
                 truncate(TruncateOptions {
@@ -1093,7 +1230,7 @@ mod tests {
         #[test]
         fn each_kind_of_object_lists_its_tools() {
             let names = |target: &ObjectRef| -> Vec<&'static str> {
-                PgDialect
+                PgDialect::new()
                     .maintenance_tools(target)
                     .iter()
                     .map(|tool| match tool {
@@ -1150,7 +1287,7 @@ mod tests {
                 Maintenance::Repair(RepairOptions::default()),
             ] {
                 assert!(matches!(
-                    PgDialect.maintenance_sql(&tool, &relation(RelationKind::Table)),
+                    PgDialect::new().maintenance_sql(&tool, &relation(RelationKind::Table)),
                     Err(Error::Unsupported(_))
                 ));
             }

@@ -834,7 +834,7 @@ mod tests {
 
     #[test]
     fn the_script_creates_the_server_its_mapping_and_imports_the_schema() {
-        let pg = kerno_postgres::PgDialect;
+        let pg = kerno_postgres::PgDialect::new();
         let script = fdw_script(&form(), &pg).unwrap();
         assert_eq!(
             script,

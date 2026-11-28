@@ -3,9 +3,10 @@
 //!
 //! The queries read `pg_catalog` directly (not `information_schema`, which
 //! hides objects the role has no privilege on and omits materialized views)
-//! and are written for PostgreSQL 12 and later. Objects that belong to an
-//! extension are left out of schema listings, as `pg_dump` does: they are
-//! reached through the extension.
+//! and run from PostgreSQL 9.1 (K84): in forms every release has where one
+//! exists, else with what the server's release has (`Capabilities`, read
+//! through `when`). Objects that belong to an extension are left out of
+//! schema listings, as `pg_dump` does: they are reached through the extension.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +18,7 @@ use kerno_core::schema::{
     Tie, TriggerInfo, TypeInfo, TypeShape, like_containing, mentions,
 };
 use kerno_core::sql::{Catalog, CatalogColumn, CatalogForeignKey, CatalogRelation, CatalogSchema};
-use kerno_core::{Error, Result, Session as _};
+use kerno_core::{Error, Result};
 use tokio_postgres::SimpleQueryRow;
 
 use crate::dialect::PgDialect;
@@ -44,17 +45,57 @@ fn number(row: &SimpleQueryRow, index: usize) -> Option<u64> {
     row.get(index).and_then(|value| value.parse().ok())
 }
 
-/// A JSON array of strings, as produced by `json_agg(...)::text`. NULL (no
-/// rows aggregated) is the empty list.
+/// An array of strings, as produced by `array_agg(...)::text` (K84: on
+/// every release, where `json_agg` needs 9.3). NULL (no rows aggregated)
+/// is the empty list; a NULL element is an empty string.
 fn list(row: &SimpleQueryRow, index: usize) -> Vec<String> {
-    row.get(index)
-        .and_then(|value| serde_json::from_str::<Vec<Option<String>>>(value).ok())
-        .map(|items| items.into_iter().map(Option::unwrap_or_default).collect())
-        .unwrap_or_default()
+    row.get(index).map(array_items).unwrap_or_default()
+}
+
+/// The elements of a one-dimensional array in PostgreSQL's text form:
+/// `{a,"b c","say \"hi\"",NULL}`. An element is quoted when it holds a
+/// comma, a brace, a quote, a backslash or a space, or reads `NULL`;
+/// inside, a backslash escapes the next character.
+fn array_items(text: &str) -> Vec<String> {
+    // A lower bound other than 1 is written first: `[0:2]={…}`.
+    let Some(start) = text.find('{') else {
+        return Vec::new();
+    };
+    let body = &text[start + 1..];
+    let body = body.strip_suffix('}').unwrap_or(body);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut chars = body.chars().peekable();
+    loop {
+        let mut item = String::new();
+        let quoted = chars.next_if_eq(&'"').is_some();
+        while let Some(c) = chars.next_if(|&c| quoted || c != ',') {
+            match c {
+                '\\' => item.extend(chars.next()),
+                '"' if quoted => break,
+                c => item.push(c),
+            }
+        }
+        if !quoted && item.eq_ignore_ascii_case("NULL") {
+            item.clear();
+        }
+        items.push(item);
+        if chars.next() != Some(',') {
+            return items;
+        }
+    }
 }
 
 pub(crate) fn lit(value: &str) -> String {
-    PgDialect.quote_string(value)
+    PgDialect::new().quote_string(value)
+}
+
+/// `sql` on a server that `has` it, `otherwise` before (K84): the one
+/// place a query names what a release lacks.
+fn when<'a>(has: bool, sql: &'a str, otherwise: &'a str) -> &'a str {
+    if has { sql } else { otherwise }
 }
 
 /// Excludes objects owned by an extension. `catalog` is the system catalog
@@ -149,7 +190,7 @@ async fn relations(session: &PgSession, schema: &str) -> Result<Vec<RelationInfo
                AND l.relation IS NOT NULL \
                AND l.database = (SELECT oid FROM pg_catalog.pg_database \
                                  WHERE datname = current_database())) \
-         SELECT c.relname, c.relkind, c.relispartition, \
+         SELECT c.relname, c.relkind, {partition}, \
                 CASE WHEN c.relkind IN ('r', 'p', 'm', 'f') AND c.reltuples >= 0 THEN c.reltuples::bigint END, \
                 CASE WHEN c.relkind IN ('r', 'm') AND c.oid NOT IN (SELECT oid FROM locked) \
                      THEN pg_catalog.pg_total_relation_size(c.oid) END, \
@@ -160,6 +201,7 @@ async fn relations(session: &PgSession, schema: &str) -> Result<Vec<RelationInfo
          ORDER BY c.relname",
         lit(schema),
         not_in_extension("pg_class", "c.oid"),
+        partition = when(session.caps().partitions(), "c.relispartition", "false"),
     );
     Ok(session
         .query(&sql)
@@ -183,9 +225,19 @@ async fn relations(session: &PgSession, schema: &str) -> Result<Vec<RelationInfo
         .collect())
 }
 
+/// `pg_proc.prokind` of `p` (11), or what `proisagg` and `proiswindow`
+/// said before: no procedures then.
+pub(crate) fn prokind(session: &PgSession) -> &'static str {
+    when(
+        session.caps().prokind(),
+        "p.prokind",
+        "CASE WHEN p.proisagg THEN 'a' WHEN p.proiswindow THEN 'w' ELSE 'f' END",
+    )
+}
+
 async fn routines(session: &PgSession, schema: &str) -> Result<Vec<RoutineInfo>> {
     let sql = format!(
-        "SELECT p.proname, p.prokind, \
+        "SELECT p.proname, {}, \
                 pg_catalog.pg_get_function_arguments(p.oid), \
                 pg_catalog.pg_get_function_result(p.oid), \
                 l.lanname, \
@@ -196,6 +248,7 @@ async fn routines(session: &PgSession, schema: &str) -> Result<Vec<RoutineInfo>>
          JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
          WHERE n.nspname = {} AND {} \
          ORDER BY p.proname, 6",
+        prokind(session),
         lit(schema),
         not_in_extension("pg_proc", "p.oid"),
     );
@@ -221,25 +274,43 @@ async fn routines(session: &PgSession, schema: &str) -> Result<Vec<RoutineInfo>>
 }
 
 async fn sequences(session: &PgSession, schema: &str) -> Result<Vec<SequenceInfo>> {
-    // last_value is NULL when the role may not read the sequence.
-    let sql = format!(
-        "SELECT s.sequencename, s.data_type::text, s.start_value, s.increment_by, \
-                s.min_value, s.max_value, s.last_value, s.cycle, \
-                (SELECT t.relname || '.' || a.attname \
+    let owned_by = "(SELECT t.relname || '.' || a.attname \
                  FROM pg_catalog.pg_depend d \
                  JOIN pg_catalog.pg_class t ON t.oid = d.refobjid \
                  JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
                  WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid \
                    AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i') \
-                 LIMIT 1) \
-         FROM pg_catalog.pg_sequences s \
-         JOIN pg_catalog.pg_namespace n ON n.nspname = s.schemaname \
-         JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.sequencename AND c.relkind = 'S' \
-         WHERE s.schemaname = {} AND {} \
-         ORDER BY s.sequencename",
-        lit(schema),
-        not_in_extension("pg_class", "c.oid"),
-    );
+                 LIMIT 1)";
+    // last_value is NULL when the role may not read the sequence. Before
+    // PostgreSQL 10 there is no pg_sequences: the settings come from
+    // information_schema (the role's sequences only), and the last value,
+    // kept in each sequence's own relation, is not read.
+    let sql = if session.caps().sequence_catalog() {
+        format!(
+            "SELECT s.sequencename, s.data_type::text, s.start_value, s.increment_by, \
+                    s.min_value, s.max_value, s.last_value, s.cycle, {owned_by} \
+             FROM pg_catalog.pg_sequences s \
+             JOIN pg_catalog.pg_namespace n ON n.nspname = s.schemaname \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.sequencename AND c.relkind = 'S' \
+             WHERE s.schemaname = {} AND {} \
+             ORDER BY s.sequencename",
+            lit(schema),
+            not_in_extension("pg_class", "c.oid"),
+        )
+    } else {
+        format!(
+            "SELECT c.relname, i.data_type, i.start_value, i.increment, \
+                    i.minimum_value, i.maximum_value, NULL, i.cycle_option = 'YES', {owned_by} \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN information_schema.sequences i \
+                    ON i.sequence_schema = n.nspname AND i.sequence_name = c.relname \
+             WHERE c.relkind = 'S' AND n.nspname = {} AND {} \
+             ORDER BY c.relname",
+            lit(schema),
+            not_in_extension("pg_class", "c.oid"),
+        )
+    };
     Ok(session
         .query(&sql)
         .await?
@@ -261,21 +332,27 @@ async fn sequences(session: &PgSession, schema: &str) -> Result<Vec<SequenceInfo
 async fn user_types(session: &PgSession, schema: &str) -> Result<Vec<TypeInfo>> {
     // Composite types that are the row type of a table or view are skipped:
     // only stand-alone ones (relkind 'c') are user-defined types.
+    // Range types (pg_range) came with PostgreSQL 9.2.
+    let range = when(
+        session.caps().json_and_ranges(),
+        "(SELECT pg_catalog.format_type(r.rngsubtype, NULL) \
+          FROM pg_catalog.pg_range r WHERE r.rngtypid = t.oid)",
+        "NULL",
+    );
     let sql = format!(
         "SELECT t.typname, t.typtype, \
-                (SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder)::text \
+                (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder)::text \
                  FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid), \
-                (SELECT json_agg(a.attname ORDER BY a.attnum)::text \
+                (SELECT array_agg(a.attname::text ORDER BY a.attnum)::text \
                  FROM pg_catalog.pg_attribute a \
                  WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped), \
-                (SELECT json_agg(pg_catalog.format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum)::text \
+                (SELECT array_agg(pg_catalog.format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum)::text \
                  FROM pg_catalog.pg_attribute a \
                  WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped), \
                 pg_catalog.format_type(t.typbasetype, t.typtypmod), \
-                (SELECT json_agg(pg_catalog.pg_get_constraintdef(c.oid, true) ORDER BY c.conname)::text \
+                (SELECT array_agg(pg_catalog.pg_get_constraintdef(c.oid, true) ORDER BY c.conname)::text \
                  FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid), \
-                (SELECT pg_catalog.format_type(r.rngsubtype, NULL) \
-                 FROM pg_catalog.pg_range r WHERE r.rngtypid = t.oid), \
+                {range}, \
                 pg_catalog.obj_description(t.oid, 'pg_type') \
          FROM pg_catalog.pg_type t \
          JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
@@ -407,20 +484,26 @@ pub(crate) async fn table_structure(
 }
 
 async fn columns(session: &PgSession, oid: &str) -> Result<Vec<ColumnInfo>> {
-    // The element type gives enum labels for arrays of enums too.
+    // The element type gives enum labels for arrays of enums too. Identity
+    // columns came with PostgreSQL 10, generated ones with 12. `indkey`
+    // counts from 0; its positions are listed in a select list, where a
+    // function may read the row beside it before 9.3 (no LATERAL).
+    let caps = session.caps();
     let sql = format!(
         "SELECT a.attname, \
                 pg_catalog.format_type(a.atttypid, a.atttypmod), \
                 t.typname, t.typtype, t.typcategory, bt.typname, \
                 a.attnotnull, \
                 pg_catalog.pg_get_expr(ad.adbin, ad.adrelid, true), \
-                a.attidentity, a.attgenerated, \
-                (SELECT k.ord FROM pg_catalog.pg_index i, \
-                        unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-                 WHERE i.indrelid = a.attrelid AND i.indisprimary AND k.attnum = a.attnum), \
+                {}, {}, \
+                (SELECT k.n + 1 \
+                 FROM (SELECT i.indkey, generate_series(0, i.indnatts - 1) AS n \
+                       FROM pg_catalog.pg_index i \
+                       WHERE i.indrelid = a.attrelid AND i.indisprimary) k \
+                 WHERE k.indkey[k.n] = a.attnum), \
                 pg_catalog.col_description(a.attrelid, a.attnum), \
                 CASE WHEN a.attcollation <> t.typcollation THEN coll.collname END, \
-                (SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder)::text \
+                (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder)::text \
                  FROM pg_catalog.pg_enum e \
                  WHERE e.enumtypid = CASE WHEN t.typcategory = 'A' THEN t.typelem ELSE a.atttypid END), \
                 pg_catalog.pg_get_serial_sequence(a.attrelid::regclass::text, a.attname) IS NOT NULL \
@@ -430,7 +513,9 @@ async fn columns(session: &PgSession, oid: &str) -> Result<Vec<ColumnInfo>> {
          LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
          LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation \
          WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped \
-         ORDER BY a.attnum"
+         ORDER BY a.attnum",
+        when(caps.identity_columns(), "a.attidentity", "''"),
+        when(caps.generated_columns(), "a.attgenerated", "''"),
     );
     Ok(session
         .query(&sql)
@@ -488,14 +573,20 @@ async fn columns(session: &PgSession, oid: &str) -> Result<Vec<ColumnInfo>> {
 }
 
 async fn indexes(session: &PgSession, oid: &str) -> Result<Vec<IndexInfo>> {
-    // Key columns only (indnkeyatts): INCLUDE columns are in the definition.
+    // Key columns only (indnkeyatts): INCLUDE columns are in the definition;
+    // before PostgreSQL 11 every column is a key column (indnatts).
     // A plain column is reported by its name; an expression by its text.
+    let keys = when(
+        session.caps().index_include(),
+        "i.indnkeyatts",
+        "i.indnatts",
+    );
     let sql = format!(
         "SELECT ic.relname, i.indisunique, i.indisprimary, am.amname, \
                 pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), \
                 pg_catalog.pg_get_indexdef(i.indexrelid), \
-                (SELECT json_agg(COALESCE(a.attname, pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)) ORDER BY k.n)::text \
-                 FROM generate_series(1, i.indnkeyatts) AS k(n) \
+                (SELECT array_agg(COALESCE(a.attname::text, pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)) ORDER BY k.n)::text \
+                 FROM generate_series(1, {keys}) AS k(n) \
                  LEFT JOIN pg_catalog.pg_attribute a \
                         ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k.n - 1] AND a.attnum > 0), \
                 EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c \
@@ -524,17 +615,38 @@ async fn indexes(session: &PgSession, oid: &str) -> Result<Vec<IndexInfo>> {
         .collect())
 }
 
+/// The names of the columns an array of attribute numbers of `pg_constraint`
+/// (`conkey`, `confkey`, from 1) holds, in order, for the table `relation`:
+/// an expression giving them as [`list`] reads them.
+fn column_names(keys: &str, relation: &str) -> String {
+    format!(
+        "(SELECT array_agg(a.attname::text ORDER BY k.i)::text \
+          FROM generate_subscripts({keys}, 1) AS k(i) \
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = {relation} AND a.attnum = {keys}[k.i])"
+    )
+}
+
+/// A condition over `c` (`pg_constraint`): the constraint was declared on
+/// its table, not copied to a partition from its parent's (`conparentid`,
+/// 11; there was no such copy before).
+pub(crate) fn declared_constraint(session: &PgSession) -> &'static str {
+    when(
+        session.caps().constraint_parents(),
+        "c.conparentid = 0",
+        "true",
+    )
+}
+
 async fn constraints(session: &PgSession, oid: &str) -> Result<Vec<ConstraintInfo>> {
     // Not-null constraints (contype 'n', PostgreSQL 18) are a column
     // property here, not a row per column.
     let sql = format!(
         "SELECT c.conname, c.contype, pg_catalog.pg_get_constraintdef(c.oid, true), \
-                (SELECT json_agg(a.attname ORDER BY k.ord)::text \
-                 FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
-                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) \
+                {} \
          FROM pg_catalog.pg_constraint c \
          WHERE c.conrelid = {oid} AND c.contype IN ('p', 'u', 'c', 'x') \
-         ORDER BY pg_catalog.array_position(ARRAY['p', 'u', 'x', 'c']::\"char\"[], c.contype), c.conname"
+         ORDER BY CASE c.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'x' THEN 3 ELSE 4 END, c.conname",
+        column_names("c.conkey", "c.conrelid"),
     );
     Ok(session
         .query(&sql)
@@ -560,22 +672,18 @@ async fn constraints(session: &PgSession, oid: &str) -> Result<Vec<ConstraintInf
 /// the user declared.
 async fn foreign_keys(session: &PgSession, filter: &str) -> Result<Vec<ForeignKeyInfo>> {
     let sql = format!(
-        "SELECT c.conname, n.nspname, t.relname, \
-                (SELECT json_agg(a.attname ORDER BY k.ord)::text \
-                 FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
-                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum), \
-                rn.nspname, rt.relname, \
-                (SELECT json_agg(a.attname ORDER BY k.ord)::text \
-                 FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord) \
-                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum), \
+        "SELECT c.conname, n.nspname, t.relname, {}, rn.nspname, rt.relname, {}, \
                 c.confupdtype, c.confdeltype \
          FROM pg_catalog.pg_constraint c \
          JOIN pg_catalog.pg_class t ON t.oid = c.conrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
          JOIN pg_catalog.pg_class rt ON rt.oid = c.confrelid \
          JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.relnamespace \
-         WHERE c.contype = 'f' AND c.conparentid = 0 AND {filter} \
-         ORDER BY n.nspname, t.relname, c.conname"
+         WHERE c.contype = 'f' AND {} AND {filter} \
+         ORDER BY n.nspname, t.relname, c.conname",
+        column_names("c.conkey", "c.conrelid"),
+        column_names("c.confkey", "c.confrelid"),
+        declared_constraint(session),
     );
     let action = |code: Option<&str>| {
         match code {
@@ -677,8 +785,9 @@ pub(crate) async fn completion_catalog(session: &PgSession) -> Result<Catalog> {
     }
     let search_path = session
         .query(
-            "SELECT s FROM unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY AS u(s, i) \
-             ORDER BY i",
+            "SELECT (pg_catalog.current_schemas(false))[g.i] \
+             FROM generate_subscripts(pg_catalog.current_schemas(false), 1) AS g(i) \
+             ORDER BY g.i",
         )
         .await?
         .iter()
@@ -707,20 +816,16 @@ pub(crate) async fn completion_catalog(session: &PgSession) -> Result<Catalog> {
 /// came with PostgreSQL 13; before it, `superuser` alone said who may
 /// install, which `trusted = false` keeps.
 pub(crate) async fn extensions(session: &PgSession) -> Result<Vec<ExtensionInfo>> {
-    let trusted = if session.server().version_number.0 >= 13 {
-        "v.trusted"
-    } else {
-        "false"
-    };
+    let trusted = when(session.caps().trusted_extensions(), "v.trusted", "false");
     let sql = format!(
         "SELECT a.name, a.installed_version, a.default_version, n.nspname, a.comment, \
-           (SELECT pg_catalog.array_to_json(pg_catalog.array_agg(x.version))::text \
+           (SELECT pg_catalog.array_agg(x.version::text)::text \
               FROM pg_catalog.pg_available_extension_versions x WHERE x.name = a.name), \
            CASE WHEN e.oid IS NOT NULL THEN \
-             (SELECT pg_catalog.array_to_json(pg_catalog.array_agg(p.target))::text \
+             (SELECT pg_catalog.array_agg(p.target::text)::text \
                 FROM pg_catalog.pg_extension_update_paths(a.name) p \
                WHERE p.source = a.installed_version AND p.path IS NOT NULL) END, \
-           pg_catalog.array_to_json(v.requires)::text, \
+           v.requires::text, \
            coalesce(e.extrelocatable, v.relocatable), v.schema, \
            coalesce(v.superuser, true), coalesce({trusted}, false) \
          FROM pg_catalog.pg_available_extensions a \
@@ -770,6 +875,14 @@ pub(crate) async fn extensions(session: &PgSession) -> Result<Vec<ExtensionInfo>
 /// triggers, the sequences its columns own) and is not listed; a column whose
 /// whole table goes is not listed apart.
 pub(crate) async fn dependents(session: &PgSession, change: &Change) -> Result<Vec<Dependent>> {
+    // Written with LATERAL and pg_identify_object (K84).
+    if !session.caps().object_identity() {
+        return Err(Error::Unsupported(
+            session
+                .caps()
+                .needs("Listing what a change reaches", (9, 3, 0)),
+        ));
+    }
     match change {
         Change::Drop { object, cascade } => {
             let target = target_sql(object)
@@ -813,7 +926,7 @@ pub(crate) async fn dependents(session: &PgSession, change: &Change) -> Result<V
             // text (PL/pgSQL, a quoted SQL body) names it and does not.
             let name = object.name();
             let sql = format!(
-                "SELECT CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END, o.identity, p.prosrc \
+                "SELECT CASE {} WHEN 'p' THEN 'procedure' ELSE 'function' END, o.identity, p.prosrc \
                  FROM pg_catalog.pg_proc p \
                  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                  JOIN pg_catalog.pg_language l ON l.oid = p.prolang, \
@@ -822,6 +935,7 @@ pub(crate) async fn dependents(session: &PgSession, change: &Change) -> Result<V
                    AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
                    AND p.prosrc ILIKE {} ESCAPE '!' AND {} \
                  ORDER BY 1, 2",
+                prokind(session),
                 lit(&like_containing(name)),
                 not_in_extension("pg_proc", "p.oid"),
             );
@@ -996,6 +1110,23 @@ mod tests {
         assert_eq!(decode(69), "INSTEAD OF INSERT FOR EACH ROW");
         // BEFORE TRUNCATE, statement level: 2 + 32.
         assert_eq!(decode(34), "BEFORE TRUNCATE FOR EACH STATEMENT");
+    }
+
+    /// K84: the text form of an array, as `array_agg(…)::text` prints it on
+    /// every release, read back element by element. Mutation: the escape
+    /// arm removed: `say "hi"` keeps its backslashes.
+    #[test]
+    fn array_text_is_read_back() {
+        assert_eq!(array_items("{a,b}"), ["a", "b"]);
+        assert_eq!(
+            array_items(r#"{plain,"b c","say \"hi\"","back\\slash",NULL,"NULL",""}"#),
+            ["plain", "b c", "say \"hi\"", "back\\slash", "", "NULL", ""]
+        );
+        assert_eq!(array_items(r#"{"a,b","{x}"}"#), ["a,b", "{x}"]);
+        assert_eq!(array_items("{café,Größe}"), ["café", "Größe"]);
+        assert_eq!(array_items("[0:1]={x,y}"), ["x", "y"]);
+        assert!(array_items("{}").is_empty());
+        assert!(array_items("").is_empty());
     }
 
     #[test]
