@@ -42,7 +42,7 @@ Google Search Console (<https://search.google.com/search-console>):
   it needs DNS access to `github.io`.
 - [ ] Verify, either way:
   - HTML file: download `google<code>.html`, put it in `site/` on the `kerno-site` branch, run
-    `scripts/site-publish.sh` and push `gh-pages`. It is then served at
+    `scripts/site-publish.sh` (it exists on the local `kerno-site` branch, not on `main`) and push `gh-pages`. It is then served at
     `https://evanpluchart.github.io/kerno/google<code>.html`; click Verify. Leave the file there for good.
   - HTML tag: add the `<meta name="google-site-verification" …>` line to the `<head>` of `site/index.html`,
     publish the same way, click Verify.
@@ -53,7 +53,7 @@ Google Search Console (<https://search.google.com/search-console>):
 Bing Webmaster Tools (<https://www.bing.com/webmasters>):
 
 - [ ] Sign in, Import from Google Search Console, pick the property. That carries the verification and the
-  sitemap. Bing's index also feeds DuckDuckGo and Yahoo.
+  sitemap.
 
 What to expect: the page is usually indexed within days and then found by its name ("Kerno database client").
 Generic queries such as "native SQL client" or "DBeaver alternative" are crowded; Kerno ranks for them only
@@ -87,19 +87,20 @@ Each takes one pull request per item. Read the list's CONTRIBUTING (or README) o
 notes were read on 2026-11-28 and rules change.
 
 - [ ] **awesome-rust** (`rust-unofficial/awesome-rust`), section Applications ▸ Database, alphabetical.
-  CONTRIBUTING says: "Accepted: `(stars > 50 | downloads > 2000)`", "or an equivalent level of other popularity
-  metrics (which should be specified in the PR)". Kerno is not on crates.io, so wait for 50 stars, or give the
-  release download counts in the PR
-  (`gh api repos/EvanPluchart/kerno/releases --jq '[.[].assets[].download_count] | add'`). Line, in its
-  template:
+  CONTRIBUTING accepts `(stars > 50 | downloads > 2000)` on crates.io, or another popularity measure of the
+  same level, stated in the pull request. Kerno is not on crates.io, so wait for 50 stars, or give the release
+  download counts in the PR
+  (`gh api repos/EvanPluchart/kerno/releases --jq '[.[].assets[].download_count] | add'`). It also asks for
+  the CI badge after the description when the project has a CI build; `.github/workflows/ci.yml` exists, so
+  add its badge if it runs on `main`. Line, in its template:
 
   ```
   * [EvanPluchart/kerno](https://github.com/EvanPluchart/kerno) - Native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, built with GPUI
   ```
 
-- [ ] **awesome-postgres** (`dhamaniasad/awesome-postgres`), section GUI, alphabetical. Its rules include
-  "Must be reasonably recognized and adopted" and "The code must have been active in some production
-  environment"; format `[item](link) - description.`, description not capitalized, no superlatives. No
+- [ ] **awesome-postgres** (`dhamaniasad/awesome-postgres`), section GUI, alphabetical. Its rules ask for
+  software that is already recognized and adopted, and code that has run in some production environment;
+  format `[item](link) - description.`, description not capitalized, no superlatives. No
   number is given: judge the timing yourself.
 
   ```
@@ -107,15 +108,15 @@ notes were read on 2026-11-28 and rules change.
   ```
 
 - [ ] **awesome-mysql** (`shlomi-noach/awesome-mysql`), section GUI, alphabetical (`utf8_general_ci`). Same
-  "reasonably recognized and adopted" rule; projects "known to be non-production and yet have either traction
-  or substance" may go under `## Incubating` instead. Format as above.
+  recognition rule; a project that is not yet in production use but has traction or substance may go under
+  `## Incubating` instead. Format as above.
 
   ```
   - [Kerno](https://github.com/EvanPluchart/kerno) - native, open-source SQL client for MySQL, MariaDB, PostgreSQL and SQLite, written in Rust.
   ```
 
 - [ ] **awesome-sqlite** (`planetopendata/awesome-sqlite`), section SQLite Admin Tools ▸ Desktop, after the
-  "Major" entries. No CONTRIBUTING file; the README says "Contributions welcome". Last pushed 2026-08, so a
+  "Major" entries. No CONTRIBUTING file; the README invites pull requests. Last pushed 2026-08, so a
   reply may be slow.
 
   ```
@@ -167,7 +168,7 @@ First comment, by you:
 > columns. Values are kept in compact column batches instead of a string per cell, so a million rows of 20
 > columns take 340 MB.
 >
-> Measured on an Apple M3 Pro (method in docs/BENCH.md): 264 ms cold start to a usable window (median of 30
+> Measured on an Apple M3 Pro (method in https://github.com/EvanPluchart/kerno/blob/main/docs/BENCH.md): 264 ms cold start to a usable window (median of 30
 > launches), about 150 MB with one connection and a query tab open, first rows on screen 3 to 6 ms after the
 > server starts sending, 8.4 ms a frame scrolling 1,000,000 rows on a 120 Hz display, and 1.44 s to fetch
 > those 1,000,000 rows from PostgreSQL.
@@ -205,7 +206,7 @@ Body:
 > - One driver trait covers execution, cancel, transactions, introspection, DDL and dialect details; each
 >   engine is its own crate.
 >
-> Figures and method: docs/BENCH.md (Apple M3 Pro). It runs on macOS (Apple silicon) and Linux, with a Windows
+> Figures and method (Apple M3 Pro): https://github.com/EvanPluchart/kerno/blob/main/docs/BENCH.md It runs on macOS (Apple silicon) and Linux, with a Windows
 > preview. MIT or Apache-2.0. Questions about GPUI are welcome.
 >
 > https://github.com/EvanPluchart/kerno

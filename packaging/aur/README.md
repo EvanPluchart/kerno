@@ -15,9 +15,11 @@ Updates turns the check off.
 
 ## Publish it once
 
-1. Create an account on <https://aur.archlinux.org> and add your SSH public key to it (My Account ▸ SSH Public
+1. Put your e-mail on the first line of `PKGBUILD` (`# Maintainer: Evan Pluchart <address>`): the AUR
+   convention, which `namcap` checks. The repository holds no address, so the template has none.
+2. Create an account on <https://aur.archlinux.org> and add your SSH public key to it (My Account ▸ SSH Public
    Key).
-2. Point SSH at the AUR in `~/.ssh/config`:
+3. Point SSH at the AUR in `~/.ssh/config`:
 
    ```
    Host aur.archlinux.org
@@ -25,7 +27,7 @@ Updates turns the check off.
      User aur
    ```
 
-3. Clone the empty package repository (cloning a name that does not exist yet creates it on the first push),
+4. Clone the empty package repository (cloning a name that does not exist yet creates it on the first push),
    copy the files in and regenerate `.SRCINFO`:
 
    ```sh
@@ -35,10 +37,10 @@ Updates turns the check off.
    makepkg --printsrcinfo > .SRCINFO
    ```
 
-4. Test it on an Arch machine (or a clean `archlinux` container): `makepkg -si` downloads the tarball, checks
+5. Test it on an Arch machine (or a clean `archlinux` container): `makepkg -si` downloads the tarball, checks
    its SHA-256, builds the package and installs it. Start `kerno`, then check the package with
    `namcap PKGBUILD` and `namcap kerno-bin-*.pkg.tar.zst`.
-5. Push:
+6. Push:
 
    ```sh
    git add PKGBUILD .SRCINFO
