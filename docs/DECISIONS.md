@@ -4736,7 +4736,10 @@ The command line comes first; an MCP server over the same core is next (K86).
   server's notices and a write's count, so standard output holds only the rows.
 - **Ctrl-C and `--timeout`** stop the statement the same way, then the process exits 1: none is left running
   (tested in `pg_stat_activity`). Ctrl-C is tokio's `signal`, a feature of the tokio already in the tree; its
-  crate (`signal-hook-registry`) was in the lock through `process`, and `Cargo.lock` is unchanged.
+  crate (`signal-hook-registry`) was in the lock through `process`, and `Cargo.lock` is unchanged. On Unix,
+  SIGTERM (how a harness stops a program) and SIGHUP (a closed terminal) are watched the same way (the second
+  review: left to their default, both ended the process with the statement running on the server, OpenSSH's
+  `ssh` orphaned and the tunnel's folder left). SIGKILL cannot be caught.
 - **Passwords.** From where the connection says, through the app's code; never printed, in an error, in a log, or
   on a command line by Kerno. A connection that asks each time cannot ask here: `--password-stdin` takes the first
   line of standard input. Not an environment variable: it cannot be cleared once read (`remove_var` is `unsafe`

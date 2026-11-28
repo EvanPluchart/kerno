@@ -1037,6 +1037,29 @@ fn ctrl_c_stops_the_statement_on_the_server() {
     assert_eq!(active_with(marker), 0);
 }
 
+/// How a harness stops a program (SIGTERM) and what a closed terminal
+/// sends (SIGHUP) stop the statement on the server too, as Ctrl-C does.
+#[cfg(unix)]
+#[test]
+fn term_and_hangup_stop_the_statement_on_the_server() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    home.server(Engine::Postgres, "pg");
+    for signal in ["-TERM", "-HUP"] {
+        let marker = format!("kerno_test_k83_signal{signal}");
+        let sql = format!("select pg_sleep(30), '{marker}'");
+        let child = home.start(env!("CARGO_BIN_EXE_kerno"), &["query", "pg", &sql], None);
+        let pid = child.id().to_string();
+        wait_until_active(&marker);
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+        finish(child).failed(1, "Cancelled: the statement was stopped on the server");
+        assert_eq!(active_with(&marker), 0, "{signal}");
+    }
+}
+
 #[test]
 fn a_password_asked_each_time_comes_on_stdin() {
     if !servers().contains(&Engine::Postgres) {

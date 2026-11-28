@@ -140,7 +140,7 @@ Safety:
   - One statement a call: SQL holding several is refused. The server reads
     the statement first (it prepares it, without running it): what it does
     not take as one statement, or cannot prepare, does not run.
-  - Ctrl-C and --timeout stop the statement on the server.
+  - Ctrl-C, SIGTERM, SIGHUP and --timeout stop the statement on the server.
 
 Exit status: 0 done, 1 a failure (connection, SQL, refusal), 2 a usage error.
 
@@ -252,12 +252,11 @@ fn with_runtime<T>(work: impl AsyncFnOnce(Interrupt) -> Result<T, Failure>) -> R
     let runtime = runtime()?;
     let outcome = runtime.block_on(async {
         let (said, heard) = watch::channel(false);
-        // Ctrl-C no longer ends the process at once: the statement is
-        // stopped on the server first.
+        // Ctrl-C (and SIGTERM, SIGHUP) no longer ends the process at once:
+        // the statement is stopped on the server first.
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                let _ = said.send(true);
-            }
+            stopped().await;
+            let _ = said.send(true);
         });
         work(Interrupt(heard)).await
     });
@@ -265,7 +264,37 @@ fn with_runtime<T>(work: impl AsyncFnOnce(Interrupt) -> Result<T, Failure>) -> R
     outcome
 }
 
-/// Resolves at the first Ctrl-C.
+/// Resolves at the first Ctrl-C, and on Unix at the first SIGTERM (how a
+/// harness or an agent stops a program) or SIGHUP (a closed terminal):
+/// left to their default, they end the process with the statement still
+/// running on the server and an `ssh` child behind. Never when none can
+/// be watched. (SIGKILL cannot be.)
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut term), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                interrupted = tokio::signal::ctrl_c() => {
+                    if interrupted.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                _ = term.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves at the first Ctrl-C, SIGTERM or SIGHUP ([`stopped`]).
 #[derive(Clone)]
 struct Interrupt(watch::Receiver<bool>);
 

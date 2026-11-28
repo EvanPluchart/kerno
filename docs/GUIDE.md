@@ -247,7 +247,8 @@ lists both), or a connection URL. `kerno help` and `kerno <command> --help` say 
   in JSON; an empty field and `""` in CSV and TSV; the NULL text of Settings in the table). `--max-rows N`
   (1,000 by default) keeps N rows: JSON says `"truncated": true`, the other formats say it on standard error, and
   a read with more rows is stopped on the server. `--database D` runs it in another database, `--timeout
-  SECONDS` stops it on the server after that long, and so does Ctrl-C. A statement without rows says how many it
+  SECONDS` stops it on the server after that long, and so do Ctrl-C, SIGTERM and SIGHUP (SIGKILL cannot be
+  caught: the server then finishes the statement alone). A statement without rows says how many it
   changed. The table, TSV and every message on standard error show control characters as escapes (`\x1b`,
   `\u{202e}`), so nothing a value or a server says can act on your terminal; JSON keeps them exact as `\u`
   escapes, and CSV keeps every byte. Exit status: 0 done, 1 a failure (connection, SQL or a refusal), 2 a usage

@@ -2244,5 +2244,6 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   prepared on PostgreSQL and MySQL, compiled on SQLite, nothing run) and anything but one statement is refused;
   with the lexer fixes taken out, the three servers refused every hidden-statement attack. A lone carriage
   return outside a string is refused (PostgreSQL ends a `--` comment there). Findings on the app's own reading
-  of the same texts are listed in M12 (K83) for a decision.
+  of the same texts are listed in M12 (K83) for a decision. SIGTERM and SIGHUP now stop the statement on the
+  server as Ctrl-C does; before, they left it running, with OpenSSH's `ssh` and its folder behind.
 
