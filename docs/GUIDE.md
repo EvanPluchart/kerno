@@ -631,7 +631,9 @@ on a cell puts the keyboard in the panel; with it hidden, Shift+Enter opens the 
 does "View value" in a cell's menu.
 
 The panel and the dialogs draw a value with the theme's colours: JSON in the SQL editor's colours (strings,
-numbers, `true` and `false`; a `null` muted and slanted, as the grid shows NULL), a hex dump with its offsets and
+numbers, `true` and `false`; the keys in the theme's accent, olive in the light theme and lime in the dark
+one, so that a key never reads as a string; a `null` muted and slanted, as the grid shows NULL), a hex dump with
+its offsets and
 its text column muted and the bytes that have no character dimmer still. You can select part of the text and
 copy it (⌘C); Copy copies the whole value. A text longer than 64 kB is not wrapped, so that it opens at once: the
 line under it says so, and you scroll sideways. XML, HTML and other formats are shown as plain text.

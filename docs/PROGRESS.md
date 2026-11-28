@@ -2192,3 +2192,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   dumps of rows holding `\q`, `quit` and `exit;` passing and restoring, D-146's reproduction (`\q` or `quit`
   then 10 KiB) refused with real psql 19 and mysql 5.7, and ending Done with the check taken away; a UI test
   of both wizards. Each seen failing with its part taken out.
+- Part A the same evening: JSON keys in the value viewers take the theme's text accent (Olive in light, Lime
+  in dark), the kit's own `property` token, which no SQL capture uses; 6.14:1 and 13.70:1 on the viewers'
+  surface, far from the strings' colour. A theme without the token draws keys as text. Two UI tests and a theme
+  test, each seen failing first; the four viewer captures that show JSON taken again, headless, light and dark.

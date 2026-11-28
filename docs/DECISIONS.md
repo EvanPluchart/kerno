@@ -4457,12 +4457,37 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
-## D-151 — A script that stops its client before its end is refused before it runs (K85; 2026-11-28)
+## D-151 — JSON keys in a colour of their own; a script that stops its client before its end is refused (K85; 2026-11-28)
 
-D-146 left a hole to the owner: a script that stops its client (`\q`, `quit`, `exit`) less than a pipe's worth
-before its end ends "Done", the rest never run. The owner's choice: Execute script and the restore of a plain
-SQL file refuse such a script before the run; the same command as the last thing of the file (only blank space
-and comments after it) stays allowed.
+Two choices the owner left to Kerno, made on 2026-11-28.
+
+**A. JSON keys.** K81 drew a key in the editor's text colour (D-147), so a key and the punctuation around it
+read alike and only the value stood out. Keys are now coloured.
+
+- **The token.** The kit's JSON grammar captures a key twice, `(string) @string` and `(pair key: (string)
+  @property)`; its highlighter keeps the first name it met for a range, which for a key is `property` (seen in
+  `ui_tests/k85.rs`: before the change a key drew in the text colour, not the string colour). So a key has its
+  own token without a second parser, and the theme sets it. No capture of the SQL grammar (tree-sitter-sequel)
+  is `property`: the SQL editor does not change.
+- **The colour.** The theme's text accent (BRAND.md): Olive `#4D6B00` in light, Lime `#C8F03C` in dark, the
+  colours of links and SQL keywords (JSON has no keywords, so nothing there shares them). On the viewers'
+  surface (`background`): 6.14:1 in light, 13.70:1 in dark; on the active line 5.66 and 12.76. Apart from the
+  other parts (CIE76 ΔE, `theme::tests::json_keys_take_a_colour_of_their_own`): light 55.1 from strings,
+  130.5 from numbers and booleans, 60.5 from `null`, 65.1 from the text; dark 64.8, 133.5, 92.7 and 86.4. Every
+  test that loops over the syntax colours (the selection, the occurrence tint, a proposal's tints, Lime never
+  on a light surface) passes with it.
+- **A theme without the token.** Kerno loads only its own theme file, but a theme config whose highlight has
+  no `property` (as a custom theme would) gives a key no style of its own: the kit's `SyntaxColors::style`
+  falls back by prefix only (`property` has none), and the editor draws it in its text colour, as before K85,
+  still apart from the strings (`a_theme_without_the_key_token_draws_keys_as_text`). No fallback of Kerno's own
+  is added.
+- **Not chosen.** The functions' blue or the types' pink, which would read as well: the accent is the colour
+  the brand keeps for marking text, and no new colour family was to be made.
+
+**B. A stop before the end.** D-146 left a hole to the owner: a script that stops its client (`\q`, `quit`,
+`exit`) less than a pipe's worth before its end ends "Done", the rest never run. The owner's choice: Execute
+script and the restore of a plain SQL file refuse such a script before the run; the same command as the last
+thing of the file (only blank space and comments after it) stays allowed.
 
 - **What stops which client**, run on 2026-11-28 with each script fed on the standard input as Kerno feeds it
   (about 70 cases; psql 12.22, 17.12 and 18 against PostgreSQL 17; mysql 5.7.44,
@@ -4667,7 +4692,8 @@ and the value editor a `Textarea`, which the kit does not highlight.
   now be selected and copied in part (the `div` could not); Copy still copies the whole value (or the whole hex
   dump), not what the editor holds.
 - **What each JSON part takes.** Strings `string`, numbers `number`, `true`/`false` `boolean`, keys `property`
-  (the editor's text colour in both themes), punctuation the editor's text colour, `null` `constant`. The theme's
+  (the editor's text colour in both themes; K85 gave keys a colour of their own, D-151), punctuation the editor's
+  text colour, `null` `constant`. The theme's
   `constant` was purple and is now `muted.foreground`, italic: the grid's NULL styling. No capture of the SQL
   grammar (tree-sitter-sequel) is `constant` or `property`, so the SQL editor does not change. A `punctuation`
   token was not added: the SQL editor's brackets and commas would change with it.

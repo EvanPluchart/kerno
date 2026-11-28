@@ -1292,6 +1292,38 @@ mod tests {
         assert!(failures.is_empty(), "below 4.5:1:\n{}", failures.join("\n"));
     }
 
+    /// K85: a JSON key (the kit's `property`, which no capture of the SQL
+    /// grammar uses) takes the theme's text accent, Olive in light and Lime
+    /// in dark (BRAND.md), at 4.5:1 on the viewers' surface and well apart
+    /// from the strings, numbers, booleans, `null` and the text.
+    #[test]
+    fn json_keys_take_a_colour_of_their_own() {
+        let mut failures = Vec::new();
+        for theme in themes() {
+            let syntax = theme.syntax();
+            let key = &syntax["property"];
+            let surface = &theme.colors["background"];
+            assert_eq!(key.to_uppercase(), theme.colors["link"].to_uppercase());
+            let ratio = contrast(key, surface);
+            println!("{}: keys {key} at {ratio:.2}:1 on {surface}", theme.name);
+            if ratio < 4.5 {
+                failures.push(format!("{}: keys at {ratio:.2}:1", theme.name));
+            }
+            let others = ["string", "number", "boolean", "constant"]
+                .map(|kind| (kind, syntax[kind].clone()))
+                .into_iter()
+                .chain([("text", theme.colors["foreground"].clone())]);
+            for (kind, other) in others {
+                let difference = delta_e(hex(key), hex(&other));
+                println!("  ΔE {difference:.1} from {kind} {other}");
+                if difference < 20.0 {
+                    failures.push(format!("{}: keys {difference:.1} from {kind}", theme.name));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// The marks of the editor's occurrences and of a grid's find (J6, J7):
     /// every syntax colour reads on the occurrence tint (4.5:1), the grid's
     /// text and links on the match tint (4.5:1); the frame stands out from
