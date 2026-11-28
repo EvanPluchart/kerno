@@ -12,6 +12,7 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
+- [Kerno from the command line](#kerno-from-the-command-line)
 - [Move your setup to another computer](#move-your-setup-to-another-computer)
 - [Which databases a PostgreSQL connection shows](#which-databases-a-postgresql-connection-shows)
 - [When a connection opens again](#when-a-connection-opens-again)
@@ -218,6 +219,85 @@ of another engine switches the engine); a URL typed there fills on Fill or Enter
 takes the URL in the clipboard. The URL's fields replace the
 form's, a URL without a port meaning the engine's standard port; the fields it does not name (the name, the
 folder, a user or database it leaves out) keep what you typed. The field's example follows the chosen engine.
+
+## Kerno from the command line
+
+Three commands print without opening a window, for scripts and for agents (Claude Code and the like):
+
+```sh
+kerno connections                                   # the saved connections, never a password
+kerno schema shop --schema public --table orders    # what the schema tree shows, one level at a time
+kerno query shop "select id, email from customers limit 5" --format json
+```
+
+They use Kerno's saved connections as the app does: the same passwords (Kerno's file or the system's store,
+`~/.pgpass` and `~/.my.cnf`, a password command), the same SSH tunnels and TLS, the same environments. A
+connection is named by its name (exact, else ignoring case when only one matches), its id (`kerno connections`
+lists both), or a connection URL. `kerno help` and `kerno <command> --help` say everything, with examples.
+
+- **`kerno connections [--json]`**: name, engine, server or file, database, user, environment, read-only,
+  folder and id.
+- **`kerno schema <connection>`**: the databases (the default one marked); `--database D` its schemas
+  (PostgreSQL) or its tables and views (MySQL, MariaDB, SQLite's `main`); `--schema S` its tables and views with
+  their kind and row estimate; `--table T` its columns (type, nullable, default, key), indexes and foreign keys.
+  `--json` for JSON. The databases listed follow the connection's "Databases shown"; the tree's per-folder
+  filters are not applied.
+- **`kerno query <connection> [SQL | --file F | -]`**: one statement, its rows printed as `--format table` (the
+  default), `json`, `ndjson`, `csv` or `tsv`. NULL and an empty string differ in every format (`null` and `""`
+  in JSON; an empty field and `""` in CSV and TSV; the NULL text of Settings in the table). `--max-rows N`
+  (1,000 by default) keeps N rows: JSON says `"truncated": true`, the other formats say it on standard error, and
+  a read with more rows is stopped on the server. `--database D` runs it in another database, `--timeout
+  SECONDS` stops it on the server after that long, and so does Ctrl-C. A statement without rows says how many it
+  changed. Exit status: 0 done, 1 a failure (connection, SQL or a refusal), 2 a usage error. Errors go to
+  standard error, in the app's words: what happened, what to do, then the server's own message.
+
+**Safety.** The command line can be run by an agent that nobody watches, so it does less than the app, never
+more:
+
+- The session is **read-only on the server**, as for a connection flagged read-only, and a statement Kerno
+  reads as a write is refused before it is sent, unless `--write` is given.
+- With `--write` too, a **read-only connection** refuses, and so does a connection whose **environment asks
+  before statements run** (confirm every execution, or ask twice before a write; the built-in Production always):
+  run those in Kerno. Reads still run there, read-only.
+- A statement that **can remove data for good** (DROP, TRUNCATE, ALTER, a DELETE or UPDATE without WHERE) is
+  refused whatever the flags: Kerno shows such a statement and asks first, and a command line cannot be asked.
+- **One statement a call**: SQL holding several is refused. Run them one by one, or as a script in Kerno.
+- A **password** is never printed, logged or put on a command line by Kerno. A connection set to ask for its
+  password each time cannot ask here: give it on standard input with `--password-stdin` (its first line), for
+  example `op read op://vault/db/password | kerno query shop --password-stdin "select 1"`. A password written in
+  a URL on the command line is readable by other programs of your user (`ps`): leave it out and use
+  `--password-stdin`. An SSH server Kerno does not know yet is not trusted here: connect once in the app, which
+  shows its key and asks.
+- **What it prints goes to whoever runs it.** An agent that runs `kerno query` sends what it printed, rows
+  included, to its model; that is the agent's doing, not Kerno's, and it is why the row cap is on by default.
+  Kerno itself sends nothing anywhere: it reads your saved connections and settings, keeps no history of what
+  it ran, and talks to the database alone.
+
+**On your PATH.** On Linux the packages install `kerno` (`/usr/bin/kerno`, or `~/.local/bin/kerno` from the
+tarball; for the AppImage, link it into a folder of your `PATH`). On macOS the program is inside the app; one
+link puts it on your `PATH` (a folder of your own, no administrator):
+
+```sh
+mkdir -p ~/.local/bin && ln -s /Applications/Kerno.app/Contents/MacOS/kerno ~/.local/bin/kerno
+```
+
+(add `~/.local/bin` to your `PATH` if it is not there). With Settings ▸ Passwords on the macOS Keychain, the
+keychain may ask once per run, as for the app. On Windows `kerno.exe` has no console (D-131): the installer and
+the zip carry **`kerno-cli.exe`** beside it, the same commands in a console program
+(`%LOCALAPPDATA%\Programs\Kerno\kerno-cli.exe query shop "select 1"`).
+
+**From an agent.** Tell it, in its instructions (a `CLAUDE.md`, for example), what it may use:
+
+```text
+The database is reachable through Kerno's command line, read-only:
+- `kerno schema shop --schema public` lists the tables; add `--table NAME --json` for one table.
+- `kerno query shop "<one SELECT>" --format json --max-rows 200` runs a query.
+Never pass --write.
+```
+
+The agent then runs, say, `kerno schema shop --schema public --table orders --json` to learn the columns
+before it writes a query, and `kerno query shop "select status, count(*) from orders group by status" --format
+json` for the answer; a statement it should not run is refused with what to do instead.
 
 ## Move your setup to another computer
 

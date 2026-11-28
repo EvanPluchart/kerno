@@ -110,6 +110,23 @@ impl OpenSshEnv {
             tunnels: None,
         })
     }
+
+    /// The OpenSSH of the running Kerno, as the app and the command line
+    /// use it: `PATH` and the home, `KERNO_SSH_CONFIG` for another file,
+    /// this program as the askpass, and on Windows the tunnels' private
+    /// folders in the profile (K69, D-138).
+    pub fn of_this_computer() -> Option<Self> {
+        Self::detect(
+            std::env::var_os("PATH").as_deref(),
+            crate::home::dir().as_deref(),
+            std::env::var_os("KERNO_SSH_CONFIG").map(PathBuf::from),
+            std::env::current_exe().unwrap_or_else(|_| "kerno".into()),
+        )
+        .map(|env| Self {
+            tunnels: crate::storage::AppPaths::local_data_dir().map(|dir| dir.join("ssh")),
+            ..env
+        })
+    }
 }
 
 /// The `ssh` program: the first on `path`, then `/usr/bin`,

@@ -136,6 +136,7 @@ const USAGE: &str = "\
 Kerno, a fast, native database client.
 
 Usage: kerno [URL]
+       kerno connections | schema | query …
        kerno --version
        kerno --help
 
@@ -147,20 +148,28 @@ connection…\". When Kerno is already running, the URL opens in its window.
 
 Leave the password out of the URL: other programs of your user can read a
 command line (`ps`). Kerno asks for it when the server wants one.
+
+`kerno connections`, `kerno schema` and `kerno query` work without a window,
+for scripts and agents, read-only unless asked: `kerno help` says how.
 ";
 
 // The order matters: `ssh` runs Kerno with its prompt as the argument, so
-// the askpass answer comes before the arguments are read; `--version` and
-// `--help` exit before anything needs a display, a GPU, the keychain, the
-// data directory or the network (Linux packages are checked that way in
-// containers); bench modes start after them; a URL goes to the running
+// the askpass answer comes before the arguments are read; the command line's
+// commands (K83) run next, with no window, log, socket or update check;
+// `--version` and `--help` exit before anything needs a display, a GPU, the
+// keychain, the data directory or the network (Linux packages are checked
+// that way in containers); bench modes start after them; a URL goes to the running
 // instance before this one reads its data.
 fn main() {
     // Run by `ssh` to ask a question for an OpenSSH tunnel: answer, end.
     if let Some(code) = kerno_core::openssh::answer_askpass() {
         std::process::exit(code);
     }
-    let url = match instance::parse_args(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if kerno_core::cli::is_command(&args) || args.first().is_some_and(|first| first == "help") {
+        std::process::exit(kerno_core::cli::main(&args, drivers().all()));
+    }
+    let url = match instance::parse_args(args.into_iter()) {
         Invocation::Run => None,
         Invocation::Open(url) => Some(url),
         Invocation::Version => {
@@ -255,6 +264,14 @@ fn main() {
                 Err(error) => start_failure::open(&error, paths, url, cx),
             }
         });
+}
+
+/// The drivers Kerno is built with: the window's and the command line's.
+fn drivers() -> Drivers {
+    Drivers::default()
+        .with(kerno_postgres::PostgresDriver)
+        .with(kerno_mysql::MysqlDriver)
+        .with(kerno_sqlite::SqliteDriver)
 }
 
 /// The instance socket: `Some` when this instance holds it.
@@ -382,32 +399,15 @@ fn start(
         // it (OpenSSH connections use OpenSSH's, see D-056): keys Kerno
         // learns go to its own file.
         let user_known_hosts = kerno_core::home::known_hosts();
-        let drivers = Drivers::default()
-            .with(kerno_postgres::PostgresDriver)
-            .with(kerno_mysql::MysqlDriver)
-            .with(kerno_sqlite::SqliteDriver);
+        let drivers = drivers();
         // The system's OpenSSH (J2); `KERNO_SSH_CONFIG` names another file.
-        let openssh = kerno_core::openssh::OpenSshEnv::detect(
-            std::env::var_os("PATH").as_deref(),
-            kerno_core::home::dir().as_deref(),
-            std::env::var_os("KERNO_SSH_CONFIG").map(std::path::PathBuf::from),
-            std::env::current_exe().unwrap_or_else(|_| "kerno".into()),
-        )
-        // Windows: the tunnels' private folders, in the profile (K69, D-138).
-        .map(|env| kerno_core::openssh::OpenSshEnv {
-            tunnels: kerno_core::storage::AppPaths::local_data_dir().map(|dir| dir.join("ssh")),
-            ..env
-        });
+        let openssh = kerno_core::openssh::OpenSshEnv::of_this_computer();
         let connections = cx.new(|_| {
             let mut connections = Connections::new(connections, drivers, user_known_hosts);
             connections.set_openssh(openssh);
-            // Password files and commands (J3): the user's PATH (plus
-            // Homebrew's), the home and PGPASSFILE, read once here.
-            connections.set_password_env(Some(kerno_core::password::PasswordEnv::detect(
-                std::env::var_os("PATH").as_deref(),
-                kerno_core::home::dir(),
-                std::env::var_os("PGPASSFILE").map(std::path::PathBuf::from),
-            )));
+            // Password files and commands (J3), read once here.
+            connections
+                .set_password_env(Some(kerno_core::password::PasswordEnv::of_this_computer()));
             connections
         });
         let workspace = cx.new(|cx| {

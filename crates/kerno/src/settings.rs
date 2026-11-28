@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::Appearance;
 
-const KEY: &str = "settings";
+const KEY: &str = kerno_core::storage::SETTINGS_KEY;
 
 /// What a double click (or Enter) on a table or view in the schema tree
 /// opens.

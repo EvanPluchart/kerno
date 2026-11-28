@@ -575,6 +575,14 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether a connection attempt needs the password typed first: set to
+    /// ask each time, with a password of its own (no file, no command), and
+    /// none known for this run. The app asks for it up front rather than
+    /// through a failed login; the command line cannot ask.
+    pub fn asks_for_password(&self, secrets: &Secrets) -> bool {
+        !self.save_password && self.password_source.is_stored() && secrets.password.is_none()
+    }
+
     /// Whether query tabs of this connection start in manual commit: its
     /// own choice, else its environment's rule.
     pub fn starts_in_manual_commit(&self, environments: &[EnvironmentDef]) -> bool {

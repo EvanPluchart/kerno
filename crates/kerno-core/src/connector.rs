@@ -32,6 +32,30 @@ pub struct HostKeyStore {
     pub password: Option<PasswordEnv>,
 }
 
+impl HostKeyStore {
+    /// What Kerno connects with: host keys looked up in the user's own
+    /// known-hosts file (`~/.ssh/known_hosts`, read, never written) and in
+    /// Kerno's `kerno_file`, keys the user accepts recorded in Kerno's only.
+    pub fn for_kerno(
+        kerno_file: PathBuf,
+        user_known_hosts: Option<PathBuf>,
+        trusted_fingerprint: Option<String>,
+        openssh: Option<OpenSshEnv>,
+        password: Option<PasswordEnv>,
+    ) -> Self {
+        Self {
+            known_hosts: user_known_hosts
+                .into_iter()
+                .chain([kerno_file.clone()])
+                .collect(),
+            learn_into: Some(kerno_file),
+            trusted_fingerprint,
+            openssh,
+            password,
+        }
+    }
+}
+
 /// How long a password a command printed is used for new sessions before
 /// the command runs again (an RDS IAM token lasts 15 minutes).
 const COMMAND_PASSWORD_REUSE: Duration = Duration::from_secs(10 * 60);

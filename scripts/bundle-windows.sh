@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Builds the Windows packages into dist/, on Windows (Git Bash, as GitHub's Windows runners have it):
 #   kerno-<version>-windows-x86_64.zip         one top folder of that name: kerno.exe (its icon and
-#                                              the C runtime inside), the licences, the notices,
-#                                              the README
+#                                              the C runtime inside), kerno-cli.exe (the command
+#                                              line in a console program, K83), the licences, the
+#                                              notices, the README
 #   Kerno-<version>-windows-x86_64-setup.exe   the installer (packaging/windows/kerno.iss, Inno
 #                                              Setup 6): the same files, for this user only
 #   scripts/bundle-windows.sh
-# Before packing: `kerno.exe --version` must print the workspace version, the executable must not be
-# a test build (the test-update-without-click feature), and the app is launched once on a scratch
-# data directory and an in-memory secret store: it must still run after it wrote its data, a
-# picture of the screen is kept in dist/kerno-windows-launch.png, then it is stopped.
+# Before packing: `kerno.exe --version` and `kerno-cli.exe --version` must print the workspace
+# version, `kerno-cli.exe connections` must run on a scratch data directory, the executable must
+# not be a test build (the test-update-without-click feature), and the app is launched once on a
+# scratch data directory and an in-memory secret store: it must still run after it wrote its data,
+# a picture of the screen is kept in dist/kerno-windows-launch.png, then it is stopped.
 # After packing, the install check (docs/DECISIONS.md D-139), on GitHub's runners or when asked
 # for by name (KERNO_INSTALL_CHECK=1), never by surprise on someone's own Windows: the installer
 # is run silently for this user, its files, Start menu shortcut and uninstall entry are checked,
@@ -41,6 +43,21 @@ case $printed in
 esac
 if [ "$printed" != "kerno $version" ]; then
   echo "kerno.exe --version printed \"$printed\", not \"kerno $version\"" >&2
+  exit 1
+fi
+# The command line's console program (K83, D-149), built with it: the same version, and a run of
+# `connections` on a scratch data directory that lists none.
+cli=target/release/kerno-cli.exe
+printed=$("$cli" --version)
+if [ "$printed" != "kerno $version" ]; then
+  echo "kerno-cli.exe --version printed \"$printed\", not \"kerno $version\"" >&2
+  exit 1
+fi
+cli_data=$(mktemp -d)
+listed=$(KERNO_DATA_DIR="$(cygpath -w "$cli_data")" KERNO_SECRET_STORE=memory "$cli" connections)
+rm -rf "$cli_data"
+if [ "$listed" != "No saved connections." ]; then
+  echo "kerno-cli.exe connections printed \"$listed\"" >&2
   exit 1
 fi
 # And the feature's own log line (crates/kerno/src/workspace/updates.rs), as a second check.
@@ -102,7 +119,7 @@ fi
 stage=dist/.stage-windows
 rm -rf "$stage" "dist/$name.zip" "dist/$setup.exe"
 mkdir -p "$stage/$name"
-cp "$exe" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md "$stage/$name/"
+cp "$exe" "$cli" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md "$stage/$name/"
 (cd "$stage" && 7z a -tzip -bso0 -bsp0 "../$name.zip" "$name")
 7z l "dist/$name.zip" | tail -n 12
 ls -la "dist/$name.zip"
@@ -147,10 +164,11 @@ fail() { echo "install check: $*" >&2; exit 1; }
 installed_here=1
 MSYS_NO_PATHCONV=1 "dist/$setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
   "/LOG=$(cygpath -aw dist/kerno-windows-install.log)" || fail "the installer failed ($?)"
-for file in kerno.exe LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md unins000.exe; do
+for file in kerno.exe kerno-cli.exe LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md unins000.exe; do
   [ -f "$app/$file" ] || fail "$app/$file is missing"
 done
 cmp -s "$exe" "$app/kerno.exe" || fail "the installed kerno.exe is not the one built"
+cmp -s "$cli" "$app/kerno-cli.exe" || fail "the installed kerno-cli.exe is not the one built"
 [ -f "$start_menu" ] || fail "no Start menu shortcut at $start_menu"
 target=$(powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).CreateShortcut('$(cygpath -w "$start_menu")').TargetPath" | tr -d '\r')
 [ "$(cygpath -u "$target")" = "$app/kerno.exe" ] || fail "the shortcut starts $target"

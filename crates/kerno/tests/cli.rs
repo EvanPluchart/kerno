@@ -1,0 +1,806 @@
+//! `kerno connections`, `kerno schema` and `kerno query` (K83), run as the
+//! built binary against the test servers and SQLite files made here. Each
+//! run has its own data folder, file secret store and home: the keychain,
+//! the user's data and `~/.pgpass` are never reached. Every command is put
+//! first, so no run opens a window.
+
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kerno_core::config::{ConnectionConfig, Engine, Secret, Secrets};
+use kerno_core::environment::PRODUCTION;
+use kerno_core::secrets::{FileSecretStore, save_secrets};
+use kerno_core::storage::{AppPaths, SETTINGS_KEY, Storage};
+use kerno_core::testing::{self, DB_PASSWORD};
+use kerno_core::{Driver, Session, exec};
+use serde_json::Value;
+
+/// The longest a run of the binary may take before it is stopped.
+const RUN_LIMIT: Duration = Duration::from_secs(60);
+
+const SERVERS: [Engine; 3] = [Engine::Postgres, Engine::MySql, Engine::MariaDb];
+
+/// A data folder, a file secret store and a home of the test's own.
+struct Home {
+    dir: tempfile::TempDir,
+}
+
+/// What a run of the binary did.
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|error| panic!("not JSON ({error}): {self:?}"))
+    }
+
+    fn ok(self) -> Self {
+        assert_eq!(self.code, 0, "{self:?}");
+        self
+    }
+
+    fn failed(self, code: i32, says: &str) -> Self {
+        assert_eq!(self.code, code, "{self:?}");
+        assert!(
+            self.stderr.contains(says),
+            "stderr lacks {says:?}: {self:?}"
+        );
+        self
+    }
+}
+
+impl Home {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn paths(&self) -> AppPaths {
+        AppPaths::under(self.dir.path().join("data"))
+    }
+
+    /// Saves `config` with `password` in the file store; returns its id.
+    fn save(&self, config: &ConnectionConfig, password: Option<&str>) -> String {
+        let paths = self.paths();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let storage = Storage::open(&paths.database()).unwrap();
+        let id = storage.save_connection(None, config).unwrap();
+        if let Some(password) = password {
+            let secrets = Secrets {
+                password: Some(Secret::new(password)),
+                ..Secrets::default()
+            };
+            save_secrets(&FileSecretStore::new(&paths.data_dir), &id, &secrets).unwrap();
+        }
+        id
+    }
+
+    /// The test server of `engine`, saved under `name` with its password.
+    fn server(&self, engine: Engine, name: &str) -> String {
+        let config = ConnectionConfig {
+            name: name.into(),
+            ..testing::config(engine)
+        };
+        self.save(&config, Some(DB_PASSWORD))
+    }
+
+    /// A SQLite file of this home, saved under `name`.
+    fn sqlite(&self, name: &str) -> PathBuf {
+        let file = self.dir.path().join(format!("{name}.sqlite"));
+        kerno_sqlite::new_database_file(&file).unwrap();
+        let config = ConnectionConfig {
+            name: name.into(),
+            file: Some(file.clone()),
+            ..ConnectionConfig::new(Engine::Sqlite)
+        };
+        self.save(&config, None);
+        file
+    }
+
+    fn start(&self, program: &str, args: &[&str], stdin: Option<&str>) -> Child {
+        let home = self.dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env("KERNO_DATA_DIR", self.paths().data_dir)
+            .env("KERNO_SECRET_STORE", "file")
+            .env("KERNO_NO_UPDATE_CHECK", "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("PGPASSFILE")
+            .env_remove("KERNO_SSH_CONFIG")
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        child
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        finish(self.start(env!("CARGO_BIN_EXE_kerno"), args, None))
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin: &str) -> Run {
+        finish(self.start(env!("CARGO_BIN_EXE_kerno"), args, Some(stdin)))
+    }
+}
+
+/// Waits for `child`, at most [`RUN_LIMIT`]: past it the child is stopped
+/// (by its own handle) and the test fails.
+fn finish(mut child: Child) -> Run {
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        })
+    };
+    let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > RUN_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kerno ran longer than {RUN_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Run {
+        code: status.code().unwrap_or(-1),
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+fn driver(engine: Engine) -> Arc<dyn Driver> {
+    match engine {
+        Engine::Postgres => Arc::new(kerno_postgres::PostgresDriver),
+        Engine::MySql | Engine::MariaDb => Arc::new(kerno_mysql::MysqlDriver),
+        Engine::Sqlite => Arc::new(kerno_sqlite::SqliteDriver),
+    }
+}
+
+/// Runs `sql` on the test server of `engine` directly, past the command
+/// line (which refuses `DROP`).
+fn on_server(engine: Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let session: Arc<dyn Session> = driver(engine)
+            .connect(&testing::params(engine))
+            .await
+            .unwrap();
+        let collected = exec::collect(session.clone(), sql).await.unwrap();
+        session.close().await;
+        collected
+            .results
+            .first()
+            .map(|result| result.rows())
+            .unwrap_or_default()
+    })
+}
+
+/// A scratch table (or sequence), dropped when the test ends, also when it
+/// fails.
+struct Scratch {
+    engine: Engine,
+    drop: String,
+}
+
+impl Scratch {
+    fn new(engine: Engine, name: &'static str) -> Self {
+        Self::of(engine, "TABLE", name)
+    }
+
+    fn of(engine: Engine, kind: &str, name: &'static str) -> Self {
+        assert!(name.starts_with("kerno_test_k83_"));
+        let drop = format!("DROP {kind} IF EXISTS {name}");
+        on_server(engine, &drop);
+        Self { engine, drop }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        on_server(self.engine, &self.drop);
+    }
+}
+
+/// The engines whose test server is up (and the lock on them taken).
+fn servers() -> Vec<Engine> {
+    let up: Vec<Engine> = SERVERS
+        .into_iter()
+        .filter(|engine| testing::available(*engine))
+        .collect();
+    if !up.is_empty() {
+        testing::exclusive_run();
+    }
+    up
+}
+
+/// Active statements on the PostgreSQL test server whose text holds
+/// `marker`, other than the one asking.
+fn active_with(marker: &str) -> usize {
+    on_server(
+        Engine::Postgres,
+        &format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{marker}%'"
+        ),
+    )[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn connections_are_listed_without_a_secret() {
+    let home = Home::new();
+    let mut shop = ConnectionConfig {
+        name: "Shop".into(),
+        group: Some("Clients/Shop".into()),
+        read_only: true,
+        environment: PRODUCTION.into(),
+        ..testing::config(Engine::Postgres)
+    };
+    shop.options
+        .insert("sslpassword".into(), "k83_option_secret".into());
+    shop.password_source = kerno_core::config::PasswordSource::Command {
+        program: "op".into(),
+        args: vec!["read".into(), "k83_command_secret".into()],
+        timeout_secs: 10,
+    };
+    let id = home.save(&shop, Some(DB_PASSWORD));
+    let file = home.sqlite("Notes");
+
+    let text = home.run(&["connections"]).ok();
+    let json = home.run(&["connections", "--json"]).ok();
+    for run in [&text, &json] {
+        for secret in [DB_PASSWORD, "k83_option_secret", "k83_command_secret"] {
+            assert!(
+                !run.stdout.contains(secret) && !run.stderr.contains(secret),
+                "{run:?}"
+            );
+        }
+    }
+    assert!(
+        text.stdout.contains("Shop") && text.stdout.contains("read-only"),
+        "{text:?}"
+    );
+    assert!(text.stdout.contains("Production"), "{text:?}");
+    let list = json.json();
+    let shop = &list[0];
+    assert_eq!(shop["name"], "Shop");
+    assert_eq!(shop["id"], id.as_str());
+    assert_eq!(shop["engine"], "postgres");
+    assert_eq!(shop["host"], "127.0.0.1");
+    assert_eq!(shop["port"], 55432);
+    assert_eq!(shop["database"], "kerno");
+    assert_eq!(shop["user"], "kerno");
+    assert_eq!(shop["environment"], "production");
+    assert_eq!(shop["read_only"], true);
+    assert_eq!(shop["folder"], "Clients/Shop");
+    assert_eq!(list[1]["file"], file.display().to_string());
+    assert_eq!(list[1]["host"], Value::Null);
+}
+
+#[test]
+fn unknown_and_ambiguous_names_and_usage_errors() {
+    let home = Home::new();
+    home.sqlite("Twice");
+    home.sqlite("twice");
+    home.run(&["query", "Nobody", "select 1"])
+        .failed(1, "No saved connection is named “Nobody”");
+    let ambiguous = home
+        .run(&["schema", "TWICE"])
+        .failed(1, "Several saved connections are named “TWICE”");
+    assert!(ambiguous.stderr.contains("Twice") && ambiguous.stderr.contains("twice"));
+    // The exact name wins over the others that differ by case.
+    home.run(&["query", "twice", "select 1"]).ok();
+    home.run(&["query", "twice"]).failed(2, "give the SQL");
+    home.run(&["query", "twice", "select 1", "--format", "xml"])
+        .failed(2, "--format is table");
+    let help = home.run(&["query", "--help"]).ok();
+    assert!(help.stdout.contains("Examples:"), "{help:?}");
+    let top = home.run(&["--help"]).ok();
+    assert!(top.stdout.contains("kerno connections"), "{top:?}");
+}
+
+#[test]
+fn schema_shows_each_level() {
+    let home = Home::new();
+    for engine in servers() {
+        let name = engine.label();
+        home.server(engine, name);
+        let databases = home.run(&["schema", name, "--json"]).ok().json();
+        let kerno = (databases["databases"].as_array().unwrap().iter())
+            .find(|database| database["name"] == "kerno")
+            .unwrap_or_else(|| panic!("{name}: {databases}"));
+        assert_eq!(kerno["default"], true, "{name}");
+        let text = home.run(&["schema", name]).ok();
+        assert!(text.stdout.contains("default"), "{text:?}");
+
+        let (scope, table) = match engine {
+            Engine::Postgres => {
+                let schemas = home
+                    .run(&["schema", name, "--database", "kerno", "--json"])
+                    .ok()
+                    .json();
+                let names: Vec<&str> = (schemas["schemas"].as_array().unwrap().iter())
+                    .filter_map(|schema| schema["name"].as_str())
+                    .collect();
+                assert!(names.contains(&"shop"), "{schemas}");
+                (["--schema", "shop"], "customers")
+            }
+            _ => {
+                // No schemas inside a database: said, and a usage error.
+                home.run(&["schema", name, "--schema", "kerno"])
+                    .failed(2, "no schemas inside a database");
+                (["--database", "kerno"], "customers")
+            }
+        };
+        let mut args = vec!["schema", name, "--json"];
+        args.extend(scope);
+        let relations = home.run(&args).ok().json();
+        let customers = (relations["relations"].as_array().unwrap().iter())
+            .find(|relation| relation["name"] == table)
+            .unwrap_or_else(|| panic!("{name}: {relations}"));
+        assert_eq!(customers["kind"], "table");
+        args.extend(["--table", table]);
+        let structure = home.run(&args).ok().json();
+        let id = (structure["columns"].as_array().unwrap().iter())
+            .find(|column| column["name"] == "id")
+            .unwrap();
+        assert_eq!(id["key"], "primary", "{name}: {structure}");
+        assert_eq!(id["nullable"], false);
+        assert!(!structure["indexes"].as_array().unwrap().is_empty());
+        let text_args: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|arg| *arg != "--json")
+            .collect();
+        let text = home.run(&text_args).ok();
+        assert!(
+            text.stdout.contains("COLUMN") && text.stdout.contains("primary"),
+            "{text:?}"
+        );
+        let mut missing = args.clone();
+        *missing.last_mut().unwrap() = "kerno_test_k83_missing";
+        // An unknown table: Kerno's words, or the server's naming it.
+        home.run(&missing).failed(1, "kerno_test_k83_missing");
+    }
+    if testing::available(Engine::Postgres) {
+        // The orders' foreign key to the customers.
+        let orders = home
+            .run(&[
+                "schema",
+                "PostgreSQL",
+                "--schema",
+                "shop",
+                "--table",
+                "orders",
+                "--json",
+            ])
+            .ok()
+            .json();
+        let key = &orders["foreign_keys"][0];
+        assert_eq!(key["references"]["table"], "customers", "{orders}");
+        assert_eq!(key["columns"][0], "customer_id");
+    }
+    // SQLite: its one database, `main`, holds the tables.
+    home.sqlite("Notes");
+    home.run(&[
+        "query",
+        "Notes",
+        "--write",
+        "create table kerno_test_k83_notes (id integer primary key, body text)",
+    ])
+    .ok();
+    let databases = home.run(&["schema", "Notes", "--json"]).ok().json();
+    assert_eq!(databases["databases"][0]["name"], "main");
+    let relations = home
+        .run(&["schema", "Notes", "--database", "main", "--json"])
+        .ok()
+        .json();
+    assert_eq!(relations["relations"][0]["name"], "kerno_test_k83_notes");
+    let table = home
+        .run(&[
+            "schema",
+            "Notes",
+            "--database",
+            "main",
+            "--table",
+            "kerno_test_k83_notes",
+            "--json",
+        ])
+        .ok()
+        .json();
+    assert_eq!(table["columns"][1]["name"], "body");
+}
+
+/// A row with a NULL and an empty string, then each format.
+#[test]
+fn every_format_tells_null_from_empty() {
+    let home = Home::new();
+    let mut targets: Vec<&str> = servers().iter().map(|engine| engine.label()).collect();
+    for engine in servers() {
+        home.server(engine, engine.label());
+    }
+    home.sqlite("Notes");
+    targets.push("Notes");
+    let sql = "select 1 as id, null as missing, '' as blank";
+    for name in targets {
+        let json = home
+            .run(&["query", name, sql, "--format", "json"])
+            .ok()
+            .json();
+        assert_eq!(json["rows"][0]["missing"], Value::Null, "{name}: {json}");
+        assert_eq!(json["rows"][0]["blank"], "", "{name}: {json}");
+        assert_eq!(json["truncated"], false, "{name}");
+        assert_eq!(json["columns"][2]["name"], "blank");
+        let ndjson = home.run(&["query", name, sql, "--format", "ndjson"]).ok();
+        let row: Value = serde_json::from_str(ndjson.stdout.trim()).unwrap();
+        assert_eq!(row["missing"], Value::Null);
+        assert_eq!(row["blank"], "");
+        let csv = home.run(&["query", name, sql, "--format", "csv"]).ok();
+        assert_eq!(csv.stdout, "id,missing,blank\r\n1,,\"\"\r\n", "{name}");
+        let tsv = home.run(&["query", name, sql, "--format", "tsv"]).ok();
+        assert_eq!(tsv.stdout, "id\tmissing\tblank\n1\t\t\"\"\n", "{name}");
+        let table = home.run(&["query", name, sql]).ok();
+        let lines: Vec<&str> = table.stdout.lines().collect();
+        assert_eq!(lines[0], "id  missing  blank", "{name}");
+        assert_eq!(lines[1], "1   NULL", "{name}: {table:?}");
+    }
+}
+
+/// Ten rows, three shown: said in JSON's field, elsewhere on stderr.
+#[test]
+fn the_row_cap_is_said() {
+    let home = Home::new();
+    let mut targets: Vec<&str> = servers().iter().map(|engine| engine.label()).collect();
+    for engine in servers() {
+        home.server(engine, engine.label());
+    }
+    home.sqlite("Notes");
+    targets.push("Notes");
+    let sql = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 10) \
+               select i from n";
+    for name in targets {
+        let json = home
+            .run(&["query", name, sql, "--format", "json", "--max-rows", "3"])
+            .ok()
+            .json();
+        assert_eq!(json["rows"].as_array().unwrap().len(), 3, "{name}: {json}");
+        assert_eq!(json["truncated"], true, "{name}");
+        assert_eq!(json["row_count"], 3);
+        let csv = home
+            .run(&["query", name, sql, "--format", "csv", "--max-rows=3"])
+            .ok();
+        assert_eq!(csv.stdout.lines().count(), 4, "{name}: {csv:?}");
+        assert!(
+            csv.stderr.contains("only the first 3 rows"),
+            "{name}: {csv:?}"
+        );
+        let all = home
+            .run(&["query", name, sql, "--format", "csv", "--max-rows", "10"])
+            .ok();
+        assert_eq!(all.stdout.lines().count(), 11, "{name}");
+        assert!(all.stderr.is_empty(), "{name}: {all:?}");
+    }
+}
+
+#[test]
+fn writes_need_write_and_destruction_is_refused() {
+    let home = Home::new();
+    let mut targets: Vec<(Option<Engine>, &str)> = Vec::new();
+    for engine in servers() {
+        home.server(engine, engine.label());
+        targets.push((Some(engine), engine.label()));
+    }
+    home.sqlite("Notes");
+    targets.push((None, "Notes"));
+    const TABLE: &str = "kerno_test_k83_write";
+    for (engine, name) in targets {
+        let _scratch = engine.map(|engine| Scratch::new(engine, TABLE));
+        let create = format!("create table {TABLE} (id int primary key, note varchar(20))");
+        home.run(&["query", name, &create])
+            .failed(1, "changes the database, and `kerno query` runs read-only");
+        home.run(&["query", name, &create, "--write"]).ok();
+        let insert = format!("insert into {TABLE} (id, note) values (1, 'one'), (2, 'two')");
+        home.run(&["query", name, &insert])
+            .failed(1, "Add --write to run it");
+        let inserted = home.run(&["query", name, &insert, "--write"]).ok();
+        assert_eq!(inserted.stdout, "2 rows affected.\n", "{name}");
+        let read = home
+            .run(&[
+                "query",
+                name,
+                &format!("select note from {TABLE} order by id"),
+                "--format",
+                "csv",
+            ])
+            .ok();
+        assert_eq!(read.stdout, "note\r\none\r\ntwo\r\n", "{name}");
+        for destructive in [
+            format!("delete from {TABLE}"),
+            format!("update {TABLE} set note = 'x'"),
+            format!("drop table {TABLE}"),
+            format!("truncate table {TABLE}"),
+        ] {
+            // SQLite has no TRUNCATE; the refusal comes first all the same.
+            home.run(&["query", name, &destructive, "--write"])
+                .failed(1, "can remove data for good");
+        }
+        let still = home
+            .run(&[
+                "query",
+                name,
+                &format!("select count(*) as n from {TABLE}"),
+                "--format",
+                "csv",
+            ])
+            .ok();
+        assert_eq!(still.stdout, "n\r\n2\r\n", "{name}");
+        home.run(&[
+            "query",
+            name,
+            &format!("select 1; delete from {TABLE} where id = 1"),
+        ])
+        .failed(1, "holds 2 statements");
+        home.run(&[
+            "query",
+            name,
+            &format!("delete from {TABLE} where id = 1"),
+            "--write",
+        ])
+        .ok();
+    }
+}
+
+/// A function that writes, which the client cannot see: the server's
+/// read-only session refuses it.
+#[test]
+fn the_session_is_read_only_on_the_server() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    home.server(Engine::Postgres, "pg");
+    let shown = home
+        .run(&[
+            "query",
+            "pg",
+            "show transaction_read_only",
+            "--format",
+            "csv",
+        ])
+        .ok();
+    assert_eq!(shown.stdout, "transaction_read_only\r\non\r\n");
+    let _scratch = Scratch::of(Engine::Postgres, "SEQUENCE", "kerno_test_k83_seq");
+    on_server(Engine::Postgres, "CREATE SEQUENCE kerno_test_k83_seq");
+    let next = "select nextval('kerno_test_k83_seq') as n";
+    home.run(&["query", "pg", next])
+        .failed(1, "read-only transaction");
+    let written = home
+        .run(&["query", "pg", next, "--write", "--format", "csv"])
+        .ok();
+    assert_eq!(written.stdout, "n\r\n1\r\n");
+}
+
+#[test]
+fn read_only_and_production_refuse_write() {
+    let home = Home::new();
+    let read_only = ConnectionConfig {
+        name: "Locked".into(),
+        read_only: true,
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&read_only, Some(DB_PASSWORD));
+    let production = ConnectionConfig {
+        name: "Live".into(),
+        environment: PRODUCTION.into(),
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&production, Some(DB_PASSWORD));
+    let careful = ConnectionConfig {
+        name: "Careful".into(),
+        environment: "careful".into(),
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&careful, Some(DB_PASSWORD));
+    let storage = Storage::open(&home.paths().database()).unwrap();
+    let environments = serde_json::json!({ "environments": [{
+        "id": "careful", "name": "Careful", "rules": { "confirm_execute": true }
+    }]});
+    storage.set_setting(SETTINGS_KEY, &environments).unwrap();
+    let insert = "insert into kerno_test_k83_never (id) values (1)";
+    home.run(&["query", "Locked", insert, "--write"])
+        .failed(1, "Connection “Locked” is read-only in Kerno");
+    home.run(&["query", "Live", insert, "--write"])
+        .failed(1, "environment (Production) asks for a confirmation");
+    home.run(&["query", "Careful", insert, "--write"])
+        .failed(1, "environment (Careful) asks for a confirmation");
+    // Reads still run there, read-only.
+    if servers().contains(&Engine::Postgres) {
+        for name in ["Locked", "Live", "Careful"] {
+            home.run(&["query", name, "select 1"]).ok();
+        }
+    }
+}
+
+#[test]
+fn a_timeout_leaves_no_statement_running() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    home.server(Engine::Postgres, "pg");
+    let marker = "kerno_test_k83_timeout";
+    let sql = format!("select pg_sleep(30), '{marker}'");
+    let started = Instant::now();
+    let child = home.start(
+        env!("CARGO_BIN_EXE_kerno"),
+        &["query", "pg", &sql, "--timeout", "3"],
+        None,
+    );
+    wait_until_active(marker);
+    finish(child).failed(1, "ran past --timeout and was stopped on the server");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(active_with(marker), 0);
+}
+
+/// A read with more rows than kept is stopped on the server once the row
+/// past the cap arrives: here 3,000 rows of 10 ms each, five kept.
+#[test]
+fn a_capped_read_is_stopped_on_the_server() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    home.server(Engine::Postgres, "pg");
+    let marker = "kerno_test_k83_cap";
+    let sql = format!("select g, pg_sleep(0.01), '{marker}' from generate_series(1, 3000) g");
+    let started = Instant::now();
+    let run = home
+        .run(&["query", "pg", &sql, "--max-rows", "5", "--format", "csv"])
+        .ok();
+    assert_eq!(run.stdout.lines().count(), 6, "{run:?}");
+    assert!(run.stderr.contains("only the first 5 rows"), "{run:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(active_with(marker), 0);
+}
+
+/// Waits until a statement holding `marker` runs on the PostgreSQL server.
+fn wait_until_active(marker: &str) {
+    let waiting = Instant::now();
+    while active_with(marker) == 0 {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(20),
+            "the statement never started"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_statement_on_the_server() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    home.server(Engine::Postgres, "pg");
+    let marker = "kerno_test_k83_interrupt";
+    let sql = format!("select pg_sleep(30), '{marker}'");
+    let child = home.start(env!("CARGO_BIN_EXE_kerno"), &["query", "pg", &sql], None);
+    let pid = child.id().to_string();
+    let waiting = Instant::now();
+    wait_until_active(marker);
+    let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(sent.success());
+    let run = finish(child).failed(1, "Cancelled: the statement was stopped on the server");
+    assert!(waiting.elapsed() < Duration::from_secs(25), "{run:?}");
+    assert_eq!(active_with(marker), 0);
+}
+
+#[test]
+fn a_password_asked_each_time_comes_on_stdin() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    let asking = ConnectionConfig {
+        name: "Asking".into(),
+        save_password: false,
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&asking, None);
+    home.run(&["query", "Asking", "select 1"])
+        .failed(1, "asks for its password each time");
+    let run = home
+        .run_with_stdin(
+            &[
+                "query",
+                "Asking",
+                "select 1 as one",
+                "--password-stdin",
+                "--format",
+                "csv",
+            ],
+            &format!("{DB_PASSWORD}\n"),
+        )
+        .ok();
+    assert_eq!(run.stdout, "one\r\n1\r\n");
+    // A URL: no saved connection matches it, its password is never shown.
+    let url = "postgres://kerno:k83_wrong_password@127.0.0.1:55432/kerno?sslmode=disable";
+    let wrong = home.run(&["query", url, "select 1"]);
+    assert_eq!(wrong.code, 1, "{wrong:?}");
+    assert!(!wrong.stderr.contains("k83_wrong_password"), "{wrong:?}");
+    assert!(!wrong.stdout.contains("k83_wrong_password"), "{wrong:?}");
+    let bare = "postgres://kerno@127.0.0.1:55432/kerno?sslmode=disable";
+    home.run_with_stdin(
+        &["query", bare, "select 1", "--password-stdin"],
+        DB_PASSWORD,
+    )
+    .ok();
+}
+
+/// `kerno-cli` (Windows' console program) takes the same commands.
+#[test]
+fn kerno_cli_runs_the_same_commands() {
+    let home = Home::new();
+    home.sqlite("Notes");
+    let run = finish(home.start(
+        env!("CARGO_BIN_EXE_kerno-cli"),
+        &["query", "Notes", "select 'a' as x", "--format", "json"],
+        None,
+    ))
+    .ok();
+    assert_eq!(run.json()["rows"][0]["x"], "a");
+    let version = finish(home.start(env!("CARGO_BIN_EXE_kerno-cli"), &["--version"], None)).ok();
+    assert_eq!(
+        version.stdout,
+        format!("kerno {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let usage = finish(home.start(env!("CARGO_BIN_EXE_kerno-cli"), &["query"], None));
+    assert_eq!(usage.code, 2, "{usage:?}");
+}

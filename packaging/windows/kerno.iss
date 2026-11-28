@@ -72,6 +72,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; kerno.exe first: when it cannot be replaced no other file of Kerno's was.
 Source: "{#Source}\kerno.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The command line in a console program (K83, D-149): kerno.exe has no console.
+Source: "{#Source}\kerno-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion

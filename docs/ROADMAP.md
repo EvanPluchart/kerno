@@ -83,6 +83,18 @@ connection dialog, Settings). A preview until the list below is done. Next, in o
 5. Pageant for the agent. (The system OpenSSH tunnel is done, K69, D-138: one `ssh.exe -W` per stream, the
    askpass questions on a proved named pipe, no file of another computer opened.)
 
+## Kerno for agents, next (K83, 2026-11-28)
+
+`kerno connections`, `kerno schema` and `kerno query` are built (K83, D-149): read-only unless `--write`, never a
+statement Kerno would ask about. Next, in this order:
+
+1. **An MCP server** (K86) over the same core (`kerno_core::cli::run`: requests in, rows out, no parsing or
+   printing), with the same rules: the saved connections, the schema levels and one statement a call as tools.
+2. **`--script`**, if asked: several statements in one session, with rules of its own (no `SET` that lifts the
+   read-only state, a stop on the first error, one output per result).
+3. **A palette action "Install the kerno command…"** that links the binary into a folder of the user's `PATH`,
+   shown first, never as administrator (the GUIDE gives the one line today).
+
 ## The AI assistant, next (agreed with the owner, 2026-11-23)
 
 Today (J17) the assistant answers one question at a time: write SQL from a sentence, explain a query, a plan

@@ -95,6 +95,11 @@ const MIGRATIONS: &[&str] = &[
 /// How many filters [`Storage::filters`] keeps for one key.
 pub const FILTERS_KEPT: usize = 20;
 
+/// The key of the app's settings among [`Storage::setting`]'s values: one
+/// JSON value, written by the app; the command line reads its environments
+/// and its choice of secret store (K83).
+pub const SETTINGS_KEY: &str = "settings";
+
 /// Copies of the store taken before a migration that are kept, the newest.
 pub const BACKUPS_KEPT: usize = 3;
 

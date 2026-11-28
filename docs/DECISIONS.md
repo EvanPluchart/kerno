@@ -4637,6 +4637,74 @@ for MySQL 5.1 to 5.7; this is the same for PostgreSQL.
   alone are still written.
 - **Not done.** Event triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
 
+## D-149 — Kerno on the command line: read-only by default, never what the app would ask about (K83; 2026-11-28)
+
+The owner wanted Kerno usable by an agent ("un cli kerno que claude peut utiliser") and left the design to me.
+The command line comes first; an MCP server over the same core is next (K86).
+
+- **Three commands, no window.** `kerno connections`, `kerno schema`, `kerno query` run right after the OpenSSH
+  askpass answer in `main`, before anything of the app: no GPUI, no log, no instance socket, no update check.
+  The work is in `kerno_core::cli::run`, which neither parses nor prints (requests in, typed answers or a
+  `Failure` out), with the drivers handed in by the binary: K86 wraps it without the parser.
+- **One connect path.** The command line goes through `Connector` with the connection's own settings, its
+  secrets read once from the store the settings name (`secrets::stored_secrets`), and the host keys, OpenSSH and
+  password files the app uses (`HostKeyStore::for_kerno`, `OpenSshEnv::of_this_computer`,
+  `PasswordEnv::of_this_computer`). Those three and `stored_secrets` moved out of `main.rs` and
+  `Connections` into `kerno-core`; the app now calls them. An unknown SSH host key is not trusted here (the app
+  asks): the error says to connect once in Kerno. Nothing is written to Kerno's data: no history, no
+  connection, no setting.
+- **Read-only unless `--write`, in two places.** The session opens read-only on the server exactly as a
+  connection flagged read-only does (`read_only` set on the config handed to `Connector`), and the client
+  refuses the statements `sql::classify` reads as writes, as the app does for a read-only connection. The server's
+  refusal covers what the client cannot see (a function that writes, a sequence's `nextval`).
+- **`--write` refused where Kerno would ask first.** On a read-only connection; and where the environment's rules
+  confirm every execution or ask twice before a write, or the environment is the built-in Production whatever its
+  rules. "Confirm data edits" is not one of them: Kerno always asks before applying grid edits, the command line
+  makes none, and the rule is on for Local too (refusing on it would refuse every write). Reads still run on
+  those connections, read-only. A destructive statement as the app classifies it (DROP, TRUNCATE, ALTER, a
+  DELETE or UPDATE without WHERE, a MERGE that deletes) is refused whatever the flags: Kerno shows such a
+  statement and asks, and a command line run by an agent cannot be asked. Each refusal says what to do instead.
+- **One statement a call, no `--script`.** More than one statement is refused. A script in one session reopens
+  what one statement closes: a `SET` that lifts the session's read-only state for the next statement, several
+  result sets in one output, a failure halfway with what ran before it committed. An agent calls once per
+  statement; a script runs in Kerno. `--script` can come later with its own rules.
+- **The row cap stops the statement.** `--max-rows` (1,000 by default) keeps that many rows; a read is stopped on
+  the server once the row past them arrives (`Session::cancel`, then its last events read until the driver says
+  it ended), so a `SELECT` of a large table costs what it printed. A write runs to its end (stopping it would undo
+  it) and its rows past the cap are counted. JSON says the cut in `"truncated"` and `"rows_left_out"` (`null`
+  when a read was stopped: its total is not known); the other formats in one line on standard error, with the
+  server's notices and a write's count, so standard output holds only the rows.
+- **Ctrl-C and `--timeout`** stop the statement the same way, then the process exits 1: none is left running
+  (tested in `pg_stat_activity`). Ctrl-C is tokio's `signal`, a feature of the tokio already in the tree; its
+  crate (`signal-hook-registry`) was in the lock through `process`, and `Cargo.lock` is unchanged.
+- **Passwords.** From where the connection says, through the app's code; never printed, in an error, in a log, or
+  on a command line by Kerno. A connection that asks each time cannot ask here: `--password-stdin` takes the first
+  line of standard input. Not an environment variable: it cannot be cleared once read (`remove_var` is `unsafe`
+  in edition 2024, and the workspace has its one `unsafe`), and the password commands and `ssh` Kerno runs would
+  inherit it. A URL with a password typed on the command line is the user's doing: accepted, and never written
+  back (errors name the connection, never the URL).
+- **What it prints goes to whoever runs it.** An agent sends it to its model; that is the agent's doing. Kerno
+  prints to its standard output and standard error only and sends nothing anywhere (CLAUDE.md §1). The GUIDE
+  says so in these words, and that is why the cap is on by default.
+- **Formats.** `table` (the default: columns aligned, NULL as the settings' NULL text, a line break as `\n`),
+  `json`, `ndjson`, `csv`, `tsv`, the last four through `export::Exporter`, so a value prints as "Copy as" gives it
+  and NULL stays distinct from an empty string in each. `schema` and `connections` have `--json`.
+- **Exit status** 0 done, 1 a failure (connection, SQL, refusal), 2 a usage error. Errors are the app's plain
+  words: for a connection, `error::explain`'s headline and next step, then the raw message; for SQL, the
+  server's message, detail and hint.
+- **The parser is hand-written.** `clap` is not in `Cargo.lock`; three commands and ten options fit in one file
+  with its tests.
+- **Windows: `kerno-cli.exe`.** `kerno.exe` is a windowed program: a console neither waits for it nor shows what
+  it prints, and attaching to the console takes `unsafe` (D-131). A second binary of the `kerno` crate, built for
+  the console, runs the same `cli::main`: scripts get its output, its exit status and Ctrl-C. A forwarder to
+  `kerno.exe` was not chosen: Ctrl-C could not reach a windowed child without `unsafe`. `bundle-windows.sh` checks
+  its `--version` and a `connections` run before packing, puts it in the zip, and checks the installed copy;
+  `kerno.iss` installs it beside `kerno.exe`. On macOS and Linux `kerno` itself takes the commands; `kerno-cli` is
+  built there too (a small link) and its integration test runs there.
+- **Not chosen.** A palette action that installs the command (optional in the task): the GUIDE gives the one-line
+  link into a folder of the user's `PATH` instead. The tree's per-folder filters in `kerno schema`: an agent asks
+  for a level and gets all of it; "Databases shown" is applied, as it decides which databases the account sees.
+
 ## D-148 — A time with a zone is read in the computer's zone, beside the value, never instead (K82; 2026-11-26)
 
 The owner asked to see a time in his own zone in the value viewer when the value has a zone.

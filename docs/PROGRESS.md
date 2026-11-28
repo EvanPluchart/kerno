@@ -2213,3 +2213,19 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   registries (SQL Server is amd64 only and unsupported under emulation; Oracle Free and Cassandra are arm64 too),
   the licences and the vendors' logo rules (Microsoft and Oracle forbid their logos without a licence).
 - What needs the owner's yes is listed there (Y1 to Y11), with ten questions answerable in one word.
+
+## 2026-11-28 — K83: Kerno on the command line
+
+- `kerno connections`, `kerno schema` and `kerno query`, for scripts and agents, without a window (D-149): the
+  saved connections without a secret; the schema tree one level at a time; one statement's rows as a table,
+  JSON, NDJSON, CSV or TSV, 1,000 rows by default and the cut said. Through the app's connect path: what
+  `main.rs` and `Connections` built for it (host keys, OpenSSH, password files, the saved secrets) moved into
+  `kerno-core`, the app calling the same functions.
+- Read-only on the server unless `--write`; with it, refused on a read-only connection and where the environment
+  asks first (Production always); a destructive statement always refused; one statement a call. Ctrl-C and
+  `--timeout` stop the statement on the server. `--password-stdin` for a connection that asks each time.
+- Windows: `kerno-cli.exe`, a console program with the same commands, in the zip and the installer. Not run
+  here: CI builds and packages it.
+- Tests: 14 unit tests in `kerno-core` and 13 runs of the built binary against PostgreSQL, MySQL, MariaDB and a
+  SQLite file, each seen failing under a mutation. Next: the MCP server over the same core (K86).
+

@@ -66,6 +66,11 @@ impl Drivers {
         self
     }
 
+    /// Every driver, for the command line (K83).
+    pub fn all(&self) -> &[Arc<dyn Driver>] {
+        &self.0
+    }
+
     fn get(&self, engine: Engine) -> kerno_core::Result<Arc<dyn Driver>> {
         self.0
             .iter()
@@ -290,19 +295,13 @@ impl Connections {
     /// SSH host keys are looked up in the user's own known-hosts file and
     /// in Kerno's; keys the user accepts are recorded in Kerno's only.
     fn host_keys(&self, trusted_fingerprint: Option<String>, cx: &App) -> HostKeyStore {
-        let kerno_file = AppState::get(cx).paths.known_hosts();
-        HostKeyStore {
-            known_hosts: self
-                .user_known_hosts
-                .iter()
-                .cloned()
-                .chain([kerno_file.clone()])
-                .collect(),
-            learn_into: Some(kerno_file),
+        HostKeyStore::for_kerno(
+            AppState::get(cx).paths.known_hosts(),
+            self.user_known_hosts.clone(),
             trusted_fingerprint,
-            openssh: self.openssh.clone(),
-            password: self.password_env.clone(),
-        }
+            self.openssh.clone(),
+            self.password_env.clone(),
+        )
     }
 
     /// Saved connections, in the user's order.
@@ -441,12 +440,10 @@ impl Connections {
             .get(id)
             .and_then(|runtime| runtime.secrets.clone());
         let store = AppState::get(cx).secrets.clone();
-        let original_id = original.id.clone();
-        let nothing_saved = original.config.engine.is_file() || !original.config.save_password;
+        let saved = original.clone();
         let loading = bridge::spawn_blocking(cx, move || match known {
             Some(secrets) => Ok(secrets),
-            None if nothing_saved => Ok(Secrets::default()),
-            None => secrets::load_secrets(store.as_ref(), &original_id),
+            None => secrets::stored_secrets(store.as_ref(), &saved),
         });
         cx.spawn(async move |this, cx| {
             let secrets = loading.await;
@@ -939,16 +936,9 @@ impl Connections {
         let config = saved.config.clone();
         let connection_id = saved.id.clone();
 
-        let nothing_saved = config.engine.is_file() || !config.save_password;
-        let loading = bridge::spawn_blocking(cx, {
-            let id = connection_id.clone();
-            move || match known_secrets {
-                Some(secrets) => Ok(secrets),
-                // A database file has no secret, and "ask each time" saves
-                // none (`persist`): no store is read (K33).
-                None if nothing_saved => Ok(Secrets::default()),
-                None => secrets::load_secrets(store.as_ref(), &id),
-            }
+        let loading = bridge::spawn_blocking(cx, move || match known_secrets {
+            Some(secrets) => Ok(secrets),
+            None => secrets::stored_secrets(store.as_ref(), &saved),
         });
         let attempt = cx.spawn(async move |this, cx| {
             let secrets = match loading.await {
@@ -968,10 +958,7 @@ impl Connections {
             };
             // A password the user chose not to save is asked for up front
             // rather than discovered through a failed login.
-            if !config.save_password
-                && config.password_source.is_stored()
-                && secrets.password.is_none()
-            {
+            if config.asks_for_password(&secrets) {
                 let _ = this.update(cx, |this, cx| {
                     this.runtime
                         .entry(connection_id.clone())

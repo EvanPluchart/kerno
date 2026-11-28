@@ -59,6 +59,16 @@ pub(crate) const UNCONFIRMED: &str = "the password command of this connection ca
 pub(crate) const IGNORED: &str = " was ignored: ";
 
 impl PasswordEnv {
+    /// The running Kerno's, as the app and the command line read it: the
+    /// user's `PATH` (plus Homebrew's), the home and `PGPASSFILE`.
+    pub fn of_this_computer() -> Self {
+        Self::detect(
+            std::env::var_os("PATH").as_deref(),
+            crate::home::dir(),
+            std::env::var_os("PGPASSFILE").map(PathBuf::from),
+        )
+    }
+
     /// The environment of the running app: `path` is the `PATH` variable,
     /// to which the usual directories are added; `pgpassfile` is
     /// `PGPASSFILE`, or libpq's file on Windows when it is not set.

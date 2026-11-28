@@ -453,6 +453,19 @@ fn key(connection_id: &str, kind: &str) -> String {
     format!("connection/{connection_id}/{kind}")
 }
 
+/// The saved secrets of a connection to connect with: none for a database
+/// file, which has no secret, nor for one set to ask each time, which saves
+/// none, so no store is read (K33); otherwise the store's.
+pub fn stored_secrets(
+    store: &dyn SecretStore,
+    saved: &crate::storage::SavedConnection,
+) -> Result<Secrets> {
+    match saved.config.engine.is_file() || !saved.config.save_password {
+        true => Ok(Secrets::default()),
+        false => load_secrets(store, &saved.id),
+    }
+}
+
 /// Reads the secrets of a connection.
 pub fn load_secrets(store: &dyn SecretStore, connection_id: &str) -> Result<Secrets> {
     Ok(Secrets {

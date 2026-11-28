@@ -1,0 +1,390 @@
+//! Kerno on the command line, for scripts and agents (K83, D-149): `kerno
+//! connections`, `kerno schema` and `kerno query`, without a window.
+//!
+//! Read-only unless `--write` is given, and even then never a statement
+//! Kerno would show and ask about: a command line run by an agent cannot be
+//! asked. What it prints goes to whoever runs it, and an agent sends it on
+//! to its model; nothing else leaves the machine. A password is never
+//! printed, logged, or put on a command line by Kerno.
+//!
+//! [`run`] does the work without parsing or printing, for an MCP server to
+//! wrap (K86); [`args`] reads the command line and [`print`] the answers.
+
+mod args;
+mod print;
+pub mod run;
+
+use std::io::{self, BufRead as _, Read as _, Write as _};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+pub use args::SUBCOMMANDS;
+use args::{Command, Format, QueryArgs, SchemaArgs, Sql};
+use run::{Failure, Kerno, LeftOut, QueryRequest, SchemaRequest};
+
+use crate::config::Secret;
+use crate::driver::Driver;
+
+/// What `kerno-cli --help` prints, and `kerno help`.
+pub const USAGE: &str = "\
+Kerno on the command line: saved connections, their schema, and queries.
+
+Usage: kerno connections [--json]
+       kerno schema <connection> [--database D] [--schema S] [--table T] [--json]
+       kerno query <connection> [options] <SQL | --file FILE | ->
+
+<connection> is a saved connection's name or id, or a connection URL.
+Queries run read-only unless --write is given. `kerno <command> --help`
+says more about each command.
+
+What these commands print goes to whoever runs them: an agent that runs
+them sends it to its model.
+";
+
+/// `kerno connections --help`.
+pub const CONNECTIONS_HELP: &str = "\
+Usage: kerno connections [--json]
+
+Lists the saved connections: name, engine, server or file, database, user,
+environment, read-only, folder and id. Never a password, a passphrase, a key
+or a password command.
+
+  --json    One JSON array, an object per connection.
+
+Examples:
+  kerno connections
+  kerno connections --json
+";
+
+/// `kerno schema --help`.
+pub const SCHEMA_HELP: &str = "\
+Usage: kerno schema <connection> [--database D] [--schema S] [--table T] [--json]
+
+What Kerno's schema tree shows, one level at a time:
+  without options   the databases (the one the connection opens on marked);
+  --database D      its schemas (PostgreSQL), or its tables and views
+                    (MySQL, MariaDB, SQLite: `main`);
+  --schema S        its tables and views, with their kind and row estimate;
+  --table T         its columns (type, nullable, default, key), indexes and
+                    foreign keys, in --schema S or the connection's schema.
+
+  --json            JSON instead of text.
+  --password-stdin  The password is the first line of standard input (for a
+                    connection that asks for it each time).
+
+<connection> is a saved connection's name (exact, else ignoring case when
+only one matches) or its id, or a connection URL (postgres://, mysql://,
+mariadb://). The session is read-only on the server.
+
+Examples:
+  kerno schema \"Shop (local)\" --database shop --schema public
+  kerno schema shop --schema public --table orders --json
+";
+
+/// `kerno query --help`.
+pub const QUERY_HELP: &str = "\
+Usage: kerno query <connection> [options] <SQL | --file FILE | ->
+
+Runs one statement and prints its rows. SQL comes as one argument, from a
+file, or from standard input (-).
+
+  --database D      Run it in database D instead of the connection's own.
+  --format F        table (the default), json, ndjson, csv or tsv. NULL and
+                    an empty string differ in each: null and \"\" in JSON, an
+                    empty field and \"\" in CSV and TSV, the NULL text of
+                    Kerno's settings in the table.
+  --max-rows N      Print at most N rows (default 1000). When rows were left
+                    out, JSON says so in \"truncated\", other formats in a
+                    line on standard error.
+  --timeout SECONDS Stop the statement on the server after this long.
+  --write           Allow a statement that changes data (see below).
+  --password-stdin  The password is the first line of standard input (for a
+                    connection that asks for it each time).
+
+Safety:
+  - The session is read-only on the server, and statements that write are
+    refused, unless --write is given.
+  - With --write too, a read-only connection refuses, and so does a
+    connection whose environment asks before statements run (production
+    does): run those in Kerno.
+  - A statement that can remove data for good (DROP, TRUNCATE, ALTER, or a
+    DELETE or UPDATE without WHERE) is always refused: Kerno asks before
+    running one, and a command line cannot be asked.
+  - One statement a call: SQL holding several is refused.
+  - Ctrl-C and --timeout stop the statement on the server.
+
+Exit status: 0 done, 1 a failure (connection, SQL, refusal), 2 a usage error.
+
+Examples:
+  kerno query shop \"select id, email from customers limit 5\" --format json
+  echo \"update orders set state = 'paid' where id = 42\" | kerno query shop --write -
+";
+
+/// Whether the arguments after the program name are a command of this
+/// module (the app opens its window for the others).
+pub fn is_command(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|first| SUBCOMMANDS.contains(&first.as_str()))
+}
+
+/// Runs the command the arguments after the program name give, with the
+/// drivers the program was built with; returns the exit status. Every
+/// session, tunnel and task it opened is closed when it returns.
+pub fn main(args: &[String], drivers: &[Arc<dyn Driver>]) -> i32 {
+    let command = match args::parse(args) {
+        Ok(Command::Help(text)) => {
+            let _ = write!(io::stdout(), "{text}");
+            return 0;
+        }
+        Ok(command) => command,
+        Err(message) => {
+            let about = args
+                .first()
+                .filter(|first| SUBCOMMANDS.contains(&first.as_str()));
+            let help = about.map_or("kerno help".to_string(), |command| {
+                format!("kerno {command} --help")
+            });
+            eprintln!("kerno: {message}\nTry `{help}`.");
+            return 2;
+        }
+    };
+    match execute(command, drivers) {
+        Ok(()) => 0,
+        Err(Failure::Usage(message)) => {
+            eprintln!("kerno: {message}");
+            2
+        }
+        Err(failure) => {
+            eprintln!("kerno: {failure}");
+            1
+        }
+    }
+}
+
+fn execute(command: Command, drivers: &[Arc<dyn Driver>]) -> Result<(), Failure> {
+    let kerno = Kerno::open()?;
+    match command {
+        Command::Connections { json } => printed(print::connections(
+            &mut io::stdout().lock(),
+            &kerno.summaries(),
+            &kerno.environments,
+            json,
+        )),
+        Command::Schema(schema) => run_schema(&kerno, drivers, schema),
+        Command::Query(query) => run_query(&kerno, drivers, query),
+        Command::Help(_) => Ok(()),
+    }
+}
+
+/// A printing error: a reader that went away (`| head`) is no failure.
+fn printed(result: io::Result<()>) -> Result<(), Failure> {
+    match result {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(Failure::Failed(format!(
+            "The output could not be written: {error}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The first line of standard input, when `--password-stdin` asks for it.
+fn password(asked: bool) -> Result<Option<Secret>, Failure> {
+    if !asked {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| Failure::Failed(format!("Standard input could not be read: {error}")))?;
+    let line = line.trim_end_matches(['\n', '\r']);
+    match line.is_empty() {
+        true => Err(Failure::Usage(
+            "--password-stdin: standard input holds no password".into(),
+        )),
+        false => Ok(Some(Secret::new(line))),
+    }
+}
+
+/// The runtime the drivers need: two workers, the command line's alone.
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::Failed(format!("Kerno could not start its workers: {error}")))
+}
+
+/// Runs `work` on a runtime of its own with Ctrl-C watched: the future
+/// `work` is given resolves at the first Ctrl-C. The runtime is shut down,
+/// its tunnels and tasks with it, before this returns.
+fn with_runtime<T>(work: impl AsyncFnOnce(Interrupt) -> Result<T, Failure>) -> Result<T, Failure> {
+    let runtime = runtime()?;
+    let outcome = runtime.block_on(async {
+        let (said, heard) = watch::channel(false);
+        // Ctrl-C no longer ends the process at once: the statement is
+        // stopped on the server first.
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = said.send(true);
+            }
+        });
+        work(Interrupt(heard)).await
+    });
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    outcome
+}
+
+/// Resolves at the first Ctrl-C.
+#[derive(Clone)]
+struct Interrupt(watch::Receiver<bool>);
+
+impl Interrupt {
+    async fn heard(mut self) {
+        // No Ctrl-C to hear: never.
+        if self.0.wait_for(|heard| *heard).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The deadline of `--timeout`, from now.
+fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.map(|timeout| Instant::now() + timeout)
+}
+
+/// `opening` (a connection), unless Ctrl-C or the deadline comes first.
+async fn bounded<T>(
+    opening: impl Future<Output = Result<T, Failure>>,
+    interrupt: Interrupt,
+    deadline: Option<Instant>,
+) -> Result<T, Failure> {
+    let late = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        open = opening => open,
+        () = interrupt.heard() => Err(Failure::Failed("Cancelled before the connection opened.".into())),
+        () = late => Err(Failure::Failed(
+            "The connection did not open within --timeout.".into(),
+        )),
+    }
+}
+
+fn run_schema(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: SchemaArgs) -> Result<(), Failure> {
+    let target = kerno.find(&args.target.connection)?;
+    let secrets = kerno.secrets(&target, password(args.target.password_stdin)?)?;
+    let request = SchemaRequest {
+        database: args.target.database.clone(),
+        schema: args.schema,
+        table: args.table,
+    };
+    let answer = with_runtime(async |interrupt| {
+        let database = request.database.as_deref();
+        let opening = kerno.connect(drivers, &target, secrets, false, database);
+        let open = bounded(opening, interrupt.clone(), None).await?;
+        let answer = tokio::select! {
+            answer = run::schema(&open.session, &target, &request) => answer,
+            () = interrupt.heard() => Err(Failure::Failed("Cancelled.".into())),
+        };
+        open.session.close().await;
+        answer
+    })?;
+    printed(print::schema(&mut io::stdout().lock(), &answer, args.json))
+}
+
+fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Result<(), Failure> {
+    let target = kerno.find(&args.target.connection)?;
+    // Refused before anything is read or sent.
+    if args.write
+        && let Some(refusal) = kerno.write_refusal(&target)
+    {
+        return Err(refusal.into());
+    }
+    let sql = match &args.sql {
+        Sql::Text(text) => text.clone(),
+        Sql::File(file) => std::fs::read_to_string(file).map_err(|error| {
+            Failure::Failed(format!(
+                "The file {} could not be read: {error}",
+                file.display()
+            ))
+        })?,
+        Sql::Stdin => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text).map_err(|error| {
+                Failure::Failed(format!("Standard input could not be read: {error}"))
+            })?;
+            text
+        }
+    };
+    let sql = run::statement(&sql, target.saved.config.engine, args.write)?;
+    let secrets = kerno.secrets(&target, password(args.target.password_stdin)?)?;
+    let deadline = deadline(args.timeout);
+    let request = QueryRequest {
+        sql,
+        max_rows: args.max_rows,
+        deadline,
+    };
+    let format = args.format;
+    let null_text = kerno.null_text.clone();
+    with_runtime(async |interrupt| {
+        let database = args.target.database.as_deref();
+        let opening = kerno.connect(drivers, &target, secrets, args.write, database);
+        let open = bounded(opening, interrupt.clone(), deadline).await?;
+        let outcome = run::query(&open.session, &request, interrupt.heard()).await;
+        let outcome = outcome.and_then(|rows| {
+            let mut out = io::stdout().lock();
+            printed(print::rows(
+                &mut out,
+                &rows,
+                format,
+                open.session.dialect(),
+                &null_text,
+            ))?;
+            drop(out);
+            say_on_stderr(&rows, format, request.max_rows);
+            Ok(())
+        });
+        open.session.close().await;
+        outcome
+    })
+}
+
+/// What the rows' format does not hold, on standard error: rows left out,
+/// the count a statement without rows changed, the server's notices.
+fn say_on_stderr(rows: &run::Rows, format: Format, max_rows: u64) {
+    if format == Format::Json {
+        return;
+    }
+    let mut err = io::stderr().lock();
+    for notice in &rows.notices {
+        let _ = writeln!(err, "kerno: {}: {}", notice.severity, notice.message);
+    }
+    match rows.left_out {
+        Some(LeftOut::More) => {
+            let _ = writeln!(
+                err,
+                "kerno: only the first {max_rows} rows are shown: the statement had more, and was \
+                 stopped. Give --max-rows to see more."
+            );
+        }
+        Some(LeftOut::Counted(count)) => {
+            let _ = writeln!(
+                err,
+                "kerno: {count} more rows were left out (--max-rows {max_rows})."
+            );
+        }
+        _ => {}
+    }
+    if rows.columns.is_empty()
+        && format != Format::Table
+        && let Some(count) = rows.rows_affected
+    {
+        let _ = writeln!(err, "kerno: {count} rows affected.");
+    }
+}
