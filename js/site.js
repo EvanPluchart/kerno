@@ -1,9 +1,13 @@
-// Kerno landing page. Everything here is an enhancement: the page reads, the environment switch
-// and the feature list work without this file (they are radio inputs styled in site.css).
+// Kerno landing page. Everything here is an enhancement: without this file the page reads, with
+// captures of the app where the live window would be.
 
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const root = document.documentElement;
+
+// docs/BENCH.md: 264 ms from launch to a usable window, median of 30 cold starts.
+const START_MS = 264;
 
 // Scroll reveals: elements that enter together are staggered.
 const seen = new IntersectionObserver((entries) => {
@@ -14,61 +18,159 @@ const seen = new IntersectionObserver((entries) => {
     e.target.classList.add('in');
     seen.unobserve(e.target);
   }
-}, { rootMargin: '0px' });
+});
 $$('[data-r]').forEach((el) => seen.observe(el));
 
-// Hero: the window rises a little as the page scrolls. Whole pixels, so the capture stays sharp.
-const stage = $('.hero-stage');
-if (stage && !still) {
-  let queued = false;
-  const rise = () => {
-    queued = false;
-    const p = (stage.getBoundingClientRect().top - innerHeight * 0.2) / (innerHeight * 0.45);
-    stage.style.setProperty('--y', `${Math.round(Math.min(1, Math.max(0, p)) * 16)}px`);
+// A figure that counts up for the measured start-up time.
+const count = (el, done) => {
+  const t0 = performance.now();
+  const tick = (now) => {
+    const t = Math.min(START_MS, now - t0);
+    el.textContent = Math.round(t);
+    if (t < START_MS) requestAnimationFrame(tick); else done?.();
   };
-  addEventListener('scroll', () => { if (!queued) { queued = true; requestAnimationFrame(rise); } }, { passive: true });
-  addEventListener('resize', rise);
-  rise();
+  requestAnimationFrame(tick);
+};
+
+// ---------------------------------------------------------------- Hero: the app opens
+// The stage starts with the app's icon alone; the window opens in START_MS, as the app does.
+const desk = $('.desk'), deskMs = $('.desk [data-ms]');
+let opening = false;
+const openDesk = () => {
+  if (opening) return;
+  opening = true;
+  desk.classList.add('closed');
+  deskMs.textContent = '0';
+  setTimeout(() => desk.classList.add('press'), 350);
+  setTimeout(() => {
+    desk.classList.remove('closed', 'press');
+    count(deskMs, () => { opening = false; });
+  }, 520);
+};
+if (still || scrollY > 200 || !matchMedia('(min-width: 1100px)').matches) desk.classList.remove('closed');
+else {
+  const poster = $('.poster img', desk);
+  if (poster.complete) openDesk(); else { poster.addEventListener('load', openDesk, { once: true }); setTimeout(openDesk, 1500); }
 }
+$('.desk-again').addEventListener('click', openDesk);
 
-// docs/BENCH.md: 279 ms from launch to a usable window, median of 30 cold starts.
-const START_MS = 279;
+// ---------------------------------------------------------------- The live window
+// One interactive copy of the Kerno window (js/kui.js), on wide screens only. It lives in the
+// host nearest to the middle of the screen: the hero's, the tour's (pinned beside the steps) or
+// the toolbox's. Elsewhere, and until it has loaded, the hosts show captures.
+const hosts = { hero: $('#host-hero'), tour: $('#host-tour'), toolbox: $('#host-toolbox') };
+const steps = $$('.step'), cards = $$('.card'), tourStage = $('.tour-stage');
+const wide = matchMedia('(min-width: 1100px)');
+let demo = null, where = null, step = steps[0], tool = 'structure';
 
-// Hero: the window appears in that time, and a line under it says so (only when it did).
-const heroWindow = $('.hero-window'), heroTag = $('.hero-tag');
-if (heroWindow && !still && scrollY < 40) {
-  heroWindow.classList.add('opening');
-  const open = () => setTimeout(() => {
-    heroWindow.classList.add('opened');
-    heroWindow.classList.remove('opening');
-    setTimeout(() => { heroTag.hidden = false; }, START_MS + 200);
-  }, 650);
-  const img = $('img', heroWindow);
-  if (img.complete) open(); else img.addEventListener('load', open, { once: true });
-}
+const stateFor = (place) => (place === 'tour' ? step.dataset.state : place === 'toolbox' ? tool : 'editor');
+const mark = () => {
+  steps.forEach((li) => li.classList.toggle('on', li === step));
+  tourStage.classList.toggle('prod', step.dataset.state === 'production');
+  cards.forEach((c) => c.classList.toggle('on', $('.pick', c).dataset.open === tool));
+};
+const move = (place, byVisitor = false) => {
+  if (!demo) return;
+  if (place !== where) { where = place; demo.mount(hosts[place]); }
+  demo.show(stateFor(place), byVisitor);
+};
+// The host whose middle is nearest to the middle of the screen, among those on screen.
+const nearest = () => {
+  let best = where, dist = Infinity;
+  for (const [place, el] of Object.entries(hosts)) {
+    const r = el.getBoundingClientRect();
+    if (r.height === 0 || r.bottom < 80 || r.top > innerHeight - 80) continue;
+    const d = Math.abs((r.top + r.bottom) / 2 - innerHeight / 2);
+    if (d < dist) { dist = d; best = place; }
+  }
+  return best;
+};
+let queued = false;
+const follow = () => { queued = false; const place = nearest(); if (place && place !== where) move(place); };
+const onScroll = () => { if (!queued) { queued = true; requestAnimationFrame(follow); } };
 
-// Fast: a clock that runs for the same time.
-const clock = $('.clock'), ms = $('[data-ms]'), replay = $('.replay');
-if (clock && !still) {
+// Tour: the step crossing the middle of the screen sets what the window shows.
+const stepWatch = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting || e.target === step) continue;
+    step = e.target;
+    mark();
+    if (where === 'tour') move('tour');
+  }
+}, { rootMargin: '-45% 0px -45% 0px' });
+steps.forEach((li) => {
+  li.addEventListener('click', () => { if (demo && li !== step) li.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' }); });
+});
+// Hero: the chips above the window are shortcuts to what it can do.
+// They act once: scrolling back to the hero later brings the editor forward again.
+$$('.desk-try button').forEach((chip) => chip.addEventListener('click', () => {
+  if (!demo) return;
+  if (where !== 'hero') { where = 'hero'; demo.mount(hosts.hero); }
+  demo.show(chip.dataset.scene, true);
+}));
+// The page promises ⌘K: it opens the window's command palette from anywhere on the page too (the
+// window handles the key itself when the focus is inside it).
+addEventListener('keydown', (e) => {
+  if (!demo || !where || !e.isTrusted || e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k') return;
+  const r = hosts[where].getBoundingClientRect();
+  if (root.classList.contains('has-demo') && r.bottom > 120 && r.top < innerHeight - 120) {
+    // Hand the key to the window: its own handler opens an empty palette and takes the focus.
+    e.preventDefault();
+    hosts[where].querySelector('.kui')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }));
+  }
+});
+// Toolbox: a tile picks what the window shows.
+cards.forEach((card) => $('.pick', card).addEventListener('click', (e) => {
+  tool = e.currentTarget.dataset.open;
+  mark();
+  move('toolbox', true);
+}));
+// The visitor changed the window's state from inside it (a menu, the palette): follow along.
+document.addEventListener('kui:change', (e) => {
+  const name = e.detail?.name;
+  if (where === 'toolbox' && cards.some((c) => $('.pick', c).dataset.open === name)) { tool = name; mark(); }
+});
+
+const startDemo = () => {
+  demo = window.kernoDemo;
+  if (!demo || !wide.matches) return;
+  root.classList.add('has-demo');
+  mark();
+  steps.forEach((li) => stepWatch.observe(li));
+  addEventListener('scroll', onScroll, { passive: true });
+  addEventListener('resize', onScroll);
+  // Layout changed (the tour became two columns): place the window once it has settled.
+  requestAnimationFrame(() => move(nearest() || 'hero'));
+};
+const loadDemo = () => {
+  if (!wide.matches || loadDemo.asked) return;
+  loadDemo.asked = true;
+  const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'css/kui.css' });
+  sheet.onload = () => {
+    if (window.kernoDemo) startDemo(); else document.addEventListener('kui:ready', startDemo, { once: true });
+    import('./kui.js').catch(() => {});
+  };
+  document.head.append(sheet);
+};
+loadDemo();
+wide.addEventListener('change', () => {
+  if (wide.matches) { if (demo) { root.classList.add('has-demo'); move(nearest() || 'hero'); } else loadDemo(); }
+  else root.classList.remove('has-demo');
+});
+
+// ---------------------------------------------------------------- Fast
+// The clock runs for the measured cold start; its bar fills in the same time.
+const clock = $('.clock'), clockMs = $('.clock [data-ms]'), replay = $('.replay');
+if (still) replay.hidden = true;
+else {
   let busy = false;
   const play = () => {
     if (busy) return;
     busy = true;
     clock.dataset.state = 'idle';
-    ms.textContent = '0';
-    setTimeout(() => {
-      clock.dataset.state = 'done';
-      const t0 = performance.now();
-      const tick = (now) => {
-        const t = Math.min(START_MS, now - t0);
-        ms.textContent = Math.round(t);
-        if (t < START_MS) requestAnimationFrame(tick); else busy = false;
-      };
-      requestAnimationFrame(tick);
-    }, 600);
+    clockMs.textContent = '0';
+    setTimeout(() => { clock.dataset.state = 'done'; count(clockMs, () => { busy = false; }); }, 600);
   };
-  // At rest the clock shows the measured figure and a full bar.
-  replay.hidden = false;
   replay.addEventListener('click', play);
   const once = new IntersectionObserver(([e]) => { if (e.isIntersecting) { once.disconnect(); play(); } }, { threshold: 0.8 });
   once.observe(clock);
@@ -77,41 +179,30 @@ if (clock && !still) {
 // The recording of the million-row scroll: the poster of the visitor's theme, and it plays while
 // it is on screen. Without this script, or with reduced motion, it keeps its controls.
 const reel = $('.reel video');
-if (reel) {
-  const theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  reel.poster = `img/video/scroll-${matchMedia('(max-width: 720px)').matches ? '' : 'wide-'}${theme}.webp`;
-  if (!still) {
-    reel.controls = false;
-    new IntersectionObserver(([e]) => { if (e.isIntersecting) reel.play().catch(() => { reel.controls = true; }); else reel.pause(); }, { threshold: 0.5 }).observe(reel);
-  }
+const theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+reel.poster = `img/video/scroll-${matchMedia('(max-width: 720px)').matches ? '' : 'wide-'}${theme}.webp`;
+if (!still) {
+  reel.controls = false;
+  new IntersectionObserver(([e]) => { if (e.isIntersecting) reel.play().catch(() => { reel.controls = true; }); else reel.pause(); }, { threshold: 0.5 }).observe(reel);
 }
 
-// Safe on production: the switch flips once by itself when the window is in view, so the visitor
-// sees the window turn red; after that it is theirs.
-const safe = $('.safe');
-if (safe && !still) {
-  let touched = false;
-  ['pointerdown', 'keydown'].forEach((ev) => safe.addEventListener(ev, () => { touched = true; }));
-  const seenSafe = new IntersectionObserver(([e]) => {
-    if (!e.isIntersecting) return;
-    seenSafe.disconnect();
-    setTimeout(() => { if (!touched) $('input[value="production"]', safe).checked = true; }, 900);
-  }, { threshold: 0.6 });
-  seenSafe.observe($('.safe-stage', safe));
-}
-
-// On a phone the download is for another machine: the main button shares the page instead.
+// ---------------------------------------------------------------- Download
+// Lead with the visitor's system. On a phone the download is for another machine: share the page.
+const ua = navigator.userAgent;
+const os = /Windows/.test(ua) ? 'windows' : /Linux|X11/.test(ua) && !/Android/.test(ua) ? 'linux' : 'mac';
+const label = { mac: 'Download for macOS', linux: 'Download for Linux', windows: 'Download for Windows' }[os];
+$$('[data-os-label]').forEach((el) => { el.textContent = label; });
+$(`.systems [data-os="${os}"]`)?.classList.add('me');
 if (navigator.share && matchMedia('(max-width: 720px) and (pointer: coarse)').matches) {
-  $$('[data-download] .btn.primary').forEach((btn) => {
-    $('span', btn).textContent = 'Send it to my computer';
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      navigator.share({ title: document.title, url: location.href }).catch(() => {});
-    });
+  const btn = $('[data-download] .btn.primary');
+  $('span', btn).textContent = 'Send it to my computer';
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    navigator.share({ title: document.title, url: location.href }).catch(() => {});
   });
 }
 
-// The two commands of the download notes can be copied.
+// The commands in the answers can be copied.
 if (navigator.clipboard) {
   $$('.cmd').forEach((cmd) => {
     const text = cmd.textContent;
@@ -122,37 +213,6 @@ if (navigator.clipboard) {
     }, () => {}));
     cmd.append(btn);
   });
-}
-
-// The interactive window of the Features section: only on wide screens, and only once the
-// visitor comes near it. Its stylesheet is in place before the module builds the window.
-const kuiMount = $('[data-kui]');
-if (kuiMount) {
-  const wide = matchMedia('(min-width: 861px)');
-  let asked = false;
-  const load = () => {
-    if (asked || !wide.matches) return;
-    asked = true;
-    const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'css/kui.css' });
-    sheet.onload = () => import('./kui.js');
-    document.head.append(sheet);
-  };
-  const near = new IntersectionObserver(([e]) => { if (e.isIntersecting) { near.disconnect(); load(); wide.addEventListener('change', load); } }, { rootMargin: '1200px 0px' });
-  near.observe(kuiMount.parentElement);
-}
-
-// Download buttons: lead with the visitor's system.
-if (/Linux|X11/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)) {
-  $$('[data-download]').forEach((group) => {
-    const mac = $('[data-os="mac"]', group), linux = $('[data-os="linux"]', group);
-    linux.className = 'btn primary';
-    mac.className = 'btn quiet';
-    linux.prepend($('svg', mac));
-    $('span', linux).textContent = 'Download for Linux';
-    $('span', mac).textContent = 'macOS';
-    group.prepend(linux);
-  });
-  $$('[data-mac-only]').forEach((el) => { el.hidden = true; });
 }
 
 window.kernoReady = true;

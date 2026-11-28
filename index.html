@@ -3,15 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kerno: the fast, native database client for PostgreSQL and MySQL</title>
-<meta name="description" content="Kerno is a native database client for PostgreSQL, MySQL and MariaDB on macOS and Linux. It opens in about 0.3 seconds and is free and open source.">
+<title>Kerno: fast, native SQL client for PostgreSQL, MySQL, MariaDB and SQLite</title>
+<meta name="description" content="Kerno is a fast, native SQL database client for PostgreSQL, MySQL, MariaDB and SQLite on macOS, Linux and Windows. Open source, written in Rust. Try it in the page.">
 <link rel="canonical" href="https://evanpluchart.github.io/kerno/">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Kerno: your database, without the wait">
-<meta property="og:description" content="A native database client for PostgreSQL, MySQL and MariaDB on macOS and Linux. Free and open source.">
+<meta property="og:site_name" content="Kerno">
+<meta property="og:title" content="Kerno: a fast, native SQL client. Your database, without the wait">
+<meta property="og:description" content="A native SQL database client for PostgreSQL, MySQL, MariaDB and SQLite, on macOS, Linux and Windows. Try it in the page: the window is live. Free and open source.">
 <meta property="og:url" content="https://evanpluchart.github.io/kerno/">
 <meta property="og:image" content="https://evanpluchart.github.io/kerno/img/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Kerno window: a schema tree and a SQL editor with its completion list, under the words Your database, without the wait.">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Kerno: a fast, native SQL client for PostgreSQL, MySQL, MariaDB and SQLite">
+<meta name="twitter:description" content="Open source, written in Rust, on macOS, Linux and Windows. Try it in the page: the window is live.">
+<meta name="twitter:image" content="https://evanpluchart.github.io/kerno/img/og.png">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0E1116" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#FAFBF6" media="(prefers-color-scheme: light)">
@@ -27,7 +34,7 @@
 </script>
 <script type="module" src="js/site.js"></script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Kerno","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"0.1.0","description":"A native, open-source database client for PostgreSQL, MySQL and MariaDB.","license":"https://spdx.org/licenses/MIT.html","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"url":"https://evanpluchart.github.io/kerno/","downloadUrl":"https://github.com/EvanPluchart/kerno/releases/latest","author":{"@type":"Person","name":"Evan Pluchart"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Kerno","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"A fast, native, open-source SQL database client for PostgreSQL, MySQL, MariaDB and SQLite, written in Rust.","license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"url":"https://evanpluchart.github.io/kerno/","downloadUrl":"https://github.com/EvanPluchart/kerno/releases/latest","author":{"@type":"Person","name":"Evan Pluchart"},"alternateName":"Kerno SQL client","applicationSubCategory":"Database client","image":"https://evanpluchart.github.io/kerno/img/og.png","screenshot":"https://evanpluchart.github.io/kerno/img/shots/hero-dark.webp","sameAs":["https://github.com/EvanPluchart/kerno"],"featureList":["SQL editor with schema-aware completion","Schema navigator","Inline data editing with SQL preview","EXPLAIN plan tree","Table designer","Import and export","Backup and restore","SSH tunnels and TLS"]}
 </script>
 </head>
 <body>
@@ -42,101 +49,126 @@
       </picture>
     </a>
     <nav aria-label="Sections">
-      <a href="#safety">Safety</a>
+      <a href="#tour">Tour</a>
       <a href="#speed">Speed</a>
-      <a href="#features">Features</a>
+      <a href="#toolbox">Toolbox</a>
       <a href="#faq">Questions</a>
       <a class="nav-gh" href="https://github.com/EvanPluchart/kerno">GitHub</a>
     </nav>
-    <a class="btn small primary" href="https://github.com/EvanPluchart/kerno/releases/latest">Download</a>
+    <a class="btn small primary" href="#download">Download</a>
   </div>
 </header>
 
 <main id="main">
 
+<!-- 1. The app itself, live. On wide screens js/kui.js mounts an interactive copy of the Kerno
+     window over the capture below; phones and no-script visitors keep the capture. -->
 <section class="hero" id="top">
   <div class="wrap">
     <div class="hero-top">
       <h1><span class="line"><span>Your database,</span></span> <span class="line"><span>without the wait.</span></span></h1>
       <div class="hero-side">
-        <p class="lede">A native database client for PostgreSQL, MySQL and MariaDB on macOS and Linux: a full toolbox that opens in 0.3 seconds.</p>
+        <p class="lede">A native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, on macOS, Linux and Windows. Free and open source.</p>
         <div class="cta-buttons" data-download>
-          <a class="btn primary" data-os="mac" href="https://github.com/EvanPluchart/kerno/releases/latest">
+          <a class="btn primary" href="https://github.com/EvanPluchart/kerno/releases/latest">
             <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 3v10m0 0 4.5-4.5M10 13 5.5 8.5M4 17h12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>Download for macOS</span>
+            <span data-os-label>Download for macOS</span>
           </a>
-          <a class="btn quiet" data-os="linux" href="https://github.com/EvanPluchart/kerno/releases/latest"><span>Linux</span></a>
+          <a class="btn quiet" href="#download">Other systems</a>
         </div>
       </div>
-      <div class="hero-meta">
-        <p class="cta-note"><span class="nw">Free · Open source · <a href="https://github.com/EvanPluchart/kerno/releases">v0.1.0</a><span data-mac-only> · 24 MB</span></span></p>
-        <p class="cta-note more">For Apple silicon Macs and arm64 Linux. MIT or Apache-2.0, with checksums for every release.<span data-mac-only> <a href="#faq">Not notarised yet</a>.</span></p>
-      </div>
     </div>
-    <div class="stage hero-stage">
-      <picture class="window hero-window">
-        <!-- Phones get the editor and its results, at a size that reads. -->
-        <source media="(max-width: 720px) and (prefers-color-scheme: light)" srcset="img/shots/ph-hero-light.webp" width="900" height="820">
-        <source media="(max-width: 720px)" srcset="img/shots/ph-hero-dark.webp" width="900" height="820">
-        <source media="(prefers-color-scheme: light)" srcset="img/shots/hero-1180-light.webp 1180w, img/shots/hero-light.webp 2360w" sizes="(min-width: 1360px) 1180px, 86vw">
-        <img src="img/shots/hero-1180-dark.webp" srcset="img/shots/hero-1180-dark.webp 1180w, img/shots/hero-dark.webp 2360w" sizes="(min-width: 1360px) 1180px, 86vw" width="2360" height="1434" fetchpriority="high" alt="The Kerno window: the schema tree of a shop database on the left, a SQL query in the editor, and its result rows in the grid below.">
-      </picture>
-    </div>
-    <p class="hero-tag" hidden>This window appeared in <b>279 ms</b>: Kerno’s measured launch time.</p>
-  </div>
-</section>
 
-<section class="safe" id="safety">
-  <div class="wrap safe-grid">
-    <div class="safe-text">
-      <h2 data-r>Production looks like production.</h2>
-      <p class="say" data-r>Flip the switch. The window’s chrome turns red, and every statement asks before it runs.</p>
-      <fieldset class="switch" data-r>
-        <legend class="vh">Environment of the connection</legend>
-        <label><input type="radio" name="env" value="local" checked><span>Local</span></label>
-        <label><input type="radio" name="env" value="production"><span>Production</span></label>
-      </fieldset>
-      <p class="safe-caption" data-r>
-        <span class="when-local">On a local connection your statement just runs.</span>
-        <span class="when-prod">On production, Kerno shows the SQL and waits for your yes. Twice, when it changes data.</span>
-      </p>
-      <ul class="rules" data-r>
-        <li>Environments are yours: name them, colour them, set their rules.</li>
-        <li>Confirm every statement, or only the ones that change data.</li>
-        <li>Read-only connections are read-only on the server too.</li>
-        <li>A transaction left idle is rolled back after the delay you choose.</li>
-      </ul>
-    </div>
-    <div class="stage safe-stage" data-r>
-      <div class="flip">
-        <picture class="window shot-local">
-          <source media="(prefers-color-scheme: light)" srcset="img/shots/flip-local-light.webp">
-          <img src="img/shots/flip-local-dark.webp" width="2000" height="1254" loading="lazy" alt="A local connection in Kerno: a neutral window, a DELETE statement in the editor above the rows it would remove.">
-        </picture>
-        <picture class="window shot-prod">
-          <source media="(prefers-color-scheme: light)" srcset="img/shots/flip-prod-light.webp">
-          <img src="img/shots/flip-prod-dark.webp" width="2000" height="1254" loading="lazy" alt="A production connection in Kerno: the tab, the editor frame, the connection in the toolbar and the status bar are red. The editor holds a DELETE statement, above the rows it would remove.">
+    <div class="stage desk closed">
+      <div class="desk-bar">
+        <div class="desk-try demo-only">
+          <p class="desk-live"><i aria-hidden="true"></i><b>This window is live.</b> Click anything, or start here:</p>
+          <button type="button" data-scene="navigator">Open a table</button>
+          <button type="button" data-scene="editor">Run a query</button>
+          <button type="button" data-scene="edits">Edit a cell</button>
+          <button type="button" data-scene="explain">Explain a query</button>
+          <button type="button" data-scene="production">Go to production</button>
+          <button type="button" data-scene="palette">Press <kbd>⌘K</kbd></button>
+        </div>
+        <p class="desk-live no-demo">The real app, in a capture. On a larger screen this window is live.</p>
+        <p class="desk-clock"><span class="js-only">Opened in <b><span data-ms>264</span> ms</b>, its measured cold start.</span>
+          <button class="desk-again js-only" type="button">Open it again</button></p>
+      </div>
+      <img class="desk-icon" src="img/brand/kerno-app-icon.svg" width="112" height="112" alt="" aria-hidden="true">
+      <div class="host" id="host-hero">
+        <picture class="poster">
+          <source media="(max-width: 720px) and (prefers-color-scheme: light)" srcset="img/shots/ph-hero-light.webp" width="900" height="820">
+          <source media="(max-width: 720px)" srcset="img/shots/ph-hero-dark.webp" width="900" height="820">
+          <source media="(prefers-color-scheme: light)" srcset="img/shots/hero-1180-light.webp 1180w, img/shots/hero-light.webp 2360w" sizes="(min-width: 1360px) 1224px, 90vw">
+          <img src="img/shots/hero-1180-dark.webp" srcset="img/shots/hero-1180-dark.webp 1180w, img/shots/hero-dark.webp 2360w" sizes="(min-width: 1360px) 1224px, 90vw" width="2360" height="1434" fetchpriority="high" alt="The Kerno window: the schema tree of a shop database on the left, a SQL query in the editor, and its result rows in the grid below.">
         </picture>
       </div>
-      <picture class="confirm">
-        <source media="(prefers-color-scheme: light)" srcset="img/shots/dialog-light.webp">
-        <img src="img/shots/dialog-dark.webp" width="1118" height="434" loading="lazy" alt="Kerno’s confirmation on production: Run this statement on Production? It changes the database. The DELETE statement is shown, with Cancel and Run, and a note that you will be asked twice.">
-      </picture>
     </div>
   </div>
 </section>
 
+<!-- 2. The tour: the same live window, pinned, changes state with each step. -->
+<section class="tour" id="tour">
+  <div class="wrap">
+    <div class="tour-head">
+      <h2 data-r>A day’s work, in five moves.</h2>
+      <p class="say" data-r><span class="demo-only">Scroll: the window follows. Stop anywhere and use it.</span><span class="no-demo">From the first click on a table to a statement you would rather not run by accident.</span></p>
+    </div>
+    <div class="tour-grid">
+      <ol class="steps">
+        <li class="step" data-state="navigator">
+          <h3>Find anything.</h3>
+          <p>Every database, schema, table and function sits in one tree, with its size beside it. Right-click any of them.</p>
+          <p class="try demo-only">Try it: double-click a table to open it, or right-click anything in the tree.</p>
+          <picture class="shot"><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-navigator-light.webp"><img src="img/shots/ph-navigator-dark.webp" width="854" height="706" loading="lazy" alt="The schema tree with the right-click menu of the orders table open: open data, generate SQL, show DDL, rename, drop, tools."></picture>
+        </li>
+        <li class="step" data-state="editor">
+          <h3>Write less.</h3>
+          <p>Completion knows your tables, your columns and your joins. One keystroke runs the statement under the cursor.</p>
+          <p class="try demo-only">Try it: write your own query and press Run. Joins, GROUP BY, INSERT and UPDATE all work.</p>
+          <picture class="shot"><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-editor-light.webp"><img src="img/shots/ph-editor-dark.webp" width="854" height="706" loading="lazy" alt="The SQL editor mid-query, its completion list open on the columns of the orders table, above the rows of the previous result."></picture>
+        </li>
+        <li class="step" data-state="edits">
+          <h3>Fix a row in place.</h3>
+          <p>Double-click a cell and change it. Kerno shows the SQL it will run, then applies everything in one transaction, or nothing.</p>
+          <p class="try demo-only">Try it: double-click a cell, then Review SQL.</p>
+          <picture class="shot"><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-edits-light.webp"><img src="img/shots/ph-edits-dark.webp" width="904" height="750" loading="lazy" alt="The products table with one edited cell highlighted, and the pending change waiting for Discard, Review SQL or Apply."></picture>
+        </li>
+        <li class="step" data-state="explain">
+          <h3>See why it is slow.</h3>
+          <p>EXPLAIN ANALYZE drawn as a tree: cost, rows and time for each step, and the slowest one marked for you.</p>
+          <p class="try demo-only">Try it: fold a step, or read the raw output.</p>
+          <picture class="shot"><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-explain-light.webp"><img src="img/shots/ph-explain-dark.webp" width="854" height="706" loading="lazy" alt="An EXPLAIN ANALYZE plan drawn as a tree, with cost and rows per step and the slowest step marked in red."></picture>
+        </li>
+        <li class="step" data-state="production">
+          <h3>Production looks like production.</h3>
+          <p>A production connection turns the window red, and every statement asks before it runs. Twice, when it changes data.</p>
+          <p class="try demo-only">Try it: press Run. Nothing is deleted.</p>
+          <picture class="shot"><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-prod-light.webp"><img src="img/shots/ph-prod-dark.webp" width="1160" height="966" loading="lazy" alt="A production connection in Kerno: red chrome, and the confirmation dialog asking before a DELETE statement runs."></picture>
+        </li>
+      </ol>
+      <div class="tour-stage demo-only" aria-hidden="false">
+        <div class="stage tour-frame">
+          <div class="host" id="host-tour"><picture class="poster"><source media="(prefers-color-scheme: light)" srcset="img/shots/poster-tour-light.webp"><img src="img/shots/poster-tour-dark.webp" width="1400" height="936" loading="lazy" alt=""></picture></div>
+        </div>
+        <p class="tour-note">The window works on a sample database held in your browser. Change anything: nothing leaves this page.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 3. Fast: measured, and filmed. -->
 <section class="speed" id="speed">
   <div class="wrap speed-grid">
     <div class="clock" data-r data-state="done">
-      <p class="clock-n"><span data-ms>279</span><span class="clock-u"> ms</span></p>
+      <p class="clock-n"><span data-ms>264</span><span class="clock-u"> ms</span></p>
       <div class="clock-bar" aria-hidden="true"><i></i></div>
       <p class="clock-note">From launch to a window you can use. Median of 30 cold starts.</p>
     </div>
     <div class="speed-text">
       <h2 data-r>Blink.<br>It’s open.</h2>
-      <p class="say" data-r>Kerno starts in about 0.3 seconds and scrolls a million rows at a steady 120 frames a second. There is no splash screen to sit through.</p>
-      <button class="btn quiet replay" type="button" data-r hidden>
+      <p class="say" data-r>Kerno starts in about a quarter of a second and scrolls a million rows at the full rate of your screen. There is no splash screen to sit through.</p>
+      <button class="btn quiet replay js-only" type="button" data-r>
         <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4 10a6 6 0 1 0 2-4.5M4 3.5v3h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Run the clock again, at real speed</span>
       </button>
@@ -156,68 +188,73 @@
     </figure>
     <div class="stats-col">
       <dl class="stats">
-        <div data-r><dt>120 fps</dt><dd>held over 1,000,000 rows: 8.3 ms a frame on average, 99 frames in 100 within 8.4 ms.</dd></div>
-        <div data-r><dt>3 ms</dt><dd>from the server’s first byte to rows on your screen.</dd></div>
-        <div data-r><dt>1.5 s</dt><dd>to fetch all 1,000,000 rows of a 20-column table from PostgreSQL: about 670,000 rows a second.</dd></div>
+        <div data-r><dt>120 fps</dt><dd>held over 1,000,000 rows: 8.4 ms a frame on a 120 Hz display.</dd></div>
+        <div data-r><dt>3 to 6 ms</dt><dd>from the server’s first byte to rows on your screen.</dd></div>
+        <div data-r><dt>1.4 s</dt><dd>to fetch all 1,000,000 rows of a 20-column table from PostgreSQL: about 700,000 rows a second.</dd></div>
       </dl>
       <p class="proof" data-r>Every figure was measured on a MacBook Pro M3 Pro, not estimated. <a href="https://github.com/EvanPluchart/kerno/blob/main/docs/BENCH.md">See how it was measured</a></p>
     </div>
   </div>
 </section>
 
-<section class="features" id="features">
+<!-- 4. The rest of the toolbox: each card opens its state in the live window. -->
+<section class="toolbox" id="toolbox">
   <div class="wrap">
-    <div class="features-head">
-      <h2 data-r>Everything you reach for.</h2>
-      <p class="say" data-r><span class="no-kui">The whole toolbox of a heavyweight client, in an app that stays light.</span><span class="kui-only live">This window is live: run a query, edit a cell, open a dialog. It is a demo with sample data.</span><span class="kui-only still">The command palette, in a capture of the app.</span></p>
+    <div class="toolbox-head">
+      <h2 data-r>And the rest of the toolbox.</h2>
+      <p class="say" data-r>Everything a heavyweight client does, in an app that stays light. <span class="demo-only">Pick one: the window below is still live.</span></p>
     </div>
-    <div class="feats" data-r>
-      <div class="feat-side">
-      <fieldset class="feat-list">
-        <legend class="vh">What Kerno does</legend>
-        <label><input type="radio" name="feat" value="navigator" checked><span>Schema navigator</span></label>
-        <label><input type="radio" name="feat" value="editor"><span>SQL editor</span></label>
-        <label><input type="radio" name="feat" value="edits"><span>Inline editing</span></label>
-        <label><input type="radio" name="feat" value="explain"><span>Query plans</span></label>
-        <label><input type="radio" name="feat" value="structure"><span>Table designer</span></label>
-        <label><input type="radio" name="feat" value="export"><span>Import and export</span></label>
-        <label><input type="radio" name="feat" value="backup"><span>Backup and restore</span></label>
-        <label><input type="radio" name="feat" value="ssh"><span>SSH and TLS</span></label>
-        <label><input type="radio" name="feat" value="palette"><span>Command palette</span></label>
-      </fieldset>
-      </div>
-      <div class="feat-view">
-        <!-- Wide screens: site.js loads css/kui.css and js/kui.js, which mounts an interactive copy of
-             the Kerno window here and adds the class has-kui to .feats. Phones and no-script visitors
-             keep the captures below. -->
-        <div class="kui-mount" data-kui hidden></div>
-        <div class="stage feat-stage">
-          <picture data-feat="navigator"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-navigator-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-navigator-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-navigator-light.webp"><img src="img/shots/feat-navigator-dark.webp" width="1608" height="1006" loading="lazy" alt="The schema tree with the right-click menu of the orders table open: open data, generate SQL, show DDL, rename, drop, tools."></picture>
-          <picture data-feat="editor"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-editor-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-editor-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-editor-light.webp"><img src="img/shots/feat-editor-dark.webp" width="1608" height="1006" loading="lazy" alt="The SQL editor mid-query, its completion list open on the columns of the orders table, above the rows of the previous result."></picture>
-          <picture data-feat="edits"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-edits-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-edits-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-edits-light.webp"><img src="img/shots/feat-edits-dark.webp" width="1608" height="1006" loading="lazy" alt="The products table with one edited cell highlighted, and the pending change waiting for Discard, Review SQL or Apply."></picture>
-          <picture data-feat="explain"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-explain-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-explain-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-explain-light.webp"><img src="img/shots/feat-explain-dark.webp" width="1608" height="1006" loading="lazy" alt="An EXPLAIN ANALYZE plan drawn as a tree, with cost, rows and time per step, a bar per step and the slowest step marked."></picture>
-          <picture data-feat="structure"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-structure-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-structure-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-structure-light.webp"><img src="img/shots/feat-structure-dark.webp" width="1608" height="1006" loading="lazy" alt="The table designer on the products table: a new column in the form, and the ALTER TABLE statement it will run underneath."></picture>
-          <picture data-feat="export"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-export-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-export-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-export-light.webp"><img src="img/shots/feat-export-dark.webp" width="1268" height="532" loading="lazy" alt="The export dialog for the orders table: CSV, TSV, JSON, NDJSON, SQL INSERT or Markdown, with delimiter, NULL text, header, line ending and encoding."></picture>
-          <picture data-feat="backup"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-backup-light.webp"><img src="img/shots/feat-backup-dark.webp" width="1720" height="1076" loading="lazy" alt="The backup wizard: format, compression, content and output folder for pg_dump."></picture>
-          <picture data-feat="ssh"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-ssh-light.webp"><img src="img/shots/feat-ssh-dark.webp" width="1720" height="1076" loading="lazy" alt="The new connection dialog on its SSH tunnel tab: host, user, and agent, password or key file."></picture>
-          <picture data-feat="palette"><source media="(max-width: 560px) and (prefers-color-scheme: light)" srcset="img/shots/ph-palette-light.webp"><source media="(max-width: 560px)" srcset="img/shots/ph-palette-dark.webp"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-palette-light.webp"><img src="img/shots/feat-palette-dark.webp" width="1340" height="840" loading="lazy" alt="The command palette open over a query and its results, listing the commands that match “exp”: export connections, export from query, explain statement, explain analyze, export."></picture>
+    <ul class="bento">
+      <li class="card wide" data-r>
+        <picture><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-structure-light.webp"><img src="img/shots/ph-structure-dark.webp" width="854" height="706" loading="lazy" alt="The table designer on the products table: a new column in the form, and the ALTER TABLE statement it will run underneath."></picture>
+        <div class="card-text">
+          <h3>Table designer</h3>
+          <p>Change a table in a form and watch the DDL write itself.</p>
+          <button class="pick demo-only" type="button" data-open="structure" aria-label="Show the table designer in the live window"></button>
         </div>
-        <div class="feat-captions">
-          <p data-feat="navigator">Every table, view and function in one tree, and a right-click on any of them.</p>
-          <p data-feat="editor">Completion that knows your tables, columns and joins.</p>
-          <p data-feat="edits">Edit cells in place, read the SQL, apply it in one transaction.</p>
-          <p data-feat="explain">EXPLAIN as a tree, with the slowest step marked for you.</p>
-          <p data-feat="structure">Change a table in a form and watch the DDL write itself.</p>
-          <p data-feat="export">CSV, JSON, SQL and Markdown, streamed straight to disk.</p>
-          <p data-feat="backup">pg_dump and mysqldump behind a wizard you can save and rerun.</p>
-          <p data-feat="ssh">Tunnels, agents, keys and certificates, built into the connection.</p>
-          <p data-feat="palette">Every action is one search away, on Cmd+K.</p>
+      </li>
+      <li class="card wide" data-r>
+        <picture><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-export-light.webp"><img src="img/shots/ph-export-dark.webp" width="854" height="706" loading="lazy" alt="The export dialog for the orders table: CSV, TSV, JSON, NDJSON, SQL INSERT or Markdown, with delimiter, NULL text, header, line ending and encoding."></picture>
+        <div class="card-text">
+          <h3>Import and export</h3>
+          <p>CSV, JSON, SQL and Markdown, streamed straight to disk.</p>
+          <button class="pick demo-only" type="button" data-open="export" aria-label="Show the export dialog in the live window"></button>
         </div>
+      </li>
+      <li class="card" data-r>
+        <picture class="at-backup"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-backup-light.webp"><img src="img/shots/feat-backup-dark.webp" width="1720" height="1076" loading="lazy" alt="The backup wizard: format, compression, content and output folder for pg_dump."></picture>
+        <div class="card-text">
+          <h3>Backup and restore</h3>
+          <p>pg_dump and mysqldump behind a wizard you can save and rerun.</p>
+          <button class="pick demo-only" type="button" data-open="backup" aria-label="Show the backup wizard in the live window"></button>
+        </div>
+      </li>
+      <li class="card" data-r>
+        <picture class="at-ssh"><source media="(prefers-color-scheme: light)" srcset="img/shots/feat-ssh-light.webp"><img src="img/shots/feat-ssh-dark.webp" width="1720" height="1076" loading="lazy" alt="The new connection dialog on its SSH tunnel tab: host, user, and agent, password or key file."></picture>
+        <div class="card-text">
+          <h3>SSH and TLS</h3>
+          <p>Tunnels, agents, keys and certificates, built into the connection.</p>
+          <button class="pick demo-only" type="button" data-open="ssh" aria-label="Show the connection dialog in the live window"></button>
+        </div>
+      </li>
+      <li class="card" data-r>
+        <picture><source media="(prefers-color-scheme: light)" srcset="img/shots/ph-palette-light.webp"><img src="img/shots/ph-palette-dark.webp" width="904" height="750" loading="lazy" alt="The command palette open over a query and its results, listing the commands that match “exp”."></picture>
+        <div class="card-text">
+          <h3>Command palette</h3>
+          <p>Every action is one search away, on <kbd>⌘K</kbd>.</p>
+          <button class="pick demo-only" type="button" data-open="palette" aria-label="Show the command palette in the live window"></button>
+        </div>
+      </li>
+    </ul>
+    <div class="toolbox-live demo-only">
+      <div class="stage toolbox-frame">
+        <div class="host" id="host-toolbox"><picture class="poster"><source media="(prefers-color-scheme: light)" srcset="img/shots/poster-toolbox-light.webp"><img src="img/shots/poster-toolbox-dark.webp" width="1400" height="936" loading="lazy" alt=""></picture></div>
       </div>
     </div>
   </div>
 </section>
 
+<!-- 5. Native and private: the one field of brand colour. -->
 <section class="native" id="native">
   <div class="wrap native-top">
     <div>
@@ -225,27 +262,38 @@
       <p class="say" data-r>Kerno is written in Rust and drawn by your GPU. There is no account to create, and your data never leaves your machine.</p>
     </div>
     <dl class="facts">
-      <div data-r><dt>24&nbsp;MB</dt><dd>to download. No bundled browser, no runtime to install.</dd></div>
-      <div data-r><dt>Your keychain</dt><dd>holds the passwords: macOS Keychain or Linux Secret Service.</dd></div>
+      <div data-r><dt>32&nbsp;MB</dt><dd>to download. No bundled browser, no runtime to install.</dd></div>
+      <div data-r><dt>Your keychain</dt><dd>holds the passwords: macOS Keychain, Linux Secret Service, Windows Credential Manager.</dd></div>
       <div data-r><dt>Zero tracking</dt><dd>No analytics, no crash reports. One update check you can switch off.</dd></div>
       <div data-r><dt>Keyboard first</dt><dd>A command palette, a shortcut for every action, a keymap you can edit.</dd></div>
     </dl>
   </div>
 </section>
 
+<!-- 6. Download -->
 <section class="final" id="download">
   <div class="light" aria-hidden="true"></div>
   <div class="wrap">
     <img class="final-icon" data-r src="img/brand/kerno-app-icon.svg" width="88" height="88" alt="" aria-hidden="true">
     <h2 data-r>Fast everywhere. Careful on production.</h2>
-    <div class="cta-buttons" data-r data-download>
-      <a class="btn primary" data-os="mac" href="https://github.com/EvanPluchart/kerno/releases/latest">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 3v10m0 0 4.5-4.5M10 13 5.5 8.5M4 17h12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>Download for macOS</span>
-      </a>
-      <a class="btn quiet" data-os="linux" href="https://github.com/EvanPluchart/kerno/releases/latest"><span>Linux</span></a>
-    </div>
-    <p class="cta-note" data-r>Free and open source, with no account to create. Checksums ship with every release; the macOS build is <a href="#faq">not notarised yet</a>.</p>
+    <p class="cta-note" data-r>Free and open source, with no account to create.</p>
+    <ul class="systems" data-r>
+      <li data-os="mac">
+        <h3>macOS</h3>
+        <p>Apple silicon. A <code>.dmg</code> to drag into Applications.</p>
+        <a class="btn quiet" href="https://github.com/EvanPluchart/kerno/releases/latest">Download for macOS</a>
+      </li>
+      <li data-os="linux">
+        <h3>Linux</h3>
+        <p>x86_64 and arm64. A <code>.deb</code>, an AppImage or a tarball.</p>
+        <a class="btn quiet" href="https://github.com/EvanPluchart/kerno/releases/latest">Download for Linux</a>
+      </li>
+      <li data-os="windows">
+        <h3>Windows</h3>
+        <p>x86_64, as a preview. An installer or a zip, no administrator rights.</p>
+        <a class="btn quiet" href="https://github.com/EvanPluchart/kerno/releases/latest">Download for Windows</a>
+      </li>
+    </ul>
   </div>
 </section>
 
@@ -260,32 +308,36 @@
         <summary>Is Kerno really free?</summary>
         <p>Yes. Kerno is open source under the MIT or Apache-2.0 licence, your choice. There is no paid tier and no account.</p>
       </details>
-      <details data-r open>
-        <summary>What does 0.1.0 not do yet?</summary>
-        <p>It is a first release. Not yet: SQLite and other engines, ERD diagrams, schema and data compare, an Intel Mac or a Windows build. The <a href="https://github.com/EvanPluchart/kerno/blob/main/docs/ROADMAP.md">roadmap</a> lists them in the order they will be built.</p>
-      </details>
       <details data-r>
         <summary>Which databases does it work with?</summary>
-        <p>PostgreSQL, MySQL and MariaDB today. SQLite is next on the <a href="https://github.com/EvanPluchart/kerno/blob/main/docs/ROADMAP.md">roadmap</a>, and other engines follow through the same driver layer.</p>
+        <p>PostgreSQL, MySQL, MariaDB and SQLite. Other engines follow through the same driver layer: the <a href="https://github.com/EvanPluchart/kerno/blob/main/docs/ROADMAP.md">roadmap</a> lists them in the order they will be built.</p>
+      </details>
+      <details data-r>
+        <summary>How does it compare with DBeaver, TablePlus or Beekeeper Studio?</summary>
+        <p>Kerno is a native app, written in Rust and drawn by your GPU: there is no Java runtime under it, as in DBeaver, and no Electron, as in Beekeeper Studio. It covers the daily work of a database client (schema tree, SQL editor, data editing, table designer, import and export, backup, sessions) on four engines; DBeaver connects to many more. Like DBeaver Community it is free and open source, where TablePlus is closed source and sold under a licence. The figures on this page are Kerno’s own, measured on one machine: no other client was measured, so there is no chart against them.</p>
       </details>
       <details data-r>
         <summary>Does it run on my computer?</summary>
-        <p>On macOS, the download is built for Apple silicon; there is no Intel build yet. On Linux, the release is a tarball for arm64 with the binary, a desktop entry and the icons. Anywhere else, it builds from source with a stable Rust toolchain.</p>
+        <p>On a Mac with Apple silicon; there is no Intel build. On Linux, x86_64 or arm64, with glibc 2.31 or newer (Ubuntu 20.04, Debian 11 and later). On Windows, x86_64, as a preview: its tests run there at every change, but nobody has used it by hand on a Windows desktop yet. Anywhere else, it builds from source with a stable Rust toolchain.</p>
       </details>
       <details data-r>
         <summary>How do I know my download is genuine?</summary>
         <p>Every release comes with a <code>SHA256SUMS</code> file. Put it beside your download and run:</p>
         <p><code class="cmd">shasum -a 256 --ignore-missing -c SHA256SUMS</code></p>
-        <p>Kerno verifies each update the same way before it installs. The app is not notarised by Apple yet, so macOS blocks its first launch once: open System Settings, Privacy &amp; Security, and choose Open Anyway. Or skip the question and build it yourself:</p>
+        <p>Kerno verifies each update the same way before it installs. The builds are not signed yet: macOS blocks the first launch once (System Settings, Privacy &amp; Security, Open Anyway) and Windows warns about an unknown publisher (More info, Run anyway). Or skip the question and build it yourself:</p>
         <p><code class="cmd">cargo build --release -p kerno</code></p>
       </details>
       <details data-r>
         <summary>Where are my passwords?</summary>
-        <p>In your system’s secret store: the macOS Keychain or the Linux Secret Service. Never in a plain file, never in a log. If no secret store is available, Kerno asks when you connect and forgets the password when it quits.</p>
+        <p>In your system’s secret store: the macOS Keychain, the Linux Secret Service or the Windows Credential Manager. Never in a plain file, never in a log. If no secret store is available, Kerno asks when you connect and forgets the password when it quits.</p>
       </details>
       <details data-r>
         <summary>Does Kerno send anything about me?</summary>
         <p>No. There is no analytics and no crash upload. The one request Kerno makes on its own is a check for a new version on GitHub, and a setting turns it off.</p>
+      </details>
+      <details data-r>
+        <summary>Is the window on this page the real app?</summary>
+        <p>It is a copy of Kerno’s window written for this page, drawn from the app’s own theme, over a small sample database held in your browser. Tables open, queries run and edits apply, on that sample only: it connects to nothing. The app itself is native: Rust, drawn by your GPU.</p>
       </details>
     </div>
   </div>
@@ -307,7 +359,7 @@
     </nav>
   </div>
   <div class="wrap">
-    <p class="legal">Made by Evan Pluchart. PostgreSQL, MySQL and MariaDB are trademarks of their respective owners; their logos appear only to name the engines Kerno connects to. This page uses no cookies and no trackers.</p>
+    <p class="legal">Made by Evan Pluchart. PostgreSQL, MySQL, MariaDB and SQLite are trademarks of their respective owners; their logos appear only to name the engines Kerno connects to. This page uses no cookies and no trackers.</p>
   </div>
 </footer>
 </body>

@@ -1,6 +1,6 @@
 /* Kerno landing page. Tokens first, then one block per section, in page order.
    Colours come from assets/brand/BRAND.md; the reasoning is in DESIGN.md.
-   The interactive window of the Features section has its own sheet, kui.css. */
+   The live window (js/kui.js) has its own sheet, kui.css. */
 
 @font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(../fonts/inter-Regular.woff2) format('woff2'); }
 @font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(../fonts/inter-Medium.woff2) format('woff2'); }
@@ -147,71 +147,123 @@ main a:not(.btn):hover { text-decoration-thickness: .16em; }
 .nav nav a:hover { color: var(--ink); }
 @media (max-width: 860px) { .nav nav a:not(.nav-gh) { display: none; } .nav-row { gap: 20px; } }
 
-/* 1. Hero: the statement and the action side by side, the window under them. */
-.hero { position: relative; padding-top: clamp(20px, 2.2vw, 28px); }
-.hero-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 408px); grid-template-areas: 'title side' 'meta side'; gap: 0 48px; align-items: end; }
-.hero-top h1 { grid-area: title; }
-.hero-side { grid-area: side; }
-.hero-meta { grid-area: meta; }
-.hero h1 .line { display: block; overflow: hidden; padding-bottom: .14em; margin-bottom: -.14em; white-space: nowrap; }
-.hero h1 .line > span { display: block; }
-.hero-side { padding-bottom: 6px; }
-.lede { font-size: var(--t-lead); line-height: 1.45; text-wrap: pretty; margin-bottom: 22px; }
-.hero-meta .cta-note:first-child { margin-top: 18px; }
-/* At 1440 the window is shown at its true size (1180 pt), pixel for pixel on a 2x screen. It
-   stays flat: a tilted bitmap is a blurred bitmap. It only rises a little with the scroll. */
-.hero-stage { margin-top: clamp(24px, 2vw, 28px); padding: clamp(16px, 2vw, 28px) clamp(16px, 3.5vw, 50px) 0; }
-.hero-window { margin-bottom: -5%; translate: 0 var(--y, 0px); }
-.hero-tag { margin-top: 14px; font-size: var(--t-small); color: var(--muted); }
-.hero-tag b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
-/* The window appears in the time the app takes to open (set by site.js, START_MS). */
-.hero-window.opening { opacity: 0; scale: .9; }
-.hero-window.opened { transition: opacity .279s linear, scale .279s var(--ease); }
-@media (max-width: 1120px) {
-  .hero-top { grid-template-columns: 1fr; grid-template-areas: 'title' 'side' 'meta'; }
-  .hero-side { max-width: 30em; margin-top: 24px; }
-  .hero-meta .cta-note:first-child { margin-top: 14px; }
-}
-@media (max-width: 720px) {
-  /* A whole window at phone width is unreadable: show its left part at a size that reads. */
-  /* A whole window at phone width is unreadable: show its left half, down to the first rows. */
-  .hero-stage { padding-right: 0; }
-  .hero-window { width: 100%; margin-bottom: 0; border-radius: 10px 0 0; overflow: hidden;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent), linear-gradient(#000 calc(100% - 36px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent), linear-gradient(#000 calc(100% - 36px), transparent);
-    -webkit-mask-composite: source-in; mask-composite: intersect; }
-  .hero-window img { border-radius: 0; }
-    .cta-note .nw { display: block; }
-  .hero .cta-buttons { flex-wrap: nowrap; }
-  .hero .btn { padding-inline: 18px; }
-  .hero .btn.primary { flex: 1; }
-}
+/* What the live window adds or replaces. site.js sets has-demo on <html> once js/kui.js is
+   mounted (wide screens only); without it the page shows captures. */
+.demo-only, .js-only { display: none; }
+.has-demo .demo-only, .js .js-only { display: revert; }
+.js .btn.js-only { display: inline-flex; }
+.has-demo .no-demo { display: none; }
+kbd { font: inherit; padding: 1px 6px; border-radius: 6px; background: var(--bg-3); color: var(--ink); white-space: nowrap; }
+h3 { margin: 0; font-size: var(--t-title); font-weight: 600; letter-spacing: -.035em; line-height: 1.1; }
+
+/* Scroll reveals. Hidden only once the script has confirmed it runs (class js on html). */
 @media (prefers-reduced-motion: no-preference) {
+  .js [data-r] { opacity: 0; translate: 0 28px; }
+  .js [data-r].in { opacity: 1; translate: none; transition: opacity .7s var(--ease) var(--d, 0ms), translate .9s var(--ease) var(--d, 0ms); }
   .js .hero h1 .line > span { animation: rise .9s var(--ease) both; }
   .js .hero h1 .line + .line > span { animation-delay: .08s; }
-  .js .hero-side, .js .hero-meta { animation: fade-up .8s var(--ease) .25s both; }
-  .js .hero-stage { animation: fade-up .6s var(--ease) .2s both; }
+  .js .hero-side { animation: fade-up .8s var(--ease) .2s both; }
   .stage::before, .light { animation: breathe 7s ease-in-out infinite alternate; }
 }
 @keyframes rise { from { transform: translateY(110%); } }
 @keyframes fade-up { from { opacity: 0; translate: 0 40px; } }
 @keyframes breathe { from { opacity: .7; } to { opacity: 1; } }
 
-/* Scroll reveals. Hidden only once the script has confirmed it runs (class js on html). */
+section { padding-block: var(--section); overflow-x: clip; }
+
+/* A host is the box a window lives in: a capture of the app, or the live copy drawn by kui.js,
+   which is appended to it and fills it. One live window travels between the hosts as the
+   visitor scrolls (site.js). */
+.host { position: relative; overflow: hidden; border-radius: 10px; background: var(--bg); box-shadow: 0 0 0 1px var(--ring), var(--shadow); }
+.host > .kui { position: absolute; left: 0; top: 0; border-radius: 0; box-shadow: none; }
+.poster, .poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 0 0; }
+
+/* 1. Hero: one line of promise, the button, and the app itself. */
+.hero { padding-top: clamp(16px, 2vw, 28px); padding-bottom: 0; }
+.hero-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 420px); gap: 24px 48px; align-items: end; }
+.hero h1 { font-size: clamp(38px, 4.8vw, 68px); }
+.hero .cta-buttons { flex-wrap: nowrap; }
+.hero .btn { padding-inline: 20px; }
+.hero h1 .line { display: block; overflow: hidden; padding-bottom: .14em; margin-bottom: -.14em; white-space: nowrap; }
+.hero h1 .line > span { display: block; }
+.lede { font-size: var(--t-lead); line-height: 1.45; text-wrap: pretty; margin-bottom: 18px; }
+.desk { margin-top: clamp(18px, 1.8vw, 24px); padding: 0 clamp(12px, 1.8vw, 24px) clamp(12px, 1.8vw, 24px); }
+.desk-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 24px; min-height: 52px; padding-block: 10px; font-size: var(--t-small); color: var(--muted); }
+.desk-bar p { margin: 0; }
+.desk-bar b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.desk-live i { display: inline-block; width: 8px; height: 8px; margin-right: 10px; border-radius: 50%; background: var(--link); box-shadow: 0 0 0 0 var(--link); vertical-align: 1px; }
+.desk-try { flex-wrap: wrap; align-items: center; gap: 6px; }
+.desk-try .desk-live { margin-right: 6px; }
+.desk-try button { padding: 7px 12px; border: 0; border-radius: 999px; background: var(--bg-3); color: var(--ink); font: 500 13px/1 Inter, system-ui, sans-serif; cursor: pointer; transition: background-color .2s, scale .15s; }
+.desk-try button:hover { background: var(--lime); color: var(--on-lime); }
+.desk-try button:active { scale: .96; }
+.desk-try kbd { padding: 0; background: none; color: inherit; }
+.has-demo .desk-try { display: flex; }
+.desk-again { margin-left: 10px; padding: 6px 12px; border: 0; border-radius: 8px; background: var(--bg-3); color: var(--ink); font: 500 13px/1 Inter, system-ui, sans-serif; cursor: pointer; transition: background-color .2s, scale .15s; }
+.desk-again:hover { background: color-mix(in srgb, var(--ink) 16%, var(--bg-3)); }
+.desk-again:active { scale: .96; }
+#host-hero { aspect-ratio: 1224 / 690; transform-origin: 50% 40%; transition: opacity .264s linear, scale .264s var(--ease); }
+.desk-icon { position: absolute; left: 50%; top: 50%; width: clamp(72px, 8vw, 112px); translate: -50% -50%; border-radius: 22.6%; box-shadow: var(--shadow); opacity: 0; pointer-events: none; transition: opacity .2s, scale .12s; }
+/* The window opens in the time the app takes to start (site.js, START_MS). Before that the app's
+   icon waits alone on the stage. */
+.js .desk.closed #host-hero { opacity: 0; scale: .9; transition: none; }
+.js .desk.closed .desk-icon { opacity: 1; }
+.js .desk.closed.press .desk-icon { scale: .88; }
 @media (prefers-reduced-motion: no-preference) {
-  .js [data-r] { opacity: 0; translate: 0 28px; }
-  .js [data-r].in { opacity: 1; translate: none; transition: opacity .7s var(--ease) var(--d, 0ms), translate .9s var(--ease) var(--d, 0ms); }
+  .desk-live i { animation: ping 2.4s var(--ease) infinite; }
+}
+@keyframes ping { 70%, 100% { box-shadow: 0 0 0 9px transparent; } }
+@media (max-width: 1120px) {
+  .hero-top { grid-template-columns: 1fr; }
+  .hero-side { max-width: 30em; min-width: 0; }
+}
+@media (max-width: 1099px) {
+  /* No live window here, so no opening either: the capture is simply there. */
+  .desk-clock { display: none; }
+}
+@media (max-width: 720px) {
+  /* The capture is cut for phones: the editor and its rows, at a size that reads. */
+  #host-hero { aspect-ratio: 900 / 800; }
+  .hero .cta-buttons { flex-wrap: wrap; }
+  .hero .btn { padding-inline: 18px; }
+  .hero .btn.primary { flex: 1 1 auto; }
 }
 
-section { padding-block: var(--section); overflow-x: clip; }
-.hero { padding-bottom: 0; }
+/* 2. The tour: text steps on the left, the live window pinned on the right. */
+.tour-head, .toolbox-head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px clamp(32px, 5vw, 80px); align-items: end; }
+.tour-head .say, .toolbox-head .say { justify-self: end; max-width: 24em; }
+.steps { list-style: none; margin: clamp(28px, 3vw, 44px) 0 0; padding: 0; display: grid; gap: 56px; }
+.step p { margin-top: 12px; max-width: 26em; }
+.step .try { font-size: var(--t-small); color: var(--muted); }
+.shot { display: block; margin-top: 22px; max-width: 560px; aspect-ratio: 6 / 5; overflow: hidden; border-radius: 12px; box-shadow: 0 0 0 1px var(--ring), var(--shadow); }
+.shot img { width: 100%; }
+.has-demo .tour-grid { display: grid; grid-template-columns: minmax(250px, 4fr) 8fr; gap: clamp(32px, 4vw, 64px); align-items: start; }
+.has-demo .steps { margin-top: 0; gap: 0; }
+.has-demo .step { min-height: 78svh; display: grid; align-content: center; opacity: .3; cursor: pointer; transition: opacity .35s; }
+.has-demo .step:first-child { min-height: 62svh; }
+.has-demo .step:last-child { min-height: 70svh; }
+.has-demo .step.on { opacity: 1; cursor: default; }
+.has-demo .step:hover { opacity: 1; }
+.has-demo .step h3 { transition: translate .4s var(--ease); }
+.has-demo .step:not(.on) h3 { translate: -6px 0; }
+.has-demo .shot { display: none; }
+@media (max-width: 1279px) { .has-demo .tour-grid { grid-template-columns: minmax(220px, 3fr) 9fr; gap: 32px; } }
+.tour-stage { position: sticky; top: calc(var(--nav) + 20px); margin-top: 20px; transition: --env .5s; }
+.tour-stage.prod { --env: var(--danger); --tint: 14%; }
+.tour-frame, .toolbox-frame { padding: clamp(12px, 1.6vw, 20px); }
+#host-tour { height: clamp(400px, calc(100svh - var(--nav) - 132px), 640px); }
+.tour-note { margin-top: 12px; font-size: var(--t-small); color: var(--muted); }
+@media (max-width: 860px) {
+  .tour-head, .toolbox-head { grid-template-columns: 1fr; }
+  .tour-head .say, .toolbox-head .say { justify-self: start; }
+}
 
 /* 2. Fast: a clock that runs for the time the app takes to open, then two more figures. */
 .speed-grid { display: grid; grid-template-columns: 7fr 5fr; gap: clamp(32px, 5vw, 80px); align-items: end; }
 .clock-n { font-size: clamp(104px, 20vw, 288px); font-weight: 600; letter-spacing: -.06em; line-height: .8; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: -.04em; }
 .clock-u { font-size: .22em; letter-spacing: -.03em; color: var(--muted); }
 .clock-bar { height: 12px; margin-top: clamp(20px, 2.6vw, 36px); border-radius: 6px; background: var(--bg-2); overflow: hidden; }
-.clock-bar i { display: block; height: 100%; border-radius: inherit; background: var(--lime); transform-origin: 0 50%; transition: scale .279s linear; }
+.clock-bar i { display: block; height: 100%; border-radius: inherit; background: var(--lime); transform-origin: 0 50%; transition: scale .264s linear; }
 .clock[data-state='idle'] .clock-bar i { scale: 0 1; transition: none; }
 .clock-note { margin-top: 16px; color: var(--muted); }
 .speed-text .say { margin-top: 24px; }
@@ -234,142 +286,37 @@ section { padding-block: var(--section); overflow-x: clip; }
   .speed-grid, .speed-proof { grid-template-columns: 1fr; }
 }
 
-/* 3. Safe on production: two radios drive everything, no script. */
-.safe { transition: --env .6s var(--ease); }
-.safe:has(input[value='production']:checked) { --env: var(--danger); --tint: 16%; }
-@media (prefers-color-scheme: light) { .safe:has(input[value='production']:checked) { --stage: #FFFFFF; --tint: 13%; } }
-.safe-grid { display: grid; grid-template-columns: 5fr 7fr; gap: clamp(32px, 5vw, 72px); align-items: start; }
-.safe-text { padding-top: clamp(16px, 3.4vw, 48px); }
-.safe-text .say { margin-top: 24px; }
-.switch { position: relative; display: inline-grid; grid-template-columns: 1fr 1fr; margin-top: 28px; padding: 5px; border-radius: 16px; background: var(--bg-2); }
-.switch::before { content: ''; position: absolute; inset: 5px 50% 5px 5px; border-radius: 11px; background: var(--env); transition: translate .45s var(--ease); }
-.switch:has(input[value='production']:checked)::before { translate: 100% 0; }
-.switch label { position: relative; cursor: pointer; }
-.switch span { display: block; min-width: 148px; padding: 15px 22px; text-align: center; font-weight: 600; letter-spacing: -.01em; color: var(--muted); transition: color .3s; border-radius: 11px; }
-.switch label:hover span { color: var(--ink); }
-.switch input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
-.switch input:checked + span { color: var(--on-lime); }
-.switch input[value='production']:checked + span { color: #fff; }
-.switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 3px; }
-.safe-caption { margin-top: 20px; font-weight: 500; min-height: 3.1em; max-width: 26em; }
-.rules { list-style: none; margin: 28px 0 0; padding: 0; display: grid; gap: 10px; color: var(--muted); max-width: 30em; }
-.rules li { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: baseline; }
-.rules li::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--env); translate: 0 -1px; }
-.when-prod { display: none; }
-.safe:has(input[value='production']:checked) .when-local { display: none; }
-.safe:has(input[value='production']:checked) .when-prod { display: inline; }
-/* The window is wider than its stage: its right quarter stays outside (see tools/shots.sh). */
-.safe-stage { padding-right: 0; }
-.flip { position: relative; width: 160%; margin-bottom: var(--pad); }
-.flip .window + .window { position: absolute; inset: 0; opacity: 0; transition: opacity .15s; }
-.safe:has(input[value='production']:checked) .shot-prod { opacity: 1; }
-/* The app's own confirmation, laid over the empty editor of the window as a callout. In the app
-   a scrim dims the window behind it; here the window stays red, which is the point. */
-.confirm { display: block; position: absolute; right: 18px; top: 36%; width: min(80%, 559px); opacity: 0; translate: 0 14px; scale: .97; transform-origin: 0 0; transition: opacity .25s, translate .3s var(--ease), scale .3s var(--ease); }
-.confirm img { width: 100%; border-radius: 1.25% / 3.2%; box-shadow: 0 0 0 1px var(--ring), var(--shadow); }
-.safe:has(input[value='production']:checked) .confirm { opacity: 1; translate: none; scale: 1; transition-delay: .45s; }
+/* 4. The rest of the toolbox. With the live window: five tiles choose what it shows, and the whole
+   section fits one screen under the navigation. Without it: five cards, each with its capture. */
+.bento { list-style: none; margin: clamp(24px, 3vw, 40px) 0 0; padding: 0; display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
+.card { grid-column: span 2; display: flex; flex-direction: column; overflow: hidden; border-radius: 20px; background: var(--bg-2); transition: background-color .2s; }
+.card.wide { grid-column: span 3; }
+.card picture { display: block; margin: 20px 0 0 20px; aspect-ratio: 16 / 10; overflow: hidden; border-radius: 10px 0 0; box-shadow: 0 0 0 1px var(--ring); background: var(--bg); }
+.card img { width: 100%; max-width: none; transition: translate .6s var(--ease); }
+.card .at-backup img { width: 200%; margin-left: -16.8%; }
+.card .at-ssh img { width: 200%; margin-left: -30.4%; margin-top: -1.8%; }
+.card:hover img { translate: -6px -6px; }
+.card-text { padding: 20px 24px 24px; }
+.card h3 { font-size: clamp(20px, 1.7vw, 24px); }
+.card p { margin-top: 6px; color: var(--muted); }
+.open { margin-top: 12px; padding: 0; border: 0; background: none; color: var(--link); font: 500 var(--t-small)/1.4 Inter, system-ui, sans-serif; cursor: pointer; text-decoration: underline; text-underline-offset: .2em; }
+.toolbox-live { margin-top: 12px; }
+#host-toolbox { height: clamp(380px, calc(100svh - var(--nav) - 372px), 620px); }
+.has-demo .toolbox { padding-block: clamp(24px, 4svh, 48px); }
+.has-demo .bento { grid-template-columns: repeat(5, 1fr); margin-top: clamp(16px, 2.4svh, 28px); }
+.has-demo .card, .has-demo .card.wide { grid-column: auto; cursor: pointer; border-radius: 14px; }
+.has-demo .card picture, .has-demo .card .open { display: none; }
+.has-demo .card-text { padding: 14px 16px; }
+.has-demo .card h3 { font-size: var(--t-body); letter-spacing: -.01em; }
+.has-demo .card p { font-size: var(--t-small); line-height: 1.4; }
+.has-demo .card:hover { background: var(--bg-3); }
+.has-demo .card.on { background: var(--lime); color: var(--on-lime); }
+.has-demo .card.on p { color: inherit; }
+.has-demo .card button.pick { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.card { position: relative; }
 @media (max-width: 860px) {
-  /* One column: the words and the switch, the window, then the confirmation it leads to. */
-  .safe-grid { grid-template-columns: 1fr; gap: 0; }
-  .safe-text { display: contents; }
-  .safe-stage { order: 2; margin-top: 28px; }
-  /* A strip of the red window, then the confirmation at a size that reads; both leave by the right. */
-  .confirm { display: none; left: 12px; right: 12px; top: 37%; width: auto; }
-  .safe:has(input[value='production']:checked) .confirm { display: block; }
-  .rules { order: 4; margin-top: 24px; }
-  .switch { display: grid; }
-  .switch span { min-width: 0; }
-  .safe-caption { min-height: 0; }
-}
-@media (max-width: 720px) {
-  /* The left half of the window, at a size that reads, down to its status bar. */
-  .safe-text { padding-top: 0; }
-  .safe-stage { --pad: 12px; }
-  .flip { width: 200%; margin-bottom: 12px; }
-}
-
-/* 4. Everything you need. Eight radios choose what the window shows. On wide screens the window
-   is the interactive copy mounted by kui.js, and the whole section fits one screen under the
-   navigation; elsewhere it is a capture per feature. */
-.features { background: var(--bg-2); }
-.features-head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px clamp(32px, 5vw, 80px); align-items: end; }
-.features-head .say { justify-self: end; max-width: 24em; }
-.features:has(.has-kui) .no-kui { display: none; }
-.features:has(.has-kui) .features-head .kui-only { display: inline; }
-.features:has(.has-kui) .features-head .still, .features:has(input[value='palette']:checked) .features-head .live { display: none; }
-.features:has(.has-kui):has(input[value='palette']:checked) .features-head .still { display: inline; }
-.live::before { content: ''; display: inline-block; width: .5em; height: .5em; margin-right: .5em; border-radius: 50%; background: var(--link); vertical-align: .12em; }
-.feats { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 36px; margin-top: clamp(20px, 3svh, 32px); align-items: start; }
-.feat-list { display: grid; gap: 2px; }
-.feat-list label { position: relative; cursor: pointer; }
-.feat-list input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
-.feat-list span { display: flex; align-items: center; gap: 10px; padding: 9px 14px; margin-left: -14px; border-radius: 10px; font-size: var(--t-lead); font-weight: 500; letter-spacing: -.02em; color: var(--muted); transition: color .2s, background-color .2s; }
-.feat-list span::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .35; transition: background-color .2s, opacity .2s, scale .3s var(--ease); }
-.feat-list label:hover span { color: var(--ink); background: var(--bg-3); }
-.feat-list input:checked + span { color: var(--ink); background: var(--bg); }
-.feat-list input:checked + span::before { background: var(--link); opacity: 1; scale: 1.25; }
-.feat-list input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
-.feat-view { min-width: 0; --kui-h: clamp(400px, calc(100svh - var(--nav) - 256px), 640px); }
-.kui-mount { height: var(--kui-h); }
-.kui-only { display: none; }
-.has-kui .kui-only { display: block; }
-.has-kui .feat-stage { display: none; }
-/* The command palette has no live state: its capture takes the window's place. */
-.has-kui:has(input[value='palette']:checked) .feat-stage { display: grid; padding: 0; }
-.has-kui .feat-stage [data-feat='palette'] { width: min(670px, 92%); border-radius: 10px; align-self: center; justify-self: center; } /* its true size */
-.has-kui:has(input[value='palette']:checked) .kui-mount { display: none; }
-.feat-stage { display: grid; height: var(--kui-h); padding: var(--pad) 0 0 var(--pad); background: var(--bg); }
-.feat-stage picture { grid-area: 1 / 1; min-width: 0; width: 112%; border-radius: 10px 0 0; overflow: hidden; box-shadow: 0 0 0 1px var(--ring), var(--shadow); align-self: start; }
-.feat-stage img { width: 100%; }
-.feat-captions { display: grid; margin-top: 14px; }
-.feat-captions p { grid-area: 1 / 1; font-size: var(--t-lead); font-weight: 500; }
-/* Only one feature is ever visible: the one leaving goes at once, the one arriving fades in. */
-[data-feat] { opacity: 0; visibility: hidden; }
-.feats:has(input[value='navigator']:checked) [data-feat='navigator'],
-.feats:has(input[value='editor']:checked) [data-feat='editor'],
-.feats:has(input[value='edits']:checked) [data-feat='edits'],
-.feats:has(input[value='explain']:checked) [data-feat='explain'],
-.feats:has(input[value='structure']:checked) [data-feat='structure'],
-.feats:has(input[value='export']:checked) [data-feat='export'],
-.feats:has(input[value='backup']:checked) [data-feat='backup'],
-.feats:has(input[value='palette']:checked) [data-feat='palette'],
-.feats:has(input[value='ssh']:checked) [data-feat='ssh'] { opacity: 1; visibility: visible; transition: opacity .35s; }
-@media (min-width: 861px) {
-  .features { padding-block: clamp(28px, 4.5svh, 56px); }
-}
-@media (min-width: 861px) and (max-width: 1139px) {
-  /* Too narrow for the list beside the window: the list goes above it, in four columns. */
-  .feats { grid-template-columns: 1fr; gap: 16px; }
-  .feat-list { grid-template-columns: repeat(4, 1fr); gap: 2px 8px; }
-  .feat-list span { margin-left: 0; font-size: var(--t-body); }
-  .feat-view { --kui-h: clamp(400px, calc(100svh - var(--nav) - 374px), 640px); }
-}
-@media (max-width: 860px) {
-  .features-head { grid-template-columns: 1fr; }
-  .features-head .say { justify-self: start; }
-  .feats { grid-template-columns: 1fr; gap: 20px; }
-  .feat-list { grid-template-columns: 1fr 1fr; gap: 2px 8px; }
-  .feat-list span { margin-left: 0; padding: 10px 12px; font-size: var(--t-small); }
-  .feat-list span::before { display: none; }
-  .feat-view { --kui-h: auto; }
-  .feat-stage { aspect-ratio: 6 / 5; }
-  .feat-stage picture { width: 130%; }
-}
-@media (max-width: 560px) {
-  /* Show part of each capture at a size that reads. The frame stays put and the capture moves
-     inside it, so that the frame's own edge is what cuts the picture. */
-  .feat-stage picture { width: 100%; height: 100%; border-radius: 10px 0 0; }
-  .feat-stage img { width: var(--w, 170%); max-width: none; translate: var(--tx, 0) var(--ty, 0); }
-  [data-feat='navigator'], [data-feat='editor'], [data-feat='edits'], [data-feat='explain'], [data-feat='structure'], [data-feat='export'], [data-feat='palette'] { --w: 100%; }
-  /* A capture leaves its frame by the right and the bottom: those edges fade, so that a row or a
-     word cut there reads as running on, not as sliced. */
-  .feat-stage picture {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent), linear-gradient(#000 calc(100% - 36px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent), linear-gradient(#000 calc(100% - 36px), transparent);
-    -webkit-mask-composite: source-in; mask-composite: intersect;
-  }
-  [data-feat='backup'] { --w: 170%; --tx: -8.4%; }
-  [data-feat='ssh'] { --w: 200%; --tx: -15.2%; --ty: -.9%; }
+  .bento { grid-template-columns: 1fr; }
+  .card, .card.wide { grid-column: auto; }
 }
 
 /* 5. Native and private: the one field of brand colour. */
@@ -392,11 +339,20 @@ section { padding-block: var(--section); overflow-x: clip; }
 .final .wrap { display: grid; justify-items: center; }
 .final-icon { border-radius: 22.6%; box-shadow: var(--shadow); }
 .final h2 { margin-top: 36px; max-width: 12em; }
-.final .cta-buttons { margin-top: 40px; justify-content: center; }
+.final .cta-note { margin-top: 18px; }
 .cmd { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0; padding: 10px 12px; border-radius: 10px; background: var(--bg-2); overflow-wrap: anywhere; }
 .cmd button { flex: none; padding: 6px 10px; border: 0; border-radius: 7px; background: var(--bg-3); color: var(--ink); font: 500 13px/1 Inter, system-ui, sans-serif; cursor: pointer; transition: background-color .2s, scale .15s; }
 .cmd button:hover { background: color-mix(in srgb, var(--ink) 16%, var(--bg-3)); }
 .cmd button:active { scale: .96; }
+
+/* The three systems, under the closing headline. */
+.systems { list-style: none; margin: 36px 0 0; padding: 0; width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; text-align: left; }
+.systems li { display: grid; gap: 8px; align-content: start; padding: 24px; border-radius: 20px; background: var(--bg-2); }
+.systems h3 { font-size: clamp(20px, 1.7vw, 24px); }
+.systems p { color: var(--muted); }
+.systems .btn { justify-self: start; margin-top: 10px; min-height: 46px; padding: 0 18px; font-size: var(--t-small); background: var(--bg-3); }
+.systems li.me .btn { background: var(--lime); color: var(--on-lime); }
+@media (max-width: 860px) { .systems { grid-template-columns: 1fr; } }
 
 /* 7. Questions */
 .faq { padding-top: 0; }
