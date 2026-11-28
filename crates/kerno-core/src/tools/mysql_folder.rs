@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BackupContent, BackupFormat, BackupOptions, CANCEL_POLL, DumpMethod, EngineBackup, MySqlBackup,
-    RestoreOptions, StdinPart, ToolCommand, ToolVersion, backup_command, check_script,
+    RestoreOptions, ScriptCheck, StdinPart, ToolCommand, ToolVersion, backup_command, check_script,
     restore_command, run,
 };
 use crate::Session;
@@ -1897,6 +1897,16 @@ impl FolderRestore {
         };
         let mut command = restore_command(&self.tool_path, &self.params, &options)?;
         command.sent = self.sent.clone();
+        // A folder's files are mysqldump's, fed whole or in parts: only
+        // their client commands are checked, not a stop before their end
+        // (K85 is for plain scripts).
+        command.script_check = command
+            .script_check
+            .map(|check| ScriptCheck {
+                stops: false,
+                ..check
+            })
+            .filter(|check| check.client_commands);
         Ok(command)
     }
 

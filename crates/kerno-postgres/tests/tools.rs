@@ -18,7 +18,7 @@ use kerno_core::ssh::{Tunnel, TunnelRequest};
 use kerno_core::testing;
 use kerno_core::tools::{
     self, BackupContent, BackupFormat, BackupOptions, FALLBACK_DIRS, RestoreOptions, ScriptCheck,
-    Tool, ToolCommand,
+    ScriptOptions, Tool, ToolCommand,
 };
 use kerno_core::{Session, TlsMode};
 
@@ -447,6 +447,8 @@ async fn genuine_round_trip(session: Arc<dyn Session>, dir: PathBuf) {
         tool: Tool::Psql,
         path: fixture.clone(),
         version: tools::version(&psql),
+        client_commands: true,
+        stops: true,
     };
     tools::check_script(&check, &AtomicBool::new(false))
         .expect("the fixture dump holds no client command");
@@ -544,12 +546,203 @@ async fn a_plain_file_with_client_commands_runs_nothing() {
         };
         let command =
             tools::restore_command(&psql, &testing::params(Engine::Postgres), &allowed).unwrap();
-        assert_eq!(command.script_check, None);
+        // Allowed, its client commands are not looked for; a stop before the
+        // end still is (K85).
+        assert_eq!(
+            command
+                .script_check
+                .map(|check| (check.client_commands, check.stops)),
+            Some((false, true))
+        );
         // The script reaches `psql` on its standard input (the progress is
         // counted there), not as a path.
         assert!(command.args.contains(&"--file=-".to_string()));
         assert_eq!(command.stdin.as_deref(), Some(input.as_path()));
     }
+}
+
+const K85_SOURCE: &str = "kerno_test_k85_src";
+const K85_COPY: &str = "kerno_test_k85_copy";
+
+/// K85 (D-151): a script that stops psql before its end never starts, and
+/// one that ends with `\q` does; real dumps (COPY rows and `--inserts`
+/// rows whose text is `\q`, `quit`, `exit;`, a function body and a view
+/// holding `\q`) pass the scan and restore whole. The reproduction of
+/// D-146 (`\q`, then 10 KiB): with the check, refused before anything ran;
+/// without it, psql ends with status 0 and the rest never ran.
+#[tokio::test]
+async fn a_script_that_stops_before_its_end_never_starts() {
+    let Some(session) = common::session().await else {
+        return;
+    };
+    let Some(dir) = tool_dir(server_major(&session).await) else {
+        return;
+    };
+    let cleanup =
+        [K85_SOURCE, K85_COPY].map(|db| format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"));
+    let body = stops_before_the_end(session.clone(), dir);
+    cleaning_up(&session, &cleanup, body).await;
+}
+
+async fn stops_before_the_end(session: Arc<dyn Session>, dir: PathBuf) {
+    let in_database = |database: &str| {
+        let mut params = testing::params(Engine::Postgres);
+        params.database = Some(database.into());
+        params
+    };
+    exec_ok(&session, &format!("CREATE DATABASE {K85_SOURCE}")).await;
+    let source = common::connect(&in_database(K85_SOURCE))
+        .await
+        .expect("connect");
+    for sql in [
+        "CREATE TABLE kerno_test_k85_rows (id int PRIMARY KEY, body text)",
+        concat!(
+            r"INSERT INTO kerno_test_k85_rows VALUES (1, '\q'), (2, 'quit'), (3, 'exit;'), ",
+            r"(4, E'\\q\nquit\n\\.\nexit'), (5, '\.'), (6, '\quit now')"
+        ),
+        r"CREATE FUNCTION kerno_test_k85_f() RETURNS text LANGUAGE sql AS $$ SELECT '\q' $$",
+        concat!(
+            "CREATE FUNCTION kerno_test_k85_g() RETURNS text LANGUAGE plpgsql AS $body$\n",
+            "BEGIN\n  -- \\q\n  RETURN 'quit';\nEND\n$body$"
+        ),
+        r"CREATE VIEW kerno_test_k85_v AS SELECT '\q'::text AS q",
+        r"COMMENT ON TABLE kerno_test_k85_rows IS 'stops at \q'",
+    ] {
+        exec_ok(&source, sql).await;
+    }
+    let contents = |database: &'static str| async move {
+        let session = common::connect(&in_database(database))
+            .await
+            .expect("connect");
+        let mut all = rows(
+            &session,
+            "SELECT id::text, body FROM kerno_test_k85_rows ORDER BY id",
+        )
+        .await;
+        all.extend(
+            rows(
+                &session,
+                "SELECT kerno_test_k85_f() || kerno_test_k85_g() || q FROM kerno_test_k85_v",
+            )
+            .await,
+        );
+        all
+    };
+    let expected = contents(K85_SOURCE).await;
+    assert_eq!(expected.len(), 7, "{expected:?}");
+
+    let files = tempfile::tempdir().unwrap();
+    let params = testing::params(Engine::Postgres);
+    let psql = dir.join("psql");
+    for (file, inserts) in [("rows-copy.sql", false), ("rows-inserts.sql", true)] {
+        let path = files.path().join(file);
+        let mut backup = tools::backup_command(
+            &dir.join("pg_dump"),
+            &params,
+            &BackupOptions {
+                format: BackupFormat::Sql,
+                content: BackupContent::All,
+                ..BackupOptions::new(Engine::Postgres, K85_SOURCE)
+            },
+            &path,
+        )
+        .unwrap();
+        if inserts {
+            backup.args.push("--inserts".into());
+        }
+        run_ok(backup).await;
+        let dump = std::fs::read_to_string(&path).unwrap();
+        let written = if inserts { "(1, '\\q')" } else { "1\t\\\\q\n" };
+        assert!(dump.contains(written), "{file}: {dump}");
+        exec_ok(
+            &session,
+            &format!("DROP DATABASE IF EXISTS {K85_COPY} WITH (FORCE)"),
+        )
+        .await;
+        exec_ok(&session, &format!("CREATE DATABASE {K85_COPY}")).await;
+        let restore = tools::restore_command(
+            &psql,
+            &params,
+            &RestoreOptions {
+                tool_version: tools::version(&psql),
+                ..RestoreOptions::new(Engine::Postgres, K85_COPY, path.clone(), BackupFormat::Sql)
+            },
+        )
+        .unwrap();
+        let check = restore.script_check.clone().expect("checked");
+        assert!(check.stops && check.client_commands, "{check:?}");
+        let found = tools::examine_script(&check, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found, tools::ScriptFindings::default(), "{file}");
+        run_ok(restore).await;
+        assert_eq!(contents(K85_COPY).await, expected, "{file}");
+    }
+
+    // D-146's reproduction, run as "Execute script" runs it.
+    let script = files.path().join("fix.sql");
+    let mut text = String::from(
+        "CREATE TABLE kerno_test_k85_after (n int);\n\\q\nINSERT INTO kerno_test_k85_after VALUES (1);\n",
+    );
+    let mut filler = 0;
+    while text.len() < 10 * 1024 + 60 {
+        text.push_str("SELECT 1; -- a statement that never runs\n");
+        filler += 1;
+    }
+    std::fs::write(&script, &text).unwrap();
+    let command = tools::script_command(
+        &psql,
+        &params,
+        &ScriptOptions {
+            tool_version: tools::version(&psql),
+            ..ScriptOptions::new(Engine::Postgres, K85_COPY, script.clone())
+        },
+    )
+    .unwrap();
+    let error = tools::run(command.clone(), |_| {}, Arc::new(AtomicBool::new(false)))
+        .await
+        .expect_err("refused");
+    assert!(matches!(error, kerno_core::Error::Config(_)), "{error}");
+    assert!(
+        error.to_string().ends_with(&format!(
+            "fix.sql, line 2: \\q stops psql there; the {} lines after it would not be run. \
+             Remove it, or run the part before it and the part after it as two scripts. Nothing \
+             was run.",
+            filler + 1
+        )),
+        "{error}"
+    );
+    let copy = common::connect(&in_database(K85_COPY))
+        .await
+        .expect("connect");
+    let created = "SELECT count(*) FROM pg_class WHERE relname = 'kerno_test_k85_after'";
+    assert_eq!(scalar(&copy, created).await, "0", "nothing ran");
+
+    // The check taken away: psql stops at the `\q` and says nothing, the run
+    // ends well, and the INSERT after it never ran (the hole of D-146).
+    let mut unchecked = command;
+    unchecked.script_check = None;
+    let status = tools::run(unchecked, |_| {}, Arc::new(AtomicBool::new(false)))
+        .await
+        .expect("psql ran");
+    assert!(status.success(), "{status}");
+    assert_eq!(scalar(&copy, created).await, "1");
+    assert_eq!(
+        scalar(&copy, "SELECT count(*) FROM kerno_test_k85_after").await,
+        "0"
+    );
+
+    // Ending with `\q`, the same script runs.
+    std::fs::write(&script, "DROP TABLE kerno_test_k85_after;\n\\q\n-- done\n").unwrap();
+    let command = tools::script_command(
+        &psql,
+        &params,
+        &ScriptOptions {
+            tool_version: tools::version(&psql),
+            ..ScriptOptions::new(Engine::Postgres, K85_COPY, script.clone())
+        },
+    )
+    .unwrap();
+    run_ok(command).await;
+    assert_eq!(scalar(&copy, created).await, "0");
 }
 
 /// K67 (D-136), on the Windows runner of the probe workflow only, whose

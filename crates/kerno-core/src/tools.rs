@@ -36,6 +36,11 @@
 //! - `pg_restore`: nothing to do, a custom-format archive holds no client
 //!   script.
 //!
+//! Every psql script, and every mysql one its client reads without a
+//! sandbox, is also read for a command that stops the client before the
+//! end of the file (`\q`, `quit`), with or without the opt-in, by a scan
+//! that follows the client's quoting (K85, `tools/stops.rs`).
+//!
 //! psql reads a command name up to whitespace or a backslash. What the scan
 //! refuses (the full list is `PSQL_REFUSED`):
 //!
@@ -65,7 +70,8 @@
 //! | `use` `\u` | another database of the same server | allowed | passed to the server | on | off |
 //! | `charset` `\C` | client character set | allowed (see [`check_script`]) | on | on | on |
 //! | `delimiter` `\d` | statement delimiter (`DELIMITER ;;`) | allowed | on | on | on |
-//! | `clear` `\c`, `go` `\g`, `ego` `\G`, `print` `\p`, `quit` / `exit` `\q`, `status` `\s`, `help` `\h` `\?`, `rehash` `\#`, `prompt` `\R`, `notee` `\t`, `nopager` `\n`, `warnings` `\W`, `nowarning` `\w`, `resetconnection` `\x`, `query_attributes`, `costs` `\Q`, `sandbox` `\-` | the session and the display only | allowed | off or on | on | off |
+//! | `quit` / `exit` `\q` | ends the client, and the rest of the script with it | refused before the end of the script (K85, `tools/stops.rs`), even with client commands allowed | off | on | off |
+//! | `clear` `\c`, `go` `\g`, `ego` `\G`, `print` `\p`, `status` `\s`, `help` `\h` `\?`, `rehash` `\#`, `prompt` `\R`, `notee` `\t`, `nopager` `\n`, `warnings` `\W`, `nowarning` `\w`, `resetconnection` `\x`, `query_attributes`, `costs` `\Q`, `sandbox` `\-` | the session and the display only | allowed | off or on | on | off |
 //!
 //! The scan cannot tell the `\r` of `connect` from a carriage return inside
 //! a string (`'a\r\nb'`, how mysqldump writes one): it refuses both. Where a
@@ -99,6 +105,9 @@ use crate::ssh::Tunnel;
 mod archive;
 pub mod mysql_folder;
 mod roles;
+mod stops;
+
+pub use stops::Stop;
 
 pub use archive::{
     list_database, list_extensions, list_without, missing_owners, refused_extensions,
@@ -1059,7 +1068,7 @@ pub enum StdinPart {
     Text(String),
 }
 
-/// A script to check for client commands, see [`check_script`].
+/// A script to check before it runs, see [`check_script`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptCheck {
     /// [`Tool::Psql`], or [`Tool::Mysql`] for MySQL and MariaDB: whose
@@ -1070,6 +1079,12 @@ pub struct ScriptCheck {
     /// The version of the tool that will read it, from [`version`]; `None`
     /// when unknown, which applies the strictest rule.
     pub version: Option<ToolVersion>,
+    /// Refuse the client commands that run on this computer (unless the
+    /// user allowed them).
+    pub client_commands: bool,
+    /// Refuse a command that stops the client before the end of the script
+    /// (K85, [`Stop`]).
+    pub stops: bool,
 }
 
 impl ToolCommand {
@@ -2528,11 +2543,16 @@ fn sql_script_command(
     script: &SqlScript,
 ) -> Result<ToolCommand> {
     let mut command = connection_command(tool_path, params)?;
+    // A stop before the end is refused even with the client commands
+    // allowed (K85): the opt-in lets the file act on this computer, not
+    // end early.
     let check = |tool| {
-        (!script.allow_client_commands).then(|| ScriptCheck {
+        Some(ScriptCheck {
             tool,
             path: script.input.to_path_buf(),
             version: script.tool_version.cloned(),
+            client_commands: !script.allow_client_commands,
+            stops: true,
         })
     };
     let args = &mut command.args;
@@ -2556,6 +2576,9 @@ fn sql_script_command(
             args.push("--local-infile=0".into());
             let sandbox = script.tool_version.and_then(sandbox_option);
             match sandbox.filter(|_| !script.allow_client_commands) {
+                // Sandboxed, the client takes `quit` and `\q` for errors
+                // (mysql 8.4.13 `--commands=OFF`, mariadb 11.8.9 `--sandbox
+                // --binary-mode`: exit 1), so no stop is looked for (K85).
                 Some(sandbox) => args.extend(sandbox.iter().map(|option| option.to_string())),
                 None => command.script_check = check(Tool::Mysql),
             }
@@ -3127,44 +3150,84 @@ fn emit(read: std::io::Result<usize>, line: &mut Vec<u8>, on_line: &impl Fn(Stri
 /// Refuses, with [`Error::Config`] naming the line and the command, a SQL
 /// script holding a client command that `tool` ([`Tool::Psql`], or
 /// [`Tool::Mysql`] for both MySQL and MariaDB) would run on this computer
-/// (see the module documentation). Reads the file once in fixed-size
-/// chunks, in constant memory; blocking, so call it off the UI thread.
-/// [`run`] calls it before starting a restore, the restore dialog may call
-/// it earlier to offer the opt-in.
+/// (see the module documentation; when `check.client_commands`), or a
+/// command that stops the client before the end of the script (when
+/// `check.stops`; see `tools/stops.rs`). Reads the file once
+/// ([`examine_script`]); blocking, so call it off the UI thread. [`run`]
+/// calls it before starting a restore or a script, the dialog calls
+/// [`examine_script`] earlier to say why it cannot start.
 ///
-/// The scan ignores SQL quoting: a client command written inside a string
-/// or a function body is refused too, as are regular expressions such as
-/// `'a\w b'` whose backslash happens to spell a command followed by a
-/// space. A false alarm costs the user an explicit opt-in; reading the file
-/// the way the tool does would mean following its lexer (and the encoding
-/// the file can switch to), where any gap is a command run unasked.
+/// The client-command scan ignores SQL quoting: a client command written
+/// inside a string or a function body is refused too, as are regular
+/// expressions such as `'a\w b'` whose backslash happens to spell a command
+/// followed by a space. A false alarm costs the user an explicit opt-in;
+/// reading the file the way the tool does would mean following its lexer
+/// (and the encoding the file can switch to), where any gap is a command
+/// run unasked. The stop scan does follow quoting, the other way round: a
+/// miss leaves the old hole, a false refusal would block a good backup.
 pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
     let path = &check.path;
     let psql = check.tool == Tool::Psql;
-    let Some(found) = find_client_command(check, cancel)? else {
-        return Ok(());
-    };
-    Err(Error::Config(format!(
-        "{}, line {}: {} is a {} client command, run on this computer rather than on the \
-         server (it can start programs, read or write files, or connect elsewhere). Nothing \
-         was run. Restore this file only if you trust it, with client commands allowed.",
-        path.display(),
-        found.line,
-        found.command,
-        if psql { "psql" } else { "mysql" },
-    )))
+    let client = if psql { "psql" } else { "mysql" };
+    let found = examine_script(check, cancel)?;
+    if let Some(found) = found.command {
+        return Err(Error::Config(format!(
+            "{}, line {}: {} is a {client} client command, run on this computer rather than on \
+             the server (it can start programs, read or write files, or connect elsewhere). \
+             Nothing was run. Restore this file only if you trust it, with client commands \
+             allowed.",
+            path.display(),
+            found.line,
+            found.command,
+        )));
+    }
+    match found.stop {
+        Some(stop) => Err(Error::Config(format!(
+            "{}, {} Nothing was run.",
+            path.display(),
+            stop.text(client)
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The first client command of the script [`check_script`] refuses, with
 /// its line, or `None` when it has none: for the restore dialog, which
 /// names it next to the opt-in. Blocking, like [`check_script`].
 pub fn find_client_command(check: &ScriptCheck, cancel: &AtomicBool) -> Result<Option<Finding>> {
+    examine_script(check, cancel).map(|found| found.command)
+}
+
+/// What [`examine_script`] found in a script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptFindings {
+    /// The first client command, when `check` refuses them.
+    pub command: Option<Finding>,
+    /// A command that stops the client before the end, when `check`
+    /// refuses one.
+    pub stop: Option<Stop>,
+}
+
+/// Everything [`check_script`] refuses in `check`'s script, read once in
+/// fixed-size chunks to its end (or to its first client command when no
+/// stop is looked for), in constant memory. Blocking: call it off the UI
+/// thread. The dialog shows both findings before the run.
+pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<ScriptFindings> {
     let path = &check.path;
+    if !check.client_commands && !check.stops {
+        return Ok(ScriptFindings::default());
+    }
     let file = std::fs::File::open(path)
         .map_err(|error| Error::io(format!("could not open {}", path.display()), error))?;
     let psql = check.tool == Tool::Psql;
     let glued = psql && !check.version.as_ref().is_some_and(psql_needs_a_space);
-    scan(psql, glued, file, path, cancel)
+    scan(
+        check.client_commands.then_some((psql, glued)),
+        check.stops.then_some(psql),
+        file,
+        path,
+        cancel,
+    )
 }
 
 /// Whether this psql reads `\ofile` as the unknown command `ofile`, not as
@@ -3492,6 +3555,30 @@ impl Scanner {
             && (self.psql || (!self.line_start && self.first_word.is_none()))
     }
 
+    /// Reads `bytes`, the next of the file, up to the first client command.
+    fn feed(&mut self, bytes: &[u8]) -> Option<Finding> {
+        let mut rest = bytes;
+        while let Some((&byte, after)) = rest.split_first() {
+            // Between commands only these bytes change anything.
+            if self.quiet() {
+                let skip = rest
+                    .iter()
+                    .position(|&byte| matches!(byte, b'\\' | b'\n' | b'`'))
+                    .unwrap_or(rest.len());
+                if skip > 0 {
+                    self.prev = rest[skip - 1];
+                    rest = &rest[skip..];
+                    continue;
+                }
+            }
+            if let Some(found) = self.step(byte) {
+                return Some(found);
+            }
+            rest = after;
+        }
+        None
+    }
+
     /// The end of the file.
     fn finish(&mut self) -> Option<Finding> {
         if let Some((line, name)) = self.name.take() {
@@ -3504,23 +3591,27 @@ impl Scanner {
     }
 }
 
-/// Reads `reader` to its end (or to the first client command) in
-/// [`SCAN_CHUNK`] pieces.
+/// Reads `reader` to its end in [`SCAN_CHUNK`] pieces, looking for client
+/// commands (`commands`: psql or not, and the glued rule) and for a stop
+/// (`stops`: psql or not); without `stops`, it ends at the first client
+/// command.
 fn scan(
-    psql: bool,
-    glued: bool,
+    commands: Option<(bool, bool)>,
+    stops: Option<bool>,
     mut reader: impl Read,
     path: &Path,
     cancel: &AtomicBool,
-) -> Result<Option<Finding>> {
-    let mut scanner = Scanner::new(psql, glued);
+) -> Result<ScriptFindings> {
+    let mut scanner = commands.map(|(psql, glued)| Scanner::new(psql, glued));
+    let mut stopper = stops.map(stops::StopScanner::new);
+    let mut found = ScriptFindings::default();
     let mut chunk = [0u8; SCAN_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         let read = match reader.read(&mut chunk) {
-            Ok(0) => return Ok(scanner.finish()),
+            Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
@@ -3530,26 +3621,25 @@ fn scan(
                 ));
             }
         };
-        let mut rest = &chunk[..read];
-        while let Some((&byte, after)) = rest.split_first() {
-            // Between commands only these bytes change anything.
-            if scanner.quiet() {
-                let skip = rest
-                    .iter()
-                    .position(|&byte| matches!(byte, b'\\' | b'\n' | b'`'))
-                    .unwrap_or(rest.len());
-                if skip > 0 {
-                    scanner.prev = rest[skip - 1];
-                    rest = &rest[skip..];
-                    continue;
-                }
+        if let Some(command) = scanner
+            .as_mut()
+            .and_then(|scanner| scanner.feed(&chunk[..read]))
+        {
+            found.command = Some(command);
+            scanner = None;
+            if stopper.is_none() {
+                return Ok(found);
             }
-            if let Some(found) = scanner.step(byte) {
-                return Ok(Some(found));
-            }
-            rest = after;
+        }
+        if let Some(stopper) = stopper.as_mut() {
+            stopper.feed(&chunk[..read]);
         }
     }
+    if let Some(mut scanner) = scanner {
+        found.command = scanner.finish();
+    }
+    found.stop = stopper.and_then(stops::StopScanner::finish);
+    Ok(found)
 }
 
 /// What a saved task runs: one wizard's tool and its settings (DBeaver's
@@ -3869,6 +3959,8 @@ mod tests {
                 tool: Tool::Psql,
                 path: "/backups/shop.dump".into(),
                 version: None,
+                client_commands: true,
+                stops: true,
             })
         );
         assert_no_secret(&command);
@@ -3962,6 +4054,8 @@ mod tests {
                 tool: Tool::Mysql,
                 path: "/backups/shop.dump".into(),
                 version: None,
+                client_commands: true,
+                stops: true,
             })
         );
         assert_no_secret(&command);
@@ -4146,10 +4240,13 @@ mod tests {
                 tool: Tool::Mysql,
                 path: input.clone(),
                 version: parse_version("mysql  Ver 8.0.36 for Linux"),
+                client_commands: true,
+                stops: true,
             })
         );
 
-        // The opt-in: neither the option nor the check.
+        // The opt-in: neither the option nor the client-command check; a
+        // stop before the end is still refused (K85).
         for version in [
             "mysql  Ver 26.10.0 for macos27.0",
             "mysql  Ver 8.0.36 for Linux",
@@ -4159,7 +4256,17 @@ mod tests {
                 command.args.ends_with(&["--local-infile=0".into()]),
                 "{version}"
             );
-            assert_eq!(command.script_check, None);
+            assert_eq!(
+                command.script_check,
+                Some(ScriptCheck {
+                    tool: Tool::Mysql,
+                    path: input.clone(),
+                    version: parse_version(version),
+                    client_commands: false,
+                    stops: true,
+                }),
+                "{version}"
+            );
         }
         let options = RestoreOptions {
             allow_client_commands: true,
@@ -4171,7 +4278,12 @@ mod tests {
             &options,
         )
         .unwrap();
-        assert_eq!(command.script_check, None);
+        assert_eq!(
+            command
+                .script_check
+                .map(|check| (check.client_commands, check.stops)),
+            Some((false, true))
+        );
         assert!(command.args.contains(&"--file=-".into()));
         assert_eq!(command.stdin, Some(PathBuf::from("/backups/shop.dump")));
     }
@@ -4184,13 +4296,14 @@ mod tests {
 
     fn scan_with(psql: bool, glued: bool, text: &[u8]) -> Option<(u64, String)> {
         scan(
-            psql,
-            glued,
+            Some((psql, glued)),
+            None,
             text,
             Path::new("test.sql"),
             &AtomicBool::new(false),
         )
         .unwrap()
+        .command
         .map(|found| (found.line, found.command))
     }
 
@@ -4203,6 +4316,8 @@ mod tests {
             tool: Tool::Psql,
             path,
             version: version.map(|text| parse_version(text).unwrap()),
+            client_commands: true,
+            stops: false,
         };
         match check_script(&check, &AtomicBool::new(false)) {
             Ok(()) => None,
@@ -4497,6 +4612,8 @@ mod tests {
             tool: Tool::Psql,
             path: script.clone(),
             version: None,
+            client_commands: true,
+            stops: false,
         });
         let error = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
             .await
@@ -4513,6 +4630,8 @@ mod tests {
             tool: Tool::Psql,
             path: script.clone(),
             version: None,
+            client_commands: true,
+            stops: false,
         };
         assert_eq!(
             find_client_command(&check, &AtomicBool::new(false)).unwrap(),
@@ -4529,6 +4648,8 @@ mod tests {
             tool: Tool::Mysql,
             path: script.clone(),
             version: None,
+            client_commands: true,
+            stops: false,
         });
         let status = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
             .await
@@ -4543,6 +4664,8 @@ mod tests {
             tool: Tool::Psql,
             path: path.to_path_buf(),
             version: None,
+            client_commands: true,
+            stops: false,
         };
         let error = check_script(
             &check(&dir.path().join("absent.sql")),
@@ -4552,6 +4675,139 @@ mod tests {
         assert!(error.to_string().contains("absent.sql"), "{error}");
         let cancelled = check_script(&check(&script), &AtomicBool::new(true));
         assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    }
+
+    /// K85: a stop before the end is refused before the tool starts, with
+    /// its line, its command and what to do; the same at the end is not;
+    /// and the dialog's reading finds both refusals in one pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_that_stops_before_its_end_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let script = dir.path().join("fix.sql");
+        let check = |client_commands| ScriptCheck {
+            tool: Tool::Psql,
+            path: script.clone(),
+            version: None,
+            client_commands,
+            stops: true,
+        };
+        std::fs::write(&script, "SELECT 1;\n\\q\nSELECT 2;\nSELECT 3;\n").unwrap();
+        for client_commands in [true, false] {
+            let mut command = shell(&format!("touch {}", started.display()));
+            command.script_check = Some(check(client_commands));
+            let error = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Config(_)), "{error:?}");
+            assert!(
+                error.to_string().ends_with(
+                    "fix.sql, line 2: \\q stops psql there; the 2 lines after it would not be \
+                     run. Remove it, or run the part before it and the part after it as two \
+                     scripts. Nothing was run."
+                ),
+                "{error}"
+            );
+            assert!(!started.exists());
+        }
+        // Last in its file, it runs.
+        std::fs::write(&script, "SELECT 1;\n\\q\n-- done\n").unwrap();
+        let mut command = shell(&format!("touch {}", started.display()));
+        command.script_check = Some(check(true));
+        let status = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        assert!(status.success() && started.exists());
+        // Both refusals, read at once.
+        std::fs::write(&script, "\\! true\nSELECT 1;\n\\q\nSELECT 2;\n").unwrap();
+        let found = examine_script(&check(true), &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.command.map(|found| found.line), Some(1));
+        assert_eq!(found.stop.map(|stop| stop.line), Some(3));
+        // Neither asked for: the file is not even opened.
+        let neither = ScriptCheck {
+            path: dir.path().join("absent.sql"),
+            client_commands: false,
+            stops: false,
+            ..check(true)
+        };
+        assert_eq!(
+            examine_script(&neither, &AtomicBool::new(false)).unwrap(),
+            ScriptFindings::default()
+        );
+    }
+
+    /// K85 and J9: the stop scan of a 200 MB pg_dump (COPY data that holds
+    /// `\q`, then a stop and a statement) and of a 64 MB mysqldump (one
+    /// line of INSERT rows that hold `\q` and `quit`) reads in constant
+    /// memory, finds the stop past the data, and says how long it took.
+    #[test]
+    fn a_large_dump_is_scanned_for_a_stop_in_constant_memory() {
+        const PG_ROW: &[u8] = b"42\tC:\\\\tmp\\\\a \\q quit exit;\t\\N\t$$ ' \" /* --\n";
+        const PG_TAIL: &[u8] = b"\\.\nSELECT 1;\n\\q\nSELECT 2;\n";
+        let rows = 200 * 1024 * 1024 / PG_ROW.len() as u64;
+        let mut source = Synthetic {
+            parts: [
+                (b"COPY public.t (id, path) FROM stdin;\n", 1),
+                (PG_ROW, rows),
+                (PG_TAIL, 1),
+            ],
+            part: 0,
+            offset: 0,
+            repeated: 0,
+            sent: 0,
+            largest_read: 0,
+        };
+        let started = Instant::now();
+        let found = scan(
+            None,
+            Some(true),
+            &mut source,
+            Path::new("big.sql"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        eprintln!(
+            "psql: scanned {} bytes for a stop in {:?}",
+            source.sent,
+            started.elapsed()
+        );
+        let stop = found.stop.expect("the stop after the data");
+        assert_eq!((stop.line, stop.lines_after), (rows + 4, 1));
+        assert_eq!(source.largest_read, SCAN_CHUNK);
+
+        const MY_ROW: &[u8] = b"(42,'it\\'s \\\\q','quit\\nexit;','`#--'),";
+        const MY_TAIL: &[u8] = b"(0,'',NULL,'');\nquit\nSELECT 2;\n";
+        let rows = 64 * 1024 * 1024 / MY_ROW.len() as u64;
+        let mut source = Synthetic {
+            parts: [
+                (b"INSERT INTO `t` VALUES ", 1),
+                (MY_ROW, rows),
+                (MY_TAIL, 1),
+            ],
+            part: 0,
+            offset: 0,
+            repeated: 0,
+            sent: 0,
+            largest_read: 0,
+        };
+        let started = Instant::now();
+        let found = scan(
+            None,
+            Some(false),
+            &mut source,
+            Path::new("big.sql"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        eprintln!(
+            "mysql: scanned {} bytes for a stop in {:?}",
+            source.sent,
+            started.elapsed()
+        );
+        let stop = found.stop.expect("the stop after the rows");
+        assert_eq!((stop.line, stop.command.as_str()), (2, "quit"));
+        assert!(std::mem::size_of::<stops::StopScanner>() < 512);
     }
 
     /// A file written on the fly: each pattern repeated so many times.
@@ -4607,13 +4863,14 @@ mod tests {
         let started = Instant::now();
         // The strict rule (unknown psql), which looks at more names.
         let found = scan(
-            true,
-            true,
+            Some((true, true)),
+            None,
             &mut source,
             Path::new("big.sql"),
             &AtomicBool::new(false),
         )
         .unwrap()
+        .command
         .unwrap();
         eprintln!("scanned {} bytes in {:?}", source.sent, started.elapsed());
         assert!(source.sent > 2 * HALF - 1024, "{}", source.sent);

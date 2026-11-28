@@ -4457,6 +4457,67 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-151 — A script that stops its client before its end is refused before it runs (K85; 2026-11-28)
+
+D-146 left a hole to the owner: a script that stops its client (`\q`, `quit`, `exit`) less than a pipe's worth
+before its end ends "Done", the rest never run. The owner's choice: Execute script and the restore of a plain
+SQL file refuse such a script before the run; the same command as the last thing of the file (only blank space
+and comments after it) stays allowed.
+
+- **What stops which client**, run on 2026-11-28 with each script fed on the standard input as Kerno feeds it
+  (about 70 cases; psql 12.22, 17.12 and 18 against PostgreSQL 17; mysql 5.7.44,
+  8.4.13 and 26.10 and mariadb 15.2 of MariaDB 11.8.9 against MySQL 8.4 and MariaDB 11), checked against
+  `man psql` ("\q or \quit … Quits the psql program"; meta-commands begin "with an unquoted backslash";
+  arguments end at the line's end or the next unquoted backslash; `\! \copy \ef \ev \h \sf \sv \unrestrict`
+  take the rest of the line) and `man mysql` (MYSQL CLIENT COMMANDS; `--binary-mode`, `--commands`) and
+  mariadb's `help`. psql: `\q` and `\quit` outside quotes, comments, dollar quotes and COPY data, even
+  mid-statement or after `\echo a` on its line; `quit` and `exit` from a file or a pipe are syntax errors
+  (exit 3), not stops; `\q;` and `\qx` are "invalid command". mysql 5.7 and mariadb: `\q` anywhere in code,
+  and `quit` / `exit` (any case) alone on its line first in its statement; `quit;` is a syntax error there,
+  but mysql 8.4 stops at it (and at `quit ;`, `select 1; quit;`, `quit;;` under `DELIMITER ;;`, `/* c */
+  quit`). mysql 26.10 in batch mode, mysql 8.4 under `--commands=OFF` and mariadb under `--sandbox
+  --binary-mode` take every one of them for an error (exit 1). sqlite3 is not run by Kerno
+  (`script_command` refuses SQLite with `NO_CLIENT_TOOLS`): not concerned.
+- **The rule is the union.** Whatever stops one of these clients is a stop, since the others fail at that
+  place with an error, which already says the script did not finish. The table is in `tools/stops.rs`.
+- **Read as the client reads, not as the client-command scan does.** That scan ignores quoting, since a
+  miss there runs a command on this computer and a false alarm costs an opt-in. Here it is the reverse: a miss
+  leaves D-146's hole, a false refusal blocks a good backup with no way round but editing it. So the stop
+  scan (`tools::stops::StopScanner`) follows each client's lexer, written from the manuals and the probes, as
+  `kerno_core::sql::lex` and K74's `Quoted` do (not reused: both read a whole text in memory). psql:
+  standard and `E'…'` strings, quoted names, `$tag$` bodies (`$1` and `a$b$` are not), nested comments,
+  meta-command arguments with their quotes, the commands that take their whole line, COPY data from the line
+  after a top-level `COPY … FROM stdin` (or `\copy … stdin`, or one sent by `\g`) to the line `\.`. mysql:
+  `'…'` and `"…"` with backslash escapes, backticks, `#`, `-- ` and `/* */` comments (`/*!…*/` is code), the
+  `DELIMITER` (quoted or not, and `\d`), held byte by byte until it is whole.
+- **Where it cannot follow, it refuses nothing more.** Inside `\if` (the branch may not run); after
+  `standard_conforming_strings` is set to anything but `on`; after a `sql_mode` naming `NO_BACKSLASH_ESCAPES`,
+  `ANSI_QUOTES` or `ANSI` (each changes where a string ends); a `DELIMITER` or a dollar tag over 64 bytes; a
+  backslash right after a byte ≥ 0x80 (in SJIS, BIG5, GBK, GB18030, UHC and JOHAB it can be a character's
+  second byte). Each can only miss a stop. Included files are not read.
+- **The opt-in does not lift it.** "Allow client commands" lets a file act on this computer; ending early is
+  another matter, so `ScriptCheck` now says which refusals apply (`client_commands`, `stops`) and a psql
+  script, or a mysql one without the client's sandbox, is always checked for stops. A sandboxed client is not:
+  it takes the stops for errors. A MySQL folder restore is not scanned for stops (its files are mysqldump's;
+  `FolderRestore::file_command`).
+- **One reading.** `tools::examine_script` reads the file once for both refusals, in 64 KiB chunks (two state
+  machines over the same bytes, the client-command one unchanged); `run` refuses with it before the tool
+  starts (the run's own check, also for a task), the dialog's `examine` off the UI thread before Start. A
+  stop and its line counts need the whole file: the read goes to the end. Timed in a release build, the
+  generated file's writing included: 200 MB of pg_dump COPY data in 1.26 s, 64 MB of mysqldump INSERT rows
+  (one line) in 0.33 s, beside 0.97 s for the client-command scan of 200 MB (`tools::tests::a_large_dump_is_`
+  `scanned_for_a_stop_in_constant_memory`, `a_200_mb_script_is_scanned_in_constant_memory`); the scanner
+  holds under 512 bytes, the read one 64 KiB buffer.
+- **The words.** "line 1,204: \q stops psql there; the 36 lines after it would not be run. Remove it, or run
+  the part before it and the part after it as two scripts.", the client named by its binary (`mariadb` for
+  mariadb's); in the dialog as "Cannot start: …" where its other reasons are, and as the run's error ("…
+  Nothing was run.") when a task or a stale dialog reaches `run`. A sandboxed MySQL client's script whose
+  opt-in is ticked afterwards is checked by `run` only (the dialog read it with the sandbox on): it fails
+  before the start, in the same words, on the progress page.
+- **Not chosen.** The mark the client prints back at the end of its input (D-146's other way): it touches every
+  restore command and has its own cases (a mark inside COPY data, an open quote). Refusing every `\q` and
+  `quit` found without quoting: a dump whose rows hold the text `\q` would be refused.
+
 ## D-150 — Old PostgreSQL servers: one engine that adapts to the server's release, from 9.1 (K84; 2026-11-28)
 
 The owner wants Kerno to cover more databases, and showed DBeaver's "PostgreSQL (Old)" entry. D-094 did this
@@ -4665,7 +4726,14 @@ and `tools::run` aborted it and returned the child's exit 0. The test was right;
   must print back at the end of its input (psql `\echo`, a mysql `SELECT`, as the folder restore's
   `kerno-defined:N`), which touches the restore commands, not `run`, and has cases to decide (a mark inside COPY
   data, a `DELIMITER` left on, a quote left open, the mark in the log); or the scan could refuse `\q` and
-  `quit`. Left to the owner.
+  `quit`. Left to the owner, who chose the scan (K85, D-151): a plain script or SQL restore that stops its
+  client before its end is now refused before the run, so the hole above is closed for every stop the scan
+  can see. What it cannot see still ends Done when less than a pipe's worth follows it: a stop inside an
+  included file (`\i`, `source`, not read), in a `\if` block (the branch may not run), or after the point
+  where the scan cannot follow the client (`standard_conforming_strings` off, a `sql_mode` with
+  `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, a delimiter too long to keep), and a server whose default
+  `sql_mode` or `standard_conforming_strings` reads strings otherwise. A MySQL folder restore is not scanned
+  for stops (its files are mysqldump's).
 - **Not chosen.** Aborting the unfinished feed and taking it as "not fed whole" without waiting: a feed that has
   written everything but has not returned yet would fail a good restore on a loaded machine. Waiting without a
   bound: a grandchild of the client holding its input open would hold the run.

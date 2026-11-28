@@ -2173,3 +2173,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   release holds. The foreign data wrappers dialog says that IMPORT FOREIGN SCHEMA needs 9.5. Tests that list
   a fixture schema leave out other tests' scratch objects, as one failed on another agent's table in
   `public`. Six new tests, each seen failing with its part taken out.
+
+## 2026-11-28 — A script that stops before its end
+
+- The owner's choice for the hole D-146 left open: Execute script and the restore of a plain SQL file refuse,
+  before the run, a script holding `\q` (psql, mysql) or a `quit` / `exit` alone in its statement (mysql,
+  mariadb) with anything but blank space and comments after it; last in its file it runs. The dialog says
+  so where it says why it cannot start, with the line, the command and what to do; the run refuses in the
+  same words, a task's too. M12's K85 (part B), D-151, D-146 amended.
+- What stops each client was run rather than remembered: about 70 scripts on the standard input of psql 12,
+  17 and 18, mysql 5.7, 8.4 and 26.10 and mariadb 15.2, against the test servers. mysql 8.4 also stops at
+  `quit;`, 5.7 and mariadb only at `quit` alone; psql takes `quit` from a file for SQL; the sandboxed and
+  newest mysql clients take all of them for errors, so their scripts are not scanned for stops.
+- The scan reads as the client reads (strings, quoted names, comments, dollar quotes, COPY data, `\if`,
+  `DELIMITER`), unlike the client-command scan, which keeps ignoring quoting; where it cannot follow, it
+  refuses nothing more. One pass reads the file for both: 200 MB of COPY data in 1.3 s (release build).
+- Tests: 88 probe rows as unit tests, the run's refusal, real pg_dump (COPY and `--inserts`) and mysqldump
+  dumps of rows holding `\q`, `quit` and `exit;` passing and restoring, D-146's reproduction (`\q` or `quit`
+  then 10 KiB) refused with real psql 19 and mysql 5.7, and ending Done with the check taken away; a UI test
+  of both wizards. Each seen failing with its part taken out.

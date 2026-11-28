@@ -182,6 +182,9 @@ struct Input {
     /// The first client command a SQL file holds, which the tool would run
     /// on this computer: the run needs the explicit opt-in.
     refusal: Option<Finding>,
+    /// A command that stops the client before the end of a SQL file (K85):
+    /// the run cannot start, opt-in or not.
+    stop: Option<tools::Stop>,
     /// The database a PostgreSQL archive was made from, which pg_restore
     /// `--create` creates (from `pg_restore --list`); a MySQL / MariaDB
     /// folder backup's (its manifest), or a plain dump's as its header
@@ -2061,7 +2064,26 @@ impl BackupDialog {
         {
             return Some("The file's client commands are not allowed.".into());
         }
+        if let Some(stop) = self.stop_text() {
+            return Some(stop);
+        }
         self.command(cx).err()
+    }
+
+    /// What a stop before the end of the file says (K85), naming the
+    /// client that would read it.
+    fn stop_text(&self) -> Option<String> {
+        let Some(Ok(Input {
+            stop: Some(stop), ..
+        })) = &self.input
+        else {
+            return None;
+        };
+        let client = match &self.tool_state {
+            ToolState::Ready { path, .. } => path.file_stem().map(|stem| stem.to_string_lossy()),
+            _ => None,
+        };
+        Some(stop.text(client.as_deref().unwrap_or("the client")))
     }
 
     /// Start: a backup runs (asking first when its file exists); a restore
@@ -3112,6 +3134,9 @@ impl BackupDialog {
                 ) if !self.allow_commands => {
                     format!("refused: line {}: {}", found.line, found.command)
                 }
+                (ToolState::Ready { .. }, Some(Ok(Input { stop: Some(_), .. }))) => {
+                    format!("stops: {}", self.stop_text().unwrap_or_default())
+                }
                 (ToolState::Ready { .. }, _) => match self.command(cx) {
                     Ok(command) => format!("ready: {}", self.shown(&command)),
                     Err(problem) => format!("not ready: {problem}"),
@@ -3634,6 +3659,7 @@ fn examine(job: Job) -> Examined {
         path: file.clone(),
         format,
         refusal: None,
+        stop: None,
         archive_database: None,
         dump_uses: None,
         naming: Default::default(),
@@ -3704,15 +3730,17 @@ fn examine(job: Job) -> Examined {
             let mut options =
                 RestoreOptions::new(job.engine, job.database, file.clone(), BackupFormat::Sql);
             options.tool_version = install.version.clone();
+            // One reading for both refusals (K85).
             let found = tools::restore_command(path, &job.params, &options).and_then(|command| {
                 match &command.script_check {
-                    Some(check) => tools::find_client_command(check, &AtomicBool::new(false)),
-                    // The tool's own sandbox keeps the commands off.
-                    None => Ok(None),
+                    Some(check) => tools::examine_script(check, &AtomicBool::new(false)),
+                    // The tool's own sandbox keeps the commands off, and
+                    // takes `quit` for an error.
+                    None => Ok(tools::ScriptFindings::default()),
                 }
             });
             match found {
-                Ok(found) => input.refusal = found,
+                Ok(found) => (input.refusal, input.stop) = (found.command, found.stop),
                 Err(error) => {
                     return Examined {
                         tool: state,
@@ -6628,6 +6656,7 @@ mod tests {
             path: "/backups/shop.sql".into(),
             format,
             refusal: None,
+            stop: None,
             archive_database: Some("shop".into()),
             dump_uses: None,
             naming: Default::default(),

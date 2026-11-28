@@ -264,6 +264,8 @@ async fn genuine_round_trip(
         tool: Tool::Mysql,
         path: path.to_path_buf(),
         version: None,
+        client_commands: true,
+        stops: true,
     };
     let refusal = tools::check_script(&check(&path), &AtomicBool::new(false)).unwrap_err();
     assert!(
@@ -434,7 +436,13 @@ async fn a_file_with_client_commands_runs_nothing() {
                 ..options
             };
             let restore = tools::restore_command(&client, &params, &allowed).unwrap();
-            assert_eq!(restore.script_check, None);
+            // Only a stop before the end is still looked for (K85).
+            assert_eq!(
+                restore
+                    .script_check
+                    .map(|check| (check.client_commands, check.stops)),
+                Some((false, true))
+            );
             assert!(
                 !restore
                     .args
@@ -448,6 +456,164 @@ async fn a_file_with_client_commands_runs_nothing() {
             .await
             .unwrap();
     }
+}
+
+/// K85 (D-151): real dumps whose rows hold `\q`, `quit` and `exit;` (and a
+/// procedure that names them), and the fixture dumps of
+/// `tests/fixtures/mysqldump`, pass the stop scan. D-146's reproduction
+/// (`quit`, then 10 KiB) through a client that honours `quit` in a script
+/// (mysql 5.7, mariadb; found among the clients Kerno detects, never by a
+/// path written here): refused before anything ran with the check; without
+/// it, the client ends with status 0 and the rest never ran.
+#[tokio::test]
+async fn a_script_that_stops_before_its_end_never_starts() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mysqldump");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        let found = tools::examine_script(&stop_check(&path), &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.stop, None, "{}", path.display());
+        checked += 1;
+    }
+    assert!(checked > 10, "{checked}");
+    let Some((dump, _)) = installed() else {
+        return;
+    };
+    // A client that ends at `quit` (no sandbox for its version).
+    let honours = tools::detect_clients(&tools::ClientRoots::system(Vec::new()))
+        .into_iter()
+        .filter(|install| install.family == tools::ClientFamily::MySql)
+        .filter_map(|install| Some((install.path(Tool::Mysql)?.to_path_buf(), install.version?)))
+        .find(|(_, version)| version.number < (8, 0, 0));
+    for engine in common::engines() {
+        let session = common::session(engine).await;
+        let database = common::fresh_database(&session, "k85").await;
+        let outcome = tokio::spawn(stops_before_the_end(
+            engine,
+            database.clone(),
+            dump.clone(),
+            honours.clone(),
+        ))
+        .await;
+        run(&session, &format!("DROP DATABASE IF EXISTS {database}"))
+            .await
+            .unwrap();
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+}
+
+/// The stop scan alone, as for a client without a sandbox.
+fn stop_check(path: &Path) -> ScriptCheck {
+    ScriptCheck {
+        tool: Tool::Mysql,
+        path: path.to_path_buf(),
+        version: None,
+        client_commands: false,
+        stops: true,
+    }
+}
+
+async fn stops_before_the_end(
+    engine: Engine,
+    database: String,
+    dump: PathBuf,
+    honours: Option<(PathBuf, tools::ToolVersion)>,
+) {
+    let mut params = testing::params(engine);
+    params.database = Some(database.clone());
+    let session = common::connect(&params).await.expect("connect");
+    for sql in [
+        "CREATE TABLE kerno_test_k85_rows (id INT PRIMARY KEY, body TEXT)",
+        r"INSERT INTO kerno_test_k85_rows VALUES (1, '\\q'), (2, 'quit'), (3, 'exit;'), (4, 'quit\nexit\n\\q')",
+        r"CREATE PROCEDURE kerno_test_k85_p() BEGIN SELECT 'quit', '\\q'; END",
+    ] {
+        exec_ok(&session, sql).await;
+    }
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("rows.sql");
+    let params = testing::params(engine);
+    let backup = tools::backup_command(
+        &dump,
+        &params,
+        &BackupOptions {
+            format: BackupFormat::Sql,
+            content: BackupContent::All,
+            ..BackupOptions::new(Engine::MySql, &database)
+        },
+        &path,
+    )
+    .unwrap();
+    run_ok(backup).await;
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(r"(1,'\\q'),(2,'quit'),(3,'exit;')") && text.contains("DELIMITER ;;"),
+        "{text}"
+    );
+    let found = tools::examine_script(&stop_check(&path), &AtomicBool::new(false)).unwrap();
+    assert_eq!(found.stop, None, "{text}");
+
+    let Some((client, version)) = honours else {
+        eprintln!("SKIPPED ({engine:?}): no mysql client that ends at `quit` in a script");
+        return;
+    };
+    eprintln!("client: {} {}", client.display(), version.text);
+    let script = files.path().join("fix.sql");
+    let mut text = String::from(
+        "CREATE TABLE kerno_test_k85_after (n INT);\nquit\nINSERT INTO kerno_test_k85_after VALUES (1);\n",
+    );
+    let mut filler = 0;
+    while text.len() < 10 * 1024 + 60 {
+        text.push_str("SELECT 1; -- a statement that never runs\n");
+        filler += 1;
+    }
+    std::fs::write(&script, &text).unwrap();
+    let command = tools::script_command(
+        &client,
+        &params,
+        &tools::ScriptOptions {
+            tool_version: Some(version),
+            ..tools::ScriptOptions::new(Engine::MySql, &database, script.clone())
+        },
+    )
+    .unwrap();
+    let error = tools::run(command.clone(), |_| {}, Arc::new(AtomicBool::new(false)))
+        .await
+        .expect_err("refused");
+    assert!(matches!(error, kerno_core::Error::Config(_)), "{error}");
+    assert!(
+        error.to_string().ends_with(&format!(
+            "fix.sql, line 2: quit stops mysql there; the {} lines after it would not be run. \
+             Remove it, or run the part before it and the part after it as two scripts. Nothing \
+             was run.",
+            filler + 1
+        )),
+        "{error}"
+    );
+    let created = format!(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{database}' \
+         AND table_name = 'kerno_test_k85_after'"
+    );
+    assert_eq!(common::scalar(&session, &created).await, "0", "nothing ran");
+
+    // The check taken away: the client ends at `quit`, the run ends well,
+    // and the INSERT after it never ran (the hole of D-146).
+    let mut unchecked = command;
+    unchecked.script_check = None;
+    let status = tools::run(unchecked, |_| {}, Arc::new(AtomicBool::new(false)))
+        .await
+        .expect("the client ran");
+    assert!(status.success(), "{status}");
+    assert_eq!(common::scalar(&session, &created).await, "1");
+    assert_eq!(
+        common::scalar(
+            &session,
+            &format!("SELECT COUNT(*) FROM {database}.kerno_test_k85_after")
+        )
+        .await,
+        "0"
+    );
 }
 
 /// K67 (D-136), on the Windows runner of the probe workflow only, whose

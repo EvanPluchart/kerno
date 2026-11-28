@@ -583,7 +583,7 @@ fn a_file_with_client_commands_is_refused_until_explicitly_allowed(cx: &mut Test
         cx.update(|cx| dialog.read(cx).pending_command(cx))
             .expect("a command")
             .script_check
-            .is_some()
+            .is_some_and(|check| check.client_commands)
     };
     assert!(
         checked(cx),
@@ -624,6 +624,101 @@ fn a_file_with_client_commands_is_refused_until_explicitly_allowed(cx: &mut Test
     );
     app.tap(cx, "backup-close");
     assert!(!pwned.exists() && !started.exists(), "nothing ran");
+}
+
+/// K85 (D-151): a script that stops psql before its end cannot start, in
+/// Execute script and in the restore of a plain SQL file, client commands
+/// allowed or not: the dialog says so where it says why it cannot start,
+/// with the line, the command and what to do, and Start offers nothing. The
+/// same command as the last thing of the file is allowed.
+#[gpui_kit::test]
+fn a_script_that_stops_before_its_end_cannot_start(cx: &mut TestAppContext) {
+    if !fake_tools_run() {
+        return;
+    }
+    if !testing::available(Engine::Postgres) {
+        return;
+    }
+    let app = connected(cx, Engine::Postgres);
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let started = root.join("started");
+    // The "psql" leaves a mark if it ever starts.
+    let client = fake_client(
+        &root,
+        "client",
+        ClientFamily::Postgres,
+        "psql (PostgreSQL) 99.0",
+        &format!("touch {}", started.display()),
+    );
+    app.use_client(cx, ClientFamily::Postgres, &client);
+    let stops = root.join("stops.sql");
+    std::fs::write(&stops, "SELECT 1;\n\\q\nSELECT 2;\nSELECT 3;\n").unwrap();
+    let said = "line 2: \\q stops psql there; the 2 lines after it would not be run. Remove it, \
+                or run the part before it and the part after it as two scripts.";
+    let ends = root.join("ends.sql");
+    std::fs::write(&ends, "SELECT 1;\n\\q\n-- done\n").unwrap();
+    let both = root.join("both.sql");
+    std::fs::write(&both, "\\! true\nSELECT 1;\n\\q\nSELECT 2;\nSELECT 3;\n").unwrap();
+    let states = ["stops", "refused", "ready", "file", "no tool", "old client"];
+
+    let script = app
+        .wizard(cx, "kerno", Mode::ExecuteScript)
+        .expect("the script wizard");
+    app.wait_backup(cx, &script, &["choose a file"]);
+    app.tap(cx, "restore-choose-file");
+    app.answer_open_prompt(cx, &stops);
+    assert_eq!(
+        app.wait_backup(cx, &script, &states),
+        format!("stops: {said}")
+    );
+    assert!(paints(&app, cx, &format!("Cannot start: {said}")));
+    app.tap(cx, "restore-start");
+    assert!(!app.has(cx, "sql-preview"), "nothing is offered");
+
+    // Last in its file: the script is ready.
+    app.tap(cx, "restore-choose-file");
+    app.answer_open_prompt(cx, &ends);
+    let state = app.wait_backup(cx, &script, &states);
+    assert!(state.starts_with("ready: "), "{state}");
+    assert!(!paints(&app, cx, "Cannot start"));
+
+    // Client commands allowed, the stop still keeps it from starting.
+    app.tap(cx, "restore-choose-file");
+    app.answer_open_prompt(cx, &both);
+    assert_eq!(
+        app.wait_backup(cx, &script, &states),
+        "refused: line 1: \\!"
+    );
+    app.tap(cx, "wizard-next");
+    app.tap(cx, "restore-allow-commands");
+    let said_there = said.replace("line 2:", "line 3:");
+    assert_eq!(
+        app.wizard_state(cx, &script),
+        format!("stops: {said_there}")
+    );
+    assert!(paints(&app, cx, &format!("Cannot start: {said_there}")));
+    app.tap(cx, "restore-start");
+    assert!(!app.has(cx, "sql-preview"));
+    app.tap(cx, "backup-close");
+
+    // The restore of a plain SQL file, the same (never run: the database
+    // need not exist).
+    let restore = app
+        .backup_dialog(cx, "kerno_ui_restore_never", true)
+        .expect("the restore dialog");
+    app.wait_backup(cx, &restore, &["choose a file"]);
+    app.tap(cx, "restore-choose-file");
+    app.answer_open_prompt(cx, &stops);
+    assert_eq!(
+        app.wait_backup(cx, &restore, &states),
+        format!("stops: {said}")
+    );
+    assert!(paints(&app, cx, &format!("Cannot start: {said}")));
+    app.tap(cx, "restore-start");
+    assert!(!app.has(cx, "sql-preview"));
+    app.tap(cx, "backup-close");
+    assert!(!started.exists(), "nothing ran");
 }
 
 #[gpui_kit::test]

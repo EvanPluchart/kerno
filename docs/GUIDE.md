@@ -794,10 +794,16 @@ no column of a MySQL 5.1 table (the backup would hold no table), and `mariadb-du
 and says which tool restores it), the database it goes into, what a restore does to it, the client.
 **Restore…** shows the command and asks first, twice on a production connection; a read-only connection has
 no restore. Enter never starts a restore. A SQL file that holds client commands (`\!`, `\connect`, `system`…)
-is refused; it can be allowed in the advanced settings, for a file you trust. A client that stops reading the
-file on its own before its end (psql's `\q`, MariaDB's `quit`) and ends without an error fails the restore or
+is refused; it can be allowed in the advanced settings, for a file you trust. A file that stops its client
+before its end (psql's `\q`; mysql's and mariadb's `\q`, or `quit` / `exit` on a line of its own) cannot be
+restored or run, allowed or not: the wizard says "Cannot start: line 2: \q stops psql there; the 2 lines after
+it would not be run." with the way out (remove it, or run the two parts as two scripts). The same command as
+the very last thing of the file, with only blank lines and comments after it, is fine. Kerno reads the file as
+the client does: `\q` or `quit` inside a string, a comment, a function body or COPY data is not a command.
+Where it cannot tell (inside `\if`, in a file the script includes, after the script changes how strings are
+read), a client that stops reading the file on its own and ends without an error still fails the restore or
 the script in plain words ("psql stopped reading before the end of … the rest of the script was not run"),
-when more than a few dozen kilobytes were left; a stop closer to the end is not seen.
+when more than a few dozen kilobytes were left.
 
 A backup made on another server gives its objects to that server's roles. Restored into a server without them
 (a production backup into your own PostgreSQL), pg_restore stops at the first one; Kerno then says which role
