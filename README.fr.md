@@ -5,9 +5,15 @@
   </picture>
 </p>
 
+<h1 align="center">Kerno : client SQL rapide et natif pour PostgreSQL, MySQL, MariaDB et SQLite</h1>
+
 <p align="center">
-  Un client de base de données rapide et natif pour macOS et Linux.<br>
-  PostgreSQL, MySQL, MariaDB et SQLite. Écrit en Rust. Open source.
+  Un client de base de données pour macOS, Linux et Windows (en aperçu).<br>
+  Écrit en Rust. Open source.
+</p>
+
+<p align="center">
+  <a href="https://evanpluchart.github.io/kerno/">Essayez-le dans votre navigateur</a> : le site contient une copie interactive de la fenêtre (sur un grand écran).
 </p>
 
 <p align="center">
@@ -16,13 +22,14 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/query-results-dark.png">
-  <img src="docs/screenshots/final/query-results-light.png" alt="Une requête et ses résultats dans Kerno" width="100%">
+  <img src="docs/screenshots/final/query-results-light.png" alt="L'éditeur SQL de Kerno avec un SELECT qui joint deux tables et sa grille de résultats, sur une connexion PostgreSQL" width="100%">
 </picture>
 
-Kerno est un client de base de données qui s'ouvre tout de suite et reste réactif : c'est une application
-native, pas une page web dans une fenêtre. Il couvre ce que couvre DBeaver (arbre des schémas, éditeur SQL,
-édition des données, éditeur de structure, sauvegarde, administration) dans une interface calme, claire ou
-sombre.
+Kerno est un client SQL natif : une interface graphique de base de données écrite en Rust avec GPUI (le
+framework d'interface de l'éditeur Zed), qui s'ouvre tout de suite et reste réactive. Il couvre ce que couvre
+DBeaver (arbre des schémas, éditeur SQL, édition des données, éditeur de structure, sauvegarde, administration)
+dans une interface calme, claire ou sombre, et c'est une alternative gratuite et open source à DBeaver,
+TablePlus et Beekeeper Studio.
 
 | | |
 |---|---|
@@ -36,8 +43,18 @@ sombre.
 Mesuré sur un Apple M3 Pro ; la méthode et tous les chiffres sont dans [docs/BENCH.md](docs/BENCH.md) (en
 anglais).
 
+## Pourquoi Kerno
+
+Kerno est un programme Rust compilé qui dessine sa fenêtre sur le GPU avec GPUI, sans environnement Java ni
+Electron en dessous ; les chiffres ci-dessus en découlent, et [docs/BENCH.md](docs/BENCH.md) explique comment
+chacun a été mesuré. Parmi les clients auxquels on le compare, DBeaver et DataGrip tournent sur la machine
+virtuelle Java, Beekeeper Studio est une application Electron, et TablePlus est propriétaire et vendu sous
+licence. Kerno n'envoie rien sur vous ni sur vos données : pas de télémétrie, et une seule vérification des
+mises à jour, que vous pouvez désactiver. Il est gratuit et open source, sous licence MIT ou Apache-2.0.
+
 ## Sommaire
 
+- [Pourquoi Kerno](#pourquoi-kerno)
 - [Installation](#installation)
 - [Premiers pas](#premiers-pas)
 - [Tour d'horizon](#tour-dhorizon)
@@ -108,7 +125,7 @@ L'interface de Kerno est en anglais : les noms de boutons et de menus ci-dessous
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ssh-openssh-dark.png">
-  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="L'onglet SSH de la fenêtre de connexion, avec les hôtes de la configuration SSH" width="100%">
+  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="La fenêtre de nouvelle connexion de Kerno sur l'onglet du tunnel SSH, qui propose les hôtes de ~/.ssh/config et un hôte de rebond pour une connexion PostgreSQL" width="100%">
 </picture>
 
 - SSL/TLS dans tous les modes, avec vos certificats.
@@ -124,7 +141,7 @@ L'interface de Kerno est en anglais : les noms de boutons et de menus ci-dessous
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/navigator-dark.png">
-  <img src="docs/screenshots/final/navigator-light.png" alt="L'arbre de la barre latérale : dossiers, connexions, bases, schémas, tables et colonnes" width="100%">
+  <img src="docs/screenshots/final/navigator-light.png" alt="L'arbre de la barre latérale de Kerno sur une connexion PostgreSQL : une base, ses schémas, les tables d'un schéma avec leur nombre de lignes et leur taille, et les colonnes d'une table avec leur type" width="100%">
 </picture>
 
 Les dossiers et les connexions sont les racines. Ouvrir une connexion montre ses bases, ses schémas, ses
@@ -136,7 +153,7 @@ du SQL, renommer, supprimer, sauvegarder, et d'autres actions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/explain-plan-dark.png">
-  <img src="docs/screenshots/final/explain-plan-light.png" alt="Un plan EXPLAIN affiché en arbre, l'étape la plus lente marquée" width="100%">
+  <img src="docs/screenshots/final/explain-plan-light.png" alt="Kerno affiche un plan EXPLAIN ANALYZE de PostgreSQL en arbre, avec le coût, les lignes et le temps de chaque étape, l'étape la plus lente marquée" width="100%">
 </picture>
 
 - Une complétion qui connaît vos schémas, vos tables, vos colonnes et vos clés étrangères.
@@ -151,7 +168,7 @@ du SQL, renommer, supprimer, sauvegarder, et d'autres actions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-grid-find-dark.png">
-  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="Recherche d'une valeur dans une grille de résultats" width="100%">
+  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="La grille de résultats de Kerno avec sa barre de recherche ouverte et une valeur trouvée mise en évidence dans le résultat d'une requête PostgreSQL" width="100%">
 </picture>
 
 Les résultats arrivent en flux et seul ce qui est à l'écran est dessiné : un million de lignes défilent sans
@@ -163,7 +180,7 @@ SQL, et exportez en CSV, JSON, SQL, Markdown ou Excel.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/table-data-pending-edits-dark.png">
-  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="Une table dont les modifications en attente sont mises en évidence avant d'être appliquées" width="100%">
+  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="Une table PostgreSQL ouverte dans Kerno avec des modifications en attente (une cellule changée, une ligne à supprimer et une nouvelle ligne) avant Apply" width="100%">
 </picture>
 
 Modifiez les cellules sur place, ajoutez, dupliquez et supprimez des lignes. Rien n'est écrit tant que vous
@@ -175,7 +192,7 @@ et vos modifications sont conservées. Une valeur peut aussi être une expressio
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/structure-editor-dark.png">
-  <img src="docs/screenshots/final/structure-editor-light.png" alt="Le formulaire de table avec l'aperçu du DDL" width="100%">
+  <img src="docs/screenshots/final/structure-editor-light.png" alt="Le formulaire de table de Kerno qui ajoute une colonne à une table PostgreSQL, avec l'instruction ALTER TABLE en aperçu dessous" width="100%">
 </picture>
 
 Créez et modifiez des tables dans un formulaire (colonnes, index, clés étrangères, commentaires) avec un
@@ -186,7 +203,7 @@ les procédures s'ouvrent sous forme de source modifiable.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-er-diagram-dark.png">
-  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="Le diagramme entité-relation d'un schéma" width="100%">
+  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="Le diagramme entité-relation d'un schéma PostgreSQL dans Kerno : sept tables et les clés étrangères qui les relient" width="100%">
 </picture>
 
 Le diagramme entité-relation d'un schéma, ou d'une table et de ses voisines, dessiné à partir des clés
@@ -196,7 +213,7 @@ Le diagramme entité-relation d'un schéma, ou d'une table et de ses voisines, d
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/chrome-production-dark.png">
-  <img src="docs/screenshots/final/chrome-production-light.png" alt="Une connexion de production teinte la fenêtre" width="100%">
+  <img src="docs/screenshots/final/chrome-production-light.png" alt="Une connexion MariaDB marquée production dans Kerno, son onglet de requête, le cadre de l'éditeur et la barre d'état teintés de rouge" width="100%">
 </picture>
 
 Chaque connexion a un environnement (local, staging, production, ou les vôtres) avec une couleur qui teinte
@@ -208,7 +225,7 @@ et demandent confirmation ; la production demande une seconde fois pour toute é
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-transfer-mapping-dark.png">
-  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="Copie d'une table vers une autre connexion : le type de chaque colonne" width="100%">
+  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="Kerno copie une table PostgreSQL vers MySQL : le type cible de chaque colonne et le CREATE TABLE qui sera exécuté" width="100%">
 </picture>
 
 - Copie de tables avec leurs lignes vers une autre connexion, entre PostgreSQL, MySQL et MariaDB dans tous
@@ -223,7 +240,7 @@ et demandent confirmation ; la production demande une seconde fois pour toute é
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ai-write-sql-dark.png">
-  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="Le panneau de l'assistant montre exactement ce qui sera envoyé, avant l'envoi" width="100%">
+  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="Le panneau IA de Kerno écrit du SQL à partir d'une phrase sur une connexion PostgreSQL et montre la requête exacte avant l'envoi" width="100%">
 </picture>
 
 Éteint tant que vous ne l'allumez pas. Il parle au point d'accès que vous choisissez, un modèle local

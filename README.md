@@ -5,9 +5,15 @@
   </picture>
 </p>
 
+<h1 align="center">Kerno: fast, native SQL client for PostgreSQL, MySQL, MariaDB and SQLite</h1>
+
 <p align="center">
-  A fast, native database client for macOS and Linux.<br>
-  PostgreSQL, MySQL, MariaDB and SQLite. Written in Rust. Open source.
+  A database client for macOS, Linux and Windows (preview).<br>
+  Written in Rust. Open source.
+</p>
+
+<p align="center">
+  <a href="https://evanpluchart.github.io/kerno/">Try it in your browser</a>: the site has a live copy of the window (on a wide screen).
 </p>
 
 <p align="center">
@@ -16,12 +22,13 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/query-results-dark.png">
-  <img src="docs/screenshots/final/query-results-light.png" alt="A query and its results in Kerno" width="100%">
+  <img src="docs/screenshots/final/query-results-light.png" alt="Kerno's SQL editor with a SELECT joining two tables and its result grid, on a PostgreSQL connection" width="100%">
 </picture>
 
-Kerno is a database client that opens at once and stays responsive: it is a native app, not a web page in a
-window. It has the breadth of DBeaver (schema tree, SQL editor, data editing, structure editor, backup,
-administration) in a calm interface, light or dark.
+Kerno is a native SQL client: a database GUI built in Rust with GPUI (the UI framework of the Zed editor)
+that opens at once and stays responsive. It has the breadth of DBeaver (schema tree, SQL editor, data editing,
+structure editor, backup, administration) in a calm interface, light or dark, and it is a free, open-source
+alternative to DBeaver, TablePlus and Beekeeper Studio.
 
 | | |
 |---|---|
@@ -34,8 +41,18 @@ administration) in a calm interface, light or dark.
 
 Measured on an Apple M3 Pro; the method and every number are in [docs/BENCH.md](docs/BENCH.md).
 
+## Why Kerno?
+
+Kerno is a compiled Rust program that draws its window on the GPU through GPUI, with no Java runtime and no
+Electron under it; the figures above come from that, and [docs/BENCH.md](docs/BENCH.md) says how each was
+measured. Among the clients people compare it with, DBeaver and DataGrip run on the Java VM, Beekeeper Studio is
+an Electron app, and TablePlus is closed source and sold under a licence. Kerno sends nothing about you or your
+data: no telemetry, and one update check that you can turn off. It is free and open source, under MIT or
+Apache-2.0.
+
 ## Contents
 
+- [Why Kerno?](#why-kerno)
 - [Install](#install)
 - [First steps](#first-steps)
 - [A tour](#a-tour)
@@ -100,7 +117,7 @@ Kerno checks for updates there and installs them; your installed `pg_dump` and `
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ssh-openssh-dark.png">
-  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="The SSH tab of the connection dialog, with the hosts of the SSH configuration" width="100%">
+  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="Kerno's new-connection dialog on its SSH tunnel tab, offering the hosts of ~/.ssh/config and a jump host for a PostgreSQL connection" width="100%">
 </picture>
 
 - SSL/TLS in every mode, with your certificates.
@@ -115,7 +132,7 @@ Kerno checks for updates there and installs them; your installed `pg_dump` and `
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/navigator-dark.png">
-  <img src="docs/screenshots/final/navigator-light.png" alt="The sidebar tree: folders, connections, databases, schemas, tables and columns" width="100%">
+  <img src="docs/screenshots/final/navigator-light.png" alt="Kerno's sidebar tree on a PostgreSQL connection: a database, its schemas, a schema's tables with their row counts and sizes, and a table's columns with their types" width="100%">
 </picture>
 
 Folders and connections are the roots. Opening a connection shows its databases, schemas, tables, views,
@@ -126,7 +143,7 @@ right-click: open data, open structure, generate SQL, rename, drop, backup, and 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/explain-plan-dark.png">
-  <img src="docs/screenshots/final/explain-plan-light.png" alt="An EXPLAIN plan shown as a tree with the slowest step marked" width="100%">
+  <img src="docs/screenshots/final/explain-plan-light.png" alt="Kerno showing a PostgreSQL EXPLAIN ANALYZE plan as a tree, with the cost, rows and time of each step and the slowest step marked" width="100%">
 </picture>
 
 - Completion that knows your schemas, tables, columns and foreign keys.
@@ -141,7 +158,7 @@ right-click: open data, open structure, generate SQL, rename, drop, backup, and 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-grid-find-dark.png">
-  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="Finding a value in a result grid" width="100%">
+  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="Kerno's result grid with its find bar open and a matching value highlighted in a PostgreSQL query result" width="100%">
 </picture>
 
 Results stream in and only what is on screen is drawn, so a million rows scroll smoothly. Find a value in
@@ -152,7 +169,7 @@ as CSV, JSON, Markdown or SQL, and export to CSV, JSON, SQL, Markdown or Excel.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/table-data-pending-edits-dark.png">
-  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="A table with pending edits highlighted before they are applied" width="100%">
+  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="A PostgreSQL table open in Kerno with pending edits (a changed cell, a row marked for deletion and a new row) before Apply" width="100%">
 </picture>
 
 Edit cells in place, add, duplicate and delete rows. Nothing is written until you ask: pending changes are
@@ -164,7 +181,7 @@ fails, everything is rolled back and your edits are kept. A value can also be a 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/structure-editor-dark.png">
-  <img src="docs/screenshots/final/structure-editor-light.png" alt="The table form with a live preview of the DDL" width="100%">
+  <img src="docs/screenshots/final/structure-editor-light.png" alt="Kerno's table form adding a column to a PostgreSQL table, with the ALTER TABLE statement previewed below" width="100%">
 </picture>
 
 Create and alter tables in a form (columns, indexes, foreign keys, comments) with a live preview of the SQL,
@@ -174,7 +191,7 @@ applied after you confirm. Views, functions and procedures open as source you ca
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-er-diagram-dark.png">
-  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="An ER diagram of a schema" width="100%">
+  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="Kerno's ER diagram of a PostgreSQL schema: seven tables and the foreign keys between them" width="100%">
 </picture>
 
 An ER diagram of a schema, or of a table and its neighbours, drawn from the foreign keys. Pan, zoom, open a
@@ -184,7 +201,7 @@ table with a double click, and export to SVG, PNG or Mermaid.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/chrome-production-dark.png">
-  <img src="docs/screenshots/final/chrome-production-light.png" alt="A production connection tints the window" width="100%">
+  <img src="docs/screenshots/final/chrome-production-light.png" alt="A MariaDB connection marked as production in Kerno, its query tab, editor frame and status bar tinted red" width="100%">
 </picture>
 
 Each connection has an environment (local, staging, production, or your own) with a colour that tints the
@@ -195,7 +212,7 @@ asks a second time on any write. A connection can be read-only, in the app and o
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-transfer-mapping-dark.png">
-  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="Copying a table to another connection: the type of each column" width="100%">
+  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="Kerno copying a PostgreSQL table to MySQL: the target type of each column and the CREATE TABLE that will run" width="100%">
 </picture>
 
 - Copy tables with their rows to another connection, between PostgreSQL, MySQL and MariaDB in any direction,
@@ -209,7 +226,7 @@ asks a second time on any write. A connection can be read-only, in the app and o
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ai-write-sql-dark.png">
-  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="The AI panel showing exactly what will be sent before sending" width="100%">
+  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="Kerno's AI panel writing SQL from a sentence on a PostgreSQL connection, with the exact request shown before it is sent" width="100%">
 </picture>
 
 Off until you turn it on. It talks to the endpoint you choose, a local model first (Ollama, LM Studio), and

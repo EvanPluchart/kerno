@@ -5,9 +5,15 @@
   </picture>
 </p>
 
+<h1 align="center">Kerno: PostgreSQL, MySQL, MariaDB, SQLite를 위한 빠른 네이티브 SQL 클라이언트</h1>
+
 <p align="center">
-  macOS와 Linux용 빠른 네이티브 데이터베이스 클라이언트입니다.<br>
-  PostgreSQL, MySQL, MariaDB, SQLite를 지원합니다. Rust로 작성되었으며 오픈 소스입니다.
+  macOS, Linux, Windows(미리 보기)용 데이터베이스 클라이언트입니다.<br>
+  Rust로 작성되었으며 오픈 소스입니다.
+</p>
+
+<p align="center">
+  <a href="https://evanpluchart.github.io/kerno/">브라우저에서 사용해 보세요</a>. 웹사이트에서 실제로 동작하는 Kerno 창을 써 볼 수 있습니다(넓은 화면에서).
 </p>
 
 <p align="center">
@@ -16,12 +22,13 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/query-results-dark.png">
-  <img src="docs/screenshots/final/query-results-light.png" alt="Kerno에서 실행한 쿼리와 그 결과" width="100%">
+  <img src="docs/screenshots/final/query-results-light.png" alt="PostgreSQL 연결에서 두 테이블을 조인하는 SELECT와 그 결과 그리드가 표시된 Kerno의 SQL 편집기" width="100%">
 </picture>
 
-Kerno는 바로 열리고 계속 빠르게 반응하는 데이터베이스 클라이언트입니다. 창 안에 띄운 웹 페이지가 아니라
-네이티브 앱입니다. DBeaver만큼 폭넓은 기능(스키마 트리, SQL 편집기, 데이터 편집, 구조 편집기, 백업,
-관리)을 차분한 인터페이스에 담았으며, 라이트 테마와 다크 테마를 모두 제공합니다.
+Kerno는 네이티브 SQL 클라이언트입니다. Rust와 GPUI(Zed 편집기의 UI 프레임워크)로 만든 데이터베이스 GUI로,
+바로 열리고 계속 빠르게 반응합니다. DBeaver만큼 폭넓은 기능(스키마 트리, SQL 편집기, 데이터 편집, 구조
+편집기, 백업, 관리)을 차분한 인터페이스에 담았으며, 라이트 테마와 다크 테마를 모두 제공합니다. DBeaver,
+TablePlus, Beekeeper Studio 대신 쓸 수 있는 무료 오픈 소스 클라이언트입니다.
 
 | | |
 |---|---|
@@ -34,8 +41,18 @@ Kerno는 바로 열리고 계속 빠르게 반응하는 데이터베이스 클�
 
 Apple M3 Pro에서 측정했습니다. 측정 방법과 모든 수치는 [docs/BENCH.md](docs/BENCH.md)(영문)에 있습니다.
 
+## 왜 Kerno인가요?
+
+Kerno는 컴파일된 Rust 프로그램으로, GPUI를 통해 GPU에서 창을 그립니다. 그 아래에 Java 런타임이나 Electron이
+없고, 위의 수치도 여기에서 나옵니다. 각 수치를 어떻게 측정했는지는 [docs/BENCH.md](docs/BENCH.md)에 있습니다.
+흔히 함께 비교되는 클라이언트 중 DBeaver와 DataGrip은 Java 가상 머신에서 실행되고, Beekeeper Studio는
+Electron 앱이며, TablePlus는 소스가 공개되지 않은 유료 라이선스 제품입니다. Kerno는 사용자나 데이터에 관한
+정보를 보내지 않습니다. 원격 측정이 없고, 끌 수 있는 업데이트 확인 하나만 있습니다. MIT 또는 Apache-2.0
+라이선스의 무료 오픈 소스입니다.
+
 ## 목차
 
+- [왜 Kerno인가요?](#왜-kerno인가요)
 - [설치](#설치)
 - [시작하기](#시작하기)
 - [둘러보기](#둘러보기)
@@ -99,7 +116,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ssh-openssh-dark.png">
-  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="SSH 설정의 호스트 목록이 표시된 연결 대화 상자의 SSH 탭" width="100%">
+  <img src="docs/screenshots/final/v11-ssh-openssh-light.png" alt="PostgreSQL 연결에 쓸 ~/.ssh/config의 호스트 목록과 점프 호스트가 표시된 Kerno 새 연결 대화 상자의 SSH 터널 탭" width="100%">
 </picture>
 
 - SSL/TLS를 모든 모드로 지원하며, 사용자의 인증서를 쓸 수 있습니다.
@@ -114,7 +131,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/navigator-dark.png">
-  <img src="docs/screenshots/final/navigator-light.png" alt="사이드바 트리: 폴더, 연결, 데이터베이스, 스키마, 테이블, 열" width="100%">
+  <img src="docs/screenshots/final/navigator-light.png" alt="PostgreSQL 연결의 데이터베이스와 스키마, 행 수와 크기가 붙은 테이블, 타입이 붙은 열을 보여 주는 Kerno 사이드바 트리" width="100%">
 </picture>
 
 폴더와 연결이 트리의 최상위 항목입니다. 연결을 열면 데이터베이스, 스키마, 테이블, 뷰, 함수 등이 표시되며,
@@ -125,7 +142,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/explain-plan-dark.png">
-  <img src="docs/screenshots/final/explain-plan-light.png" alt="가장 느린 단계가 표시된 트리 형태의 EXPLAIN 실행 계획" width="100%">
+  <img src="docs/screenshots/final/explain-plan-light.png" alt="단계별 비용, 행 수, 시간과 가장 느린 단계가 표시된 트리 형태의 PostgreSQL EXPLAIN ANALYZE 실행 계획을 보여 주는 Kerno" width="100%">
 </picture>
 
 - 스키마, 테이블, 열, 외래 키를 아는 자동 완성을 제공합니다.
@@ -140,7 +157,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-grid-find-dark.png">
-  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="결과 그리드에서 값 찾기" width="100%">
+  <img src="docs/screenshots/final/v11-grid-find-light.png" alt="PostgreSQL 쿼리 결과에서 찾은 값이 강조 표시되고 찾기 막대가 열린 Kerno 결과 그리드" width="100%">
 </picture>
 
 결과는 스트리밍으로 들어오고 화면에 보이는 부분만 그리므로, 100만 행도 부드럽게 스크롤됩니다. 가져온
@@ -151,7 +168,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/table-data-pending-edits-dark.png">
-  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="적용하기 전의 보류 중인 편집이 강조 표시된 테이블" width="100%">
+  <img src="docs/screenshots/final/table-data-pending-edits-light.png" alt="적용하기 전의 보류 중인 편집(바뀐 셀, 삭제 표시된 행, 새 행)이 표시된 Kerno의 PostgreSQL 테이블" width="100%">
 </picture>
 
 셀을 그 자리에서 편집하고, 행을 추가, 복제, 삭제할 수 있습니다. 요청하기 전까지는 아무것도 기록되지
@@ -163,7 +180,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/structure-editor-dark.png">
-  <img src="docs/screenshots/final/structure-editor-light.png" alt="DDL 실시간 미리 보기가 있는 테이블 폼" width="100%">
+  <img src="docs/screenshots/final/structure-editor-light.png" alt="PostgreSQL 테이블에 열을 추가하며 아래에 ALTER TABLE 문을 미리 보여 주는 Kerno 테이블 폼" width="100%">
 </picture>
 
 폼에서 테이블을 만들고 변경할 수 있으며(열, 인덱스, 외래 키, 주석), SQL을 실시간으로 미리 볼 수 있습니다.
@@ -173,7 +190,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-er-diagram-dark.png">
-  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="스키마의 ER 다이어그램" width="100%">
+  <img src="docs/screenshots/final/v11-er-diagram-light.png" alt="Kerno가 그린 PostgreSQL 스키마의 ER 다이어그램: 테이블 7개와 그 사이의 외래 키" width="100%">
 </picture>
 
 스키마 전체, 또는 한 테이블과 그 이웃 테이블의 ER 다이어그램을 외래 키를 바탕으로 그립니다. 화면 이동과
@@ -183,7 +200,7 @@ OpenSSH를 다른 시스템에서처럼 사용합니다. 남은 작업은 [로�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/chrome-production-dark.png">
-  <img src="docs/screenshots/final/chrome-production-light.png" alt="프로덕션 연결로 창에 색이 입혀진 모습" width="100%">
+  <img src="docs/screenshots/final/chrome-production-light.png" alt="Kerno에서 프로덕션으로 지정된 MariaDB 연결의 쿼리 탭, 편집기 테두리, 상태 표시줄이 빨간색으로 표시된 모습" width="100%">
 </picture>
 
 각 연결에는 환경(local, staging, production 또는 직접 만든 환경)이 있습니다. 환경에는 연결이 활성 상태인
@@ -195,7 +212,7 @@ production에서는 모든 쓰기 작업에 대해 한 번 더 확인합니다. 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-transfer-mapping-dark.png">
-  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="테이블을 다른 연결로 복사하기: 각 열의 타입" width="100%">
+  <img src="docs/screenshots/final/v11-transfer-mapping-light.png" alt="PostgreSQL 테이블을 MySQL로 복사하며 각 열의 대상 타입과 실행될 CREATE TABLE을 보여 주는 Kerno" width="100%">
 </picture>
 
 - 테이블을 행과 함께 다른 연결로 복사할 수 있습니다. PostgreSQL, MySQL, MariaDB 사이에서 어느 방향으로든
@@ -209,7 +226,7 @@ production에서는 모든 쓰기 작업에 대해 한 번 더 확인합니다. 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/final/v11-ai-write-sql-dark.png">
-  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="보내기 전에 전송될 내용을 정확히 보여 주는 AI 패널" width="100%">
+  <img src="docs/screenshots/final/v11-ai-write-sql-light.png" alt="PostgreSQL 연결에서 문장으로 SQL을 작성하며 보내기 전에 정확한 요청 내용을 보여 주는 Kerno의 AI 패널" width="100%">
 </picture>
 
 사용자가 켜기 전까지는 꺼져 있습니다. 사용자가 선택한 엔드포인트, 우선은 로컬 모델(Ollama, LM Studio)과
