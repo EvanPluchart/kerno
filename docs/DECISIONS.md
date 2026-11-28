@@ -4651,12 +4651,37 @@ The command line comes first; an MCP server over the same core is next (K86).
   password files the app uses (`HostKeyStore::for_kerno`, `OpenSshEnv::of_this_computer`,
   `PasswordEnv::of_this_computer`). Those three and `stored_secrets` moved out of `main.rs` and
   `Connections` into `kerno-core`; the app now calls them. An unknown SSH host key is not trusted here (the app
-  asks): the error says to connect once in Kerno. Nothing is written to Kerno's data: no history, no
-  connection, no setting.
+  asks): the error says to connect once in Kerno. No history, connection or setting is written; opening
+  Kerno's database does what it does for the app (it is created on a first run, an older one brought up to
+  date, with its backup).
 - **Read-only unless `--write`, in two places.** The session opens read-only on the server exactly as a
-  connection flagged read-only does (`read_only` set on the config handed to `Connector`), and the client
-  refuses the statements `sql::classify` reads as writes, as the app does for a read-only connection. The server's
-  refusal covers what the client cannot see (a function that writes, a sequence's `nextval`).
+  connection flagged read-only does (`read_only` set on the config handed to `Connector`): PostgreSQL
+  (`default_transaction_read_only`), MySQL from 5.6.5 and MariaDB (`SET SESSION TRANSACTION READ ONLY`), SQLite
+  (the file opened read-only). And the client refuses what it does not know to be a read, before anything is
+  sent. The server's refusal covers what the client cannot see (a function that writes, a sequence's `nextval`).
+- **The command line fails closed (amended after a security review, 2026-11-28).** `sql::classify` serves the
+  app, which ASKS when in doubt; a command line cannot ask, so `cli::guard` adds a stricter rule on top of it,
+  read from the tokens, and leaves the classifier and the app unchanged. Without `--write` only known reads run:
+  `SELECT`, `VALUES`, `TABLE` and `WITH` that hold none of `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`,
+  `DROP`, `ALTER`, `CREATE`, `GRANT`, `REVOKE`, `INTO` (so no data-modifying `WITH`, no `SELECT … INTO`, no
+  `FOR UPDATE`); `SHOW`; `EXPLAIN` and `DESCRIBE` of a read; and SQLite's pragmas that only read, named one by
+  one, without a value. Everything else is refused as one that may write: `CALL`, `DO`, `EXECUTE`, `PREPARE`,
+  `SET` (no session setting is allowed: one statement a call makes it pointless), `COPY`, `LOAD`, transaction
+  commands, anything unknown. With `--write` only the writes it understands: `INSERT` (with its upsert's
+  `UPDATE`), `REPLACE`, `UPDATE` and `DELETE` with a top-level `WHERE`, `MERGE` without a delete, `CREATE` of a
+  table, an index, a view, a sequence or a schema (not `OR REPLACE`, not a function, a procedure or a trigger,
+  whose body can do anything), holding no other statement's keyword but after `ON` (`ON DELETE CASCADE`). An
+  `UPDATE` or `DELETE` whose `WHERE` obviously holds for every row (`true`, a number other than 0, `NOT false`,
+  `x = x`, `1 <> 2`, in any `OR` branch) is refused. The obvious forms only: the guard reads words, it is not a
+  proof, and the help and the GUIDE say so. A guard that refuses a harmless statement (a column named like a
+  keyword) errs on the side the task asked for.
+- **Nothing reaches a terminal raw (the same review).** A value, a column name, an identifier, a connection's
+  name or a server's message can hold control characters that rewrite the screen, the window's title or the
+  clipboard, or hide text from whoever reads. The table, TSV and every message on standard error show each C0
+  control (the table's `\r`, `\n` and `\t` too; a message keeps its own lines), DEL, each C1 control, the
+  bidirectional controls and U+2028/2029 as `\xNN` or `\u{NNNN}`. JSON keeps every value exact: the writers
+  escape what is below U+0020, and the others are written as `\uNNNN`. CSV is data and stays exact, byte for
+  byte, even to a terminal: a program reads it, and changing it would change the data.
 - **`--write` refused where Kerno would ask first.** On a read-only connection; and where the environment's rules
   confirm every execution or ask twice before a write, or the environment is the built-in Production whatever its
   rules. "Confirm data edits" is not one of them: Kerno always asks before applying grid edits, the command line
@@ -4686,7 +4711,7 @@ The command line comes first; an MCP server over the same core is next (K86).
 - **What it prints goes to whoever runs it.** An agent sends it to its model; that is the agent's doing. Kerno
   prints to its standard output and standard error only and sends nothing anywhere (CLAUDE.md §1). The GUIDE
   says so in these words, and that is why the cap is on by default.
-- **Formats.** `table` (the default: columns aligned, NULL as the settings' NULL text, a line break as `\n`),
+- **Formats.** `table` (the default: columns aligned, NULL as the settings' NULL text, controls as escapes),
   `json`, `ndjson`, `csv`, `tsv`, the last four through `export::Exporter`, so a value prints as "Copy as" gives it
   and NULL stays distinct from an empty string in each. `schema` and `connections` have `--json`.
 - **Exit status** 0 done, 1 a failure (connection, SQL, refusal), 2 a usage error. Errors are the app's plain

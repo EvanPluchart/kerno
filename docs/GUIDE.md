@@ -248,14 +248,27 @@ lists both), or a connection URL. `kerno help` and `kerno <command> --help` say 
   (1,000 by default) keeps N rows: JSON says `"truncated": true`, the other formats say it on standard error, and
   a read with more rows is stopped on the server. `--database D` runs it in another database, `--timeout
   SECONDS` stops it on the server after that long, and so does Ctrl-C. A statement without rows says how many it
-  changed. Exit status: 0 done, 1 a failure (connection, SQL or a refusal), 2 a usage error. Errors go to
+  changed. The table, TSV and every message on standard error show control characters as escapes (`\x1b`,
+  `\u{202e}`), so nothing a value or a server says can act on your terminal; JSON keeps them exact as `\u`
+  escapes, and CSV keeps every byte. Exit status: 0 done, 1 a failure (connection, SQL or a refusal), 2 a usage
+  error. Errors go to
   standard error, in the app's words: what happened, what to do, then the server's own message.
 
 **Safety.** The command line can be run by an agent that nobody watches, so it does less than the app, never
 more:
 
-- The session is **read-only on the server**, as for a connection flagged read-only, and a statement Kerno
-  reads as a write is refused before it is sent, unless `--write` is given.
+- The session is **read-only on the server**, as for a connection flagged read-only (PostgreSQL, MySQL from
+  5.6.5, MariaDB, and SQLite's file opened read-only). Without `--write`, only what Kerno knows to be a read
+  runs: `SELECT`, `VALUES`, `WITH` that hold no `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `FOR UPDATE` or
+  DDL; `SHOW`; `EXPLAIN` and `DESCRIBE` of a read; SQLite's pragmas that only read. Everything else (`CALL`,
+  `DO`, `EXECUTE`, `PREPARE`, `SET`, `COPY`, `LOAD`, a transaction command, anything unknown) is refused as one
+  that may write. A function with side effects called from a `SELECT` cannot be seen: the server's read-only
+  session is there for that.
+- With `--write`, only the writes Kerno understands run: `INSERT` (an upsert too), `UPDATE` and `DELETE` with a
+  `WHERE`, `MERGE`, `CREATE` of a table, an index, a view, a sequence or a schema. Anything else is refused:
+  "Kerno cannot tell what this statement changes: run it in Kerno". A `WHERE` that obviously holds for every row
+  (`WHERE true`, `WHERE 1 = 1`, `WHERE id = id`) is refused too. These checks read the statement's words: they
+  are a guard, not a proof.
 - With `--write` too, a **read-only connection** refuses, and so does a connection whose **environment asks
   before statements run** (confirm every execution, or ask twice before a write; the built-in Production always):
   run those in Kerno. Reads still run there, read-only.

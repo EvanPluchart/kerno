@@ -11,6 +11,7 @@
 //! wrap (K86); [`args`] reads the command line and [`print`] the answers.
 
 mod args;
+mod guard;
 mod print;
 pub mod run;
 
@@ -95,7 +96,10 @@ file, or from standard input (-).
   --format F        table (the default), json, ndjson, csv or tsv. NULL and
                     an empty string differ in each: null and \"\" in JSON, an
                     empty field and \"\" in CSV and TSV, the NULL text of
-                    Kerno's settings in the table.
+                    Kerno's settings in the table. CSV is data and keeps
+                    every byte; the table, TSV and every message on standard
+                    error show control characters as escapes (\\x1b,
+                    \\u{202e}), and JSON writes them as \\u escapes.
   --max-rows N      Print at most N rows (default 1000). When rows were left
                     out, JSON says so in \"truncated\", other formats in a
                     line on standard error.
@@ -105,8 +109,19 @@ file, or from standard input (-).
                     connection that asks for it each time).
 
 Safety:
-  - The session is read-only on the server, and statements that write are
-    refused, unless --write is given.
+  - Without --write only what Kerno knows to be a read runs: SELECT, VALUES,
+    TABLE and WITH that hold no INSERT, UPDATE, DELETE, MERGE, INTO, FOR
+    UPDATE or DDL; SHOW; EXPLAIN of a read; DESCRIBE; SQLite's pragmas that
+    only read. Everything else (CALL, DO, EXECUTE, PREPARE, SET, COPY, LOAD,
+    a transaction command, anything unknown) is refused as one that may write.
+  - A function with side effects called from a SELECT cannot be seen. The
+    session is therefore also read-only on the server: PostgreSQL, MySQL
+    (5.6.5 and later), MariaDB, and SQLite (the file opened read-only).
+  - With --write only the writes Kerno understands run: INSERT (an upsert
+    too), UPDATE and DELETE with a WHERE, MERGE, and CREATE of a table, an
+    index, a view, a sequence or a schema. A WHERE that obviously holds for
+    every row (WHERE true, WHERE 1 = 1, WHERE id = id) is refused. These
+    checks read the statement's words: they are a guard, not a proof.
   - With --write too, a read-only connection refuses, and so does a
     connection whose environment asks before statements run (production
     does): run those in Kerno.
@@ -147,18 +162,20 @@ pub fn main(args: &[String], drivers: &[Arc<dyn Driver>]) -> i32 {
             let help = about.map_or("kerno help".to_string(), |command| {
                 format!("kerno {command} --help")
             });
+            let message = print::for_terminal(&message, true);
             eprintln!("kerno: {message}\nTry `{help}`.");
             return 2;
         }
     };
     match execute(command, drivers) {
         Ok(()) => 0,
+        // What a server or a value said is shown, never acted on.
         Err(Failure::Usage(message)) => {
-            eprintln!("kerno: {message}");
+            eprintln!("kerno: {}", print::for_terminal(&message, true));
             2
         }
         Err(failure) => {
-            eprintln!("kerno: {failure}");
+            eprintln!("kerno: {}", print::for_terminal(&failure.to_string(), true));
             1
         }
     }
@@ -363,7 +380,8 @@ fn say_on_stderr(rows: &run::Rows, format: Format, max_rows: u64) {
     }
     let mut err = io::stderr().lock();
     for notice in &rows.notices {
-        let _ = writeln!(err, "kerno: {}: {}", notice.severity, notice.message);
+        let notice = format!("{}: {}", notice.severity, notice.message);
+        let _ = writeln!(err, "kerno: {}", print::for_terminal(&notice, true));
     }
     match rows.left_out {
         Some(LeftOut::More) => {

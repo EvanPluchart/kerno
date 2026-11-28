@@ -53,8 +53,12 @@ pub enum Refusal {
     Ambiguous(String, Vec<(String, String)>),
     /// The SQL holds this many statements.
     Several(usize),
-    /// The statement writes and `--write` was not given.
+    /// The statement is not known to be a read, and `--write` was not given.
     Writes,
+    /// With `--write`: not a write the command line understands.
+    NotUnderstood,
+    /// An `UPDATE` or `DELETE` whose `WHERE` holds for every row.
+    EveryRow,
     /// The statement can lose data at once.
     Destructive,
     /// `--write` on a connection flagged read-only.
@@ -90,9 +94,22 @@ impl std::fmt::Display for Refusal {
             ),
             Self::Writes => write!(
                 f,
-                "This statement changes the database, and `kerno query` runs read-only.\n\
+                "Kerno cannot tell that this statement only reads, and `kerno query` runs \
+                 read-only.\n\
                  Add --write to run it (refused all the same on a read-only connection, or where \
                  the connection's environment asks first)."
+            ),
+            Self::NotUnderstood => write!(
+                f,
+                "Kerno cannot tell what this statement changes: run it in Kerno.\n\
+                 With --write, the command line runs an INSERT, an UPDATE or a DELETE with a WHERE, \
+                 a MERGE, or a CREATE of a table, an index, a view, a sequence or a schema."
+            ),
+            Self::EveryRow => write!(
+                f,
+                "This statement's WHERE holds for every row, so it changes them all: Kerno shows \
+                 such a statement and asks first, which a command line cannot.\n\
+                 Run it in Kerno, or give a WHERE that picks the rows."
             ),
             Self::Destructive => write!(
                 f,
@@ -431,8 +448,10 @@ impl ConnectionSummary {
 
 /// The single statement of `sql`, when the command line may run it:
 /// refused when it holds several, when it can lose data at once (whatever
-/// the flags), or when it writes without `write`. Read with the engine's
-/// own rules, as the app reads it.
+/// the flags), when it is not known to be a read without `write`, and when
+/// it is not a write the command line understands with it
+/// ([`super::guard`]). Read with the engine's own rules, as the app reads
+/// it.
 pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<String, Failure> {
     let rules = LexRules::of(engine);
     let spans = split_statements(sql, rules);
@@ -446,10 +465,13 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<String, Failu
     if class.destructive {
         return Err(Refusal::Destructive.into());
     }
-    if class.writes && !write {
-        return Err(Refusal::Writes.into());
+    // The command line's own rule, stricter than the app's (which asks).
+    match super::guard::check(text, &class, engine, write) {
+        Ok(()) => Ok(text.to_string()),
+        Err(super::guard::Refused::MayWrite) => Err(Refusal::Writes.into()),
+        Err(super::guard::Refused::NotUnderstood) => Err(Refusal::NotUnderstood.into()),
+        Err(super::guard::Refused::EveryRow) => Err(Refusal::EveryRow.into()),
     }
-    Ok(text.to_string())
 }
 
 /// What `kerno schema` is asked: each level needs the ones above it, the
@@ -884,6 +906,13 @@ mod tests {
             );
         }
         assert!(ok("delete from t where id = 1", true).is_ok());
+        // The command line's own guard, on top of the classifier.
+        assert_eq!(refused(ok("call p()", false)), Refusal::Writes);
+        assert_eq!(refused(ok("call p()", true)), Refusal::NotUnderstood);
+        assert_eq!(
+            refused(ok("delete from t where 1 = 1", true)),
+            Refusal::EveryRow
+        );
         assert!(matches!(ok(" -- nothing\n", false), Err(Failure::Usage(_))));
         // MySQL's own rules: a `#` comment, then a write.
         assert_eq!(
@@ -893,6 +922,37 @@ mod tests {
                 false
             )),
             Refusal::Writes
+        );
+    }
+
+    /// What the app asks the user, the command line says how to give.
+    #[test]
+    fn connect_failures_name_the_way_out() {
+        let shop = saved("1", "Shop");
+        let said = |error: Error| match connect_failure(&error, &shop) {
+            Failure::Failed(text) => text,
+            other => panic!("{other:?}"),
+        };
+        let ssh = |error: SshError| said(Error::Ssh(Box::new(error)));
+        let password = said(Error::PasswordRequired);
+        assert!(password.starts_with("Connection “Shop”: "), "{password}");
+        assert!(password.contains("--password-stdin"), "{password}");
+        let unknown = ssh(SshError::UnknownHostKey {
+            host: "bastion".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+        });
+        assert!(unknown.contains("Connect once in Kerno"), "{unknown}");
+        let passphrase = ssh(SshError::Passphrase {
+            path: "/keys/id".into(),
+            reason: "a passphrase is required",
+        });
+        assert!(passphrase.contains("ssh-add"), "{passphrase}");
+        let missing = ssh(SshError::PasswordMissing);
+        assert!(
+            missing.contains("save it in the connection's settings"),
+            "{missing}"
         );
     }
 

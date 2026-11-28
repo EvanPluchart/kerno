@@ -535,7 +535,7 @@ fn writes_need_write_and_destruction_is_refused() {
         let _scratch = engine.map(|engine| Scratch::new(engine, TABLE));
         let create = format!("create table {TABLE} (id int primary key, note varchar(20))");
         home.run(&["query", name, &create])
-            .failed(1, "changes the database, and `kerno query` runs read-only");
+            .failed(1, "only reads, and `kerno query` runs read-only");
         home.run(&["query", name, &create, "--write"]).ok();
         let insert = format!("insert into {TABLE} (id, note) values (1, 'one'), (2, 'two')");
         home.run(&["query", name, &insert])
@@ -616,6 +616,120 @@ fn the_session_is_read_only_on_the_server() {
         .run(&["query", "pg", next, "--write", "--format", "csv"])
         .ok();
     assert_eq!(written.stdout, "n\r\n1\r\n");
+}
+
+/// MySQL and MariaDB: the session is read-only on the server too.
+#[test]
+fn mysql_sessions_are_read_only_on_the_server() {
+    let home = Home::new();
+    for engine in servers() {
+        if engine == Engine::Postgres {
+            continue;
+        }
+        let name = engine.label();
+        home.server(engine, name);
+        let sql = "select @@session.transaction_read_only as ro";
+        let read = home.run(&["query", name, sql, "--format", "csv"]).ok();
+        assert_eq!(read.stdout, "ro\r\n1\r\n", "{name}");
+        let write = home
+            .run(&["query", name, sql, "--format", "csv", "--write"])
+            .ok();
+        assert_eq!(write.stdout, "ro\r\n0\r\n", "{name}");
+    }
+}
+
+/// The command line's guard, through the binary: what it cannot tell is
+/// refused before anything is sent (F1 of the review, D-149).
+#[test]
+fn what_kerno_cannot_tell_is_refused() {
+    let home = Home::new();
+    home.sqlite("Notes");
+    for (sql, without, with) in [
+        (
+            "call p()",
+            "only reads",
+            "cannot tell what this statement changes",
+        ),
+        (
+            "with d as (delete from t where id = 1 returning *) select * from d",
+            "only reads",
+            "cannot tell what this statement changes",
+        ),
+        (
+            "select * from t for update",
+            "only reads",
+            "cannot tell what this statement changes",
+        ),
+        (
+            "begin",
+            "only reads",
+            "cannot tell what this statement changes",
+        ),
+        (
+            "pragma journal_mode = off",
+            "only reads",
+            "cannot tell what this statement changes",
+        ),
+        (
+            "delete from t where 1 = 1",
+            "only reads",
+            "holds for every row",
+        ),
+        (
+            "update t set a = 1 where id = id",
+            "only reads",
+            "holds for every row",
+        ),
+    ] {
+        home.run(&["query", "Notes", sql]).failed(1, without);
+        home.run(&["query", "Notes", sql, "--write"])
+            .failed(1, with);
+    }
+    home.run(&["query", "Notes", "pragma table_list"]).ok();
+}
+
+/// Nothing a value, a column name, a server's message or a connection's
+/// name holds reaches the terminal raw (F2 of the review).
+#[test]
+fn control_characters_never_reach_the_terminal() {
+    let raw = |text: &str| {
+        text.chars().any(|c| {
+            matches!(c, '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{7f}'..='\u{9f}')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    };
+    let home = Home::new();
+    home.sqlite("Notes\u{1b}]0;title\u{7}");
+    let listed = home.run(&["connections"]).ok();
+    assert!(!raw(&listed.stdout), "{listed:?}");
+    assert!(
+        listed.stdout.contains("Notes\\x1b]0;title\\x07"),
+        "{listed:?}"
+    );
+    let sql = "select char(27) || '[2J' || char(0) || char(127) || char(8238) as \"x\u{1b}[31m\"";
+    for format in ["table", "tsv", "json", "ndjson"] {
+        let run = home
+            .run(&["query", "Notes\u{1b}]0;title\u{7}", sql, "--format", format])
+            .ok();
+        assert!(!raw(&run.stdout) && !raw(&run.stderr), "{format}: {run:?}");
+    }
+    let json = home
+        .run(&["query", "Notes\u{1b}]0;title\u{7}", sql, "--format", "json"])
+        .ok()
+        .json();
+    assert_eq!(
+        json["rows"][0]["x\u{1b}[31m"],
+        "\u{1b}[2J\u{0}\u{7f}\u{202e}"
+    );
+    if servers().contains(&Engine::Postgres) {
+        home.server(Engine::Postgres, "pg");
+        // The server quotes the bad value in its message.
+        let failed = home
+            .run(&["query", "pg", "select E'\\x1b[2J\\x1b]0;x\\x07'::int"])
+            .failed(1, "invalid input syntax");
+        assert!(!raw(&failed.stderr), "{failed:?}");
+        assert!(failed.stderr.contains("\\x1b[2J"), "{failed:?}");
+    }
 }
 
 #[test]
@@ -771,12 +885,16 @@ fn a_password_asked_each_time_comes_on_stdin() {
         .ok();
     assert_eq!(run.stdout, "one\r\n1\r\n");
     // A URL: no saved connection matches it, its password is never shown.
-    let url = "postgres://kerno:k83_wrong_password@127.0.0.1:55432/kerno?sslmode=disable";
+    // A URL to the `postgres` database: no saved connection names it, so
+    // it is an unsaved one, asked each time, its password never shown.
+    let url = "postgres://kerno:k83_wrong_password@127.0.0.1:55432/postgres?sslmode=disable";
     let wrong = home.run(&["query", url, "select 1"]);
     assert_eq!(wrong.code, 1, "{wrong:?}");
     assert!(!wrong.stderr.contains("k83_wrong_password"), "{wrong:?}");
     assert!(!wrong.stdout.contains("k83_wrong_password"), "{wrong:?}");
-    let bare = "postgres://kerno@127.0.0.1:55432/kerno?sslmode=disable";
+    let bare = "postgres://kerno@127.0.0.1:55432/postgres?sslmode=disable";
+    home.run(&["query", bare, "select 1"])
+        .failed(1, "asks for its password each time");
     home.run_with_stdin(
         &["query", bare, "select 1", "--password-stdin"],
         DB_PASSWORD,

@@ -2228,4 +2228,10 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   here: CI builds and packages it.
 - Tests: 14 unit tests in `kerno-core` and 13 runs of the built binary against PostgreSQL, MySQL, MariaDB and a
   SQLite file, each seen failing under a mutation. Next: the MCP server over the same core (K86).
+- After a security review of the commit, the same evening: the command line fails closed. Without `--write`
+  only what Kerno knows to be a read runs, with it only the writes it understands, and an obviously
+  always-true `WHERE` is refused (`cli/guard.rs`, on top of the app's classifier, which is unchanged). Control
+  characters in values, names and server messages are shown as escapes in the table, TSV and on stderr; JSON
+  writes them as `\u` escapes; CSV stays exact. 18 unit tests and 16 runs of the binary, each seen failing under
+  a mutation.
 

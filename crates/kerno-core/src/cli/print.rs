@@ -2,6 +2,14 @@
 //! for a person, JSON for a program. Rows go through the exporter the app
 //! copies and exports with, so a value prints as "Copy as" gives it, NULL
 //! distinct from an empty string in every format.
+//!
+//! Nothing a value, a name or a server message holds reaches a terminal
+//! raw: the text formats and every message on stderr show control
+//! characters, DEL, C1 controls and the bidirectional controls as escapes
+//! ([`for_terminal`]), so a cell cannot move the cursor, retitle the window,
+//! write the clipboard or hide text from whoever reads. JSON keeps every
+//! value exact, those characters written as `\u` escapes ([`json_safe`]).
+//! CSV is data and stays exact, byte for byte.
 
 use std::io::{self, Write};
 
@@ -15,13 +23,104 @@ use crate::export::{DelimitedOptions, ExportFormat, Exporter};
 use crate::result::TypeKind;
 use crate::schema::RelationKind;
 
-/// Columns padded to their widest cell, two spaces apart.
+/// Whether `c` is one a terminal acts on rather than shows: a C0 control,
+/// DEL, a C1 control, a bidirectional control or the line and paragraph
+/// separators.
+fn is_control(c: char) -> bool {
+    matches!(c,
+        '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` for a person's terminal: every [`is_control`] character written
+/// as `\xNN` (below U+0100) or `\u{NNNN}`; `\r`, and `\n` and `\t` unless
+/// `lines` keeps them, as those escapes.
+pub(super) fn for_terminal(text: &str, lines: bool) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(is_control) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' if lines => shown.push(c),
+            '\n' => shown.push_str("\\n"),
+            '\t' => shown.push_str("\\t"),
+            '\r' => shown.push_str("\\r"),
+            c if is_control(c) && (c as u32) < 0x100 => {
+                shown.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if is_control(c) => shown.push_str(&format!("\\u{{{:04x}}}", c as u32)),
+            c => shown.push(c),
+        }
+    }
+    shown.into()
+}
+
+/// JSON text with DEL, the C1 and bidirectional controls and U+2028/2029
+/// written as `\uNNNN`: the same value, nothing a terminal acts on. The
+/// writers already escape every control below U+0020, and these
+/// characters can only stand inside a string, where the escape means them.
+pub(super) fn json_safe(json: &str) -> std::borrow::Cow<'_, str> {
+    // Below U+0020 only the layout's own breaks remain: values are escaped.
+    let escaped = |c: char| is_control(c) && c >= '\u{7f}';
+    if !json.chars().any(escaped) {
+        return json.into();
+    }
+    let mut safe = String::with_capacity(json.len() + 8);
+    for c in json.chars() {
+        match escaped(c) {
+            true => safe.push_str(&format!("\\u{:04x}", c as u32)),
+            false => safe.push(c),
+        }
+    }
+    safe.into()
+}
+
+/// How a printed text reaches its reader.
+#[derive(Clone, Copy)]
+enum Shown {
+    /// As it is (CSV).
+    Exact,
+    /// JSON, through [`json_safe`].
+    Json,
+    /// Text for a person, through [`for_terminal`] (lines kept).
+    Terminal,
+}
+
+/// Writes what `print` wrote, shown as `shown` says.
+fn emit(
+    out: &mut dyn Write,
+    shown: Shown,
+    print: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut written = Vec::new();
+    print(&mut written)?;
+    let text = String::from_utf8_lossy(&written);
+    match shown {
+        Shown::Exact => out.write_all(&written),
+        Shown::Json => out.write_all(json_safe(&text).as_bytes()),
+        Shown::Terminal => out.write_all(for_terminal(&text, true).as_bytes()),
+    }
+}
+
+/// Columns padded to their widest cell, two spaces apart, every cell on one
+/// line ([`for_terminal`]).
 // ponytail: widths count chars, so wide (East Asian) characters and
 // combining marks misalign a column; measure display width if people read
 // such data in the table format.
 fn aligned(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) -> io::Result<()> {
+    let header: Vec<String> = (header.iter())
+        .map(|name| for_terminal(name, false).into_owned())
+        .collect();
+    let rows: Vec<Vec<String>> = (rows.iter())
+        .map(|row| {
+            (row.iter())
+                .map(|cell| for_terminal(cell, false).into_owned())
+                .collect()
+        })
+        .collect();
     let mut widths: Vec<usize> = header.iter().map(|name| name.chars().count()).collect();
-    for row in rows {
+    for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
         }
@@ -39,8 +138,8 @@ fn aligned(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) -> io::Re
         }
         writeln!(out, "{}", text.trim_end())
     };
-    line(out, &mut header.iter().copied())?;
-    for row in rows {
+    line(out, &mut header.iter().map(String::as_str))?;
+    for row in &rows {
         line(out, &mut row.iter().map(String::as_str))?;
     }
     Ok(())
@@ -48,6 +147,18 @@ fn aligned(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) -> io::Re
 
 /// `kerno connections`.
 pub fn connections(
+    out: &mut dyn Write,
+    list: &[ConnectionSummary],
+    environments: &[EnvironmentDef],
+    json: bool,
+) -> io::Result<()> {
+    let shown = if json { Shown::Json } else { Shown::Terminal };
+    emit(out, shown, |out| {
+        connections_into(out, list, environments, json)
+    })
+}
+
+fn connections_into(
     out: &mut dyn Write,
     list: &[ConnectionSummary],
     environments: &[EnvironmentDef],
@@ -117,6 +228,11 @@ fn kind_name(kind: RelationKind) -> &'static str {
 
 /// `kerno schema`, at the level it answered.
 pub fn schema(out: &mut dyn Write, answer: &SchemaAnswer, json: bool) -> io::Result<()> {
+    let shown = if json { Shown::Json } else { Shown::Terminal };
+    emit(out, shown, |out| schema_into(out, answer, json))
+}
+
+fn schema_into(out: &mut dyn Write, answer: &SchemaAnswer, json: bool) -> io::Result<()> {
     match answer {
         SchemaAnswer::Databases { default, databases } => {
             let is_default = |name: &str| default.as_deref() == Some(name);
@@ -343,6 +459,23 @@ pub fn rows(
     dialect: &dyn Dialect,
     null_text: &str,
 ) -> io::Result<()> {
+    let shown = match format {
+        Format::Csv => Shown::Exact,
+        Format::Json | Format::NdJson => Shown::Json,
+        Format::Table | Format::Tsv => Shown::Terminal,
+    };
+    emit(out, shown, |out| {
+        rows_into(out, rows, format, dialect, null_text)
+    })
+}
+
+fn rows_into(
+    out: &mut dyn Write,
+    rows: &Rows,
+    format: Format,
+    dialect: &dyn Dialect,
+    null_text: &str,
+) -> io::Result<()> {
     let to_io = |error: crate::Error| io::Error::other(error.to_string());
     let export = |out: &mut dyn Write, format: ExportFormat| {
         let mut exporter = Exporter::new(out, format, &rows.columns, dialect);
@@ -396,11 +529,8 @@ pub fn rows(
             let text = |cell: Option<&[u8]>, kind: TypeKind| match cell {
                 None => null_text.to_string(),
                 Some(bytes) if kind == TypeKind::Binary => format!("\\x{}", hex(bytes)),
-                // One line a row: a break or a tab shows as its escape.
-                Some(bytes) => String::from_utf8_lossy(bytes)
-                    .replace('\r', "\\r")
-                    .replace('\n', "\\n")
-                    .replace('\t', "\\t"),
+                // One line a row: `aligned` shows a break or a tab as its escape.
+                Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
             };
             let table: Vec<Vec<String>> = kept(rows)
                 .map(|row| {
@@ -467,6 +597,55 @@ mod tests {
         assert_eq!(json["rows_left_out"], Value::Null);
         assert_eq!(json["row_count"], json!(2));
         assert_eq!(json["columns"][0], json!({"name": "id", "type": "int4"}));
+    }
+
+    /// Values that would act on a terminal: clear the screen, retitle the
+    /// window, a NUL, a DEL, a C1 CSI, a right-to-left override, a line
+    /// separator.
+    const HOSTILE: &str = "a\u{1b}[2Jb\u{1b}]0;title\u{7}c\u{0}d\u{7f}e\u{9b}f\u{202e}g\u{2028}h";
+
+    fn hostile() -> Rows {
+        let mut builder = BatchBuilder::new(1);
+        builder.push_text(HOSTILE);
+        Rows {
+            columns: Arc::from(vec![Column::new("x\u{1b}[31m", "text", TypeKind::Text)]),
+            batches: vec![builder.finish()],
+            kept: 1,
+            left_out: Some(LeftOut::Nothing),
+            rows_affected: Some(1),
+            notices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nothing_reaches_a_terminal_raw() {
+        let raw = |text: &str| {
+            text.chars()
+                .any(|c| is_control(c) && c != '\n' && c != '\t')
+        };
+        let rows = hostile();
+        for format in [Format::Table, Format::Tsv, Format::Json, Format::NdJson] {
+            let out = printed(&rows, format);
+            assert!(!raw(&out), "{format:?}: {out:?}");
+        }
+        assert_eq!(
+            printed(&rows, Format::Table),
+            "x\\x1b[31m\na\\x1b[2Jb\\x1b]0;title\\x07c\\x00d\\x7fe\\x9bf\\u{202e}g\\u{2028}h\n"
+        );
+        // JSON keeps the value: read back, it is the same text.
+        let json: Value = serde_json::from_str(&printed(&rows, Format::Json)).unwrap();
+        assert_eq!(json["rows"][0]["x\u{1b}[31m"], HOSTILE);
+        assert_eq!(json["columns"][0]["name"], "x\u{1b}[31m");
+        let line: Value = serde_json::from_str(printed(&rows, Format::NdJson).trim()).unwrap();
+        assert_eq!(line["x\u{1b}[31m"], HOSTILE);
+        // CSV is data: exact.
+        assert!(printed(&rows, Format::Csv).contains(HOSTILE));
+        // A message keeps its own lines and tabs, nothing else.
+        assert_eq!(
+            for_terminal("one\ntwo\tthree\r\u{1b}[2J", true),
+            "one\ntwo\tthree\\r\\x1b[2J"
+        );
+        assert_eq!(for_terminal("plain", false), "plain");
     }
 
     #[test]
