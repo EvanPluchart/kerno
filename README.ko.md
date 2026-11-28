@@ -44,7 +44,8 @@ Apple M3 Pro에서 측정했습니다. 측정 방법과 모든 수치는 [docs/B
 ## 왜 Kerno인가요?
 
 Kerno는 컴파일된 Rust 프로그램으로, GPUI를 통해 GPU에서 창을 그립니다. 그 아래에 Java 런타임이나 Electron이
-없고, 위의 수치도 여기에서 나옵니다. 각 수치를 어떻게 측정했는지는 [docs/BENCH.md](docs/BENCH.md)에 있습니다.
+없습니다. 264 ms 만에 시작하고, 연결 하나와 쿼리 탭 하나를 연 상태에서 메모리를 약 150 MB 사용합니다
+([docs/BENCH.md](docs/BENCH.md)).
 흔히 함께 비교되는 클라이언트 중 DBeaver와 DataGrip은 Java 가상 머신에서 실행되고, Beekeeper Studio는
 Electron 앱이며, TablePlus는 소스가 공개되지 않은 유료 라이선스 제품입니다. Kerno는 사용자나 데이터에 관한
 정보를 보내지 않습니다. 원격 측정이 없고, 끌 수 있는 업데이트 확인 하나만 있습니다. MIT 또는 Apache-2.0

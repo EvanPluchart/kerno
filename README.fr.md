@@ -28,7 +28,7 @@
 Kerno est un client SQL natif : une interface graphique de base de données écrite en Rust avec GPUI (le
 framework d'interface de l'éditeur Zed), qui s'ouvre tout de suite et reste réactive. Il couvre ce que couvre
 DBeaver (arbre des schémas, éditeur SQL, édition des données, éditeur de structure, sauvegarde, administration)
-dans une interface calme, claire ou sombre, et c'est une alternative gratuite et open source à DBeaver,
+dans une interface calme, claire ou sombre. C'est une alternative gratuite et open source à DBeaver,
 TablePlus et Beekeeper Studio.
 
 | | |
@@ -46,8 +46,8 @@ anglais).
 ## Pourquoi Kerno
 
 Kerno est un programme Rust compilé qui dessine sa fenêtre sur le GPU avec GPUI, sans environnement Java ni
-Electron en dessous ; les chiffres ci-dessus en découlent, et [docs/BENCH.md](docs/BENCH.md) explique comment
-chacun a été mesuré. Parmi les clients auxquels on le compare, DBeaver et DataGrip tournent sur la machine
+Electron en dessous. Il démarre en 264 ms et tient une connexion et un onglet de requête dans environ 150 Mo
+([docs/BENCH.md](docs/BENCH.md)). Parmi les clients auxquels on le compare, DBeaver et DataGrip tournent sur la machine
 virtuelle Java, Beekeeper Studio est une application Electron, et TablePlus est propriétaire et vendu sous
 licence. Kerno n'envoie rien sur vous ni sur vos données : pas de télémétrie, et une seule vérification des
 mises à jour, que vous pouvez désactiver. Il est gratuit et open source, sous licence MIT ou Apache-2.0.
