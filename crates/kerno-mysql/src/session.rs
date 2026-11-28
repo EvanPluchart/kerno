@@ -608,6 +608,20 @@ impl Session for MysqlSession {
         self.kill_query().await
     }
 
+    /// A prepared statement holds one statement (the text protocol runs
+    /// several); it is closed again, nothing run. A statement the server
+    /// cannot prepare is refused too.
+    async fn one_statement(&self, sql: &str) -> Result<()> {
+        let mut link = self.link.lock().await;
+        let conn = link.begin()?;
+        let outcome = match conn.prep(sql).await {
+            Ok(statement) => conn.close(statement).await,
+            Err(error) => Err(error),
+        };
+        link.end();
+        outcome.map_err(|error| statement_error(error, sql))
+    }
+
     async fn ping(&self) -> Result<()> {
         let mut link = self.link.lock().await;
         let outcome = link

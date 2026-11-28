@@ -175,7 +175,11 @@ impl std::fmt::Display for Failure {
 }
 
 /// What the command line reads of Kerno's data: the saved connections, the
-/// environments, the secret store. Nothing is written to it.
+/// environments, the secret store. It saves nothing of its own there, but
+/// opening the store does what it does for the app (created on a first run,
+/// an older one brought up to date, with its backup), and reading a secret
+/// may move it between Kerno's file and the system's store as Settings ▸
+/// Passwords says, as the app does.
 pub struct Kerno {
     pub paths: AppPaths,
     pub connections: Vec<SavedConnection>,
@@ -536,12 +540,17 @@ fn checked_as(text: &str, engine: Engine, rules: LexRules, write: bool) -> Resul
         return Err(Refusal::Several(statements).into());
     }
     // Outside a string or a quoted name, servers read a control character
-    // otherwise than Kerno: MySQL ends a `--` comment at one, PostgreSQL
-    // and MySQL take a vertical tab for a space.
-    let control = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
-    let raw = lex(text, rules).into_iter().any(|token| {
-        !matches!(token.kind, TokenKind::String | TokenKind::QuotedIdent)
-            && text[token.range].chars().any(control)
+    // otherwise than Kerno: MySQL ends a `--` comment at any of them,
+    // PostgreSQL at a carriage return (Kerno only at a line feed), and both
+    // take a vertical tab for a space. A tab, a line feed and the `\r` of a
+    // Windows line end (`\r\n`) are read alike everywhere.
+    let quoted: Vec<std::ops::Range<usize>> = (lex(text, rules).into_iter())
+        .filter(|token| matches!(token.kind, TokenKind::String | TokenKind::QuotedIdent))
+        .map(|token| token.range)
+        .collect();
+    let raw = text.char_indices().any(|(at, c)| {
+        let alike = matches!(c, '\t' | '\n') || (c == '\r' && text[at + 1..].starts_with('\n'));
+        c.is_control() && !alike && !quoted.iter().any(|range| range.contains(&at))
     });
     if raw {
         return Err(Refusal::ControlCharacter.into());
@@ -723,6 +732,34 @@ pub async fn query(
     request: &QueryRequest,
     cancel: impl Future<Output = ()>,
 ) -> Result<Rows, Failure> {
+    let deadline = async {
+        match request.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(cancel, deadline);
+    // The server reads the text first: what it does not take as one
+    // statement never runs, however Kerno read it (D-149).
+    let stopped = |why: &str| Failure::Failed(format!("{why}: the statement did not run."));
+    let checked = tokio::select! {
+        checked = session.one_statement(&request.sql) => checked,
+        () = &mut cancel => {
+            let _ = session.cancel().await;
+            return Err(stopped("Cancelled"));
+        }
+        () = &mut deadline => {
+            let _ = session.cancel().await;
+            return Err(stopped("--timeout passed while the server read it"));
+        }
+    };
+    checked.map_err(|error| {
+        Failure::Failed(format!(
+            "The server did not take this as one statement it can run (Kerno has the server read \
+             it before it runs):\n{}",
+            describe(&error)
+        ))
+    })?;
     let writes = classify(&request.sql, session.dialect().lex_rules()).writes;
     let limit = match writes {
         true => RowLimit::All,
@@ -732,13 +769,6 @@ pub async fn query(
     let mut rows = Rows::default();
     let mut first_done = false;
     let mut seen: u64 = 0;
-    let deadline = async {
-        match request.deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(cancel, deadline);
     loop {
         let event = tokio::select! {
             event = execution.next() => event,
@@ -1077,7 +1107,31 @@ mod tests {
             refusal("delete from t where id\u{b}=\u{b}id", pg, true),
             Refusal::ControlCharacter
         );
+        // PostgreSQL ends a `--` comment at a carriage return, Kerno at a
+        // line feed: `or 1 = 1` is SQL to the server.
+        for sql in [
+            "update t set a = 7 where id = 3 -- x\r or 1 = 1\n and id > 0",
+            "select 1 as a -- x\r, 2 as b\n, 3 as c",
+        ] {
+            assert_eq!(refusal(sql, pg, true), Refusal::ControlCharacter, "{sql:?}");
+        }
+        // A trailing comment is not sent: what it hides never runs.
+        assert_eq!(
+            statement("select 1 -- x\r; delete from t", pg, false)
+                .unwrap()
+                .sql,
+            "select 1"
+        );
         assert!(statement("select 1\t+\r\n1", pg, false).is_ok());
+        // Windows line ends, comments included, run everywhere.
+        for engine in Engine::ALL {
+            let windows = "select 1 -- one\r\n  + 2 # two\r\n";
+            let windows = match engine {
+                Engine::MySql | Engine::MariaDb => windows,
+                _ => "select 1 -- one\r\n  + 2 /* two */\r\n",
+            };
+            assert!(statement(windows, engine, false).is_ok(), "{engine:?}");
+        }
         // In a string or a quoted name it is data.
         assert!(statement("select '\u{1b}[2J\0' as \"x\u{1b}\"", pg, false).is_ok());
         assert!(statement("select '\u{1b}' as `x\u{7}`", my, false).is_ok());

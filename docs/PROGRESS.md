@@ -2240,4 +2240,9 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   `standard_conforming_strings = off`), which also refuses a `DELIMITER` holding two statements; a control
   character outside a string is refused; SQLite's pragmas that set in brackets are refused. 2 new unit tests,
   1 new run of the binary, 2 runs that encoded the read-write session corrected (D-149, K83).
+- Then a second line under the lexer: the server reads each statement before it runs (`Session::one_statement`:
+  prepared on PostgreSQL and MySQL, compiled on SQLite, nothing run) and anything but one statement is refused;
+  with the lexer fixes taken out, the three servers refused every hidden-statement attack. A lone carriage
+  return outside a string is refused (PostgreSQL ends a `--` comment there). Findings on the app's own reading
+  of the same texts are listed in M12 (K83) for a decision.
 

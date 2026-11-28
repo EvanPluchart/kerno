@@ -137,7 +137,9 @@ Safety:
   - A statement that can remove data for good (DROP, TRUNCATE, ALTER, or a
     DELETE or UPDATE without WHERE) is always refused: Kerno asks before
     running one, and a command line cannot be asked.
-  - One statement a call: SQL holding several is refused.
+  - One statement a call: SQL holding several is refused. The server reads
+    the statement first (it prepares it, without running it): what it does
+    not take as one statement, or cannot prepare, does not run.
   - Ctrl-C and --timeout stop the statement on the server.
 
 Exit status: 0 done, 1 a failure (connection, SQL, refusal), 2 a usage error.

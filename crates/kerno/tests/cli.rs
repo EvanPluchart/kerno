@@ -651,6 +651,56 @@ fn mysql_sessions_are_read_only_on_the_server() {
     }
 }
 
+/// The command line's second line, below Kerno's reading of the text: the
+/// server itself reads it first and refuses more than one statement
+/// (`Session::one_statement`), running nothing, a single statement included.
+#[test]
+fn the_server_takes_one_statement_and_runs_none() {
+    const TABLE: &str = "kerno_test_k83_one";
+    let home = Home::new();
+    let file = home.sqlite("Notes");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // A server's fields, which the file engine ignores.
+    let lite = kerno_core::config::ConnectParams {
+        engine: Engine::Sqlite,
+        file: Some(file),
+        ..testing::params(Engine::Postgres)
+    };
+    let mut targets = vec![(Engine::Sqlite, lite)];
+    targets.extend(
+        servers()
+            .into_iter()
+            .map(|engine| (engine, testing::params(engine))),
+    );
+    for (engine, params) in targets {
+        let _scratch = (engine != Engine::Sqlite).then(|| Scratch::new(engine, TABLE));
+        let session = runtime.block_on(driver(engine).connect(&params)).unwrap();
+        let run = |sql: &str| {
+            runtime
+                .block_on(exec::collect(session.clone(), sql))
+                .unwrap()
+        };
+        let check = |sql: &str| runtime.block_on(session.one_statement(sql));
+        let count = || run(&format!("SELECT count(*) FROM {TABLE}")).results[0].rows();
+        run(&format!("CREATE TABLE {TABLE} (id int)"));
+        let insert = format!("INSERT INTO {TABLE} VALUES (1)");
+        check(&insert).unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+        check(&format!("{insert} -- the end")).unwrap();
+        for two in [format!("{insert}; {insert}"), format!("SELECT 1; {insert}")] {
+            assert!(check(&two).is_err(), "{engine:?}: {two}");
+        }
+        assert_eq!(
+            count(),
+            vec![vec![Some("0".to_string())]],
+            "{engine:?}: it ran"
+        );
+        runtime.block_on(session.close());
+    }
+}
+
 /// What a server runs or reads otherwise than Kerno's reading of the text
 /// (review of K83): a comment MySQL runs, a `--` that a control character
 /// ends, a `DELIMITER`, a quote that `NO_BACKSLASH_ESCAPES` does not
@@ -717,6 +767,44 @@ fn what_a_server_reads_otherwise_is_refused() {
         home.run(&["query", &plain, &hidden, "--write"])
             .failed(1, "holds 3 statements");
         assert_eq!(rows(engine), before, "{name}");
+    }
+    if servers().contains(&Engine::Postgres) {
+        let engine = Engine::Postgres;
+        home.server(engine, "pg");
+        let _scratch = Scratch::new(engine, TABLE);
+        on_server(
+            engine,
+            &format!("CREATE TABLE {TABLE} (id int primary key, a int)"),
+        );
+        on_server(
+            engine,
+            &format!("INSERT INTO {TABLE} VALUES (1, 0), (2, 0), (3, 0)"),
+        );
+        let before = rows(engine);
+        // PostgreSQL ends `--` at a carriage return: `or 1 = 1` is SQL there.
+        let widened = format!("update {TABLE} set a = 7 where id = 3 -- x\r or 1 = 1\n and id > 0");
+        home.run(&["query", "pg", &widened, "--write"])
+            .failed(1, "control character");
+        assert_eq!(rows(engine), before);
+        // The server reads every statement before it runs.
+        home.run(&["query", "pg", "select 1 +"])
+            .failed(1, "did not take this as one statement");
+        // A file with Windows line ends runs.
+        let script = home.dir.path().join("windows.sql");
+        let text =
+            format!("-- the rows\r\nselect count(*) as n -- all of them\r\nfrom {TABLE}\r\n");
+        std::fs::write(&script, text).unwrap();
+        let counted = home
+            .run(&[
+                "query",
+                "pg",
+                "--file",
+                script.to_str().unwrap(),
+                "--format",
+                "csv",
+            ])
+            .ok();
+        assert_eq!(counted.stdout, "n\r\n3\r\n");
     }
     let file = home.sqlite("Notes");
     for setter in ["pragma user_version(5)", "pragma main.schema_version(99)"] {

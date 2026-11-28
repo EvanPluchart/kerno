@@ -269,7 +269,7 @@ more:
   give the command line an account that may only read.
 - What a server could read otherwise than Kerno is refused: a comment MySQL runs (`/*! … */`, `/*M! … */`), a
   hint that sets a variable (`/*+ SET_VAR(…) */`), a control character outside a string (MySQL ends a `--`
-  comment at one), and SQL that the server's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
+  comment at one, PostgreSQL at a carriage return; the `\r\n` of Windows line ends is fine), and SQL that the server's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
   `standard_conforming_strings = off`) would read as several statements or as a write.
 - With `--write`, only the writes Kerno understands run: `INSERT` (an upsert too), `UPDATE` and `DELETE` with a
   `WHERE`, `MERGE`, `CREATE` of a table, an index, a view, a sequence or a schema. Anything else is refused:
@@ -281,7 +281,9 @@ more:
   run those in Kerno. Reads still run there, read-only.
 - A statement that **can remove data for good** (DROP, TRUNCATE, ALTER, a DELETE or UPDATE without WHERE) is
   refused whatever the flags: Kerno shows such a statement and asks first, and a command line cannot be asked.
-- **One statement a call**: SQL holding several is refused. Run them one by one, or as a script in Kerno.
+- **One statement a call**: SQL holding several is refused. Run them one by one, or as a script in Kerno. The
+  server reads each statement before it runs (Kerno has it prepared, which runs nothing): what the server does
+  not take as one statement does not run, however Kerno read the text.
 - A **password** is never printed, logged or put on a command line by Kerno. A connection set to ask for its
   password each time cannot ask here: give it on standard input with `--password-stdin` (its first line), for
   example `op read op://vault/db/password | kerno query shop --password-stdin "select 1"`. A password written in

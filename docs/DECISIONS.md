@@ -4694,6 +4694,22 @@ The command line comes first; an MCP server over the same core is next (K86).
   picks what is read (`table_info(t)`, `integrity_check(10)`); `user_version(5)` sets in brackets as with `=`.
   The app's classifier and lexer are unchanged; where the app reads the same text the same way, it is written
   down for a decision (K83 in M12).
+- **The server reads the statement first (the same review).** Kerno's lexer agreeing with the server is the
+  first line; the second does not depend on it: before a statement runs, `Session::one_statement` has the server
+  read it without running it, and anything but one statement is refused. PostgreSQL prepares it (the extended
+  protocol's Parse takes one statement: "cannot insert multiple commands into a prepared statement"), MySQL and
+  MariaDB prepare it and close it again (`mysql_async` always asks for multi-statements at the handshake, so the
+  text protocol cannot be told to refuse them; a prepared statement holds one), SQLite compiles it and fails when
+  another statement follows. The statement then runs as before, on the same session with the same settings, so
+  the server reads it the same way. A statement the server cannot prepare is refused in words; none of those
+  the guard lets through was (`SHOW`, `DESCRIBE`, `EXPLAIN`, `VALUES`, `WITH`, the writes and `CREATE`s, tried on
+  MySQL 8.4, MariaDB 11, PostgreSQL 17 and SQLite). A PostgreSQL bare carriage return ends a `--` comment, which
+  Kerno's reading does not; a lone `\r` outside a string is refused (`\r\n` runs). With one statement a run, the
+  read-only session cannot be left: PostgreSQL refuses `transaction_read_only = off` after the statement began
+  ("must be set before any query"), `default_transaction_read_only` only reaches the next transaction, which the
+  run never starts, MySQL cannot set a variable from a `SELECT`, and SQLite's file is opened read-only. An MCP
+  server that keeps a session open across calls (K86) loses that: it must open a session per statement or
+  refuse every statement that sets session state (a function like `set_config` included).
 - **Nothing reaches a terminal raw (the same review).** A value, a column name, an identifier, a connection's
   name or a server's message can hold control characters that rewrite the screen, the window's title or the
   clipboard, or hide text from whoever reads. The table, TSV and every message on standard error show each C0
