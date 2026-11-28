@@ -755,8 +755,8 @@ pub async fn query(
     };
     checked.map_err(|error| {
         Failure::Failed(format!(
-            "The server did not take this as one statement it can run (Kerno has the server read \
-             it before it runs):\n{}",
+            "The server refused this statement before it ran (it reads each one first, and the \
+             command line runs only what it takes as one statement):\n{}",
             describe(&error)
         ))
     })?;

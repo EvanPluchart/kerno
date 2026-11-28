@@ -788,7 +788,7 @@ fn what_a_server_reads_otherwise_is_refused() {
         assert_eq!(rows(engine), before);
         // The server reads every statement before it runs.
         home.run(&["query", "pg", "select 1 +"])
-            .failed(1, "did not take this as one statement");
+            .failed(1, "refused this statement before it ran");
         // A file with Windows line ends runs.
         let script = home.dir.path().join("windows.sql");
         let text =
