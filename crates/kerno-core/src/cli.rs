@@ -408,7 +408,8 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
     let secrets = kerno.secrets(&mut target, password(args.target.password_stdin)?)?;
     let deadline = deadline(args.timeout);
     let request = QueryRequest {
-        changes: (checked.counted.clone()).map(|counted| (args.max_changes, counted)),
+        changes: checked.changes.clone(),
+        max_changes: args.max_changes,
         sql: checked.sql,
         max_rows: args.max_rows,
         deadline,

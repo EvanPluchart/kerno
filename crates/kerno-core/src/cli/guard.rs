@@ -24,6 +24,9 @@ pub enum Refused {
     ServerComment,
     /// A call of a function on [`side_effect`]'s list (its name).
     SideEffect(String),
+    /// A PostgreSQL name written with escapes (`U&"…"`), which stands for
+    /// other text than it shows.
+    EscapedName,
 }
 
 /// What a statement the guard lets run does.
@@ -259,7 +262,13 @@ const MYSQL_SIDE_EFFECTS: &[&str] = &[
 ];
 const SQLITE_SIDE_EFFECTS: &[&str] = &["LOAD_EXTENSION", "READFILE", "WRITEFILE", "EDIT"];
 
-/// The first function of the engine's list that `words` call, by name.
+/// The first function of the engine's list that `words` call, by name:
+/// a name, then `(`, with whatever comments or spaces between (the words
+/// hold none). A quoted name is read as the server reads it: its doubled
+/// quotes undone, its case kept on PostgreSQL (`"PG_SLEEP"` is not
+/// `pg_sleep`), folded elsewhere. A table's or an index's own name (`INSERT
+/// INTO t (`, `CREATE TABLE t (`, `CREATE INDEX i ON t (`, `REFERENCES t (`)
+/// is not a call.
 fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
     let list = match engine {
         Engine::Postgres => POSTGRES_SIDE_EFFECTS,
@@ -279,33 +288,65 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
     if next_value && matches!(engine, Engine::MySql | Engine::MariaDb) {
         return Some("next value for".into());
     }
-    words
-        .windows(3)
-        .find_map(|three| {
-            let [before, name, open] = three else {
-                return None;
-            };
-            // A table or an index named like one, with its columns after it.
-            let named = ["INTO", "TABLE", "REFERENCES", "ON"]
-                .iter()
-                .any(|w| before.is(w));
-            let bare = name.text.trim_matches(['"', '`']);
-            let call = open.kind == TokenKind::Punct && open.text == "(";
-            let name_kind = matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdent);
-            (call && name_kind && !named && listed(bare)).then(|| bare.to_lowercase())
-        })
-        .or_else(|| {
-            // A call as the very first words (`pg_sleep(1)` alone is no SQL, but
-            // a window of three misses the first name).
-            match words {
-                [name, open, ..]
-                    if open.text == "(" && listed(name.text.trim_matches(['"', '`'])) =>
-                {
-                    Some(name.text.trim_matches(['"', '`']).to_lowercase())
-                }
-                _ => None,
+    // The name a function is called by, in upper case, or `None` when no
+    // function of the list can be meant.
+    let called = |word: &Word| match word.kind {
+        TokenKind::Word => Some(word.text.clone()),
+        TokenKind::QuotedIdent => {
+            let quote = word.raw.chars().next()?;
+            let inner = word.raw.get(1..word.raw.len().checked_sub(1)?)?;
+            let inner = inner.replace(&format!("{quote}{quote}"), &quote.to_string());
+            match engine {
+                Engine::Postgres => (inner == inner.to_lowercase()).then(|| inner.to_uppercase()),
+                _ => Some(inner.to_uppercase()),
             }
+        }
+        _ => None,
+    };
+    let exempt = own_names(words);
+    (0..words.len().saturating_sub(1)).find_map(|at| {
+        let open = &words[at + 1];
+        let call = open.kind == TokenKind::Punct && open.text == "(";
+        let name = called(&words[at])?;
+        (call && !exempt.contains(&at) && listed(&name)).then(|| name.to_lowercase())
+    })
+}
+
+/// Where `words` hold a table's or an index's own name followed by its
+/// columns, by the statement's shape: `INSERT`/`REPLACE INTO t (`, `CREATE
+/// TABLE [IF NOT EXISTS] t (`, `CREATE [UNIQUE] INDEX i ON t (`,
+/// `REFERENCES t (` (each part of `s.t` too).
+fn own_names(words: &[Word]) -> Vec<usize> {
+    let first = words.first().map_or("", |word| word.text.as_str());
+    let created = (first == "CREATE")
+        .then(|| {
+            (words.iter().skip(1)).find(|word| !CREATE_MODIFIERS.contains(&word.text.as_str()))
         })
+        .flatten();
+    let index_on = created.is_some_and(|object| object.is("INDEX"));
+    let creates_table = created.is_some_and(|object| object.is("TABLE"));
+    let mut own = Vec::new();
+    for at in 1..words.len() {
+        let before = &words[at - 1];
+        // At the statement's own level, but a column's REFERENCES is inside
+        // the table's brackets.
+        let names_one = before.is("REFERENCES")
+            || before.depth == 0
+                && ((before.is("INTO") && matches!(first, "INSERT" | "REPLACE"))
+                    || (creates_table && (before.is("TABLE") || before.is("EXISTS")))
+                    || (index_on && before.is("ON")));
+        if !names_one {
+            continue;
+        }
+        own.push(at);
+        // `schema . name`: the name after the dot too.
+        let mut next = at;
+        while words.get(next + 1).is_some_and(|dot| dot.text == ".") && next + 2 < words.len() {
+            next += 2;
+            own.push(next);
+        }
+    }
+    own
 }
 
 /// Checks `statement` (one statement, read with `class` and `rules`) for
@@ -323,6 +364,16 @@ pub fn check(
         return Err(Refused::ServerComment);
     }
     let words = words(statement, rules);
+    let escaped = |word: &Word| {
+        word.kind == TokenKind::QuotedIdent
+            && word
+                .raw
+                .get(..2)
+                .is_some_and(|u| u.eq_ignore_ascii_case("U&"))
+    };
+    if engine == Engine::Postgres && words.iter().any(escaped) {
+        return Err(Refused::EscapedName);
+    }
     if let Some(name) = side_effect(&words, engine) {
         return Err(Refused::SideEffect(name));
     }
@@ -365,24 +416,208 @@ pub fn check(
     Ok(Access::Write)
 }
 
-/// A write whose rows the command line counts before it keeps them: an
-/// `UPDATE`, a `DELETE`, a `MERGE`, a `REPLACE` (SQLite's `INSERT OR
-/// REPLACE` too), an `INSERT … SELECT`, a `CREATE TABLE … AS SELECT`. An
-/// `INSERT … VALUES` changes the rows it lists, and is not counted.
+/// What a write the guard lets through may change, for `--max-changes`.
+/// Failing closed: every write is counted in a transaction but those whose
+/// rows can be read off the text or that change none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changes {
+    /// No row: a `CREATE` of a table, index, view, sequence or schema
+    /// without a query.
+    Nothing,
+    /// An `INSERT … VALUES` (or `SET`, `DEFAULT VALUES`) of this many rows,
+    /// no query anywhere in it: counted from the text, before it runs.
+    Listed(u64),
+    /// Anything else: run in a transaction, its rows counted, rolled back
+    /// past the limit.
+    Counted(Counted),
+}
+
+/// A write counted in a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counted {
-    /// What it may change, `(schema, name)` as written: every name in its
-    /// table clause, aliases and column names included (a name that is no
-    /// table is not found, and so harmless); for MySQL's check that each
-    /// can be rolled back.
-    pub targets: Vec<(Option<String>, String)>,
+    /// The tables it may change, `(schema, name)` as the server reads them
+    /// (quotes undone), for MySQL's check that each can be rolled back.
+    /// `None` when its table clause has a shape not read here (brackets, a
+    /// derived table, something unknown): MySQL then refuses it.
+    pub targets: Option<Vec<(Option<String>, String)>>,
     /// A `CREATE TABLE … AS SELECT`: MySQL commits it at once.
     pub creates: bool,
 }
 
-/// Words of a table clause that name no table.
-const CLAUSE_WORDS: &[&str] = &[
-    "FROM",
+/// What the write `statement` may change ([`Changes`]).
+pub fn changes(statement: &str, rules: LexRules) -> Changes {
+    let words = words(statement, rules);
+    let Some(first) = words.first().map(|word| word.text.as_str()) else {
+        return Changes::Nothing;
+    };
+    let top = |word: &Word, list: &[&str]| word.depth == 0 && list.iter().any(|w| word.is(w));
+    let anywhere = |list: &[&str]| words.iter().any(|word| list.iter().any(|w| word.is(w)));
+    let span_after = |start: &str, ends: &[&str]| {
+        let at = words.iter().position(|word| top(word, &[start]))?;
+        let rest = &words[at + 1..];
+        let end = rest
+            .iter()
+            .position(|word| top(word, ends))
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    };
+    let into = || {
+        let span = span_after("INTO", &[])?;
+        Some(vec![qualified(span, 0)?.0])
+    };
+    match first {
+        "CREATE" => {
+            let object =
+                (words.iter().skip(1)).find(|word| !CREATE_MODIFIERS.contains(&word.text.as_str()));
+            // A table made from a query (`TABLE` itself aside).
+            let copies = words
+                .iter()
+                .skip(2)
+                .any(|word| ["SELECT", "WITH", "VALUES"].iter().any(|w| word.is(w)))
+                || words
+                    .windows(2)
+                    .any(|pair| pair[0].is("AS") && pair[1].is("TABLE"));
+            match object.is_some_and(|object| object.is("TABLE")) && copies {
+                true => Changes::Counted(Counted {
+                    targets: span_after("TABLE", &[]).and_then(|span| {
+                        let start = span
+                            .iter()
+                            .position(|word| !["IF", "NOT", "EXISTS"].iter().any(|w| word.is(w)))?;
+                        Some(vec![qualified(span, start)?.0])
+                    }),
+                    creates: true,
+                }),
+                false => Changes::Nothing,
+            }
+        }
+        "INSERT" if !words.get(1).is_some_and(|word| word.is("OR")) => {
+            let values = words
+                .iter()
+                .position(|word| top(word, &["VALUES", "VALUE"]));
+            let set = words.iter().any(|word| top(word, &["SET"]));
+            let query = anywhere(&["SELECT", "WITH", "TABLE"]);
+            match (values, set, query) {
+                (_, _, true) => Changes::Counted(Counted {
+                    targets: into(),
+                    creates: false,
+                }),
+                (Some(at), _, false)
+                    if words
+                        .get(at.wrapping_sub(1))
+                        .is_some_and(|w| w.is("DEFAULT")) =>
+                {
+                    Changes::Listed(1)
+                }
+                (Some(at), _, false) => {
+                    // One row a bracket at the statement's level after VALUES,
+                    // up to an upsert's or a RETURNING's clause.
+                    let ends = ["ON", "RETURNING", "AS"];
+                    let rest = &words[at + 1..];
+                    let end = rest
+                        .iter()
+                        .position(|word| top(word, &ends))
+                        .unwrap_or(rest.len());
+                    let rows = rest[..end]
+                        .iter()
+                        .filter(|word| word.depth == 0 && word.text == "(")
+                        .count();
+                    Changes::Listed(rows.max(1) as u64)
+                }
+                (None, true, false) => Changes::Listed(1),
+                (None, false, false) => Changes::Counted(Counted {
+                    targets: into(),
+                    creates: false,
+                }),
+            }
+        }
+        "INSERT" | "REPLACE" => Changes::Counted(Counted {
+            targets: match first {
+                // `REPLACE t …`, without INTO.
+                "REPLACE" if span_after("INTO", &[]).is_none() => (words.iter().skip(1))
+                    .position(|word| !["LOW_PRIORITY", "DELAYED"].iter().any(|w| word.is(w)))
+                    .and_then(|start| qualified(&words, start + 1))
+                    .map(|(name, _)| vec![name]),
+                _ => into(),
+            },
+            creates: false,
+        }),
+        "UPDATE" => Changes::Counted(Counted {
+            targets: {
+                let end = (words.iter())
+                    .position(|word| top(word, &["SET"]))
+                    .unwrap_or(words.len());
+                let start = (words[1..end].iter())
+                    .position(|word| {
+                        !["LOW_PRIORITY", "IGNORE", "ONLY"]
+                            .iter()
+                            .any(|w| word.is(w))
+                    })
+                    .map_or(end, |at| at + 1);
+                factors(&words[start..end])
+            },
+            creates: false,
+        }),
+        "DELETE" => Changes::Counted(Counted {
+            targets: {
+                let ends = ["USING", "WHERE", "ORDER", "LIMIT", "RETURNING"];
+                let from = span_after("FROM", &ends).and_then(|span| {
+                    let start = span.iter().position(|word| !word.is("ONLY")).unwrap_or(0);
+                    factors(&span[start..])
+                });
+                let using = match words.iter().any(|word| top(word, &["USING"])) {
+                    true => span_after("USING", &["WHERE", "ORDER", "LIMIT", "RETURNING"])
+                        .and_then(factors),
+                    false => Some(Vec::new()),
+                };
+                from.zip(using).map(|(mut from, using)| {
+                    for table in using {
+                        if !from.contains(&table) {
+                            from.push(table);
+                        }
+                    }
+                    from
+                })
+            },
+            creates: false,
+        }),
+        _ => Changes::Counted(Counted {
+            targets: None,
+            creates: false,
+        }),
+    }
+}
+
+/// The name at `at` (`name` or `schema . name`, quotes undone) and where it
+/// ends, or `None` when no name is there.
+fn qualified(span: &[Word], at: usize) -> Option<((Option<String>, String), usize)> {
+    let name = |word: &Word| {
+        let plain = matches!(word.kind, TokenKind::Word | TokenKind::QuotedIdent)
+            && !RESERVED_IN_A_CLAUSE.contains(&word.text.as_str());
+        plain.then(|| unquoted(word))
+    };
+    let first = name(span.get(at)?)?;
+    match (span.get(at + 1), span.get(at + 2).and_then(name)) {
+        (Some(dot), Some(second)) if dot.text == "." => Some(((Some(first), second), at + 3)),
+        _ => Some(((None, first), at + 1)),
+    }
+}
+
+/// A quoted name as the server reads it: its quotes off, the doubled ones
+/// undone; a bare one as written.
+fn unquoted(word: &Word) -> String {
+    if word.kind != TokenKind::QuotedIdent {
+        return word.raw.clone();
+    }
+    let quote = word.raw.chars().next().unwrap_or('"');
+    let inner = word
+        .raw
+        .get(1..word.raw.len().saturating_sub(1))
+        .unwrap_or("");
+    inner.replace(&format!("{quote}{quote}"), &quote.to_string())
+}
+
+/// Words that end or join a table clause's parts, never a table's name.
+const RESERVED_IN_A_CLAUSE: &[&str] = &[
     "JOIN",
     "INNER",
     "LEFT",
@@ -395,129 +630,88 @@ const CLAUSE_WORDS: &[&str] = &[
     "ON",
     "USING",
     "AS",
-    "LOW_PRIORITY",
-    "QUICK",
-    "IGNORE",
-    "INTO",
-    "ONLY",
-    "LATERAL",
-    "IF",
-    "NOT",
-    "EXISTS",
-    "OR",
-    "REPLACE",
-    "DELAYED",
-    "HIGH_PRIORITY",
     "USE",
     "FORCE",
-    "INDEX",
-    "KEY",
-    "FOR",
+    "IGNORE",
     "PARTITION",
-    "AND",
-    "TABLE",
-    "TEMP",
-    "TEMPORARY",
-    "UNLOGGED",
-    "GLOBAL",
-    "LOCAL",
+    "SET",
+    "WHERE",
+    "FROM",
+    "LATERAL",
 ];
 
-/// Whether `statement` (a write the guard let through) is one whose rows
-/// are counted, and what it may change.
-pub fn counted(statement: &str, rules: LexRules) -> Option<Counted> {
-    let words = words(statement, rules);
-    let top = |word: &Word, list: &[&str]| word.depth == 0 && list.iter().any(|w| word.is(w));
-    let first = words.first()?.text.as_str();
-    let after = |start: &str| {
-        let at = words.iter().position(|word| top(word, &[start]))?;
-        Some(&words[at + 1..])
+/// The tables of a table clause (`t1 a JOIN t2 b ON … , t3`), each table
+/// once, aliases and conditions left out; `None` for a shape not read here
+/// (brackets where a table would be, a derived table, a hint not known).
+fn factors(span: &[Word]) -> Option<Vec<(Option<String>, String)>> {
+    let joins = [
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "STRAIGHT_JOIN",
+    ];
+    let is_join =
+        |word: &Word| word.depth == 0 && (word.text == "," || joins.iter().any(|j| word.is(j)));
+    // Past a bracketed group that starts at `at`.
+    let past_group = |at: usize| -> Option<usize> {
+        let open = span.get(at).filter(|word| word.text == "(")?;
+        let close = (span[at + 1..].iter())
+            .position(|word| word.depth == open.depth && word.text == ")")?;
+        Some(at + 1 + close + 1)
     };
-    // The table clause, up to the first of `ends` (or of a column list's
-    // `(` after `INTO`); what parentheses hold (a derived table, a
-    // condition) is no table the statement changes, and is skipped.
-    let clause = |span: &[Word], ends: &[&str], columns: bool| {
-        let end = span
-            .iter()
-            .position(|word| top(word, ends) || (columns && word.depth == 0 && word.text == "("))
-            .unwrap_or(span.len());
-        names(&span[..end])
-    };
-    let until = |span: &[Word], ends: &[&str]| clause(span, ends, false);
-    let selects = words
-        .iter()
-        .skip(1)
-        .any(|word| top(word, &["SELECT", "WITH", "TABLE"]));
-    let filled = || {
-        let ends = ["VALUES", "SELECT", "WITH", "TABLE", "SET", "DEFAULT"];
-        after("INTO").map(|span| clause(span, &ends, true))
-    };
-    let (targets, creates) = match first {
-        "UPDATE" => (until(&words[1..], &["SET"]), false),
-        "DELETE" => (
-            until(&words[1..], &["WHERE", "ORDER", "LIMIT", "RETURNING"]),
-            false,
-        ),
-        "MERGE" => (after("INTO").map(|span| until(span, &["USING"]))?, false),
-        "REPLACE" => (
-            filled().unwrap_or_else(|| until(&words[1..], &["VALUES", "SELECT", "SET"])),
-            false,
-        ),
-        "INSERT"
-            if words.get(1).is_some_and(|w| w.is("OR"))
-                && words.get(2).is_some_and(|w| w.is("REPLACE")) =>
-        {
-            (filled()?, false)
-        }
-        "INSERT" if selects => (filled()?, false),
-        "CREATE" => {
-            let object = words
-                .iter()
-                .skip(1)
-                .find(|word| !CREATE_MODIFIERS.contains(&word.text.as_str()))?;
-            let copies = words.iter().any(|word| top(word, &["SELECT"]))
-                || words.windows(2).any(|pair| {
-                    top(&pair[0], &["AS"]) && top(&pair[1], &["SELECT", "WITH", "TABLE", "VALUES"])
-                });
-            if !object.is("TABLE") || !copies {
-                return None;
-            }
-            (
-                after("TABLE").map(|span| clause(span, &["AS", "SELECT"], true))?,
-                true,
-            )
-        }
-        _ => return None,
-    };
-    Some(Counted { targets, creates })
-}
-
-/// The names in a table clause, outside parentheses, `schema.name` read as
-/// one.
-fn names(span: &[Word]) -> Vec<(Option<String>, String)> {
-    let bare = |word: &Word| word.raw.trim_matches(['"', '`']).to_string();
-    let named = |word: &Word| {
-        word.depth == 0
-            && matches!(word.kind, TokenKind::Word | TokenKind::QuotedIdent)
-            && !CLAUSE_WORDS.contains(&word.text.as_str())
-    };
-    let mut found = Vec::new();
+    let mut tables = Vec::new();
     let mut at = 0;
     while at < span.len() {
-        let word = &span[at];
-        let qualified = span.get(at + 1).is_some_and(|dot| dot.text == ".")
-            && span.get(at + 2).is_some_and(named);
-        if named(word) && qualified {
-            found.push((Some(bare(word)), bare(&span[at + 2])));
-            at += 3;
-        } else {
-            if named(word) {
-                found.push((None, bare(word)));
-            }
+        if is_join(&span[at]) {
+            at += 1;
+            continue;
+        }
+        let (name, next) = qualified(span, at)?;
+        if !tables.contains(&name) {
+            tables.push(name);
+        }
+        at = next;
+        // An alias, with or without AS.
+        if span.get(at).is_some_and(|word| word.is("AS")) {
+            at += 2;
+        } else if span.get(at).is_some_and(|word| {
+            matches!(word.kind, TokenKind::Word | TokenKind::QuotedIdent)
+                && !RESERVED_IN_A_CLAUSE.contains(&word.text.as_str())
+        }) {
             at += 1;
         }
+        // Index hints and partitions, then a join's condition.
+        loop {
+            match span.get(at) {
+                Some(word) if word.is("USE") || word.is("FORCE") || word.is("IGNORE") => {
+                    let open = (span[at..].iter()).position(|word| word.text == "(")? + at;
+                    at = past_group(open)?;
+                }
+                Some(word) if word.is("PARTITION") => at = past_group(at + 1)?,
+                Some(word) if word.is("ON") => {
+                    at += 1;
+                    while span.get(at).is_some_and(|word| !is_join(word)) {
+                        at += 1;
+                    }
+                    break;
+                }
+                Some(word) if word.is("USING") => {
+                    at = past_group(at + 1)?;
+                    break;
+                }
+                Some(word) if is_join(word) => break,
+                None => break,
+                // Anything else is a shape not read here.
+                Some(_) => return None,
+            }
+        }
     }
-    found
+    Some(tables)
 }
 
 /// Whether the top-level `WHERE` obviously holds for every row: one of its
@@ -600,7 +794,7 @@ mod tests {
     }
 
     use Gets::{Read, Refused as No, Write};
-    use Refused::{EveryRow, NotUnderstood, ServerComment, SideEffect};
+    use Refused::{EscapedName, EveryRow, NotUnderstood, ServerComment, SideEffect};
 
     /// For every engine.
     const ALL: &[(&str, Gets)] = &[
@@ -663,68 +857,106 @@ mod tests {
         ("frobnicate the database", No(NotUnderstood)),
     ];
 
-    /// Which writes are counted before they are kept, and the tables each
-    /// may change (MySQL checks that each can be rolled back).
+    /// What each write may change (leads 3 and 4 of the review of 720143e):
+    /// every write counted but a plain `INSERT … VALUES`, whose rows are
+    /// counted off the text; MySQL's tables read whole or not at all.
     #[test]
-    fn writes_that_change_rows_are_counted() {
-        let rules = LexRules::MYSQL;
-        let targets = |sql: &str| counted(sql, rules).map(|counted| counted.targets);
-        let has = |sql: &str, schema: Option<&str>, name: &str| {
-            let found = targets(sql).unwrap_or_else(|| panic!("not counted: {sql}"));
-            let wanted = (schema.map(str::to_string), name.to_string());
-            assert!(found.contains(&wanted), "{sql}: {found:?}");
+    fn writes_are_counted_unless_their_rows_are_listed() {
+        let my = LexRules::MYSQL;
+        let pg = LexRules::POSTGRES;
+        let listed = |sql: &str, rules| match changes(sql, rules) {
+            Changes::Listed(rows) => rows,
+            other => panic!("{sql}: {other:?}"),
         };
-        has("update t set a = 1 where id = 2", None, "t");
-        has(
-            "update `kerno`.`t1` a join (select id from t3) d on a.id = d.id join t2 on 1 = 1 set t2.x = 1 where a.y = 2",
-            Some("kerno"),
-            "t1",
+        assert_eq!(
+            listed("insert into t (a, b) values (1, 2), (3, 4), (5, 6)", my),
+            3
         );
-        has(
-            "update t1 a join (select id from t3) d on a.id = d.id join t2 on 1 = 1 set t2.x = 1 where a.y = 2",
-            None,
-            "t2",
+        assert_eq!(listed("insert into t values row(1), row(2)", my), 2);
+        assert_eq!(listed("insert into t set a = 1", my), 1);
+        assert_eq!(listed("insert into t default values", pg), 1);
+        assert_eq!(
+            listed(
+                "insert into t (id) values (1) on conflict (id) do update set a = 2",
+                pg
+            ),
+            1
         );
-        has("delete from t where id = 2", None, "t");
-        has(
-            "delete t1, t2 from t1 join t2 on t1.id = t2.id where t1.a = 1",
-            None,
-            "t2",
-        );
-        has("replace into t (id) values (1)", None, "t");
-        has("replace t values (1)", None, "t");
-        has("insert into t (a) select a from u", None, "t");
-        has("insert or replace into t values (1)", None, "t");
-        has("create table t2 as select * from t", None, "t2");
-        has("create table t2 select * from t", None, "t2");
-        let pg = |sql: &str| counted(sql, LexRules::POSTGRES);
-        assert!(
-            pg("merge into t using u on t.id = u.id when matched then update set a = 1").is_some()
-        );
-        assert!(
-            counted("create table t2 as select 1", rules)
-                .unwrap()
-                .creates
-        );
-        assert!(
-            !counted("update t set a = 1 where id = 1", rules)
-                .unwrap()
-                .creates
-        );
-        for not_counted in [
-            "insert into t (a) values (1), (2)",
+        assert_eq!(listed("insert into t values (1) returning (id)", pg), 1);
+        let targets = |sql: &str, rules| match changes(sql, rules) {
+            Changes::Counted(counted) => counted.targets,
+            other => panic!("{sql}: {other:?}"),
+        };
+        let one = |name: &str| Some(vec![(None, name.to_string())]);
+        // A query anywhere makes an INSERT counted: brackets too.
+        for sql in [
+            "insert into t (select g from s)",
+            "insert into t (a) (select a from s)",
             "insert into t values ((select 1))",
-            "insert into t (id) values (1) on conflict (id) do update set a = 2",
+            "insert into t table s",
+            "insert into t with x as (select 1) select * from x",
+        ] {
+            assert_eq!(targets(sql, pg), one("t"), "{sql}");
+        }
+        assert!(matches!(
+            changes("create table t2 as (select * from t)", pg),
+            Changes::Counted(Counted { creates: true, .. })
+        ));
+        for nothing in [
             "create table t (id int)",
             "create view v as select 1",
             "create index i on t (a)",
         ] {
-            assert_eq!(pg(not_counted), None, "{not_counted}");
+            assert_eq!(changes(nothing, pg), Changes::Nothing, "{nothing}");
         }
-        // Names inside parentheses, aliases' columns: not the derived table.
-        let found =
-            targets("update t1 join (select id from t3) d on t1.id = d.id set t1.a = 1").unwrap();
-        assert!(!found.contains(&(None, "t3".to_string())), "{found:?}");
+        // MySQL's tables, aliases and conditions left out.
+        assert_eq!(
+            targets("update `kerno`.`t1` set a = 1 where id = 2", my),
+            Some(vec![(Some("kerno".into()), "t1".into())])
+        );
+        assert_eq!(
+            targets(
+                "update t1 a join t2 as b on a.id = b.id, t3 set a.x = 1 where b.y = 2",
+                my
+            ),
+            Some(vec![
+                (None, "t1".into()),
+                (None, "t2".into()),
+                (None, "t3".into())
+            ])
+        );
+        assert_eq!(
+            targets(
+                "delete a, b from t1 a join t2 b on a.id = b.id where a.y = 1",
+                my
+            ),
+            Some(vec![(None, "t1".into()), (None, "t2".into())])
+        );
+        assert_eq!(
+            targets(
+                "delete from t1 using t1 join t2 on t1.id = t2.id where t1.a = 1",
+                my
+            ),
+            Some(vec![(None, "t1".into()), (None, "t2".into())])
+        );
+        assert_eq!(targets("replace into t (id) values (1)", my), one("t"));
+        assert_eq!(targets("replace t values (1)", my), one("t"));
+        assert_eq!(
+            targets("update t force index (primary) set a = 1 where id = 1", my),
+            one("t")
+        );
+        assert_eq!(
+            targets("update ```odd``` set a = 1 where id = 1", my),
+            one("`odd`")
+        );
+        // Brackets or a derived table where a table would be: not read.
+        for unread in [
+            "update t2 join (t1) on true set t1.a = 1 where t1.id > 0",
+            "update t1 join (select id from t3) d on t1.id = d.id set t1.a = 1 where d.id = 1",
+            "update (t1, t2) set t1.a = 1 where t1.id = t2.id",
+        ] {
+            assert_eq!(targets(unread, my), None, "{unread}");
+        }
     }
 
     #[test]
@@ -894,6 +1126,53 @@ mod tests {
                 lite,
                 "select load_extension('x')",
                 No(SideEffect("load_extension".into())),
+            ),
+            // Names read as the server reads them (lead 1): an escaped name
+            // refused outright; a quoted one with its case and doubled quotes.
+            (
+                pg,
+                "select U&\"pg\\005Fread_file\"('/tmp/x')",
+                No(EscapedName),
+            ),
+            (pg, "select u&\"x\" from t", No(EscapedName)),
+            (
+                pg,
+                "select U&\"pg!005Fsleep\" UESCAPE '!' (1)",
+                No(EscapedName),
+            ),
+            (
+                pg,
+                "select \"pg_read_file\"('/tmp/x')",
+                No(SideEffect("pg_read_file".into())),
+            ),
+            (pg, "select \"PG_SLEEP\"(1)", Read),
+            (my, "select `SLEEP`(1)", No(SideEffect("sleep".into()))),
+            (my, "select `sle``ep`(1)", Read),
+            (
+                pg,
+                "select pg_catalog . /* x */ pg_read_file /* y */\n ('/tmp/x')",
+                No(SideEffect("pg_read_file".into())),
+            ),
+            // A call after ON, JOIN or a bracket is one (lead 2).
+            (
+                pg,
+                "select 1 from a join b on pg_read_file('/tmp/x') = 'y'",
+                No(SideEffect("pg_read_file".into())),
+            ),
+            (
+                my,
+                "select 1 from a join b on sleep(1) = 0",
+                No(SideEffect("sleep".into())),
+            ),
+            (
+                pg,
+                "select 1 from a join b on (select pg_sleep(1)) is null",
+                No(SideEffect("pg_sleep".into())),
+            ),
+            (
+                pg,
+                "insert into t values (pg_sleep(1))",
+                No(SideEffect("pg_sleep".into())),
             ),
             // Names that only look like one: a table, an index, a column.
             (pg, "insert into lo_things (a) values (1)", Write),

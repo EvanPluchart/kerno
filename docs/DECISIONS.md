@@ -4811,6 +4811,20 @@ The command line comes first; an MCP server over the same core is next (K86).
     `-shm` file of a WAL database to read it: that is not the store's content.
   - *Also*: every `SHOW` is a read (`SHOW CREATE TABLE` was refused for its `CREATE`); a `--database` that does
     not exist is named in the error; the `schema --table` header line escapes a break or a control character.
+  - *Failing closed (the review of 720143e, four leads, each run on the servers first).* A name written with
+    escapes (`U&"pg\005Fread_file"`, with `UESCAPE` too) read a file under `/tmp` past the list: such a name
+    is refused outright on PostgreSQL; a quoted name is read as the server reads it (doubled quotes undone,
+    case kept on PostgreSQL, folded elsewhere). A call after `ON` ran (`… join b on pg_read_file(…)`, `… on
+    sleep(1)`): a table's own name is now told by the statement's shape (`INSERT INTO t (`, `CREATE TABLE t
+    (`, `CREATE INDEX … ON t (`, `REFERENCES t (`), not by the word before it. `insert into t (select …)` and
+    `create table … as (select …)` wrote 150 rows uncounted: every write is now counted in a transaction but a
+    plain `INSERT … VALUES` (or `SET`, `DEFAULT VALUES`) with no query in it, whose rows are counted off the
+    text (one bracket a row) and refused before it runs past the cap, and a `CREATE` that changes no row. A
+    MyISAM table in brackets (`… join (t) …`) was said "rolled back" while its 150 changes stayed: MySQL's
+    tables are read by a small parser of the table clause (`guard::factors`: names, aliases, joins and their
+    conditions, index hints, partitions) that answers "not read" for brackets, a derived table or anything
+    else, and a write whose tables are not all read, or one not found in `information_schema.TABLES` (names
+    compared as `lower_case_table_names` says), is refused before it runs.
   - *Known limits, left as they are*: the table format draws NULL and the text `NULL` alike (JSON, CSV and TSV
     tell them apart); rows are kept before they are printed (`--max-rows 1000000` of the 1M-row table peaked at
     467 MB); a password command's standard error is printed, escaped, when it fails.

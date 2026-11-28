@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::guard::{Access, Refused};
+use super::guard::{Access, Changes, Refused};
 use crate::config::{Engine, PasswordSource, Secret, Secrets, folder_path, parse_connection_url};
 use crate::connector::{Connector, HostKeyStore};
 use crate::driver::{Driver, Session};
@@ -76,11 +76,15 @@ pub enum Refusal {
     ControlCharacter,
     /// A call of a function that acts outside the rows (its name).
     SideEffect(String),
+    /// A PostgreSQL name written with escapes (`U&"…"`).
+    EscapedName,
     /// A counted write changed this many rows, more than allowed: rolled
     /// back.
     TooManyChanges { changed: u64, allowed: u64 },
     /// A counted write on a table that cannot be rolled back (its name, why).
     NoRollback(String, String),
+    /// An `INSERT … VALUES` listing more rows than allowed: not run.
+    TooManyListed { rows: u64, allowed: u64 },
     /// MySQL's `CREATE TABLE … SELECT`, committed at once.
     CommitsAtOnce,
 }
@@ -178,11 +182,23 @@ impl std::fmt::Display for Refusal {
                  Run it in Kerno. This list is a guard, not a proof (a function of the database's \
                  own can do the same): give the command line an account that may only read."
             ),
+            Self::EscapedName => write!(
+                f,
+                "This statement holds a name written with escapes (U&\"…\"), which stands for \
+                 other text than it shows: the command line does not run it.\n\
+                 Write the name plainly, or run it in Kerno."
+            ),
             Self::TooManyChanges { changed, allowed } => write!(
                 f,
                 "This statement changed {changed} rows, more than --max-changes allows \
                  ({allowed}): it was rolled back, and nothing changed.\n\
                  If all of them are meant, run it again with --max-changes {changed}."
+            ),
+            Self::TooManyListed { rows, allowed } => write!(
+                f,
+                "This INSERT lists {rows} rows, more than --max-changes allows ({allowed}): it \
+                 was not run.\n\
+                 If all of them are meant, run it again with --max-changes {rows}."
             ),
             Self::NoRollback(table, why) => write!(
                 f,
@@ -606,11 +622,12 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Fail
     for rules in readings(engine) {
         writes |= checked_as(text, engine, rules, write)? == Access::Write;
     }
-    let counted = writes
-        .then(|| super::guard::counted(text, LexRules::of(engine)))
-        .flatten();
+    let changes = match writes {
+        true => super::guard::changes(text, LexRules::of(engine)),
+        false => Changes::Nothing,
+    };
     // MySQL commits a CREATE TABLE … SELECT at once: no rollback to count it.
-    if counted.as_ref().is_some_and(|counted| counted.creates)
+    if matches!(&changes, Changes::Counted(counted) if counted.creates)
         && matches!(engine, Engine::MySql | Engine::MariaDb)
     {
         return Err(Refusal::CommitsAtOnce.into());
@@ -618,7 +635,7 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Fail
     Ok(Checked {
         sql: text.to_string(),
         writes,
-        counted,
+        changes,
     })
 }
 
@@ -631,9 +648,9 @@ pub struct Checked {
     /// the server, with `--write` too, so that a function it calls cannot
     /// write either.
     pub writes: bool,
-    /// A write whose rows are counted before they are kept: it runs in a
-    /// transaction, rolled back past `--max-changes`.
-    pub counted: Option<super::guard::Counted>,
+    /// What a write may change, for `--max-changes` ([`Changes::Nothing`]
+    /// for a read).
+    pub changes: Changes,
 }
 
 /// The ways a server may read a statement: the engine's rules, and those
@@ -698,6 +715,7 @@ fn checked_as(text: &str, engine: Engine, rules: LexRules, write: bool) -> Resul
         Refused::EveryRow => Refusal::EveryRow,
         Refused::ServerComment => Refusal::ServerComment,
         Refused::SideEffect(name) => Refusal::SideEffect(name),
+        Refused::EscapedName => Refusal::EscapedName,
     };
     super::guard::check(text, &class, engine, rules, write)
         .map_err(|refused| refusal(refused).into())
@@ -821,10 +839,13 @@ pub struct QueryRequest {
     pub max_rows: u64,
     /// When the statement is cancelled on the server.
     pub deadline: Option<Instant>,
-    /// For a counted write ([`Checked::counted`]): the most rows it may
-    /// change and what it may change. It runs in a transaction, rolled back
-    /// and refused when it changed more.
-    pub changes: Option<(u64, super::guard::Counted)>,
+    /// What the statement may change ([`Checked::changes`]): a counted
+    /// write runs in a transaction, rolled back and refused when it changed
+    /// more than `max_changes` rows; listed rows are refused before they run
+    /// when they are more.
+    pub changes: Changes,
+    /// `--max-changes`.
+    pub max_changes: u64,
 }
 
 /// How many rows a result left out.
@@ -878,6 +899,15 @@ pub async fn query(
         }
     };
     tokio::pin!(cancel, deadline);
+    if let Changes::Listed(rows) = request.changes
+        && rows > request.max_changes
+    {
+        return Err(Refusal::TooManyListed {
+            rows,
+            allowed: request.max_changes,
+        }
+        .into());
+    }
     // The server reads the text first: what it does not take as one
     // statement never runs, however Kerno read it (D-149).
     let stopped = |why: &str| Failure::Failed(format!("{why}: the statement did not run."));
@@ -906,7 +936,7 @@ pub async fn query(
     };
     // A counted write: what it changes must be undone if it changes too
     // much, so it runs in a transaction (MySQL: on tables that can roll back).
-    if let Some((_, counted)) = &request.changes {
+    if let Changes::Counted(counted) = &request.changes {
         no_rollback(session, counted).await?;
         exec::collect(session.clone(), begin(session.engine()))
             .await
@@ -974,7 +1004,8 @@ pub async fn query(
         Ok(rows)
     }
     .await;
-    let Some((allowed, counted)) = &request.changes else {
+    let allowed = &request.max_changes;
+    let Changes::Counted(counted) = &request.changes else {
         return streamed.map(|mut rows| {
             rows.rows_changed = writes.then(|| rows.rows_affected.unwrap_or(0));
             rows
@@ -982,11 +1013,21 @@ pub async fn query(
     };
     // A table made from a SELECT is counted by its rows: SQLite does not
     // count them as changes. Not counted is not kept.
+    // A table whose rows cannot be counted is not kept either.
     let mut streamed = streamed;
     if let Ok(rows) = &mut streamed
         && counted.creates
     {
-        rows.rows_affected = Some(made_rows(session, counted).await.unwrap_or(u64::MAX));
+        match made_rows(session, counted).await {
+            Some(made) => rows.rows_affected = Some(made),
+            None => {
+                streamed = Err(Failure::Failed(
+                    "The rows of the new table could not be counted: it was rolled back.\n\
+                     Create the table, then fill it with INSERT … SELECT."
+                        .into(),
+                ))
+            }
+        }
     }
     let changed = streamed
         .as_ref()
@@ -1010,7 +1051,7 @@ pub async fn query(
 /// The rows of the table a `CREATE TABLE … AS SELECT` made, in its
 /// transaction.
 async fn made_rows(session: &Arc<dyn Session>, counted: &super::guard::Counted) -> Option<u64> {
-    let (schema, name) = counted.targets.first()?;
+    let (schema, name) = counted.targets.as_ref()?.first()?;
     let dialect = session.dialect();
     let table = match schema {
         Some(schema) => format!(
@@ -1038,48 +1079,87 @@ fn begin(engine: Engine) -> &'static str {
     }
 }
 
-/// On MySQL and MariaDB, refused when a table the write may change cannot
-/// be rolled back: a view (its tables are not known here) or a table whose
-/// engine has no transactions (MyISAM, MEMORY, ARCHIVE…). Elsewhere every
+/// On MySQL and MariaDB, refused before anything runs unless every table
+/// the write may change is known and can be rolled back: a table clause
+/// not read whole, a name `information_schema` does not hold (a temporary
+/// table, a mistyped one), a view (its tables are not known here), an
+/// engine without transactions (MyISAM, MEMORY, ARCHIVE…). Names compare
+/// as the server compares them (`lower_case_table_names`). Elsewhere every
 /// change rolls back.
 async fn no_rollback(
     session: &Arc<dyn Session>,
     counted: &super::guard::Counted,
 ) -> Result<(), Failure> {
-    if !matches!(session.engine(), Engine::MySql | Engine::MariaDb) || counted.targets.is_empty() {
+    if !matches!(session.engine(), Engine::MySql | Engine::MariaDb) {
         return Ok(());
     }
+    let unread = || {
+        Refusal::NoRollback(
+            "tables".into(),
+            "in a shape the command line does not read (brackets, a derived table, a hint), so \
+             it cannot tell whether each rolls back"
+                .into(),
+        )
+    };
+    let targets = match &counted.targets {
+        Some(targets) if !targets.is_empty() => targets,
+        _ => return Err(unread().into()),
+    };
+    let collect = async |sql: String| {
+        let found = exec::collect(session.clone(), sql.as_str())
+            .await
+            .map_err(|error| sql_failure(&error))?;
+        Ok::<_, Failure>(
+            found
+                .results
+                .first()
+                .map(|result| result.rows())
+                .unwrap_or_default(),
+        )
+    };
+    let server = collect("SELECT @@lower_case_table_names, DATABASE()".into()).await?;
+    let cell =
+        |row: &Vec<Option<String>>, at: usize| row.get(at).cloned().flatten().unwrap_or_default();
+    let (folded, current) = match server.first() {
+        Some(row) => (cell(row, 0) != "0", cell(row, 1)),
+        None => (true, String::new()),
+    };
     let dialect = session.dialect();
-    let wanted: Vec<String> = (counted.targets.iter())
+    let wanted: Vec<String> = (targets.iter())
         .map(|(schema, name)| {
-            let schema = schema
-                .as_deref()
-                .map_or("DATABASE()".to_string(), |schema| {
-                    dialect.quote_string(schema)
-                });
+            let schema = schema.as_deref().unwrap_or(&current);
             format!(
-                "(t.TABLE_SCHEMA = {schema} AND t.TABLE_NAME = {})",
+                "(LOWER(t.TABLE_SCHEMA) = LOWER({}) AND LOWER(t.TABLE_NAME) = LOWER({}))",
+                dialect.quote_string(schema),
                 dialect.quote_string(name)
             )
         })
         .collect();
-    let sql = format!(
-        "SELECT t.TABLE_NAME, t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
+    let rows = collect(format!(
+        "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
          FROM information_schema.TABLES t \
          LEFT JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE WHERE {}",
         wanted.join(" OR ")
-    );
-    let found = exec::collect(session.clone(), sql.as_str())
-        .await
-        .map_err(|error| sql_failure(&error))?;
-    let rows = found
-        .results
-        .first()
-        .map(|result| result.rows())
-        .unwrap_or_default();
-    for row in rows {
-        let cell = |at: usize| row.get(at).cloned().flatten().unwrap_or_default();
-        let (name, kind, engine, transactions) = (cell(0), cell(1), cell(2), cell(3));
+    ))
+    .await?;
+    let same = |a: &str, b: &str| match folded {
+        true => a.eq_ignore_ascii_case(b),
+        false => a == b,
+    };
+    for (schema, name) in targets {
+        let schema = schema.as_deref().unwrap_or(&current);
+        let Some(row) =
+            (rows.iter()).find(|row| same(&cell(row, 0), schema) && same(&cell(row, 1), name))
+        else {
+            return Err(Refusal::NoRollback(
+                format!("“{name}”"),
+                "which is not among the tables Kerno can look up (a temporary table, or no table \
+                 of that name), so it cannot tell whether it rolls back"
+                    .into(),
+            )
+            .into());
+        };
+        let (kind, engine, transactions) = (cell(row, 2), cell(row, 3), cell(row, 4));
         let why = match () {
             () if kind != "BASE TABLE" => {
                 "a view: the command line cannot tell whether its tables roll back".to_string()

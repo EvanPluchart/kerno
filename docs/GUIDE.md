@@ -281,10 +281,10 @@ more:
   `WHERE`, `MERGE`, `CREATE` of a table, an index, a view, a sequence or a schema. Anything else is refused:
   "Kerno cannot tell what this statement changes: run it in Kerno". A `WHERE` that obviously holds for every row
   (`WHERE true`, `WHERE 1 = 1`, `WHERE id = id`) is refused too.
-- With `--write`, what changes rows is **counted before it is kept**: an `UPDATE`, a `DELETE`, a `MERGE`, a
-  `REPLACE`, an `INSERT … SELECT` or a `CREATE TABLE … AS SELECT` runs in a transaction, and when it changed
-  more rows than `--max-changes` (100 unless given) it is rolled back and refused, saying how many it changed
-  and how to allow them. `--max-changes 0` says how many a statement would change, and keeps none. JSON says
+- With `--write`, what changes rows is **counted before it is kept**: every write but a plain `INSERT …
+  VALUES` runs in a transaction, and when it changed more rows than `--max-changes` (100 unless given) it is
+  rolled back and refused, saying how many it changed and how to allow them. An `INSERT … VALUES` listing more
+  rows than that is refused before it runs. `--max-changes 0` says how many a statement would change, and keeps none. JSON says
   `rows_changed`. On MySQL and MariaDB a change to a view, or to a table that cannot roll back (MyISAM,
   MEMORY…), is refused before it runs, and so is `CREATE TABLE … SELECT`, which they keep at once.
 - With `--write` too, a **read-only connection** refuses, and so does a connection whose **environment asks

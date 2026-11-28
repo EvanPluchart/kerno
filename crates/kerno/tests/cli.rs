@@ -772,7 +772,9 @@ fn changes_past_the_limit_are_rolled_back() {
         .ok();
         let values: Vec<String> = (1..=150).map(|id| format!("({id}, 0)")).collect();
         let fill = format!("insert into {TABLE} values {}", values.join(", "));
-        run(&[&fill, "--write"]).ok();
+        // 150 rows listed: past the default cap of 100, refused before it runs.
+        run(&[&fill, "--write"]).failed(1, "lists 150 rows");
+        run(&[&fill, "--write", "--max-changes", "150"]).ok();
         let total = || {
             run(&[
                 &format!("select sum(a) as s, count(*) as n from {TABLE}"),
@@ -877,6 +879,89 @@ fn changes_past_the_limit_are_rolled_back() {
             "--write",
         ])
         .ok();
+    }
+}
+
+/// The review of 720143e: what the deny-list and the counted writes must
+/// read whole or refuse. A name written with escapes, a call after `ON`, an
+/// INSERT whose query is in brackets, a CREATE TABLE … AS (…), a MyISAM
+/// table in brackets.
+#[test]
+fn what_the_guard_cannot_read_whole_is_refused() {
+    let home = Home::new();
+    let up = servers();
+    if up.contains(&Engine::Postgres) {
+        let engine = Engine::Postgres;
+        home.server(engine, "pg");
+        const TABLE: &str = "kerno_test_k83_whole";
+        let _scratch = Scratch::new(engine, TABLE);
+        let _made = Scratch::new(engine, "kerno_test_k83_whole_made");
+        on_server(
+            engine,
+            &format!("CREATE TABLE {TABLE} (id int primary key, a int)"),
+        );
+        for sql in [
+            "select U&\"pg\\005Fsleep\"(0)",
+            "select U&\"pg!005Fsleep\" UESCAPE '!' (0)",
+        ] {
+            home.run(&["query", "pg", sql])
+                .failed(1, "written with escapes");
+        }
+        home.run(&[
+            "query",
+            "pg",
+            "select 1 as hit from (select 1) a join (select 1) b on pg_sleep(0)::text = ''",
+        ])
+        .failed(1, "calls pg_sleep()");
+        let count = || on_server(engine, &format!("SELECT count(*) FROM {TABLE}"))[0][0].clone();
+        let bracketed = format!("insert into {TABLE} (select g, 0 from generate_series(1, 150) g)");
+        home.run(&["query", "pg", &bracketed, "--write"])
+            .failed(1, "changed 150 rows");
+        assert_eq!(count().as_deref(), Some("0"));
+        let made =
+            "create table kerno_test_k83_whole_made as (select g from generate_series(1, 150) g)";
+        home.run(&["query", "pg", made, "--write"])
+            .failed(1, "changed 150 rows");
+        home.run(&["query", "pg", "select 1 from kerno_test_k83_whole_made"])
+            .failed(1, "");
+    }
+    for engine in up.into_iter().filter(|engine| *engine != Engine::Postgres) {
+        let name = engine.label();
+        home.server(engine, name);
+        const PLAIN: &str = "kerno_test_k83_whole_myisam";
+        const OTHER: &str = "kerno_test_k83_whole_other";
+        let _plain = Scratch::new(engine, PLAIN);
+        let _other = Scratch::new(engine, OTHER);
+        on_server(
+            engine,
+            &format!("CREATE TABLE {PLAIN} (id int primary key, a int) ENGINE=MyISAM"),
+        );
+        on_server(
+            engine,
+            &format!("INSERT INTO {PLAIN} VALUES (1, 0), (2, 0)"),
+        );
+        on_server(
+            engine,
+            &format!("CREATE TABLE {OTHER} (id int primary key) ENGINE=InnoDB"),
+        );
+        on_server(engine, &format!("INSERT INTO {OTHER} VALUES (1)"));
+        let hidden =
+            format!("update {OTHER} join ({PLAIN}) on true set {PLAIN}.a = 1 where {PLAIN}.id > 0");
+        home.run(&["query", name, &hidden, "--write"])
+            .failed(1, "does not read");
+        // A table the server does not know is refused by its own reading
+        // first, before Kerno's look-up would refuse it.
+        let missing = "update kerno_test_k83_whole_nowhere set a = 1 where id = 1";
+        home.run(&["query", name, missing, "--write"])
+            .failed(1, "refused this statement");
+        let rows = on_server(engine, &format!("SELECT sum(a) FROM {PLAIN}"));
+        assert_eq!(rows[0][0].as_deref(), Some("0"), "{name}");
+        home.run(&[
+            "query",
+            name,
+            "select 1 from (select 1) a join (select 1) b on sleep(0) = 0",
+        ])
+        .failed(1, "calls sleep()");
     }
 }
 
