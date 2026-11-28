@@ -74,7 +74,7 @@ PostgreSQL 9.0 and older are refused when they connect: "PostgreSQL 9.0.23 is ol
 | What | PostgreSQL 9.1 | 9.2 | 9.6 | 12 | What Kerno does without it |
 | --- | --- | --- | --- | --- | --- |
 | TLS that Kerno accepts (an ECDHE key exchange, 9.4) | no | no | yes | yes | SSL mode "prefer" connects without TLS; "require" and "verify-*" refuse with "This server only offers an old TLS that Kerno does not accept." and the next step |
-| `json`, the range types (9.2), `jsonb` (9.4) | none | `json`, ranges | all | all | Columns of these types are read and edited where they exist; a JSON column Kerno creates (import, table form) is `text` on 9.1, `json` on 9.2 and 9.3 |
+| `json`, the range types (9.2), `jsonb` (9.4) | none | `json`, ranges | all | all | Columns of these types are read and edited where they exist; a JSON column Kerno creates (import, table form, a copy from another connection) is `text` on 9.1, `json` on 9.2 and 9.3, the copy's mapping saying so |
 | Materialized views (9.3) | no | no | yes | yes | None to list |
 | What a drop or a rename reaches (9.3) | no | no | yes | yes | The confirmation says "Listing what a change reaches needs PostgreSQL 9.3 or later; this server is PostgreSQL 9.2.23." and still shows the SQL and asks |
 | Sessions: `pid`, `state`, `query` (9.2), wait events (9.6) | none | `state` | all | all | 9.1's `procpid` and `current_query` are read, the state taken from them (idle, idle in transaction, active); before 9.6 "Waiting on" says Lock when the session waits for one |
@@ -84,8 +84,9 @@ PostgreSQL 9.0 and older are refused when they connect: "PostgreSQL 9.0.23 is ol
 | Procedures, `prokind` (11) | no | no | no | yes | Functions, aggregates and window functions are told apart by `proisagg` and `proiswindow` |
 | Generated columns (12) | no | no | no | yes | None to list |
 | Renaming an enum value (10) | no | no | no | yes | Refused in words; adding one works everywhere |
-| VACUUM's DISABLE_PAGE_SKIPPING (9.6), SKIP_LOCKED and INDEX_CLEANUP (12); REFRESH … CONCURRENTLY (9.4); CREATE EXTENSION … CASCADE (9.6) | none | none | all but 12's | all | Refused in words naming the release, before anything runs |
-| Backups with a `pg_dump` 15 or later | no | yes | yes | yes | `pg_dump` and `pg_dumpall` 15 and later stop at once on a server before 9.2: the backup says so before it runs and does not start; choose a client from the server's release to 14 with “Local client…” (it names one found). Before that, Kerno's own warning stays: a client older than the server is refused |
+| VACUUM's DISABLE_PAGE_SKIPPING (9.6), SKIP_LOCKED and INDEX_CLEANUP (12); REFRESH … CONCURRENTLY (9.4); CREATE EXTENSION … CASCADE (9.6); IMPORT FOREIGN SCHEMA in the foreign data wrappers dialog (9.5) | none | none | all but 12's | all | Refused in words naming the release, before anything runs |
+| Clients that read the server: `pg_dump`, `pg_dumpall` 15 and later, `pg_restore` 18 and later read servers from 9.2 | no | yes | yes | yes | With no client chosen, Kerno takes the newest one that both is not older than the server and reads it (pg_dump 14, pg_restore 17 for 9.1). “Local client…” says what the server asks ("pg_dump must be 9.1 to 14") and marks the others "does not read this server"; one chosen anyway (for the connection, or as the default) is said before the run, with a client found that works, and the run does not start. psql reads every release. A client older than the server is refused as before |
+| Restores with `pg_restore` 10 to 17 into a server before 9.6 | — | — | — | — | pg_restore sets `lock_timeout` (9.3), `row_security` (9.5) and `idle_in_transaction_session_timeout` (9.6) first; an older server refuses them, pg_restore goes on and ends with "errors ignored on restore" (seen by hand with 12 to 17 into 9.1 and 9.2: the rows are restored). The end of the restore then lists those `SET` statements among the errors it went past, as for any such restore |
 
 The sign-in methods of these releases (md5, `password`, `trust`, a client certificate) work as on 17; SCRAM came
 with 10. Releases between the tested ones (9.3 to 9.5, 10, 11, 13 to 16) use the same facts, proved by unit

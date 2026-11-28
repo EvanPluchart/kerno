@@ -307,7 +307,7 @@ async fn the_catalog_is_read_on_every_legacy_server() {
         let schemas = session.schemas().await.unwrap();
         assert!(schemas.iter().any(|s| s.name == "shop" && !s.is_system));
 
-        let objects = session.objects("shop").await.unwrap();
+        let objects = common::fixture_objects(session.objects("shop").await.unwrap());
         let relation = |table: &str| objects.relations.iter().find(|r| r.name == table);
         assert_eq!(relation("orders").unwrap().kind, RelationKind::Table);
         assert_eq!(relation("order_totals").unwrap().kind, RelationKind::View);

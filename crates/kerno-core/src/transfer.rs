@@ -404,6 +404,31 @@ pub struct TableTransfer {
 }
 
 impl TableTransfer {
+    /// The default mapping fitted to the target server's release (K84): a
+    /// JSON column takes the JSON type that server holds, as its dialect
+    /// writes it (`jsonb` from PostgreSQL 9.4, `json` from 9.2, `text`
+    /// before), with a note; a column the user retypes keeps their type.
+    pub fn for_target(mut self, target: &dyn Dialect) -> Self {
+        if target.engine() != Engine::Postgres {
+            return self;
+        }
+        let held = target.type_for(TypeKind::Json);
+        for column in &mut self.columns {
+            let mapped = column.target_type.trim().to_ascii_lowercase();
+            let lacking = matches!(
+                (mapped.as_str(), held),
+                ("jsonb", "json" | "text") | ("json", "text")
+            );
+            if column.source.kind == TypeKind::Json && lacking {
+                column.note = Some(format!(
+                    "JSON as {held}: the target server has no {mapped} type"
+                ));
+                column.target_type = held.to_string();
+            }
+        }
+        self
+    }
+
     /// The default transfer of `source`, whose structure is `structure`,
     /// from a `from` server to a `to` server.
     pub fn new(from: Engine, to: Engine, source: TableRef, structure: &TableStructure) -> Self {

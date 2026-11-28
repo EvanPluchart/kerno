@@ -128,14 +128,11 @@ unless sample rows are ticked, "What is sent", nothing run by itself):
   says before it runs and names (K63, D-135); MySQL 8.0's clients were not tried there. MariaDB
   before 11 uses the same version facts but is not tested.
 - **What old PostgreSQL servers still miss in Kerno** (K84, D-150). 9.0 and older are refused at connect:
-  their images no longer pull, and 9.0 lacks the collations every column listing reads. Before 9.3 what a drop
+  their images were not pulled, and 9.0 lacks the collations every column listing reads. Before 9.3 what a drop
   or a rename reaches is not listed (the confirmation says so); before 9.6 there is no lock waits list (the
   classic self-join of `pg_locks` would give one); before 10 a sequence's last value is not read (it sits in each
-  sequence's own relation). The default local client is the newest, not the newest that reads an old server
-  (pg_dump 15 and later refuse servers before 9.2: the backup says so and names one that works, while "Local
-  client…" still lists them as usable). A copy from MySQL or MariaDB maps JSON to `jsonb` on any PostgreSQL
-  target; the FDW dialog's `IMPORT FOREIGN SCHEMA` needs 9.5 and
-  is not gated; event triggers (9.3) are not listed on any release. 9.3 to 9.5, 10, 11 and 13 to 16 are not run.
+  sequence's own relation). Event triggers (9.3) are not listed on any release. 9.3 to 9.5, 10, 11 and 13 to 16
+  are not run.
 
 ## From the competitors' issues (triage of 2026-11-14): not now
 

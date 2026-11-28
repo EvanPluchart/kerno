@@ -60,12 +60,10 @@ async fn plan_for(
     let mut transfers = Vec::new();
     for table in tables {
         let structure = source.table_structure(table).await.unwrap();
-        transfers.push(TableTransfer::new(
-            source.engine(),
-            target.engine(),
-            table.clone(),
-            &structure,
-        ));
+        transfers.push(
+            TableTransfer::new(source.engine(), target.engine(), table.clone(), &structure)
+                .for_target(target.dialect()),
+        );
     }
     TransferPlan::new(transfers, schema)
 }

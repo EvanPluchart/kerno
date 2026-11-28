@@ -123,6 +123,11 @@ impl Capabilities {
         self.from((9, 5, 0))
     }
 
+    /// `IMPORT FOREIGN SCHEMA`.
+    pub(crate) fn import_foreign_schema(&self) -> bool {
+        self.from((9, 5, 0))
+    }
+
     /// `pg_settings.pending_restart`.
     pub(crate) fn pending_restart(&self) -> bool {
         self.from((9, 5, 0))
@@ -221,7 +226,7 @@ mod tests {
     #[test]
     fn each_fact_starts_at_its_release() {
         type Fact = fn(&Capabilities) -> bool;
-        let boundaries: [(&str, Fact, Version, Version); 21] = [
+        let boundaries: [(&str, Fact, Version, Version); 22] = [
             ("json", |c| c.json_and_ranges(), (9, 2, 0), (9, 1, 24)),
             ("activity", |c| c.activity_state(), (9, 2, 0), (9, 1, 24)),
             ("smallserial", |c| c.smallserial(), (9, 2, 0), (9, 1, 24)),
@@ -240,6 +245,12 @@ mod tests {
             ("jsonb", |c| c.jsonb(), (9, 4, 0), (9, 3, 25)),
             ("rls", |c| c.row_security(), (9, 5, 0), (9, 4, 26)),
             ("restart", |c| c.pending_restart(), (9, 5, 0), (9, 4, 26)),
+            (
+                "import",
+                |c| c.import_foreign_schema(),
+                (9, 5, 0),
+                (9, 4, 26),
+            ),
             ("waits", |c| c.wait_events(), (9, 6, 0), (9, 5, 25)),
             ("identity", |c| c.identity_columns(), (10, 0, 0), (9, 6, 24)),
             ("partitions", |c| c.partitions(), (10, 0, 0), (9, 6, 24)),

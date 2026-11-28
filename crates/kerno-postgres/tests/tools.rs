@@ -577,6 +577,8 @@ async fn windows_k67(params: ConnectParams) {
         engine: Engine::Postgres,
         connection_dir: None,
         default_dir: None,
+        tool: None,
+        server: None,
     };
     let install = tools::client_for(&detected, &wanted)
         .expect("a PostgreSQL client")

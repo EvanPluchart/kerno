@@ -980,7 +980,7 @@ fn tables_of(entry: &SchemaEntry) -> Vec<TableRef> {
 
 /// The transfers of `tables` (ordered by their foreign keys) and the
 /// target schema's tables; or why they could not be read.
-async fn read_mapping(
+pub(crate) async fn read_mapping(
     source: &dyn Session,
     target: &dyn Session,
     from: Engine,
@@ -1013,7 +1013,9 @@ async fn read_mapping(
     let mut transfers = Vec::with_capacity(tables.len());
     for table in tables {
         let structure = source.table_structure(&table).await.map_err(failed)?;
-        transfers.push(TableTransfer::new(from, to, table, &structure));
+        // Fitted to the target's release (K84).
+        transfers
+            .push(TableTransfer::new(from, to, table, &structure).for_target(target.dialect()));
     }
     Ok((transfer::order_by_foreign_keys(transfers), existing))
 }

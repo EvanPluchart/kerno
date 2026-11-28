@@ -4521,15 +4521,35 @@ for MySQL 5.1 to 5.7; this is the same for PostgreSQL.
 - **pg_dump 15 and later refuse a server before 9.2** ("aborting because of server version mismatch",
   reproduced with 15.20 and 17.12 on 9.1.24; 14.25 dumps it): a backup or global backup says so before it runs
   and does not start, naming a client found from the server's release to 14 (`tools::pg_dump_client_problem`, the
-  K63 slot). pg_restore and psql are not refused: they connect to old servers.
+  K63 slot). pg_restore and psql: see the amendment below (pg_restore 18+ has the same floor).
 - **Also run on every legacy server**: inserts and deletes of every type, a CSV import into a new table
   and an export, test data, the schema compare and the data compare with their scripts, and a copy of a table
   between two schemas (PostgreSQL to PostgreSQL keeps the source's types).
-- **Not done.** The default local client is still the newest one, not the newest that reads the server; a
-  copy from MySQL or MariaDB still maps JSON to `jsonb` whatever the PostgreSQL target's release (the mapping
-  is editable; a server before 9.4 refuses the type); "Local client…" still lists a pg_dump 15+ as usable for
-  a server before 9.2, which the backup then refuses; the FDW dialog's `IMPORT FOREIGN SCHEMA` (9.5) is not
-  gated; event triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
+- **Clients that read the server** (amended the same day, at the coordinator's follow-up). Each PostgreSQL
+  tool's floor, found and reproduced: pg_dump and pg_dumpall 15+ read servers from 9.2 (15's release notes and
+  manual; 15.20, 17.12 and 19.0 refuse 9.1.24, 14.25 dumps it); pg_restore 18+ from 9.2 (not in the release
+  notes; 18.7 and 19.0 stop on 9.1.24 with "aborting because of server version mismatch", 12 to 17 restore
+  into it, going past the `SET`s of `lock_timeout`, `row_security` and `idle_in_transaction_session_timeout`
+  that it lacks); psql none (17 and 19 run statements on 9.1; from 15 its `\d` family is meant for 9.2+, which
+  Kerno does not use). `tools::pg_floor` holds them; `reads_server` and `pg_client_problem` say them, naming
+  the tool (pg_dumpall for a global backup). With no client chosen the one taken is the newest that is not
+  older than the server and reads it (`client_for` ranks those first): pg_dump 14 and pg_restore 17 for 9.1.
+  **A choice is kept**: the connection's client and the family's default (Settings ▸ Local clients) are taken
+  as chosen, and a run with one that cannot read the server is refused before it starts with the sentence and
+  a client found that works, as a client older than the server is. "Local client…" says what the server asks
+  ("pg_dump must be 9.1 to 14"; it named "PostgreSQL 9" for a 9.x server before) and marks a client that cannot
+  read it "does not read this server (it reads PostgreSQL 9.2 and later)", its Use left on: picking it gives
+  the sentence before the run.
+- **A copy to an old server** (the same amendment). `TableTransfer::for_target` fits the default mapping to the
+  target's release, in the copy dialog (`read_mapping`): a JSON column becomes the JSON type the target holds
+  (`dialect.type_for`: `text` on 9.1, `json` on 9.2 and 9.3), with a note; a type the user retypes is theirs.
+  What else the copy, the CSV import into a new table and the test data choose by themselves: a column that
+  numbers its rows is a `serial` before 10 (through the dialect, D-150 above), the import's types come from
+  `type_for` already, and none of the three writes a `uuid` default or an `IF NOT EXISTS`.
+- **IMPORT FOREIGN SCHEMA** (9.5): `Dialect::import_foreign_schema_unavailable`; the foreign data wrappers
+  dialog shows its sentence instead of the script, before anything runs; the server and its user mapping
+  alone are still written.
+- **Not done.** Event triggers (9.3) are not listed on any release. In `docs/ROADMAP.md`.
 
 ## D-148 — A time with a zone is read in the computer's zone, beside the value, never instead (K82; 2026-11-26)
 

@@ -144,6 +144,106 @@ fn an_old_postgresql_server_passes_the_connection_test(cx: &mut TestAppContext) 
     );
 }
 
+/// K84: with no client chosen, a backup of PostgreSQL 9.1 takes the newest
+/// client that reads it (a stand-in 14.99, not the 99.0 beside it nor any
+/// real one of this computer, 15 and later of which refuse 9.1); "Local
+/// client…" says the server asks for 9.1 to 14 and marks the 99.0 in words,
+/// its Use still on; picked for the connection, it gives the sentence before
+/// the run. Mutation: `client_for`'s suitability left out of the rank: the
+/// 99.0 is taken.
+#[gpui_kit::test]
+fn an_old_postgresql_server_takes_a_client_that_reads_it(cx: &mut TestAppContext) {
+    use kerno_core::tools::ClientFamily;
+    let Some(config) = legacy_postgres("kerno-pg91") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let fake = |name: &str, version: &str| {
+        super::tool_wizards::fake_client(&root, name, ClientFamily::Postgres, version, "exit 0")
+    };
+    let old = fake("old", "pg_dump (PostgreSQL) 14.99");
+    let new = fake("new", "pg_dump (PostgreSQL) 99.0");
+    let app = connected_as(cx, config);
+    cx.update(|cx| {
+        AppState::update_settings(cx, |settings| {
+            settings.client_folders.push(old.clone());
+            settings.client_folders.push(new.clone());
+        })
+    });
+    let dialog = app.backup_dialog(cx, "kerno", false).expect("the wizard");
+    let state = app.wait_backup(cx, &dialog, &["ready", "old client"]);
+    assert!(
+        state.starts_with("ready: ") && state.contains(&old.display().to_string()),
+        "{state}"
+    );
+    app.tap(cx, "backup-local-client");
+    assert_eq!(
+        app.label_of(cx, "client-server"),
+        "Server: PostgreSQL 9.1. pg_dump must be 9.1 to 14."
+    );
+    let rows = cx.update(|cx| dialog.read(cx).client_rows(cx));
+    let row = |dir: &Path| {
+        let found = rows.iter().find(|(found, ..)| found == dir).unwrap();
+        (found.1, found.2)
+    };
+    assert_eq!(row(&old), (None, true));
+    assert_eq!(
+        row(&new),
+        (
+            Some("does not read this server (it reads PostgreSQL 9.2 and later)"),
+            true
+        )
+    );
+    app.tap(cx, "backup-close");
+
+    // Picked for the connection: said before the run.
+    let id = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    app.step(cx, |_, cx| {
+        app.connections.update(cx, |connections, cx| {
+            connections.set_client_dir(&id, Some(new.clone()), cx)
+        })
+    });
+    let dialog = app.backup_dialog(cx, "kerno", false).expect("the wizard");
+    let state = app.wait_backup(cx, &dialog, &["ready", "old client"]);
+    assert!(
+        state.starts_with("old client: This pg_dump (99.0) reads servers from PostgreSQL 9.2 on")
+            && state.contains(&format!("the one in {} (14.99) works.", old.display())),
+        "{state}"
+    );
+}
+
+/// K84: the global backup's sentence names its tool, pg_dumpall. Mutation:
+/// `pg_client_problem` writing "pg_dump" whatever the tool.
+#[gpui_kit::test]
+fn an_old_postgresql_server_s_global_backup_names_pg_dumpall(cx: &mut TestAppContext) {
+    use crate::backup_dialog::Mode;
+    use kerno_core::tools::ClientFamily;
+    let Some(config) = legacy_postgres("kerno-pg91") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let new = super::tool_wizards::fake_client(
+        &root,
+        "new",
+        ClientFamily::Postgres,
+        "pg_dumpall (PostgreSQL) 17.12",
+        "exit 0",
+    );
+    let app = connected_as(cx, config);
+    app.use_client(cx, ClientFamily::Postgres, &new);
+    let dialog = app
+        .wizard(cx, "kerno", Mode::GlobalBackup)
+        .expect("the wizard");
+    let state = app.wait_backup(cx, &dialog, &["ready", "old client"]);
+    assert!(
+        state.starts_with("old client: This pg_dumpall (17.12) reads servers from PostgreSQL 9.2"),
+        "{state}"
+    );
+    assert!(!cx.update(|cx| dialog.read(cx).ready_to_start(cx)));
+}
+
 /// K84: pg_dump 15 and later stop at once on a server before 9.2. On
 /// PostgreSQL 9.1.24 with a pg_dump 17 the backup says so before it runs,
 /// naming the 14 found, and does not start; with that one it is ready.
@@ -230,4 +330,156 @@ fn an_old_postgresql_server_is_named_and_what_it_lacks_said(cx: &mut TestAppCont
         cx.update(|cx| tab.read(cx).server_name(cx)),
         "PostgreSQL 9.2.23"
     );
+}
+
+/// Runs `sql` on the legacy PostgreSQL server of `params`, on a session of
+/// its own thread (a test that failed still cleans up).
+fn on_legacy(params: &kerno_core::config::ConnectParams, sql: &str) {
+    use kerno_core::Driver as _;
+    let (params, sql) = (params.clone(), sql.to_string());
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let session = kerno_postgres::PostgresDriver
+                .connect(&params)
+                .await
+                .unwrap();
+            kerno_core::exec::collect(session.clone(), &sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            session.close().await;
+        })
+    })
+    .join()
+    .unwrap();
+}
+
+/// Drops a scratch schema of a legacy server when it goes, also on a panic.
+struct LegacyScratch(kerno_core::config::ConnectParams, &'static str);
+
+impl Drop for LegacyScratch {
+    fn drop(&mut self) {
+        on_legacy(
+            &self.0,
+            &format!("DROP SCHEMA IF EXISTS {} CASCADE", self.1),
+        );
+    }
+}
+
+/// K84: a table copied from MySQL to each old PostgreSQL server, mapped as
+/// the copy dialog maps it (`read_mapping`): its JSON column becomes the
+/// JSON type the target's release holds (`text` on 9.1, `json` on 9.2,
+/// `jsonb` from 9.4) with a note, its AUTO_INCREMENT key a `serial` before
+/// 10, and every row arrives. Mutation: `for_target` left out of
+/// `read_mapping`: 9.1 is mapped `jsonb`, which it does not have.
+#[test]
+fn a_mysql_table_is_copied_to_every_old_postgresql_server() {
+    use kerno_core::Driver as _;
+    use kerno_core::transfer::{self, TransferPlan};
+    if !testing::available(Engine::MySql) {
+        return;
+    }
+    const SOURCE: &str = "kerno_test_k84_from";
+    const TARGET: &str = "kerno_test_k84_to";
+    let _source = Scratch::new(
+        Engine::MySql,
+        &[&format!("DROP DATABASE IF EXISTS {SOURCE}")],
+        &[
+            &format!("CREATE DATABASE {SOURCE}"),
+            &format!(
+                "CREATE TABLE {SOURCE}.t (id int AUTO_INCREMENT PRIMARY KEY, doc json, \
+                 name varchar(20) NOT NULL)"
+            ),
+            &format!(
+                "INSERT INTO {SOURCE}.t (doc, name) VALUES ('{{\"a\": [1, \"x\"]}}', 'one'), \
+                 (NULL, 'two')"
+            ),
+        ],
+    );
+    for (name, params) in testing::legacy_postgres() {
+        eprintln!("--- {name}");
+        on_legacy(&params, &format!("DROP SCHEMA IF EXISTS {TARGET} CASCADE"));
+        on_legacy(&params, &format!("CREATE SCHEMA {TARGET}"));
+        let _target = LegacyScratch(params.clone(), TARGET);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let source = kerno_mysql::MysqlDriver
+                .connect(&testing::params(Engine::MySql))
+                .await
+                .unwrap();
+            let target = kerno_postgres::PostgresDriver
+                .connect(&params)
+                .await
+                .unwrap();
+            let (transfers, _) = crate::transfer_dialog::read_mapping(
+                &*source,
+                &*target,
+                Engine::MySql,
+                Engine::Postgres,
+                vec![TableRef::new(SOURCE, "t")],
+                TARGET,
+            )
+            .await
+            .unwrap();
+            let (major, minor, _) = target.server().version_number;
+            let expected = match (major, minor) {
+                (9, 1) => "text",
+                (9, 2..=3) => "json",
+                _ => "jsonb",
+            };
+            let doc = (transfers[0].columns.iter())
+                .find(|column| column.source.name == "doc")
+                .unwrap();
+            assert_eq!(doc.target_type, expected, "{name}");
+            assert_eq!(
+                doc.note.is_some(),
+                expected != "jsonb",
+                "{name}: {:?}",
+                doc.note
+            );
+            let plan = TransferPlan::new(transfers, TARGET);
+            let report =
+                transfer::run(source.clone(), target.clone(), plan, |_| {}, Arc::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(report.succeeded(), "{name}: {}", report.text());
+            let read = kerno_core::exec::collect(
+                target.clone(),
+                &format!("SELECT id::text, doc::text, name FROM {TARGET}.t ORDER BY id"),
+            )
+            .await
+            .unwrap()
+            .results
+            .remove(0)
+            .rows();
+            assert_eq!(read.len(), 2, "{name}");
+            assert_eq!(read[0][2].as_deref(), Some("one"));
+            assert!(
+                read[0][1]
+                    .as_deref()
+                    .is_some_and(|doc| doc.contains("\"a\"")),
+                "{name}: {read:?}"
+            );
+            assert_eq!(read[1][1], None);
+            let structure = target
+                .table_structure(&TableRef::new(TARGET, "t"))
+                .await
+                .unwrap();
+            let numbering = if major >= 10 {
+                kerno_core::schema::ColumnGeneration::IdentityByDefault
+            } else {
+                kerno_core::schema::ColumnGeneration::AutoIncrement
+            };
+            assert_eq!(structure.columns[0].generation, Some(numbering), "{name}");
+            source.close().await;
+            target.close().await;
+        });
+    }
 }

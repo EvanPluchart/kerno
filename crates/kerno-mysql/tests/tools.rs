@@ -483,6 +483,8 @@ async fn windows_k67(params: kerno_core::ConnectParams) {
         engine: Engine::MySql,
         connection_dir: None,
         default_dir: None,
+        tool: None,
+        server: None,
     };
     let install = tools::client_for(&detected, &wanted)
         .expect("a MySQL client")

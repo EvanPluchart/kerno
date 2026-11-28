@@ -2165,3 +2165,11 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   compares and a table copy among them), three UI tests in `ui_tests/legacy.rs`, unit tests at each release
   boundary; each seen failing with its part taken out. The PostgreSQL 17 suites unchanged and green. No GUI
   was opened: the UI tests run in GPUI's test context.
+- Five follow-ups the same evening. Each PostgreSQL tool's floor found (pg_dump and pg_dumpall 15+ and
+  pg_restore 18+ read servers from 9.2, psql none; from the release notes and manuals, then reproduced with
+  clients 12 to 19 on the old servers): with no client chosen Kerno takes the newest one that reads the
+  server, "Local client…" says which do not, and one chosen anyway is refused before the run in words naming
+  its tool (pg_dumpall for a global backup). A copy from another connection maps JSON to what the target's
+  release holds. The foreign data wrappers dialog says that IMPORT FOREIGN SCHEMA needs 9.5. Tests that list
+  a fixture schema leave out other tests' scratch objects, as one failed on another agent's table in
+  `public`. Six new tests, each seen failing with its part taken out.

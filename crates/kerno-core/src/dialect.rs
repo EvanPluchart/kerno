@@ -102,6 +102,13 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// Why this server cannot import a remote schema (`IMPORT FOREIGN
+    /// SCHEMA`), in words naming the release it needs; `None` when it can
+    /// (K84: PostgreSQL before 9.5).
+    fn import_foreign_schema_unavailable(&self) -> Option<String> {
+        None
+    }
+
     /// The statement that makes every later transaction of a session
     /// read-only. A read-only connection runs it again after its bootstrap
     /// statements, so nothing run at connect can leave the session writable.

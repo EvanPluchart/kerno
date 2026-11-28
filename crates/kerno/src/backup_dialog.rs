@@ -928,6 +928,15 @@ impl BackupDialog {
         }));
     }
 
+    /// The tool the run uses: the wizard's, or the one a restore's file
+    /// asks for once it is read.
+    fn run_tool(&self) -> Option<Tool> {
+        self.tool().or_else(|| match &self.input {
+            Some(Ok(input)) => tools::restore_tool(self.engine, input.format),
+            _ => None,
+        })
+    }
+
     /// The tool the wizard runs; a restore's follows its file's format.
     fn tool(&self) -> Option<Tool> {
         match self.mode {
@@ -3575,6 +3584,8 @@ fn examine(job: Job) -> Examined {
             engine: job.engine,
             connection_dir: job.connection_dir.as_deref(),
             default_dir: job.default_dir.as_deref(),
+            tool: Some(tool),
+            server: Some(job.server_version),
         },
     );
     let state = match picked {
@@ -3595,28 +3606,20 @@ fn examine(job: Job) -> Examined {
                 ),
                 ignored: pick.ignored,
                 // An old server needs an old client (K63, K84): said before
-                // any backup runs, with a client found that works.
-                refused: matches!(job.mode, Mode::Backup | Mode::GlobalBackup)
-                    .then(|| {
-                        let found: Vec<(PathBuf, tools::ToolVersion)> = detected
-                            .iter()
-                            .filter(|install| install.family == pick.install.family)
-                            .filter_map(|install| {
-                                Some((install.dir.clone(), install.version.clone()?))
-                            })
-                            .collect();
-                        let client = pick.install.version.as_ref();
-                        let (engine, server) = (job.engine, job.server_version);
-                        let mysql = (job.mode == Mode::Backup)
-                            .then(|| {
-                                mysql_folder::dump_client_problem(client, engine, server, &found)
-                            })
-                            .flatten();
-                        mysql.or_else(|| {
-                            tools::pg_dump_client_problem(client, engine, server, &found)
-                        })
-                    })
-                    .flatten(),
+                // any run, with a client found that works.
+                refused: {
+                    let found: Vec<(PathBuf, tools::ToolVersion)> = detected
+                        .iter()
+                        .filter(|install| install.family == pick.install.family)
+                        .filter_map(|install| Some((install.dir.clone(), install.version.clone()?)))
+                        .collect();
+                    let client = pick.install.version.as_ref();
+                    let (engine, server) = (job.engine, job.server_version);
+                    let mysql = (job.mode == Mode::Backup)
+                        .then(|| mysql_folder::dump_client_problem(client, engine, server, &found))
+                        .flatten();
+                    mysql.or_else(|| tools::pg_client_problem(tool, client, engine, server, &found))
+                },
             },
         },
     };
@@ -5671,10 +5674,24 @@ impl BackupDialog {
     fn server_line(&self) -> String {
         let (major, minor, _) = self.server_version;
         match self.engine {
-            Engine::Postgres => format!(
-                "Server: PostgreSQL {major}. {} must be {major} or newer.",
-                self.tool().unwrap_or(Tool::PgRestore).name()
-            ),
+            Engine::Postgres => {
+                // A release as people write it: 9.1, 17.
+                let release = if major >= 10 {
+                    major.to_string()
+                } else {
+                    format!("{major}.{minor}")
+                };
+                let tool = self.run_tool().unwrap_or(Tool::PgRestore);
+                // An old server is read only by clients up to a release (K84).
+                let range = match tools::newest_reading(tool, self.server_version) {
+                    Some(last) => format!("{release} to {last}"),
+                    None => format!("{release} or newer"),
+                };
+                format!(
+                    "Server: PostgreSQL {release}. {} must be {range}.",
+                    tool.name()
+                )
+            }
             engine => format!(
                 "Server: {} {major}.{minor}. A client of the same product and version suits it \
                  best; another one usually works.",
@@ -5709,7 +5726,18 @@ impl BackupDialog {
                     self.engine,
                     self.server_version,
                 );
+                // Newer clients of some tools no longer read an old server
+                // (K84): said, and picking one says why before the run.
+                let unread = self.engine == Engine::Postgres
+                    && (install.version.as_ref()).is_some_and(|version| {
+                        self.run_tool().is_some_and(|tool| {
+                            !tools::reads_server(tool, version, self.server_version)
+                        })
+                    });
                 let note = match compat {
+                    _ if unread => {
+                        Some("does not read this server (it reads PostgreSQL 9.2 and later)")
+                    }
                     Compatibility::Ok => None,
                     Compatibility::ClientOlder { .. } => Some("older than the server"),
                     Compatibility::OtherVersion { .. } => Some("another version than the server"),

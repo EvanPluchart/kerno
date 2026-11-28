@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{exec_ok, rows, run, scalar};
+use common::{exec_ok, fixture_objects, rows, run, scalar};
 use kerno_core::schema::{
     ColumnGeneration, ConstraintKind, ObjectRef, RelationKind, RoutineKind, TableRef, TypeShape,
 };
@@ -14,11 +14,7 @@ use kerno_core::{AdminView, Error, TypeKind};
 /// database or schema.
 fn fixture_rows(rows: &[Vec<Option<String>>]) -> Vec<&Vec<Option<String>>> {
     rows.iter()
-        .filter(|row| {
-            row[0].as_deref().is_some_and(|name| {
-                !name.starts_with("kerno_test_") && !name.starts_with("kerno_ui_")
-            })
-        })
+        .filter(|row| row[0].as_deref().is_some_and(common::of_the_fixture))
         .collect()
 }
 
@@ -262,7 +258,7 @@ async fn objects_of_a_schema() {
     let Some(session) = common::session().await else {
         return;
     };
-    let shop = session.objects("shop").await.unwrap();
+    let shop = fixture_objects(session.objects("shop").await.unwrap());
 
     let relations: Vec<_> = shop
         .relations
@@ -408,7 +404,7 @@ async fn extension_objects_are_not_listed_as_the_users() {
     let Some(session) = common::session().await else {
         return;
     };
-    let public = session.objects("public").await.unwrap();
+    let public = fixture_objects(session.objects("public").await.unwrap());
     // pgcrypto, pg_trgm and hstore put dozens of functions and a type in
     // public; none of them is the user's.
     assert_eq!(names(&public.routines, |r| &r.name), Vec::<&str>::new());

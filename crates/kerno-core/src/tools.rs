@@ -577,6 +577,10 @@ pub struct ClientWanted<'a> {
     pub connection_dir: Option<&'a Path>,
     /// The default of the family (Settings ▸ Local clients).
     pub default_dir: Option<&'a Path>,
+    /// The tool to run and the server's version, when known: with neither
+    /// folder, the newest client that suits them is taken (K84).
+    pub tool: Option<Tool>,
+    pub server: Option<(u32, u32, u32)>,
 }
 
 /// The client [`client_for`] chose.
@@ -590,8 +594,9 @@ pub struct ClientPick<'a> {
 }
 
 /// The client a connection uses: its own folder, else the family's
-/// default, else the newest install found (of the server's own flavour
-/// first: MariaDB's client for a MariaDB server).
+/// default, else the newest install found that suits the server (not older
+/// than it, and reading it: [`reads_server`]), of the server's own flavour
+/// first (MariaDB's client for a MariaDB server).
 ///
 /// A folder is used only when it is one of `detected` ([`detect_clients`],
 /// whose [`ClientRoots::added`] are the folders the user added in Settings
@@ -624,10 +629,22 @@ pub fn client_for<'a>(
         }
     }
     let mariadb = wanted.engine == Engine::MariaDb;
+    // One that suits the server first (K84): not older than it, and still
+    // reading it.
+    let suits = |install: &ClientInstall| match (&install.version, wanted.server) {
+        (Some(version), Some(server)) => {
+            !compatibility(Some(version), wanted.engine, server).blocks()
+                && wanted
+                    .tool
+                    .is_none_or(|tool| reads_server(tool, version, server))
+        }
+        _ => true,
+    };
     in_family()
         .max_by(|a, b| {
             let rank = |install: &ClientInstall| {
                 (
+                    suits(install),
                     install
                         .version
                         .as_ref()
@@ -732,37 +749,68 @@ pub fn compatibility(
     }
 }
 
-/// The oldest PostgreSQL server `pg_dump` and `pg_dumpall` 15 and later
-/// read: they stop at once on an older one ("aborting because of server
-/// version mismatch"); 10 to 14 read servers back to 8.0.
-const PG_DUMP_15_OLDEST_SERVER: (u32, u32, u32) = (9, 2, 0);
+/// From which major a PostgreSQL tool refuses servers older than a release
+/// Kerno connects to, and that release (K84): pg_dump and pg_dumpall from
+/// 15 (PostgreSQL 15's release notes: "Limit support of pg_dump and
+/// pg_dumpall to servers running PostgreSQL 9.2 or later"; their manual:
+/// "servers back to version 9.2 are supported"), pg_restore from 18 (not in
+/// the release notes; reproduced: pg_restore 18.7 and 19.0 stop at once on
+/// 9.1.24 with "aborting because of server version mismatch", 17.12 restores
+/// into it). psql has none: 17 and 19 run statements on 9.1 (from 15 its
+/// `\d` family is meant for servers from 9.2, which Kerno does not use).
+fn pg_floor(tool: Tool) -> Option<(u32, (u32, u32, u32))> {
+    match tool {
+        Tool::PgDump | Tool::PgDumpall => Some((15, (9, 2, 0))),
+        Tool::PgRestore => Some((18, (9, 2, 0))),
+        _ => None,
+    }
+}
 
-/// What a backup of a PostgreSQL server of `server` version with this
-/// `pg_dump` (or `pg_dumpall`) refuses, said before the run, or `None`: the
-/// other direction of [`Compatibility::ClientOlder`] (K84, as
-/// `mysql_folder::dump_client_problem` for MySQL 5.1). Reproduced on the
-/// legacy test servers: pg_dump 15.20 and 17.12 refuse PostgreSQL 9.1.24,
-/// 14.25 dumps it. `others` are the PostgreSQL clients found, to name one
-/// that works: the newest from the server's release to 14.
-pub fn pg_dump_client_problem(
+/// Whether `tool` of version `client` reads a PostgreSQL server of version
+/// `server` ([`pg_floor`]); a client older than the server is the other
+/// direction ([`compatibility`]).
+pub fn reads_server(tool: Tool, client: &ToolVersion, server: (u32, u32, u32)) -> bool {
+    pg_floor(tool).is_none_or(|(from, oldest)| client.number.0 < from || server >= oldest)
+}
+
+/// The newest major of `tool` that still reads a PostgreSQL server of
+/// `server` version, when newer ones do not ([`pg_floor`]): 14 for pg_dump
+/// and 17 for pg_restore on 9.1; `None` when every one does.
+pub fn newest_reading(tool: Tool, server: (u32, u32, u32)) -> Option<u32> {
+    pg_floor(tool)
+        .filter(|(_, oldest)| server < *oldest)
+        .map(|(from, _)| from - 1)
+}
+
+/// What a run of `tool` of this version on a PostgreSQL server of `server`
+/// version refuses, said before the run, or `None` (K84, as
+/// `mysql_folder::dump_client_problem` for MySQL 5.1). `others` are the
+/// PostgreSQL clients found, to name one that works: the newest from the
+/// server's release to the last one that reads it.
+pub fn pg_client_problem(
+    tool: Tool,
     client: Option<&ToolVersion>,
     engine: Engine,
     server: (u32, u32, u32),
     others: &[(PathBuf, ToolVersion)],
 ) -> Option<String> {
     let client = client?;
-    if engine != Engine::Postgres || client.number.0 < 15 || server >= PG_DUMP_15_OLDEST_SERVER {
+    if engine != Engine::Postgres || reads_server(tool, client, server) {
         return None;
     }
+    let (_, (major, minor, _)) = pg_floor(tool)?;
+    let last = newest_reading(tool, server)?;
     let (x, y, z) = server;
     let mut text = format!(
-        "This pg_dump ({}.{}) reads servers from PostgreSQL 9.2 on: it would stop at once on \
-         PostgreSQL {x}.{y}.{z}. Choose a client from {x}.{y} to 14 with “Local client…”",
-        client.number.0, client.number.1
+        "This {} ({}.{}) reads servers from PostgreSQL {major}.{minor} on: it would stop at once \
+         on PostgreSQL {x}.{y}.{z}. Choose a client from {x}.{y} to {last} with “Local client…”",
+        tool.name(),
+        client.number.0,
+        client.number.1
     );
     let works = others
         .iter()
-        .filter(|(_, version)| version.number.0 <= 14 && version.number >= (x, y, 0))
+        .filter(|(_, version)| version.number.0 <= last && version.number >= (x, y, 0))
         .max_by_key(|(_, version)| version.number);
     match works {
         Some((dir, version)) => text.push_str(&format!(
@@ -771,9 +819,9 @@ pub fn pg_dump_client_problem(
             version.number.0,
             version.number.1
         )),
-        None => text.push_str(
-            "; none was found on this computer (Homebrew installs one as postgresql@14).",
-        ),
+        None => text.push_str(&format!(
+            "; none was found on this computer (Homebrew installs one as postgresql@{last})."
+        )),
     }
     Some(text)
 }
@@ -5712,6 +5760,8 @@ mod tests {
                     engine,
                     connection_dir: connection,
                     default_dir: default,
+                    tool: None,
+                    server: None,
                 },
             )
             .map(|pick| (pick.install.dir.clone(), pick.ignored))
@@ -5758,7 +5808,9 @@ mod tests {
                 &ClientWanted {
                     engine: Engine::MySql,
                     connection_dir: None,
-                    default_dir: None
+                    default_dir: None,
+                    tool: None,
+                    server: None
                 }
             ),
             Err(ClientMissing {
@@ -5934,13 +5986,16 @@ mod tests {
         );
     }
 
-    /// K84: pg_dump 15 and later refuse a server before 9.2; said before
-    /// the run, naming a client found that works (the newest from the
-    /// server's release to 14). Mutation: the `server >=` guard removed:
-    /// a 9.2 server is refused too.
+    /// K84: pg_dump and pg_dumpall 15 and later, and pg_restore 18 and
+    /// later, refuse a server before 9.2; psql reads every release. Said
+    /// before the run, naming the tool and a client found that works (the
+    /// newest from the server's release to the last one that reads it).
+    /// Mutations: the `server >=` guard removed (a 9.2 server refused too);
+    /// pg_restore's floor at 15 (pg_restore 17 refused on 9.1).
     #[test]
-    fn a_pg_dump_newer_than_an_old_server_reads_is_refused() {
+    fn a_client_newer_than_an_old_server_reads_is_refused() {
         let v = |text: &str| parse_version(text).unwrap();
+        let pg18 = v("pg_restore (PostgreSQL) 18.7 (Homebrew)");
         let pg17 = v("pg_dump (PostgreSQL) 17.12 (Homebrew)");
         let pg15 = v("pg_dump (PostgreSQL) 15.20");
         let pg14 = v("pg_dump (PostgreSQL) 14.25 (Homebrew)");
@@ -5957,38 +6012,109 @@ mod tests {
                 })
                 .collect()
         };
-        let all = others(&[&pg17, &pg15, &pg14, &pg12, &pg96]);
-        let said = pg_dump_client_problem(Some(&pg17), Engine::Postgres, (9, 1, 24), &all)
-            .expect("refused");
-        assert!(said.contains("PostgreSQL 9.1.24"), "{said}");
-        assert!(said.contains("from 9.1 to 14"), "{said}");
-        assert!(said.contains("/clients/14 (14.25) works"), "{said}");
-        assert!(pg_dump_client_problem(Some(&pg15), Engine::Postgres, (9, 1, 24), &all).is_some());
-        // 14 and older read it; 9.2 and later are read by every client.
+        let all = others(&[&pg18, &pg17, &pg15, &pg14, &pg12, &pg96]);
+        let old = (9, 1, 24);
+        let problem = |tool, client: &ToolVersion, server, found: &[(PathBuf, ToolVersion)]| {
+            pg_client_problem(tool, Some(client), Engine::Postgres, server, found)
+        };
+        let said = problem(Tool::PgDump, &pg17, old, &all).expect("refused");
         assert_eq!(
-            pg_dump_client_problem(Some(&pg14), Engine::Postgres, (9, 1, 24), &all),
-            None
+            said,
+            "This pg_dump (17.12) reads servers from PostgreSQL 9.2 on: it would stop at once on \
+             PostgreSQL 9.1.24. Choose a client from 9.1 to 14 with “Local client…”: the one in \
+             /clients/14 (14.25) works."
         );
-        assert_eq!(
-            pg_dump_client_problem(Some(&pg17), Engine::Postgres, (9, 2, 23), &all),
-            None
+        assert!(problem(Tool::PgDump, &pg15, old, &all).is_some());
+        let dumpall = problem(Tool::PgDumpall, &pg17, old, &all).unwrap();
+        assert!(dumpall.starts_with("This pg_dumpall (17.12) "), "{dumpall}");
+        // pg_restore reads 9.1 up to 17.
+        let restore = problem(Tool::PgRestore, &pg18, old, &all).unwrap();
+        assert!(
+            restore.starts_with("This pg_restore (18.7) ")
+                && restore.contains("from 9.1 to 17")
+                && restore.contains("/clients/17 (17.12) works"),
+            "{restore}"
         );
+        assert_eq!(problem(Tool::PgRestore, &pg17, old, &all), None);
+        assert_eq!(problem(Tool::Psql, &pg18, old, &all), None);
+        // 14 and older dump it; 9.2 and later are read by every client.
+        assert_eq!(problem(Tool::PgDump, &pg14, old, &all), None);
+        for tool in [Tool::PgDump, Tool::PgDumpall, Tool::PgRestore] {
+            assert_eq!(problem(tool, &pg18, (9, 2, 23), &all), None, "{tool:?}");
+        }
+        assert!(reads_server(Tool::PgDump, &pg14, old));
+        assert!(!reads_server(Tool::PgDumpall, &pg15, old));
+        assert!(reads_server(Tool::Psql, &pg18, old));
         // None that works: where to get one.
         let newer = others(&[&pg17, &pg15]);
-        let said =
-            pg_dump_client_problem(Some(&pg17), Engine::Postgres, (9, 1, 24), &newer).unwrap();
+        let said = problem(Tool::PgDump, &pg17, old, &newer).unwrap();
         assert!(said.contains("postgresql@14"), "{said}");
         // A client older than the server is not one that works.
         let only_old = others(&[&pg17, &pg96]);
         assert!(
-            pg_dump_client_problem(Some(&pg17), Engine::Postgres, (9, 1, 24), &only_old)
+            problem(Tool::PgDump, &pg17, old, &only_old)
                 .unwrap()
                 .contains("/clients/9 (9.6) works")
         );
         assert_eq!(
-            pg_dump_client_problem(Some(&pg17), Engine::MySql, (5, 1, 73), &all),
+            pg_client_problem(Tool::PgDump, Some(&pg17), Engine::MySql, (5, 1, 73), &all),
             None
         );
+    }
+
+    /// K84: with no client chosen, the one taken is the newest that suits
+    /// the server: not older than it and still reading it (pg_dump 14 for
+    /// PostgreSQL 9.1, pg_restore 17, psql the newest); a client chosen by
+    /// the connection or as the default is taken as it is (and said, if it
+    /// cannot read the server). Mutation: the suitability left out of the
+    /// rank: the newest (18) is taken for 9.1.
+    #[test]
+    fn the_client_taken_by_default_reads_the_server() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let install = |name: &str, version: &str| ClientInstall {
+            family: ClientFamily::Postgres,
+            dir: root.join(name),
+            version: parse_version(version),
+            source: ClientSource::Added,
+            tools: Vec::new(),
+        };
+        let found = [
+            install("14", "pg_dump (PostgreSQL) 14.25"),
+            install("18", "pg_dump (PostgreSQL) 18.7"),
+            install("17", "pg_dump (PostgreSQL) 17.12"),
+            install("9", "pg_dump (PostgreSQL) 9.6.24"),
+        ];
+        let pick = |tool, server, default: Option<&Path>| {
+            client_for(
+                &found,
+                &ClientWanted {
+                    engine: Engine::Postgres,
+                    connection_dir: None,
+                    default_dir: default,
+                    tool: Some(tool),
+                    server: Some(server),
+                },
+            )
+            .unwrap()
+            .install
+            .dir
+            .clone()
+        };
+        let old = (9, 1, 24);
+        assert_eq!(pick(Tool::PgDump, old, None), root.join("14"));
+        assert_eq!(pick(Tool::PgDumpall, old, None), root.join("14"));
+        assert_eq!(pick(Tool::PgRestore, old, None), root.join("17"));
+        assert_eq!(pick(Tool::Psql, old, None), root.join("18"));
+        assert_eq!(pick(Tool::PgDump, (9, 2, 23), None), root.join("18"));
+        assert_eq!(pick(Tool::PgDump, (17, 2, 0), None), root.join("18"));
+        // The default is the user's: kept, the run then says why not.
+        assert_eq!(
+            pick(Tool::PgDump, old, Some(&root.join("17"))),
+            root.join("17")
+        );
+        // A server newer than every client: the newest, refused later.
+        assert_eq!(pick(Tool::PgDump, (99, 0, 0), None), root.join("18"));
     }
 
     #[test]

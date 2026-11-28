@@ -107,6 +107,10 @@ pub fn fdw_script(form: &FdwForm, dialect: &dyn Dialect) -> Result<String, Strin
         ])
     ));
     if !form.remote_schema.trim().is_empty() {
+        // Said before the run on a server without it (K84).
+        if let Some(why) = dialect.import_foreign_schema_unavailable() {
+            return Err(why);
+        }
         let local = ident(&form.local_schema);
         script.push_str(&format!(
             "CREATE SCHEMA IF NOT EXISTS {local};\nIMPORT FOREIGN SCHEMA {} FROM SERVER {server} \
@@ -905,5 +909,32 @@ mod tests {
         ] {
             assert_eq!(fdw_script(&broken, &pg).unwrap_err(), why);
         }
+    }
+
+    /// K84: `IMPORT FOREIGN SCHEMA` came with PostgreSQL 9.5: on an older
+    /// server the form says so in words instead of the script, which is
+    /// what the dialog shows before anything runs; the server and its
+    /// mapping alone are still written. Mutation: the gate removed: the
+    /// 9.4 script holds the import.
+    #[test]
+    fn an_import_needs_postgresql_9_5() {
+        let old = kerno_postgres::PgDialect::for_server((9, 4, 26));
+        assert_eq!(
+            fdw_script(&form(), &old).unwrap_err(),
+            "Importing a remote schema (IMPORT FOREIGN SCHEMA) needs PostgreSQL 9.5 or later; \
+             this server is PostgreSQL 9.4.26."
+        );
+        let bare = FdwForm {
+            remote_schema: String::new(),
+            local_schema: String::new(),
+            ..form()
+        };
+        assert!(fdw_script(&bare, &old).is_ok());
+        let first = kerno_postgres::PgDialect::for_server((9, 5, 0));
+        assert!(
+            fdw_script(&form(), &first)
+                .unwrap()
+                .contains("IMPORT FOREIGN SCHEMA")
+        );
     }
 }

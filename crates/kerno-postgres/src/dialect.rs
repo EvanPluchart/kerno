@@ -162,6 +162,15 @@ impl Dialect for PgDialect {
         }
     }
 
+    fn import_foreign_schema_unavailable(&self) -> Option<String> {
+        (!self.caps.import_foreign_schema()).then(|| {
+            self.caps.needs(
+                "Importing a remote schema (IMPORT FOREIGN SCHEMA)",
+                (9, 5, 0),
+            )
+        })
+    }
+
     fn read_only_session_sql(&self) -> Option<&'static str> {
         Some("SET default_transaction_read_only = on")
     }
