@@ -1,0 +1,26 @@
+pkgbase = kerno-bin
+	pkgdesc = Native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, written in Rust with GPUI
+	pkgver = 2026.11.5
+	pkgrel = 1
+	url = https://github.com/EvanPluchart/kerno
+	arch = x86_64
+	arch = aarch64
+	license = MIT OR Apache-2.0
+	depends = gcc-libs
+	depends = glibc
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = vulkan-icd-loader
+	depends = wayland
+	optdepends = vulkan-driver: a Vulkan driver for your GPU (vulkan-radeon, vulkan-intel, nvidia-utils, ...)
+	optdepends = postgresql-libs: pg_dump, pg_restore and psql for PostgreSQL backup and restore
+	optdepends = mariadb-clients: mysqldump and mysql for MySQL and MariaDB backup and restore
+	provides = kerno
+	conflicts = kerno
+	source_x86_64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.11.5/kerno-2026.11.5-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 866640a7889585d493d9f7a956edf0e71b274b045aea3e11dfb151f2edd54539
+	source_aarch64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.11.5/kerno-2026.11.5-linux-aarch64.tar.gz
+	sha256sums_aarch64 = b31e8b248904510293e15f190e7d222c8547885891cc2bf0b94856d1b47f9232
+
+pkgname = kerno-bin

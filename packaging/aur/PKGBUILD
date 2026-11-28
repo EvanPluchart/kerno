@@ -1,0 +1,32 @@
+# Maintainer: Evan Pluchart
+
+pkgname=kerno-bin
+pkgver=2026.11.5
+pkgrel=1
+pkgdesc='Native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, written in Rust with GPUI'
+arch=('x86_64' 'aarch64')
+url='https://github.com/EvanPluchart/kerno'
+license=('MIT OR Apache-2.0')
+# The Depends of the release's .deb (dpkg-shlibdeps, plus the two libraries GPUI opens at run time),
+# with their Arch names.
+depends=('gcc-libs' 'glibc' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
+optdepends=('vulkan-driver: a Vulkan driver for your GPU (vulkan-radeon, vulkan-intel, nvidia-utils, ...)'
+            'postgresql-libs: pg_dump, pg_restore and psql for PostgreSQL backup and restore'
+            'mariadb-clients: mysqldump and mysql for MySQL and MariaDB backup and restore')
+provides=('kerno')
+conflicts=('kerno')
+source_x86_64=("$url/releases/download/v$pkgver/kerno-$pkgver-linux-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/kerno-$pkgver-linux-aarch64.tar.gz")
+sha256sums_x86_64=('866640a7889585d493d9f7a956edf0e71b274b045aea3e11dfb151f2edd54539')
+sha256sums_aarch64=('b31e8b248904510293e15f190e7d222c8547885891cc2bf0b94856d1b47f9232')
+
+# The tarball is an install prefix under one top folder (scripts/bundle-linux.sh): bin/kerno, the
+# desktop entry in share/applications, the icons in share/icons/hicolor, and the licences, notices
+# and README in share/doc/kerno.
+package() {
+  cd "kerno-$pkgver-linux-$CARCH"
+  install -Dm755 bin/kerno "$pkgdir/usr/bin/kerno"
+  install -d "$pkgdir/usr"
+  cp -r --no-preserve=ownership share "$pkgdir/usr/"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" share/doc/kerno/LICENSE-MIT share/doc/kerno/LICENSE-APACHE
+}
