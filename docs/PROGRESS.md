@@ -2130,3 +2130,18 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   written a moment after the change, off the UI thread); the same code had been green on its six jobs one
   commit before. The test now waits for the write. I published without having read that result: the
   release's own check must stop on it.
+
+## 2026-11-28 — Discoverability
+
+- The owner had the repository audited for why Kerno does not come up in searches, and asked for the findings
+  to be taken into account. No code, script or workflow changed.
+- The four READMEs open on a real heading that names what Kerno is and the four engines, link the live demo
+  of the site, gain a "Why Kerno?" section and descriptive texts on the captures. Other clients are compared
+  by how each is built or licensed only: none was measured, so no figure about them.
+- `packaging/homebrew/` (a cask for a personal tap, with the checksum of v2026.11.5) and `packaging/aur/`
+  (`kerno-bin`; its `.SRCINFO` is hand-written and must be regenerated with `makepkg --printsrcinfo` before
+  it is submitted). Neither is published.
+- `docs/LAUNCH_CHECKLIST.md`: the repository's description and topics, the search consoles, the lists and
+  the posts, with what to redo after each release.
+- At the owner's word the same day: the site was published (the live window as a small real client, the
+  page's search metadata), this branch merged, and the description and topics set on GitHub.
