@@ -2196,3 +2196,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   in dark), the kit's own `property` token, which no SQL capture uses; 6.14:1 and 13.70:1 on the viewers'
   surface, far from the strings' colour. A theme without the token draws keys as text. Two UI tests and a theme
   test, each seen failing first; the four viewer captures that show JSON taken again, headless, light and dark.
+
+## 2026-11-29 — New engines, a feasibility study (M13)
+
+- The owner's request of 2026-11-28 (Oracle, SQL Server, and a check of Cassandra and Redis; old PostgreSQL was
+  K84) is planned in `docs/plans/M13.md`: per engine the driver crate, the test server and its licence, how each
+  feature of CLAUDE.md §4 fits the driver trait, the parts an agent can take one at a time, the first slice to
+  ship as a preview, the risks; Redis as a surface of its own, drawn in three sketches. No code, no container,
+  no image, no licence accepted, no dependency added.
+- Recommended: SQL Server now (`tiberius-ng`, the one fork that keeps aws-lc out), Oracle next (Oracle's own
+  pure-Rust `oracledb`, a beta, blocking, without a cross-thread cancel yet), Cassandra later (no transactions,
+  no cancel in the protocol), Redis later or never, never in the grid.
+- Checked today at their source: the crates (crates.io, the repositories, their code in the cargo registry), a
+  scratch project per candidate outside the repository for `cargo tree` and `cargo deny check licenses bans
+  sources` (only `redis`, BSL-1.0 in `xxhash-rust`, and `cdrs-tokio`, an unlicensed `webpki`, fail), the images'
+  registries (SQL Server is amd64 only and unsupported under emulation; Oracle Free and Cassandra are arm64 too),
+  the licences and the vendors' logo rules (Microsoft and Oracle forbid their logos without a licence).
+- What needs the owner's yes is listed there (Y1 to Y11), with ten questions answerable in one word.
