@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use kerno_core::config::{ConnectParams, Engine};
 use kerno_core::exec::{self, Collected, ExecEvent, Execution};
+use kerno_core::schema::SchemaObjects;
 use kerno_core::{Driver, Error, Result, Session, testing};
 use kerno_mysql::MysqlDriver;
 
@@ -117,6 +118,27 @@ pub async fn read_rows(execution: &mut Execution, count: usize) -> (usize, bool)
 /// creating it, which also clears what a failed earlier run left behind.
 pub fn scratch_database(test: &str) -> String {
     format!("kerno_test_{test}")
+}
+
+/// Whether `name` is not another test's scratch object (`kerno_test_*`,
+/// `kerno_ui_*`).
+pub fn of_the_fixture(name: &str) -> bool {
+    !name.starts_with("kerno_test_") && !name.starts_with("kerno_ui_")
+}
+
+/// The objects of a fixture database without what other tests (of this
+/// run, or another agent's on the shared server) put in it meanwhile, as
+/// the PostgreSQL tests' helper of the same name (K84).
+pub fn fixture_objects(mut objects: SchemaObjects) -> SchemaObjects {
+    objects.relations.retain(|r| of_the_fixture(&r.name));
+    objects.routines.retain(|r| of_the_fixture(&r.name));
+    objects.sequences.retain(|s| of_the_fixture(&s.name));
+    objects.types.retain(|t| of_the_fixture(&t.name));
+    objects
+        .triggers
+        .retain(|t| of_the_fixture(&t.name) && of_the_fixture(&t.table));
+    objects.events.retain(|e| of_the_fixture(&e.name));
+    objects
 }
 
 /// Drops and recreates the scratch database of `test`, and returns its name.

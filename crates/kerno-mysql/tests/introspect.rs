@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{engines, exec_ok, run, scalar};
+use common::{engines, exec_ok, fixture_objects, run, scalar};
 use kerno_core::config::Engine;
 use kerno_core::schema::{
     ColumnGeneration, ConstraintKind, ObjectRef, RelationKind, RoutineKind, TableRef,
@@ -102,7 +102,7 @@ async fn objects_of_a_database() {
     for engine in engines() {
         let session = common::session(engine).await;
         let mariadb = engine == Engine::MariaDb;
-        let kerno = session.objects("kerno").await.unwrap();
+        let kerno = fixture_objects(session.objects("kerno").await.unwrap());
 
         let relations: Vec<_> = kerno
             .relations
@@ -228,7 +228,7 @@ async fn objects_of_a_database() {
         assert!(kerno.types.is_empty());
 
         // Another database, named explicitly: the session's own is kerno.
-        let analytics = session.objects("kerno_analytics").await.unwrap();
+        let analytics = fixture_objects(session.objects("kerno_analytics").await.unwrap());
         assert_eq!(
             names(&analytics.relations, |r| &r.name),
             ["big_table", "events"]
@@ -1149,7 +1149,12 @@ async fn table_ddl_recreates_the_same_structure() {
         );
 
         // The fixture itself was only read.
-        assert_eq!(session.objects("kerno").await.unwrap().relations.len(), 11);
+        assert_eq!(
+            fixture_objects(session.objects("kerno").await.unwrap())
+                .relations
+                .len(),
+            11
+        );
         exec_ok(&session, &format!("DROP DATABASE {database}")).await;
     }
 }
@@ -1280,7 +1285,10 @@ async fn ddl_of_other_objects() {
             ["customer_lifetime_value", "customer_orders"]
         );
         assert_eq!(names(&moved.triggers, |t| &t.name), ["orders_log_status"]);
-        assert_eq!(moved.events, session.objects("kerno").await.unwrap().events);
+        assert_eq!(
+            moved.events,
+            fixture_objects(session.objects("kerno").await.unwrap()).events
+        );
         assert!(
             moved
                 .relations
@@ -1568,7 +1576,14 @@ async fn completion_catalog_lists_the_user_databases() {
         assert_eq!(databases, ["kerno", "kerno_analytics", "kerno_other"]);
         assert_eq!(catalog.search_path, ["kerno"]);
 
-        let kerno = catalog.schemas.iter().find(|s| s.name == "kerno").unwrap();
+        let mut kerno = catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == "kerno")
+            .unwrap()
+            .clone();
+        kerno.relations.retain(|r| common::of_the_fixture(&r.name));
+        kerno.routines.retain(|r| common::of_the_fixture(r));
         assert!(kerno.relations.is_sorted_by(|a, b| a.name <= b.name));
         let relation = |name: &str| kerno.relations.iter().find(|r| r.name == name).unwrap();
         let orders = relation("orders");

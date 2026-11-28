@@ -293,7 +293,7 @@ async fn the_catalog_is_read_on_every_legacy_server() {
         assert_eq!(kerno.encoding.as_deref(), Some("utf8"), "{name}");
         assert!(databases.iter().any(|d| d.name == "mysql" && d.is_system));
 
-        let objects = session.objects("kerno").await.unwrap();
+        let objects = common::fixture_objects(session.objects("kerno").await.unwrap());
         let relation = |table: &str| {
             objects
                 .relations
