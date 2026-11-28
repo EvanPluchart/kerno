@@ -663,6 +663,14 @@ from your environments as they stand:
   unless it says "From the environment"; the read-only rule only sets a new connection's Read-only switch, and
   the switch wins; "Confirm every statement" and "Ask a second time" win over Settings ▸ Confirmations.
 
+A **read-only connection** refuses a statement that writes, and one that would make its session able to write
+(`SET … READ WRITE`, `SET default_transaction_read_only = off`, `BEGIN READ WRITE`, SQLite's `PRAGMA query_only =
+0`): the session stays read-only on the server, which is what stops a function that writes. Kerno reads each
+statement as the server will, whatever the session's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
+`standard_conforming_strings`), and takes the most careful reading; on a read-only connection, or one whose
+environment asks first (Production), the server also reads each statement before Kerno sends it, and a text it
+takes as several statements is not sent: run them one by one.
+
 The connection dialog says under the Environment field what the chosen environment does ("Production: asks
 before every statement run from an editor, twice before any write, starts query tabs in manual commit, rolls
 back a transaction left idle for 10 min."), and **Edit environments…** opens them.

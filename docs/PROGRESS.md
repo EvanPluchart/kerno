@@ -2227,7 +2227,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Windows: `kerno-cli.exe`, a console program with the same commands, in the zip and the installer. Not run
   here: CI builds and packages it.
 - Tests: 14 unit tests in `kerno-core` and 13 runs of the built binary against PostgreSQL, MySQL, MariaDB and a
-  SQLite file, each seen failing under a mutation. Next: the MCP server over the same core (K86).
+  SQLite file, each seen failing under a mutation. Next: the MCP server over the same core (K87).
 - After a security review of the commit, the same evening: the command line fails closed. Without `--write`
   only what Kerno knows to be a read runs, with it only the writes it understands, and an obviously
   always-true `WHERE` is refused (`cli/guard.rs`, on top of the app's classifier, which is unchanged). Control
@@ -2252,3 +2252,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   refused; Kerno's data is only read (no store made or brought up to date, no secret moved); `SHOW CREATE` reads;
   a missing `--database` is named. Rebased onto K84, run by hand on PostgreSQL 9.1.
 
+## 2026-11-29 — K86: the app reads a statement as the server will
+
+- From the review of K83 (D-152): the lexer the app shares with the command line ends a PostgreSQL `--` comment
+  at a carriage return, starts a MySQL one before a control character, and takes a vertical tab for a space;
+  the classifier takes the most severe of the ways a session's settings can make the server read a text, so a
+  read-only connection refuses the hidden write and production asks. Before, a read-only PostgreSQL connection
+  ran a hidden `DELETE` after leaving its read-only session in the same text, and a read-only MySQL connection
+  with `ANSI_QUOTES` did too.
+- On a read-only connection, or one whose environment asks first, the server reads each statement before it is
+  sent (0.14 to 0.26 ms on localhost) and one it takes as several is refused. A read-only connection refuses
+  what would make its session able to write. The table view's raw filter refuses a `;` under any reading.
+- Tests: four unit tests, the driver test of the server's reading, five UI tests against PostgreSQL and MySQL,
+  each part seen failing under its own mutation. The MCP server, named K86 in K83's docs, is K87.

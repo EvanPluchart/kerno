@@ -1,7 +1,7 @@
 //! What `kerno connections`, `kerno schema` and `kerno query` do, without
 //! the argument parser and without printing (K83, D-149): requests in, typed
 //! answers or a [`Failure`] out. An MCP server is to wrap the same functions
-//! (K86).
+//! (K87).
 //!
 //! The connection goes through the app's own path: its secret store, its
 //! password files and commands, its SSH tunnels and TLS, [`Connector`]. What
@@ -608,8 +608,8 @@ impl ConnectionSummary {
 /// the flags), when it is not known to be a read without `write`, and when
 /// it is not a write the command line understands with it
 /// ([`super::guard`]). Read with the engine's own rules, as the app reads
-/// it, and with each of [`readings`]: it runs only when every reading lets
-/// it.
+/// it, and with each of [`LexRules::readings`]: it runs only when every
+/// reading lets it.
 pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Failure> {
     let spans = split_statements(sql, LexRules::of(engine));
     let span = match spans.as_slice() {
@@ -619,7 +619,7 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Fail
     };
     let text = span.text(sql);
     let mut writes = false;
-    for rules in readings(engine) {
+    for rules in LexRules::of(engine).readings() {
         writes |= checked_as(text, engine, rules, write)? == Access::Write;
     }
     let changes = match writes {
@@ -651,31 +651,6 @@ pub struct Checked {
     /// What a write may change, for `--max-changes` ([`Changes::Nothing`]
     /// for a read).
     pub changes: Changes,
-}
-
-/// The ways a server may read a statement: the engine's rules, and those
-/// its settings make, which the command line cannot see before it runs
-/// (PostgreSQL's `standard_conforming_strings = off`, MySQL's
-/// `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`, set for the server or in the
-/// connection's options). Under one of them a quote Kerno reads as escaped
-/// ends a string, and the rest of the text is SQL to the server.
-fn readings(engine: Engine) -> Vec<LexRules> {
-    let rules = LexRules::of(engine);
-    let escapes = |backslash_escapes| LexRules {
-        backslash_escapes,
-        ..rules
-    };
-    let names = |rules: LexRules| LexRules {
-        double_quoted_strings: false,
-        ..rules
-    };
-    match engine {
-        Engine::Postgres => vec![rules, escapes(true)],
-        Engine::MySql | Engine::MariaDb => {
-            vec![rules, escapes(false), names(rules), names(escapes(false))]
-        }
-        Engine::Sqlite => vec![rules],
-    }
 }
 
 /// [`statement`]'s checks of `text`, one statement already, read with
@@ -922,13 +897,17 @@ pub async fn query(
             return Err(stopped("--timeout passed while the server read it"));
         }
     };
-    checked.map_err(|error| {
-        Failure::Failed(format!(
-            "The server refused this statement before it ran (it reads each one first, and the \
-             command line runs only what it takes as one statement):\n{}",
-            describe(&error)
-        ))
-    })?;
+    match checked {
+        Ok(true) => {}
+        Ok(false) => return Err(Refusal::Several(2).into()),
+        Err(error) => {
+            return Err(Failure::Failed(format!(
+                "The server refused this statement before it ran (it reads each one first, and \
+                 the command line runs only what it takes as one statement):\n{}",
+                describe(&error)
+            )));
+        }
+    }
     let writes = classify(&request.sql, session.dialect().lex_rules()).writes;
     let limit = match writes {
         true => RowLimit::All,
@@ -1466,9 +1445,11 @@ mod tests {
             ),
             Refusal::Several(2)
         );
-        // Under NO_BACKSLASH_ESCAPES the string ends at `\'`.
+        // Under NO_BACKSLASH_ESCAPES the string ends at `\'`: the classifier
+        // reads every way now (K86) and sees the write first; the split
+        // would refuse it next.
         let escaped = "select 'a\\'; delete from t where id = 2; -- '";
-        assert_eq!(refusal(escaped, my, false), Refusal::Several(2));
+        assert_eq!(refusal(escaped, my, false), Refusal::Writes);
         assert_eq!(
             refusal("delete from t where id = 'a\\' or 1 = 1 -- '", maria, true),
             Refusal::EveryRow
@@ -1480,17 +1461,23 @@ mod tests {
                 my,
                 false
             ),
-            Refusal::Several(2)
+            Refusal::Writes
         );
-        // PostgreSQL with standard_conforming_strings = off.
+        // PostgreSQL with standard_conforming_strings = off: a DELETE
+        // without WHERE, seen by the classifier's own readings.
         assert_eq!(
             refusal("select 'a\\'b'; delete from t; --'", pg, false),
-            Refusal::Several(2)
+            Refusal::Destructive
         );
-        // MySQL ends `--` at a control character: the WHERE is a comment.
+        // MySQL starts a `--` comment at a control character: the WHERE is a
+        // comment, and Kerno now reads it so (K86): no WHERE is left.
         for control in ["\u{b}", "\u{1}", "\0", "\u{7f}", "\u{85}"] {
             let sql = format!("update t set a = 9 --{control} where id = 3");
-            assert_eq!(refusal(&sql, my, true), Refusal::ControlCharacter);
+            let refused = refusal(&sql, my, true);
+            assert!(
+                matches!(refused, Refusal::ControlCharacter | Refusal::Destructive),
+                "{sql:?}: {refused:?}"
+            );
         }
         // A vertical tab is a space to the server, not to the guard's `=`.
         assert_eq!(
@@ -1505,12 +1492,11 @@ mod tests {
         ] {
             assert_eq!(refusal(sql, pg, true), Refusal::ControlCharacter, "{sql:?}");
         }
-        // A trailing comment is not sent: what it hides never runs.
+        // Kerno now ends the comment where PostgreSQL does (K86): what it hid
+        // is a second statement.
         assert_eq!(
-            statement("select 1 -- x\r; delete from t", pg, false)
-                .unwrap()
-                .sql,
-            "select 1"
+            refusal("select 1 -- x\r; delete from t", pg, false),
+            Refusal::Several(2)
         );
         assert!(statement("select 1\t+\r\n1", pg, false).is_ok());
         // Windows line ends, comments included, run everywhere.

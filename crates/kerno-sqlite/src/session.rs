@@ -343,12 +343,12 @@ impl Session for SqliteSession {
     }
 
     /// Compiled, not run; `prepare` fails when another statement follows.
-    async fn one_statement(&self, sql: &str) -> Result<()> {
+    async fn one_statement(&self, sql: &str) -> Result<bool> {
         let sql = sql.to_string();
-        self.call(move |conn| {
-            conn.prepare(&sql)
-                .map(drop)
-                .map_err(|error| statement_error(error, &sql))
+        self.call(move |conn| match conn.prepare(&sql) {
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::MultipleStatement) => Ok(false),
+            Err(error) => Err(statement_error(error, &sql)),
         })
         .await?
     }

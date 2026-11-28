@@ -88,7 +88,7 @@ connection dialog, Settings). A preview until the list below is done. Next, in o
 `kerno connections`, `kerno schema` and `kerno query` are built (K83, D-149): read-only unless `--write`, never a
 statement Kerno would ask about. Next, in this order:
 
-1. **An MCP server** (K86) over the same core (`kerno_core::cli::run`: requests in, rows out, no parsing or
+1. **An MCP server** (K87) over the same core (`kerno_core::cli::run`: requests in, rows out, no parsing or
    printing), with the same rules: the saved connections, the schema levels and one statement a call as tools.
 2. **`--script`**, if asked: several statements in one session, with rules of its own (no `SET` that lifts the
    read-only state, a stop on the first error, one output per result).

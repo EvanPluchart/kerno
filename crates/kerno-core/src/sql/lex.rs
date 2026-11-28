@@ -17,6 +17,9 @@ pub struct LexRules {
     pub backslash_escapes: bool,
     /// `#` starts a line comment (MySQL).
     pub hash_comments: bool,
+    /// A carriage return ends a `--` comment, as a line feed does
+    /// (PostgreSQL); elsewhere only a line feed does.
+    pub return_ends_comments: bool,
     /// `/* /* */ */` nests (PostgreSQL).
     pub nested_comments: bool,
     /// `` `name` `` quotes an identifier (MySQL).
@@ -39,6 +42,7 @@ impl LexRules {
         dollar_quotes: true,
         backslash_escapes: false,
         hash_comments: false,
+        return_ends_comments: true,
         nested_comments: true,
         backtick_identifiers: false,
         double_quoted_strings: false,
@@ -52,6 +56,7 @@ impl LexRules {
         dollar_quotes: false,
         backslash_escapes: true,
         hash_comments: true,
+        return_ends_comments: false,
         nested_comments: false,
         backtick_identifiers: true,
         double_quoted_strings: true,
@@ -66,6 +71,7 @@ impl LexRules {
         dollar_quotes: false,
         backslash_escapes: false,
         hash_comments: false,
+        return_ends_comments: false,
         nested_comments: false,
         backtick_identifiers: true,
         double_quoted_strings: false,
@@ -73,6 +79,41 @@ impl LexRules {
         delimiter_command: false,
         begin_blocks: true,
     };
+
+    /// Every way a server of these rules may read a text, these rules
+    /// first. A session's settings change where its strings end (MySQL's
+    /// `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`, PostgreSQL's
+    /// `standard_conforming_strings = off`), and Kerno cannot always know
+    /// them (a server's own default, a setting changed by a function): a
+    /// statement is as dangerous as its most dangerous reading (K86).
+    pub fn readings(self) -> Vec<LexRules> {
+        let escapes = LexRules {
+            backslash_escapes: !self.backslash_escapes,
+            ..self
+        };
+        let mut all = vec![self];
+        if self.hash_comments {
+            // MySQL and MariaDB: both escape rules, `"…"` a string or a name.
+            let names = |rules: LexRules| LexRules {
+                double_quoted_strings: false,
+                ..rules
+            };
+            all.extend([escapes, names(self), names(escapes)]);
+        } else if self.dollar_quotes {
+            // PostgreSQL: backslashes escape in every string when off.
+            all.push(LexRules {
+                backslash_escapes: true,
+                ..self
+            });
+        }
+        let mut unique = Vec::new();
+        for rules in all {
+            if !unique.contains(&rules) {
+                unique.push(rules);
+            }
+        }
+        unique
+    }
 
     /// The rules an engine starts from, before a session says more (MySQL's
     /// `NO_BACKSLASH_ESCAPES`): for text written while no session is open.
@@ -149,6 +190,12 @@ pub fn lex(source: &str, rules: LexRules) -> Vec<Token> {
     tokens
 }
 
+/// A space to every server: ASCII whitespace and the vertical tab, which
+/// PostgreSQL and MySQL both skip between tokens.
+fn is_space(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0x0b
+}
+
 fn is_word_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
@@ -164,16 +211,20 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
     let byte = bytes[start];
     let peek = |offset: usize| bytes.get(start + offset).copied();
 
-    if byte.is_ascii_whitespace() {
-        *pos = scan_while(bytes, start, |b| b.is_ascii_whitespace());
+    if is_space(byte) {
+        *pos = scan_while(bytes, start, is_space);
         return TokenKind::Whitespace;
     }
-    // `--` starts a comment. MySQL requires whitespace after it, and
-    // accepting `--x` as a comment there would hide `a--b` arithmetic.
+    // `--` starts a comment. MySQL requires a space or a control character
+    // after it (a vertical tab, a NUL…: what the server takes), and
+    // accepting `--x` as a comment there would hide `a--b` arithmetic. It
+    // ends at a line feed; PostgreSQL ends it at a carriage return as well
+    // (its scanner's `non_newline` is `[^\n\r]`).
     if byte == b'-' && peek(1) == Some(b'-') {
         let needs_space = rules.hash_comments;
-        if !needs_space || peek(2).is_none_or(|b| b.is_ascii_whitespace()) {
-            *pos = scan_while(bytes, start, |b| b != b'\n');
+        if !needs_space || peek(2).is_none_or(|b| is_space(b) || b.is_ascii_control()) {
+            let ends = |b: u8| b == b'\n' || (rules.return_ends_comments && b == b'\r');
+            *pos = scan_while(bytes, start, |b| !ends(b));
             return TokenKind::LineComment;
         }
     }
@@ -578,6 +629,49 @@ mod tests {
         assert_eq!(
             kinds("\"a;b\" `c;d`", LexRules::MYSQL),
             vec![(String, "\"a;b\""), (QuotedIdent, "`c;d`")]
+        );
+    }
+
+    /// Where each server ends a `--` comment and what it skips as a space
+    /// (K86): PostgreSQL at a line feed or a carriage return, MySQL and
+    /// SQLite at a line feed; MySQL starts one at `--` and a control
+    /// character; a vertical tab is a space.
+    #[test]
+    fn comments_end_where_the_server_ends_them() {
+        let comment = |sql: &str, rules| {
+            lex(sql, rules)
+                .into_iter()
+                .find(|token| token.kind == TokenKind::LineComment)
+                .map(|token| sql[token.range].to_string())
+        };
+        assert_eq!(
+            comment("-- a\rb\nc", LexRules::POSTGRES).as_deref(),
+            Some("-- a")
+        );
+        assert_eq!(
+            comment("-- a\rb\nc", LexRules::MYSQL).as_deref(),
+            Some("-- a\rb")
+        );
+        assert_eq!(
+            comment("-- a\rb\nc", LexRules::SQLITE).as_deref(),
+            Some("-- a\rb")
+        );
+        assert_eq!(
+            comment("1 --\u{b}x\n", LexRules::MYSQL).as_deref(),
+            Some("--\u{b}x")
+        );
+        assert_eq!(
+            comment("1 --\u{1}x\n", LexRules::MYSQL).as_deref(),
+            Some("--\u{1}x")
+        );
+        assert_eq!(comment("1--1", LexRules::MYSQL), None);
+        let spaced: Vec<TokenKind> = lex("a\u{b}b", LexRules::MYSQL)
+            .into_iter()
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(
+            spaced,
+            [TokenKind::Word, TokenKind::Whitespace, TokenKind::Word]
         );
     }
 }

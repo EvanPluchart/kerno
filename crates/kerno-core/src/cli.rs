@@ -8,7 +8,7 @@
 //! printed, logged, or put on a command line by Kerno.
 //!
 //! [`run`] does the work without parsing or printing, for an MCP server to
-//! wrap (K86); [`args`] reads the command line and [`print`] the answers.
+//! wrap (K87); [`args`] reads the command line and [`print`] the answers.
 
 mod args;
 mod guard;

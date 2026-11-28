@@ -119,13 +119,26 @@ impl Filter {
         }
         let raw = self.raw.trim();
         if !raw.is_empty() {
-            // One statement goes to the server, whatever is typed here.
-            if lex(raw, dialect.lex_rules())
-                .iter()
-                .any(|token| token.kind == TokenKind::Semicolon)
-            {
+            // One statement goes to the server, whatever is typed here: no
+            // `;` under any reading the session's settings allow, no comment
+            // MySQL runs (K86).
+            let rules = dialect.lex_rules();
+            let ends = |rules| {
+                lex(raw, rules).iter().any(|token| {
+                    let text = &raw[token.range.clone()];
+                    token.kind == TokenKind::Semicolon
+                        || (rules.hash_comments
+                            && token.kind == TokenKind::BlockComment
+                            && (text.starts_with("/*!")
+                                || text
+                                    .get(..4)
+                                    .is_some_and(|start| start.eq_ignore_ascii_case("/*m!"))))
+                })
+            };
+            if rules.readings().into_iter().any(ends) {
                 return Err(Error::Config(
-                    "the filter is one condition: remove the \";\"".into(),
+                    "the filter is one condition: remove the \";\" (or the comment the server runs)"
+                        .into(),
                 ));
             }
             // On lines of its own, so that a trailing `--` comment ends
@@ -691,6 +704,27 @@ mod tests {
     fn what_cannot_be_a_filter_is_refused() {
         let refused = |filter: Result<Option<String>>| filter.unwrap_err().to_string();
         assert!(refused(where_of(vec![], "1=1; drop table t")).contains("remove the \";\""));
+        // A `;` that another reading of the session's settings ends a
+        // string before, a `--` that PostgreSQL ends at a carriage return,
+        // a comment MySQL runs: the server would read a second statement.
+        let filter = |dialect: &dyn Dialect, raw: &str| {
+            Filter {
+                conditions: Vec::new(),
+                raw: raw.into(),
+            }
+            .where_sql(dialect, &columns())
+        };
+        for (dialect, raw) in [
+            (Engined(Engine::MySql), "name = 'a\\'; delete from t; -- '"),
+            (Engined(Engine::Postgres), "1 = 1 -- x\r; delete from t"),
+            (Engined(Engine::MySql), "1 = 1 /*! ; delete from t */"),
+            (Engined(Engine::MariaDb), "1 = 1 /*M! ; delete from t */"),
+        ] {
+            assert!(
+                refused(filter(&dialect, raw)).contains("one condition"),
+                "{raw:?}"
+            );
+        }
         // A semicolon inside a string is a character like another.
         assert!(where_of(vec![], "\"full name\" = 'a;b'").is_ok());
         assert!(refused(where_of(vec![Condition::equals("nope", "1")], "")).contains("no column"));

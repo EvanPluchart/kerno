@@ -114,7 +114,70 @@ const QUERY_WORDS: &[&str] = &[
 /// comment and without any, and it writes or destroys as soon as one of
 /// the two readings does (C21). What it is (`kind`, `returns_rows`) is the
 /// reading with the comments.
+///
+/// The same goes for the ways a session's settings may make the server
+/// read the text ([`LexRules::readings`]): where a quote Kerno reads as
+/// escaped ends a string for the server, what follows is SQL to it, and
+/// the statement writes or destroys as soon as one reading does (K86).
 pub fn classify(statement: &str, rules: LexRules) -> StatementClass {
+    let mut class = classify_reading(statement, rules);
+    for other in rules.readings().into_iter().skip(1) {
+        let more = classify_reading(statement, other);
+        class.writes |= more.writes;
+        class.destructive |= more.destructive;
+    }
+    class
+}
+
+/// Whether `statement` would make the session stop being read-only, or a
+/// later transaction of it (K86): a `READ WRITE` transaction mode (`SET
+/// SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`, MySQL's `SET
+/// [SESSION] TRANSACTION READ WRITE`, `BEGIN` or `START TRANSACTION READ
+/// WRITE`), a `SET` of a read-only setting (`default_transaction_read_only`,
+/// `transaction_read_only`, `tx_read_only`, `@@session.…`), SQLite's
+/// `PRAGMA query_only` given a value, and PostgreSQL's `set_config` of one.
+/// Such a statement writes nothing, so [`classify`] does not count it as a
+/// write; a read-only connection refuses it all the same, since the
+/// server's read-only session is what stops a function that writes. Read
+/// under every reading of the text.
+pub fn leaves_read_only(statement: &str, rules: LexRules) -> bool {
+    const SETTINGS: [&str; 4] = [
+        "default_transaction_read_only",
+        "transaction_read_only",
+        "tx_read_only",
+        "query_only",
+    ];
+    rules.readings().into_iter().any(|rules| {
+        let tokens = nested_tokens(statement, rules);
+        let named = |token: &Tok| {
+            let text = token
+                .text
+                .trim_matches(['"', '`', '\''])
+                .to_ascii_lowercase();
+            SETTINGS.iter().any(|setting| text.ends_with(setting))
+        };
+        let read_write = tokens
+            .windows(2)
+            .any(|pair| pair[0].is("READ") && pair[1].is("WRITE"));
+        let first = tokens.first();
+        let sets = first.is_some_and(|first| first.is_any(&["SET", "PRAGMA"]))
+            && tokens.iter().skip(1).any(&named)
+            && (!first.is_some_and(|first| first.is("PRAGMA"))
+                || tokens
+                    .iter()
+                    .any(|token| is_punct(token, "=") || is_punct(token, "(")));
+        let configured = tokens
+            .windows(2)
+            .any(|pair| pair[0].is("SET_CONFIG") && is_punct(&pair[1], "("))
+            && tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::String && named(token));
+        read_write || sets || configured
+    })
+}
+
+/// [`classify`] under one set of rules.
+fn classify_reading(statement: &str, rules: LexRules) -> StatementClass {
     let tokens = nested_tokens(statement, rules);
     let mut class = classify_all(&tokens, rules);
     if let Some(skipped) = without_versioned(&tokens) {
@@ -328,7 +391,11 @@ fn collect<'a>(
         let text = &source[token.range];
         match token.kind {
             TokenKind::BlockComment if rules.hash_comments => {
-                let (code, mariadb) = match text.strip_prefix("/*M!") {
+                // `/*m!` as MariaDB's own: when in doubt, read as run.
+                let mariadb_code = text
+                    .strip_prefix("/*M!")
+                    .or_else(|| text.strip_prefix("/*m!"));
+                let (code, mariadb) = match mariadb_code {
                     Some(code) => (Some(code), true),
                     None => (text.strip_prefix("/*!"), false),
                 };
@@ -1173,7 +1240,9 @@ mod tests {
 
     const MYSQL: &[Case] = &[
         ("# first\nSELECT 1", Select, F, F, T),
-        ("SELECT 'it\\'s; DROP TABLE t'", Select, F, F, T),
+        // A session with NO_BACKSLASH_ESCAPES ends the string at `\'`: the
+        // server then reads a DROP (K86, the most severe reading counts).
+        ("SELECT 'it\\'s; DROP TABLE t'", Select, T, T, T),
         ("SELECT \"drop table t\"", Select, F, F, T),
         ("SELECT `update` FROM `delete`", Select, F, F, T),
         ("SELECT 5--3", Select, F, F, T),
@@ -1467,5 +1536,95 @@ mod tests {
             single_table_select("select id from t straight_join u", LexRules::MYSQL),
             Some("joins tables")
         );
+    }
+
+    /// Texts the server reads otherwise than Kerno's default rules did
+    /// (K86): each is now a write, or destructive, under every reading the
+    /// session's settings allow, so a read-only connection refuses it and a
+    /// production one asks.
+    #[test]
+    fn what_the_server_runs_is_what_counts() {
+        use crate::sql::split_statements;
+        let pg = LexRules::POSTGRES;
+        // PostgreSQL ends `--` at a carriage return: the rest is statements.
+        let hidden = "select 1 as a -- x\r; commit; set session characteristics as transaction \
+                      read write; commit; delete from t where id = 2; select 1\n, 2";
+        for rules in pg.readings() {
+            assert!(split_statements(hidden, rules).len() > 1, "{rules:?}");
+            assert!(classify(hidden, rules).writes, "{rules:?}");
+        }
+        // MySQL with NO_BACKSLASH_ESCAPES: the string ends at `\'`.
+        let escaped =
+            "select 'a\\'; set session transaction read write; delete from t where id = 2; -- '";
+        let my = LexRules::MYSQL;
+        for rules in my.readings() {
+            assert!(classify(escaped, rules).writes, "{rules:?}");
+        }
+        // ANSI_QUOTES: `"…"` is a name, its backslash no escape.
+        let quoted = "select \"a\\\"; delete from t; -- \"";
+        let class = classify(quoted, my);
+        assert!(class.writes && class.destructive, "{class:?}");
+        // MySQL ends `--` at a control character: no WHERE is left.
+        for control in ["\u{b}", "\u{1}", "\u{0}"] {
+            let sql = format!("update t set a = 9 --{control} where id = 3");
+            let class = classify(&sql, my);
+            assert!(class.writes && class.destructive, "{sql:?}: {class:?}");
+        }
+        // MariaDB's comment, in either case, read as run.
+        for comment in [
+            "/*M! delete from t */",
+            "/*m! delete from t */",
+            "/*m!100100 delete from t */",
+        ] {
+            let class = classify(comment, my);
+            assert!(class.writes && class.destructive, "{comment}: {class:?}");
+        }
+        // What no setting reads otherwise is as before.
+        for (sql, rules) in [
+            ("select 'it\\'s'", my),
+            ("select 'C:\\temp'", pg),
+            ("select \"a\" from t", pg),
+        ] {
+            assert!(!classify(sql, rules).writes, "{sql}");
+        }
+    }
+
+    /// What would leave the read-only session, refused on a read-only
+    /// connection (K86); what only reads a setting is not.
+    #[test]
+    fn what_leaves_a_read_only_session_is_told() {
+        let (pg, my, lite) = (LexRules::POSTGRES, LexRules::MYSQL, LexRules::SQLITE);
+        for (sql, rules) in [
+            ("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", pg),
+            ("set default_transaction_read_only = off", pg),
+            ("SET transaction_read_only TO false", pg),
+            ("begin read write", pg),
+            ("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE", pg),
+            ("start transaction read write", pg),
+            (
+                "select set_config('default_transaction_read_only', 'off', false)",
+                pg,
+            ),
+            ("SET SESSION TRANSACTION READ WRITE", my),
+            ("set transaction read write", my),
+            ("START TRANSACTION READ WRITE", my),
+            ("set @@session.transaction_read_only = 0", my),
+            ("SET SESSION tx_read_only = OFF", my),
+            ("pragma query_only = 0", lite),
+            ("PRAGMA query_only(false)", lite),
+        ] {
+            assert!(leaves_read_only(sql, rules), "{sql}");
+        }
+        for (sql, rules) in [
+            ("show transaction_read_only", pg),
+            ("select current_setting('transaction_read_only')", pg),
+            ("set search_path = public", pg),
+            ("begin", pg),
+            ("start transaction read only", my),
+            ("select @@session.transaction_read_only", my),
+            ("pragma query_only", lite),
+        ] {
+            assert!(!leaves_read_only(sql, rules), "{sql}");
+        }
     }
 }

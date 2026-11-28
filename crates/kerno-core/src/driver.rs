@@ -123,13 +123,15 @@ pub trait Session: Send + Sync + 'static {
     /// Checks the connection is alive with a round trip.
     async fn ping(&self) -> Result<()>;
 
-    /// Has the server read `sql` without running it, and fails unless it is
-    /// one statement: PostgreSQL and MySQL prepare it (a prepared statement
-    /// holds one), SQLite compiles it and checks that nothing follows. The
-    /// command line runs only what the server itself reads as one statement
-    /// (K83, D-149), whatever Kerno's own reading of the text. An engine
-    /// that cannot tell says so, and the command line runs nothing.
-    async fn one_statement(&self, _sql: &str) -> Result<()> {
+    /// Has the server read `sql` without running it: `true` when it reads one
+    /// statement, `false` when it reads several, an error when it cannot
+    /// tell (it refused the text for another reason, or the engine has no
+    /// way). PostgreSQL and MySQL prepare it (a prepared statement holds
+    /// one), SQLite compiles it and checks that nothing follows. The command
+    /// line runs only what the server takes as one statement (K83, D-149);
+    /// the app checks a statement it would send unasked to a read-only or a
+    /// careful connection (K86, D-152).
+    async fn one_statement(&self, _sql: &str) -> Result<bool> {
         Err(crate::Error::Unsupported(
             "this engine cannot check that a text is one statement".into(),
         ))

@@ -384,7 +384,7 @@ fn runs_as_sql(source: &str, token: &Token, rules: LexRules) -> bool {
     let text = &source[token.range.clone()];
     rules.hash_comments
         && token.kind == TokenKind::BlockComment
-        && (text.starts_with("/*!") || text.starts_with("/*M!"))
+        && (text.starts_with("/*!") || text.starts_with("/*M!") || text.starts_with("/*m!"))
 }
 
 /// Records the statement in `segment`, if it holds one.

@@ -44,7 +44,7 @@ use kerno_core::environment;
 use kerno_core::schema::{DatabaseInfo, RelationKind, TableRef, TableStructure};
 use kerno_core::sql::{
     ApplyFailure, CellValue, RowChange, RowSql, StatementClass, StatementKind, TxCommand,
-    apply_edits, apply_edits_in_transaction, classify,
+    apply_edits, apply_edits_in_transaction, classify, leaves_read_only,
 };
 use kerno_core::sql::{
     LexRules, Param, ParamKey, ParamValue, bind_params, change_case, find_params, format_cleanly,
@@ -442,6 +442,39 @@ const MOVED_AWAY: &str = "The tab now runs on another connection or database tha
 
 /// Why a statement that writes was not sent on the read-only connection
 /// named `connection`.
+/// What a read-only connection says of a statement that would end its
+/// read-only session (K86).
+fn leaves_read_only_failure(connection: &str) -> Failure {
+    Failure {
+        message: format!(
+            "“{connection}” is a read-only connection: this statement would make its session \
+             able to write, and was not run."
+        ),
+        code: None,
+        detail: None,
+        hint: Some(
+            "The session stays read-only on the server; untick “Read-only” in the connection's \
+             settings to allow changes."
+                .into(),
+        ),
+        position: None,
+    }
+}
+
+/// What a read-only or careful connection says of a text the server reads
+/// as several statements where Kerno read one (K86).
+fn several_failure() -> Failure {
+    Failure {
+        message: "The server reads this as several statements, where Kerno read one: on a \
+                  read-only connection, or one whose environment asks first, it is not sent."
+            .into(),
+        code: None,
+        detail: None,
+        hint: Some("Run each statement on its own.".into()),
+        position: None,
+    }
+}
+
 fn read_only_failure(connection: &str) -> Failure {
     Failure {
         message: format!(
@@ -2544,18 +2577,39 @@ impl QueryTab {
             .collect();
         let name = saved.config.name.clone();
         let mut statements = statements;
-        if saved.config.read_only
-            && let Some(blocked) = classes.iter().position(|class| class.writes)
-        {
+        // A read-only connection refuses a write, and what would leave its
+        // read-only session (K86): that session is what stops a function
+        // that writes.
+        let refusal = |statement: &Statement, class: &StatementClass| {
+            if class.writes {
+                Some(read_only_failure(&name))
+            } else if leaves_read_only(&statement.sql, rules) {
+                Some(leaves_read_only_failure(&name))
+            } else {
+                None
+            }
+        };
+        let refusals: Vec<Option<Failure>> = match saved.config.read_only {
+            true => statements
+                .iter()
+                .zip(&classes)
+                .map(|(s, c)| refusal(s, c))
+                .collect(),
+            false => vec![None; statements.len()],
+        };
+        if let Some(blocked) = refusals.iter().position(Option::is_some) {
             if self.script.as_ref().is_none_or(|script| !script.active()) {
-                self.refuse_read_only(&statements[blocked].sql, &name, cx);
+                let failure = refusals[blocked]
+                    .clone()
+                    .unwrap_or_else(|| read_only_failure(&name));
+                self.refuse(statements[blocked].sql.clone(), failure, cx);
                 return;
             }
             // One target of a run on several connections (J14): each write
             // is refused in its place, and the reads still run.
-            for (statement, class) in statements.iter_mut().zip(&classes) {
-                if class.writes {
-                    statement.refused = Some(read_only_failure(&name));
+            for (statement, refused) in statements.iter_mut().zip(refusals) {
+                if refused.is_some() {
+                    statement.refused = refused;
                 }
             }
         }
@@ -2658,6 +2712,25 @@ impl QueryTab {
     }
 
     /// Shows why a statement was not run on a read-only connection.
+    /// Whether the tab's connection is read-only or its environment asks
+    /// before statements or writes run (production always): there the server
+    /// reads each statement before it is sent (K86, D-152).
+    fn careful(&self, cx: &App) -> bool {
+        let connections = self.connections.read(cx);
+        let Some(saved) =
+            (self.target.as_ref()).and_then(|target| connections.get(&target.connection))
+        else {
+            return false;
+        };
+        let settings = &AppState::get(cx).settings;
+        let environment =
+            environment::environment(&settings.environments, &saved.config.environment);
+        saved.config.read_only
+            || environment.rules.confirm_execute
+            || environment.rules.confirm_writes_twice
+            || environment.id == environment::PRODUCTION
+    }
+
     fn refuse_read_only(&mut self, statement: &str, connection: &str, cx: &mut Context<Self>) {
         self.refuse(statement.to_string(), read_only_failure(connection), cx);
     }
@@ -2892,6 +2965,7 @@ impl QueryTab {
         let explain = self.explain_mode;
         let rules = self.lex_rules(cx);
         let session = self.session(cx);
+        let careful = self.careful(cx);
         // A target of a run on several connections (J14) may go on after an
         // error, and frees its session when its last result is paged.
         let script = self.scripting().map(|script| {
@@ -3005,6 +3079,37 @@ impl QueryTab {
                     Some(analyze) => session.dialect().explain(&statement.sql, analyze),
                     None => statement.sql.clone(),
                 };
+                // On a read-only or careful connection the server reads the
+                // statement first: one it takes as several is not sent
+                // (K86). A statement it cannot prepare goes on as before.
+                if careful {
+                    let check = {
+                        let (session, sql) = (session.clone(), sent.clone());
+                        cx.update(|_, cx| {
+                            bridge::spawn(cx, async move { session.one_statement(&sql).await })
+                        })
+                    };
+                    let several = match check {
+                        Ok(check) => matches!(check.await, Ok(false)),
+                        Err(_) => return,
+                    };
+                    if several {
+                        let _ = this.update(cx, |this, cx| {
+                            this.push_pane(
+                                statement.sql.clone(),
+                                Outcome::Failed(several_failure()),
+                                None,
+                                None,
+                            );
+                            mark(index, Mark::Refused);
+                            if let Some(script) = this.scripting() {
+                                script.refused += 1;
+                            }
+                            cx.notify();
+                        });
+                        continue;
+                    }
+                }
                 let starting = {
                     let (session, sql) = (session.clone(), sent.clone());
                     cx.update(|_, cx| {

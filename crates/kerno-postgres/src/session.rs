@@ -569,14 +569,20 @@ impl Session for PgSession {
 
     /// The extended protocol's Parse takes one statement ("cannot insert
     /// multiple commands into a prepared statement"); nothing runs.
-    async fn one_statement(&self, sql: &str) -> Result<()> {
+    async fn one_statement(&self, sql: &str) -> Result<bool> {
         let link = self.link.lock().await;
         let client = link.client.as_ref().ok_or_else(closed)?;
-        client
-            .prepare(sql)
-            .await
-            .map(drop)
-            .map_err(connect::statement_error)
+        match client.prepare(sql).await {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error.as_db_error().is_some_and(|db| {
+                    db.code().code() == "42601" && db.message().contains("multiple commands")
+                }) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(connect::statement_error(error)),
+        }
     }
 
     async fn ping(&self) -> Result<()> {

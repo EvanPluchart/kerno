@@ -609,13 +609,25 @@ impl Session for MysqlSession {
     }
 
     /// A prepared statement holds one statement (the text protocol runs
-    /// several); it is closed again, nothing run. A statement the server
-    /// cannot prepare is refused too.
-    async fn one_statement(&self, sql: &str) -> Result<()> {
+    /// several); it is closed again, nothing run. The server says "syntax
+    /// error" (1064) for several statements as for one mistyped: several
+    /// when some reading of the text has a `;` outside its strings, else it
+    /// cannot tell.
+    async fn one_statement(&self, sql: &str) -> Result<bool> {
         let mut link = self.link.lock().await;
         let conn = link.begin()?;
         let outcome = match conn.prep(sql).await {
-            Ok(statement) => conn.close(statement).await,
+            Ok(statement) => conn.close(statement).await.map(|()| true),
+            Err(mysql_async::Error::Server(server))
+                if server.code == 1064
+                    && (LexRules::MYSQL.readings().into_iter()).any(|rules| {
+                        lex(sql, rules)
+                            .iter()
+                            .any(|token| token.kind == TokenKind::Semicolon)
+                    }) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error),
         };
         link.end();

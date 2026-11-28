@@ -1076,11 +1076,21 @@ fn the_server_takes_one_statement_and_runs_none() {
         let count = || run(&format!("SELECT count(*) FROM {TABLE}")).results[0].rows();
         run(&format!("CREATE TABLE {TABLE} (id int)"));
         let insert = format!("INSERT INTO {TABLE} VALUES (1)");
-        check(&insert).unwrap_or_else(|error| panic!("{engine:?}: {error}"));
-        check(&format!("{insert} -- the end")).unwrap();
+        assert!(check(&insert).unwrap_or_else(|error| panic!("{engine:?}: {error}")));
+        assert!(check(&format!("{insert} -- the end")).unwrap());
         for two in [format!("{insert}; {insert}"), format!("SELECT 1; {insert}")] {
-            assert!(check(&two).is_err(), "{engine:?}: {two}");
+            assert!(!check(&two).unwrap(), "{engine:?}: {two}");
         }
+        // A mistake in one statement is not "several": the server says why.
+        assert!(check("SELECT FROM WHERE 1 +").is_err(), "{engine:?}");
+        // What it costs, on this computer (D-152 gives the numbers).
+        let started = Instant::now();
+        for _ in 0..50 {
+            assert!(check(&format!("SELECT id FROM {TABLE} WHERE id > 0")).unwrap());
+        }
+        let each = started.elapsed() / 50;
+        eprintln!("one_statement on {engine:?}: {each:?} each");
+        assert!(each < Duration::from_millis(50), "{engine:?}: {each:?}");
         assert_eq!(
             count(),
             vec![vec![Some("0".to_string())]],
@@ -1134,7 +1144,8 @@ fn what_a_server_reads_otherwise_is_refused() {
             ),
             (
                 format!("update {TABLE} set a = 9 --\u{b} where id = 3"),
-                "control character",
+                // The comment MySQL reads is Kerno's too now (K86): no WHERE is left.
+                "can remove data for good",
             ),
             (
                 format!(
@@ -1151,10 +1162,12 @@ fn what_a_server_reads_otherwise_is_refused() {
             "select 'a\\'; set session transaction read write; delete from {TABLE} where id = 2; -- '"
         );
         let plain = format!("{name} plain");
+        // The classifier reads it every way the session's settings allow
+        // (K86) and sees the write before the split sees three statements.
         home.run(&["query", &plain, &hidden])
-            .failed(1, "holds 3 statements");
+            .failed(1, "only reads");
         home.run(&["query", &plain, &hidden, "--write"])
-            .failed(1, "holds 3 statements");
+            .failed(1, "cannot tell what this statement changes");
         assert_eq!(rows(engine), before, "{name}");
     }
     if servers().contains(&Engine::Postgres) {
