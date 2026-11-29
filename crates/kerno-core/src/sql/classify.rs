@@ -360,13 +360,27 @@ fn tsql_definition(tokens: &[Tok]) -> bool {
 /// function (`UPDATE(col)`). Read on the careful side: a word that only looks like a
 /// statement makes a read a write, never the other way (K88, D-154).
 fn tsql_statements(tokens: &[Tok], class: &mut StatementClass) {
+    // No read-only session stops these on the server (review of K88,
+    // D-156): `NEXT VALUE FOR` moves a sequence, and `OPENQUERY`,
+    // `OPENROWSET` and `OPENDATASOURCE` send a text to another server, which
+    // runs it whatever it does. At any depth.
+    let next_value = tokens
+        .windows(3)
+        .any(|three| three[0].is("NEXT") && three[1].is("VALUE") && three[2].is("FOR"));
+    let remote = tokens.windows(2).any(|pair| {
+        pair[0].is_any(&["OPENQUERY", "OPENROWSET", "OPENDATASOURCE"]) && is_punct(&pair[1], "(")
+    });
+    class.writes |= next_value || remote;
     for (index, token) in tokens.iter().enumerate() {
         if token.depth != 0 || token.kind != TokenKind::Word {
             continue;
         }
-        let called = tokens
-            .get(index + 1)
-            .is_some_and(|next| is_punct(next, "("));
+        // `UPDATE(col)` is a trigger's function; no other word of these
+        // lists is one (`EXEC (N'…')` runs its text).
+        let called = token.is("UPDATE")
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| is_punct(next, "("));
         if tsql_clause(tokens, index) || called {
             continue;
         }
@@ -1748,6 +1762,47 @@ mod tests {
         // The body of a definition is stored, not run.
         ("CREATE OR ALTER PROCEDURE p AS DELETE FROM t", Ddl, T, F, F),
         ("CREATE TABLE t (a int) DROP TABLE u", Ddl, T, T, F),
+        // Review of K88 (D-156): SQL Server 2022 ends a number at its first
+        // letter (`1INTO` is `1 INTO`, `0xDELETE` is `0xDE LETE`), takes a
+        // currency sign for money (`€1`), and skips every control character
+        // and twenty Unicode spaces between tokens; each was one statement
+        // to it that writes (`SHOWPLAN_XML`), or two.
+        ("SELECT b = 1INTO x", Select, T, F, F),
+        ("SELECT b = 1.5e+INTO x", Select, T, F, F),
+        ("SELECT b = 0x01INTO x", Select, T, F, F),
+        ("SELECT b = $.5INTO x", Select, T, F, F),
+        ("SELECT b = €1INTO x", Select, T, F, F),
+        ("SELECT 1EDELETE FROM t", Select, T, T, T),
+        ("SELECT 1 AS a\u{a0}INTO x", Select, T, F, F),
+        ("SELECT 1\u{3000}DELETE FROM t", Select, T, T, T),
+        ("SELECT 1 AS a\u{200b}DROP TABLE t", Select, T, T, T),
+        ("SELECT 0xDELETE FROM t", Select, F, F, T),
+        ("BEGIN\u{1}TRAN", Transaction(TxCommand::Begin), F, F, F),
+        // A label's colon is no parameter's: `l:DELETE` is a label, then a
+        // DELETE (two statements to the server after a SELECT).
+        ("SELECT 1 AS a l:DELETE FROM t", Select, T, T, T),
+        ("l:DELETE FROM t", Other, T, T, F),
+        // `EXEC (…)` runs its text: never a function.
+        ("SELECT 1 EXEC('DELETE FROM t')", Select, T, F, T),
+        ("IF UPDATE(a) SELECT 1", Other, T, F, F),
+        // No read-only session on the server: what moves a sequence or runs
+        // a text on another server is a write here.
+        ("SELECT NEXT VALUE FOR s", Select, T, F, T),
+        ("SELECT NEXT\u{1}VALUE\u{1}FOR s", Select, T, F, T),
+        (
+            "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'EXEC p') AS r",
+            Select,
+            T,
+            F,
+            T,
+        ),
     ];
 
     #[test]

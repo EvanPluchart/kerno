@@ -31,7 +31,7 @@ pub use generate::{
     RowSql, call_routine, delete_template, insert_template, rows_sql, select_template,
     update_template,
 };
-pub use lex::{LexRules, Token, TokenKind, lex};
+pub use lex::{LexRules, TSQL_SPACES, Token, TokenKind, lex};
 pub use params::{Param, ParamKey, ParamValue, bind_params, find_params};
 pub use split::{StatementSpan, split_statements, statement_at};
 pub use text::{

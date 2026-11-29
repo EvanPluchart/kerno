@@ -50,6 +50,12 @@ pub struct LexRules {
     /// batch, and `;` stays inside a `BEGIN … END` or `CASE … END` and inside
     /// a routine or view definition, whose body runs to the end of its batch.
     pub go_batches: bool,
+    /// SQL Server's token boundaries (review of K88, D-156): every control
+    /// character and [`TSQL_SPACES`] separate tokens, a character above ASCII
+    /// belongs to a name only when it is a letter or a digit (a currency sign
+    /// starts money: `€1`), and a number ends at its first letter but an
+    /// exponent's `e` (`1INTO` is `1 INTO`, `0xDELETE` is `0xDE LETE`).
+    pub tsql_tokens: bool,
 }
 
 impl LexRules {
@@ -69,6 +75,7 @@ impl LexRules {
         bracket_identifiers: false,
         national_strings: false,
         go_batches: false,
+        tsql_tokens: false,
     };
 
     /// MySQL and MariaDB.
@@ -87,6 +94,7 @@ impl LexRules {
         bracket_identifiers: false,
         national_strings: false,
         go_batches: false,
+        tsql_tokens: false,
     };
 
     /// SQLite: `"name"` and `` `name` `` quote names, strings have no
@@ -106,6 +114,7 @@ impl LexRules {
         bracket_identifiers: false,
         national_strings: false,
         go_batches: false,
+        tsql_tokens: false,
     };
 
     /// SQL Server (T-SQL): `[name]` and `"name"` quote names (`"…"` is a
@@ -129,6 +138,7 @@ impl LexRules {
         bracket_identifiers: true,
         national_strings: true,
         go_batches: true,
+        tsql_tokens: true,
     };
 
     /// Every way a server of these rules may read a text, these rules
@@ -271,6 +281,66 @@ fn is_word_part(byte: u8) -> bool {
     is_word_start(byte) || byte.is_ascii_digit() || byte == b'$'
 }
 
+/// What SQL Server 2022 skips between tokens above ASCII, besides every
+/// control character: `SELECT 1 AS a<c>SELECT 2` is two statements for
+/// exactly these code points of planes 0 and 1 (scanned on the server in
+/// the review of K88, D-156).
+pub const TSQL_SPACES: [char; 20] = [
+    '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+    '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{200b}', '\u{2028}',
+    '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+];
+
+fn is_tsql_space(c: char) -> bool {
+    ('\u{0}'..=' ').contains(&c) || TSQL_SPACES.contains(&c)
+}
+
+/// A character of a T-SQL name after its first: ASCII letters, digits, `_`
+/// and `$`, and the letters and digits of every script.
+fn is_tsql_word_part(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && c.is_alphanumeric())
+}
+
+/// The end of the run of characters from `from` that `keep` takes.
+fn scan_chars(source: &str, from: usize, keep: impl Fn(char) -> bool) -> usize {
+    source[from..]
+        .char_indices()
+        .find(|&(_, c)| !keep(c))
+        .map_or(source.len(), |(at, _)| from + at)
+}
+
+/// The end of a T-SQL number at `start` (a digit), as SQL Server 2022
+/// reads it: `0x` and hexadecimal digits, or digits, a `.` and digits, then
+/// `e` or `E`, a sign and digits, each part possibly empty (`1e+INTO` is
+/// `1e+` then `INTO`).
+fn scan_tsql_number(bytes: &[u8], start: usize) -> usize {
+    let digits = |from: usize, hex: bool| {
+        let mut end = from;
+        while bytes.get(end).is_some_and(|b| match hex {
+            true => b.is_ascii_hexdigit(),
+            false => b.is_ascii_digit(),
+        }) {
+            end += 1;
+        }
+        end
+    };
+    if bytes[start] == b'0' && matches!(bytes.get(start + 1), Some(b'x' | b'X')) {
+        return digits(start + 2, true);
+    }
+    let mut end = digits(start, false);
+    if bytes.get(end) == Some(&b'.') {
+        end = digits(end + 1, false);
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        end = digits(end, false);
+    }
+    end
+}
+
 /// Advances `pos` past one token and returns its kind.
 fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
     let bytes = source.as_bytes();
@@ -278,6 +348,22 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
     let byte = bytes[start];
     let peek = |offset: usize| bytes.get(start + offset).copied();
 
+    if rules.tsql_tokens {
+        let c = source[start..].chars().next().unwrap_or_default();
+        if is_tsql_space(c) {
+            *pos = scan_chars(source, start, is_tsql_space);
+            return TokenKind::Whitespace;
+        }
+        if byte.is_ascii_digit() {
+            *pos = scan_tsql_number(bytes, start);
+            return TokenKind::Number;
+        }
+        // Above ASCII only a letter or a digit is a name's (`€` is money's).
+        if !c.is_ascii() && !c.is_alphanumeric() {
+            *pos = start + c.len_utf8();
+            return TokenKind::Punct;
+        }
+    }
     if is_space(byte) {
         *pos = scan_while(bytes, start, is_space);
         return TokenKind::Whitespace;
@@ -351,7 +437,14 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
             *pos = start + 2;
             return TokenKind::Punct;
         }
-        if peek(1).is_some_and(is_word_start) {
+        // T-SQL: `name:` right after its name ends a label, and what follows
+        // is the next statement (`l:DELETE FROM t`), not a parameter.
+        let label = rules.tsql_tokens
+            && source[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_tsql_word_part);
+        if !label && peek(1).is_some_and(is_word_start) {
             *pos = scan_while(bytes, start + 1, is_word_part);
             return TokenKind::NamedParam;
         }
@@ -379,7 +472,10 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
         return TokenKind::Number;
     }
     if is_word_start(byte) {
-        let end = scan_while(bytes, start, is_word_part);
+        let end = match rules.tsql_tokens {
+            true => scan_chars(source, start, is_tsql_word_part),
+            false => scan_while(bytes, start, is_word_part),
+        };
         // PostgreSQL Unicode escapes: U&'...' strings and U&"..." names.
         if end == start + 1
             && (byte == b'U' || byte == b'u')
@@ -892,5 +988,65 @@ mod tests {
         assert_eq!(readings.len(), 2);
         assert!(readings.iter().any(|rules| rules.double_quoted_strings));
         assert_eq!(LexRules::of(crate::config::Engine::SqlServer), ms);
+    }
+
+    /// Review of K88 (D-156): what SQL Server 2022 skips between tokens and
+    /// where it ends a number, scanned on the server (`SELECT 1 AS a<c>SELECT
+    /// 2` for every code point of planes 0 and 1: two statements for exactly
+    /// these; `SELECT b = <number>INTO x`: one `SELECT INTO`).
+    #[test]
+    fn t_sql_spaces_and_numbers_end_where_the_server_ends_them() {
+        let ms = LexRules::MSSQL;
+        let mut spaces: Vec<char> = (0u8..=0x20).map(char::from).collect();
+        spaces.extend(TSQL_SPACES);
+        for space in spaces {
+            let source = format!("a{space}INTO");
+            assert_eq!(
+                kinds(&source, ms),
+                vec![(Word, "a"), (Word, "INTO")],
+                "U+{:04X}",
+                u32::from(space)
+            );
+        }
+        for (number, rest) in [
+            ("1", "INTO"),
+            ("1.5", "INTO"),
+            ("1.", "INTO"),
+            ("1e", "INTO"),
+            ("1E+", "INTO"),
+            ("1.5e-3", "INTO"),
+            ("1e1", "eINTO"),
+            ("0x01", "INTO"),
+            ("0x", "INTO"),
+            ("0xDE", "LETE"),
+            ("0x0", "xINTO"),
+            ("1", "_DELETE"),
+        ] {
+            let source = format!("{number}{rest}");
+            assert_eq!(
+                kinds(&source, ms),
+                vec![(Number, number), (Word, rest)],
+                "{source}"
+            );
+        }
+        // A currency sign is money's, a letter of any script a name's.
+        assert_eq!(
+            kinds("€1INTO é1", ms),
+            vec![(Punct, "€"), (Number, "1"), (Word, "INTO"), (Word, "é1")]
+        );
+        // A label's colon ends the label; elsewhere `:name` is a parameter.
+        assert_eq!(
+            kinds("l:DELETE = :id", ms),
+            vec![
+                (Word, "l"),
+                (Punct, ":"),
+                (Word, "DELETE"),
+                (Punct, "="),
+                (NamedParam, ":id")
+            ]
+        );
+        // The other engines read as before: a number runs on, a letter of
+        // any byte above ASCII is a name's.
+        assert_eq!(kinds("1INTO a\u{a0}b", LexRules::POSTGRES).len(), 2);
     }
 }

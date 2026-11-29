@@ -1624,6 +1624,15 @@ mod tests {
                 Refusal::SideEffect("next value for".into()),
             ),
             ("select 1\nGO\nselect 2", Refusal::Several(2)),
+            // Review of K88 (D-156): one statement to SQL Server, a read to
+            // Kerno's old lexer.
+            ("select b = 1into kerno_test_x", Refusal::Writes),
+            ("select b = €1into kerno_test_x", Refusal::Writes),
+            ("select 1 as a\u{a0}into kerno_test_x", Refusal::Writes),
+            (
+                "select next\u{a0}value\u{2028}for shop.invoice_number_seq",
+                Refusal::SideEffect("next value for".into()),
+            ),
         ] {
             assert_eq!(refused(statement(sql, ms, false)), refusal, "{sql:?}");
         }
@@ -1637,6 +1646,19 @@ mod tests {
             Refusal::NotUnderstood
         );
         assert!(statement("update t set a = 1 where id = 1", ms, true).is_ok());
+        // One statement to the server (`INSERT … EXEC`), whose text it runs:
+        // what it changes is not the rows the insert counts (D-156).
+        for sql in [
+            "insert into t exec('delete from u')",
+            "insert into t execute dbo.p",
+            "insert into t select 1 waitfor delay '00:01'",
+        ] {
+            assert_eq!(
+                refused(statement(sql, ms, true)),
+                Refusal::NotUnderstood,
+                "{sql}"
+            );
+        }
     }
 
     /// A read is sent to a read-only session, with `--write` too: only a

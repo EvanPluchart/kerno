@@ -2406,3 +2406,14 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   one and says what was lost; `PRINT` is not shown. Both are tiberius-ng's to fix (K88's report).
 - Tests: 13 unit and 11 integration tests in the driver, 9 new unit tests in the core, each seen failing under a
   mutation; the suites of every crate touched pass.
+
+## 2026-11-29 — Review of K88: SQL Server's tokens, where the server ends them (D-156)
+
+- An adversarial review of SQL Server's first commit on `kerno-mssql`. Four shapes the server read as one
+  statement that writes, and Kerno as a read: a Unicode space (twenty of them, scanned on the server, and every
+  control character) glued to a name (`a INTO t`), a number running over a word (`1INTO t`, `1EDELETE`), a
+  currency sign taken for a letter (`€1INTO t`), a label's colon taken for a parameter (`l:DELETE`). A read-only
+  connection and `kerno query` without `--write` ran the `SELECT INTO`. The lexer now ends T-SQL's tokens as the
+  server does (`LexRules::tsql_tokens`), tested against the server for every shape.
+- The classifier: `EXEC (…)` is a statement, `NEXT VALUE FOR` and `OPENQUERY`/`OPENROWSET`/`OPENDATASOURCE` are
+  writes on SQL Server (no read-only session stops them); `kerno query --write` refuses `INSERT … EXEC`.

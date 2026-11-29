@@ -4457,6 +4457,50 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
+
+An adversarial review of D-154 on `kerno-mssql`. SQL Server has no read-only session, so Kerno's reading of a
+text is the only guard of a read-only or production connection and of the command line; the server's own count
+of statements (`SHOWPLAN_XML`, D-154) stops a second statement, not a first one that writes while Kerno reads it
+as a read. Every finding below was one statement to the server (its plan says so) that Kerno read otherwise.
+
+- **What the server skips between tokens.** Scanned on the server (`SELECT 1 AS a<c>SELECT 2` for every code
+  point of planes 0 and 1, through FreeTDS's `tsql` and through the driver): two statements for every control
+  character U+0000 to U+001F (NUL included, which ends no `--` comment) and for exactly twenty code points above
+  ASCII, `TSQL_SPACES` (U+0085, U+00A0, U+1680, U+2000 to U+200B, U+2028, U+2029, U+202F, U+205F, U+3000). Kerno
+  took the ones above ASCII for letters of a name: `SELECT 1 AS a INTO t` with a no-break space was one
+  `SELECT INTO` to the server, a read to Kerno, run by a read-only connection and by `kerno query` without
+  `--write`; `SELECT 1 DROP TABLE t` with an ideographic space was not asked before. A `--` comment ends at a line
+  feed or a carriage return only (U+0085, U+2028 and the rest end none: tried).
+- **Where a number ends.** SQL Server reads `0x` and hexadecimal digits, or digits, `.`, digits, then `e`, a sign
+  and digits, each part possibly empty, and stops at the next character: `SELECT b = 1INTO t` is a `SELECT INTO`
+  (also `1.5e+INTO`, `0x01INTO`, `0xINTO`, `1.INTO`), `SELECT 1EDELETE FROM t` two statements, `0xDELETE` the
+  binary `0xDE` named `LETE`. Kerno's number ran over every letter. A currency sign starts money (`€1INTO`,
+  `£`, `¥`), which Kerno read as a letter.
+- **A label's colon.** `l:DELETE FROM t` is the label `l` and a `DELETE` (labels have no plan: one statement);
+  Kerno read `:DELETE` as a parameter, hiding the `DELETE` from its confirmation (and, after a `SELECT`, from the
+  classifier entirely; the server's count refused that one).
+- **The fix, in the lexer** (`LexRules::tsql_tokens`, `MSSQL` only: the other engines' tokens are byte for byte
+  what they were, a test says so): those characters are spaces; above ASCII only a letter or a digit belongs to a
+  name (anything else is a token of its own, so a word Kerno knows is never glued to a sign it does not); a number
+  ends as the server's does; a `:` right after a name is a label's. `kerno_ends_tokens_where_the_server_does`
+  asks the server for every space, number and label shape and fails if Kerno reads one otherwise.
+- **The classifier** (T-SQL only): `EXEC (…)` and `EXECUTE (…)` are statements, never functions (only
+  `UPDATE(col)` of a trigger is one); `NEXT VALUE FOR` (it moves a sequence) and `OPENQUERY`, `OPENROWSET`,
+  `OPENDATASOURCE` (another server runs their text) are writes, at any depth: there is no read-only session to
+  stop them, and the app's read-only connections ran them (the command line's guard already refused them).
+- **The command line with `--write`**: `INSERT … EXEC (…)` is one statement to the server whose text or
+  procedure runs, outside what `--max-changes` counts; a write now refuses every word of `NOT_IN_A_TSQL_READ`
+  (`EXEC`, `WAITFOR`, `BACKUP`, `DBCC`, `KILL` …) after its first, as it refused `DROP` or `CALL`.
+- **Held, tried on the server**: nested `/* /* */ */` (both nest), quotes, brackets and `--` inside a block
+  comment and `/*` inside a line comment (both ignore them), `[a]]b]`, `N'…'`, `''`, a `\` line continuation in a
+  string or a binary literal (Kerno sees more, never less), quote and semicolon look-alikes (U+2018, U+FF07,
+  U+201C, U+037E, U+FF1B: syntax errors to the server), `"…"` under `QUOTED_IDENTIFIER` on and off (both readings
+  give a quoted token the same extent, so only its kind differs; `SET QUOTED_IDENTIFIER OFF` has no plan and is
+  counted as nothing, the setting staying for the session), a `CREATE VIEW` or `FUNCTION` followed by anything
+  (the server refuses the batch). `CREATE SCHEMA s CREATE TABLE … GRANT …` gives no plan at all and no error:
+  `one_statement` answers "not one", refused on the careful side; nothing of it ran (checked in the catalog).
+
 ## D-154 — SQL Server, parts S0 and S1: the test server, the core's new engine, the driver's core (K88; 2026-11-29)
 
 The owner's yes of 2026-11-29 ("oui aux trois pour SQL Server et Oracle") covers `tiberius-ng`, `ACCEPT_EULA=Y`

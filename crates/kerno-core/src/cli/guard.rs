@@ -470,9 +470,12 @@ pub fn check(
             Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => false,
         };
         let after_on = words[at - 1].is("ON") && (!tsql || action());
+        // `INSERT … EXEC` is one statement that runs a text or a procedure
+        // (review of K88, D-156).
+        let tsql_word = tsql && NOT_IN_A_TSQL_READ.contains(&word.text.as_str());
         word.kind == TokenKind::Word
             && !after_on
-            && NOT_IN_A_WRITE.contains(&word.text.as_str())
+            && (NOT_IN_A_WRITE.contains(&word.text.as_str()) || tsql_word)
             && !allowed.contains(&word.text.as_str())
     });
     if foreign {

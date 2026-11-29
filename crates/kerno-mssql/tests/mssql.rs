@@ -738,6 +738,84 @@ async fn the_command_line_runs_one_read_and_says_there_is_no_read_only_session()
     session.close().await;
 }
 
+/// Review of K88 (D-156): Kerno ends tokens where SQL Server does. The
+/// server skips every control character and the twenty spaces of
+/// `TSQL_SPACES` between tokens, ends a number at its first letter and takes
+/// a currency sign for money: a text it reads as ONE statement that writes
+/// (`SELECT … INTO`, `NEXT VALUE FOR`) was a read to Kerno, which a read-only
+/// connection and the command line then ran, the server's count being one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kerno_ends_tokens_where_the_server_does() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let rules = session.dialect().lex_rules();
+    let mut spaces: Vec<char> = (0u8..=0x20).map(char::from).collect();
+    spaces.extend(kerno_core::sql::TSQL_SPACES);
+    for space in spaces {
+        let sql = format!("SELECT 1 AS a{space}SELECT 2 AS b");
+        let two = session.one_statement(&sql).await;
+        assert!(
+            matches!(two, Ok(false)),
+            "U+{:04X}: {two:?}",
+            u32::from(space)
+        );
+        assert!(
+            kerno_core::sql::split_statements(&sql, rules).len() == 1
+                && classify_reads_two(&sql, rules),
+            "U+{:04X}",
+            u32::from(space)
+        );
+    }
+    // Not spaces to the server: part of a name, or not SQL at all.
+    for other in ['é', '\u{feff}', '\u{7f}'] {
+        let sql = format!("SELECT 1 AS a{other}SELECT 2 AS b");
+        assert!(
+            !matches!(session.one_statement(&sql).await, Ok(false)),
+            "{other:?}"
+        );
+    }
+    for sql in [
+        "SELECT b = 1INTO #kerno_test_k88",
+        "SELECT b = 1.5e+INTO #kerno_test_k88",
+        "SELECT b = 0x01INTO #kerno_test_k88",
+        "SELECT b = €1INTO #kerno_test_k88",
+        "SELECT 1 AS b\u{a0}INTO #kerno_test_k88",
+        "SELECT NEXT\u{2028}VALUE FOR shop.invoice_number_seq AS n",
+    ] {
+        assert!(session.one_statement(sql).await.unwrap(), "one: {sql:?}");
+        assert!(kerno_core::sql::classify(sql, rules).writes, "{sql:?}");
+        assert!(run::statement(sql, MS, false).is_err(), "{sql:?}");
+    }
+    // A label's colon: `l:DELETE` is a label and a DELETE, never the
+    // parameter `:DELETE` (the label is in no plan: one statement).
+    exec::collect(session.clone(), "CREATE TABLE #kerno_test_k88 (a int)")
+        .await
+        .unwrap();
+    for (sql, statements) in [
+        ("l:DELETE FROM #kerno_test_k88", true),
+        ("SELECT 1 AS a l:DELETE FROM #kerno_test_k88", false),
+    ] {
+        assert_eq!(session.one_statement(sql).await.unwrap(), statements);
+        assert!(kerno_core::sql::classify(sql, rules).destructive, "{sql}");
+    }
+    // `0xDELETE` is `0xDE` named `LETE`: one read, to both.
+    let sql = "SELECT 0xDELETE FROM shop.customers";
+    assert!(session.one_statement(sql).await.unwrap());
+    assert!(!kerno_core::sql::classify(sql, rules).writes);
+    session.close().await;
+}
+
+/// Whether Kerno sees the second `SELECT` of `sql` as a word of its own.
+fn classify_reads_two(sql: &str, rules: kerno_core::sql::LexRules) -> bool {
+    kerno_core::sql::lex(sql, rules)
+        .iter()
+        .filter(|token| &sql[token.range.clone()] == "SELECT")
+        .count()
+        == 2
+}
+
 /// The attention a cancel sends may cross the end of the statement: the
 /// server acknowledges one sent with nothing running, and the connection
 /// goes on (what the session relies on, K88).
