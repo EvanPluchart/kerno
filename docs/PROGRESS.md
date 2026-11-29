@@ -2413,7 +2413,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   statement that writes, and Kerno as a read: a Unicode space (twenty of them, scanned on the server, and every
   control character) glued to a name (`a INTO t`), a number running over a word (`1INTO t`, `1EDELETE`), a
   currency sign taken for a letter (`€1INTO t`), a label's colon taken for a parameter (`l:DELETE`). A read-only
-  connection and `kerno query` without `--write` ran the `SELECT INTO`. The lexer now ends T-SQL's tokens as the
+  connection and `kerno query` without `--write` would have sent the `SELECT INTO`. The lexer now ends T-SQL's tokens as the
   server does (`LexRules::tsql_tokens`), tested against the server for every shape.
 - The classifier: `EXEC (…)` is a statement, `NEXT VALUE FOR` and `OPENQUERY`/`OPENROWSET`/`OPENDATASOURCE` are
   writes on SQL Server (no read-only session stops them); `kerno query --write` refuses `INSERT … EXEC`.
@@ -2422,3 +2422,5 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   gives as an inexact float, is marked `≈` instead of shown with wrong decimals; a binary `sql_variant` is `0x…`;
   an error inside a called procedure no longer points at a line of the user's text. Cancel, transactions, TLS,
   secrets and the type matrix held (D-156).
+- A cancel asked while a careful connection's server check reads the text is no longer dropped (the text then
+  ran whole and was shown as cancelled).

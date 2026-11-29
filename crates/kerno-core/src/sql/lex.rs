@@ -283,7 +283,7 @@ fn is_word_part(byte: u8) -> bool {
 
 /// What SQL Server 2022 skips between tokens above ASCII, besides every
 /// control character: `SELECT 1 AS a<c>SELECT 2` is two statements for
-/// exactly these code points of planes 0 and 1 (scanned on the server in
+/// exactly these code points of every plane (scanned on the server in
 /// the review of K88, D-156).
 pub const TSQL_SPACES: [char; 20] = [
     '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
@@ -992,7 +992,7 @@ mod tests {
 
     /// Review of K88 (D-156): what SQL Server 2022 skips between tokens and
     /// where it ends a number, scanned on the server (`SELECT 1 AS a<c>SELECT
-    /// 2` for every code point of planes 0 and 1: two statements for exactly
+    /// 2` for every code point of every plane: two statements for exactly
     /// these; `SELECT b = <number>INTO x`: one `SELECT INTO`).
     #[test]
     fn t_sql_spaces_and_numbers_end_where_the_server_ends_them() {

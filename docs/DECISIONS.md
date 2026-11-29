@@ -4465,12 +4465,13 @@ of statements (`SHOWPLAN_XML`, D-154) stops a second statement, not a first one 
 as a read. Every finding below was one statement to the server (its plan says so) that Kerno read otherwise.
 
 - **What the server skips between tokens.** Scanned on the server (`SELECT 1 AS a<c>SELECT 2` for every code
-  point of planes 0 and 1, through FreeTDS's `tsql` and through the driver): two statements for every control
+  point of every plane through FreeTDS's `tsql`, each run ending with a marker it reached; NUL and the spaces
+  again through the driver): two statements for every control
   character U+0000 to U+001F (NUL included, which ends no `--` comment) and for exactly twenty code points above
   ASCII, `TSQL_SPACES` (U+0085, U+00A0, U+1680, U+2000 to U+200B, U+2028, U+2029, U+202F, U+205F, U+3000). Kerno
   took the ones above ASCII for letters of a name: `SELECT 1 AS a INTO t` with a no-break space was one
-  `SELECT INTO` to the server, a read to Kerno, run by a read-only connection and by `kerno query` without
-  `--write`; `SELECT 1 DROP TABLE t` with an ideographic space was not asked before. A `--` comment ends at a line
+  `SELECT INTO` to the server, a read to Kerno, which a read-only connection and `kerno query` without `--write`
+  would have sent (the guard passed it and the server counted one statement; not executed here); `SELECT 1 DROP TABLE t` with an ideographic space was not asked before. A `--` comment ends at a line
   feed or a carriage return only (U+0085, U+2028 and the rest end none: tried).
 - **Where a number ends.** SQL Server reads `0x` and hexadecimal digits, or digits, `.`, digits, then `e`, a sign
   and digits, each part possibly empty, and stops at the next character: `SELECT b = 1INTO t` is a `SELECT INTO`
@@ -4532,9 +4533,14 @@ as a read. Every finding below was one statement to the server (its plan says so
   `datetimeoffset` at ±14:00, dates of year 1, `time(7)`, `sql_variant` of eleven base types, `hierarchyid` and
   `geography` as bytes, `xml`, `rowversion`, supplementary characters, `varchar` in Cyrillic, Japanese, Greek,
   Chinese and Hebrew collations, 8 MB `nvarchar(max)` and 16 MB `varbinary(max)`) reads as the server holds it.
-- **Not fixed, a product decision.** A cancel asked before the statement's task holds the connection (between
-  `exec::run` and its start, or while a careful connection's server check runs) is dropped, as on every engine's
-  driver: a 4 s `WAITFOR` cancelled at once ran its 4 s. And what no reading of the text sees: a scalar function
+- **A cancel during the server's check.** On a careful connection the tab asks the server to read a text before it
+  sends it (`one_statement`); a cancel then (Cmd+.) only calls `Session::cancel`, which the session dropped since
+  nothing "ran": the text was sent afterwards and ran whole, and the tab, which knew it had asked, called it
+  cancelled. The check now ends with `Cancelled` when a cancel was asked during it, which the tab shows without
+  sending anything (`a_cancel_while_the_server_reads_the_text_stops_it`, a 150,000-value `IN` list that takes the
+  server about a second to compile). Left: a cancel in the instant between `exec::run` and the statement's start
+  is still dropped (a 4 s `WAITFOR` cancelled at once ran its 4 s); only SQL Server's driver was tried for this.
+- **Not fixed, a product decision.** What no reading of the text sees: a scalar function
   may run an extended stored procedure, a CLR function anything, so `SELECT dbo.f()` may write; the other engines'
   read-only session stops that, SQL Server has none. Options for the owner: say in the dialog that a read-only SQL
   Server connection is only as read-only as its login, and advise a login with `db_datareader` only; check the

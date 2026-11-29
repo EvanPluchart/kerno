@@ -877,6 +877,39 @@ async fn what_ran_after_an_error_and_the_state_under_noexec_are_kept() {
     session.close().await;
 }
 
+/// Review of K88 (D-156): on a careful connection the server reads a text
+/// before it runs; a cancel asked meanwhile was dropped (nothing was
+/// "running"), the text then ran whole and the app called it cancelled. It
+/// now ends the check with `Cancelled`, which the app shows without sending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_the_server_reads_the_text_stops_it() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    // A text the server takes a while to compile: one statement.
+    let values: Vec<String> = (0..150_000).map(|i| i.to_string()).collect();
+    let slow = format!("SELECT 1 AS a WHERE 1 IN ({})", values.join(","));
+    let started = Instant::now();
+    assert!(session.one_statement(&slow).await.unwrap());
+    let took = started.elapsed();
+    assert!(
+        took > Duration::from_millis(200),
+        "too quick to race: {took:?}"
+    );
+    let checking = {
+        let (session, slow) = (session.clone(), slow.clone());
+        tokio::spawn(async move { session.one_statement(&slow).await })
+    };
+    tokio::time::sleep(took / 4).await;
+    session.cancel().await.unwrap();
+    let checked = checking.await.unwrap();
+    assert!(matches!(checked, Err(Error::Cancelled)), "{checked:?}");
+    // Nothing ran: the session goes on.
+    assert!(session.one_statement("SELECT 1").await.unwrap());
+    session.close().await;
+}
+
 /// Review of K88 (D-156): a value Kerno cannot show exactly says so. tiberius
 /// gives `money` as a float: past about 5.5·10¹¹ it is shown `≈`; a binary
 /// value inside a `sql_variant` (a column of kind Other) as `0x…`, not as its

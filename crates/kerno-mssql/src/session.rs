@@ -69,6 +69,10 @@ impl Cancel {
         }
     }
 
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+
     /// Resolves once a stop is asked. Cancel-safe: each call checks again.
     async fn asked(&self) {
         loop {
@@ -534,8 +538,15 @@ impl Session for MssqlSession {
             )
             .into());
         }
+        // A cancel asked while the server reads the text stops the text
+        // there: it was dropped, and the statement then ran whole while the
+        // app said it was cancelled (review of K88, D-156).
+        self.cancel.start();
         let mut guard = self.client.lock().await;
-        let client = guard.as_mut().ok_or_else(closed)?;
+        let Some(client) = guard.as_mut() else {
+            self.cancel.stop();
+            return Err(closed());
+        };
         self.showplan.store(true, Ordering::Release);
         let read = async {
             first_row(client, "SET SHOWPLAN_XML ON").await?;
@@ -552,9 +563,14 @@ impl Session for MssqlSession {
             Ok(top_statements(&xml))
         };
         let read: Result<usize> = read.await;
+        let cancelled = self.cancel.is_asked();
+        self.cancel.stop();
         if let Err(error) = self.showplan_off(client).await {
             *guard = None;
             return Err(error);
+        }
+        if cancelled {
+            return Err(Error::Cancelled);
         }
         Ok(read? == 1)
     }
