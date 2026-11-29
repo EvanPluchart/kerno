@@ -949,6 +949,9 @@ impl Server {
         deadline: Instant,
         cancelled: watch::Receiver<bool>,
     ) -> Result<(run::Open, tokio::sync::OwnedMutexGuard<()>), Bounded> {
+        if let Some(database) = database {
+            command_takes(&exposed.target.saved.config, database).map_err(Bounded::Said)?;
+        }
         let guard = bounded(
             exposed.lock.clone().lock_owned(),
             deadline,
@@ -1135,6 +1138,27 @@ impl Bounded {
             Self::Said(said) => said,
         }
     }
+}
+
+/// Refused when `database`, a name the model chose, would reach the program
+/// of `config`'s password command (`${database}` in its arguments): it could
+/// be an option or a path for that program. The connection's own database
+/// passes.
+fn command_takes(config: &crate::config::ConnectionConfig, database: &str) -> Result<(), String> {
+    use crate::password::command_line;
+    if command_line(config, Some(database)) == command_line(config, None) {
+        return Ok(());
+    }
+    let own = (config.database.as_deref())
+        .filter(|own| !own.is_empty())
+        .map_or(String::new(), |own| format!(" (it opens on “{own}”)"));
+    Err(format!(
+        "Connection “{}” gets its password from a command that is given the database's name, \
+         and this server does not pass a name chosen in a call to a program of the user's. \
+         Leave out `database`{own}, or ask the user for a connection that opens on the \
+         database you need.",
+        config.name
+    ))
 }
 
 /// What to say when the secret store did not answer in time.
@@ -1811,6 +1835,74 @@ mod tests {
             run::NO_PASSWORD_SAVED
         )));
         assert!(!said.contains("--password-stdin"), "{said}");
+    }
+
+    /// A database the model names never reaches the arguments of the
+    /// user's password command (review of K87: `--help` and `-o<path>`
+    /// arrived in its argv), by `schema` and `query` alike (`open`).
+    #[tokio::test]
+    async fn a_database_named_in_a_call_never_reaches_a_password_command() {
+        let command = |args: &[&str]| SavedConnection {
+            id: "1".into(),
+            config: crate::config::ConnectionConfig {
+                name: "Vault".into(),
+                database: Some("shop".into()),
+                password_source: crate::config::PasswordSource::Command {
+                    program: "vault-read".into(),
+                    args: args.iter().map(|arg| arg.to_string()).collect(),
+                    timeout_secs: 5,
+                },
+                ..crate::config::ConnectionConfig::new(crate::config::Engine::Postgres)
+            },
+        };
+        let takes = command(&["secret/${database}"]);
+        assert!(command_takes(&takes.config, "shop").is_ok());
+        assert!(command_takes(&command(&["secret/shop"]).config, "--help").is_ok());
+        let said = command_takes(&takes.config, "--help").unwrap_err();
+        assert!(
+            said.contains("“Vault” gets its password from a command"),
+            "{said}"
+        );
+        assert!(said.contains("it opens on “shop”"), "{said}");
+
+        let kerno = Kerno::with_store(
+            vec![takes],
+            Arc::new(crate::secrets::MemorySecretStore::default()),
+        );
+        let server = Server {
+            exposed: vec![Exposed {
+                target: kerno.find("Vault").unwrap(),
+                named: true,
+                lock: Arc::default(),
+            }],
+            kerno: Arc::new(kerno),
+            drivers: Vec::new(),
+            timeout: Duration::from_secs(5),
+            out: Writer::start(),
+            legacy: StdMutex::new(None),
+            running: StdMutex::new(HashMap::new()),
+        };
+        let (_cancel, cancelled) = watch::channel(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (database, refused) in [
+            (Some("-o/tmp/x"), true),
+            (Some("shop"), false),
+            (None, false),
+        ] {
+            let opened = server
+                .open(&server.exposed[0], database, deadline, cancelled.clone())
+                .await;
+            let said = match opened {
+                Ok(_) => panic!("it opened without a driver"),
+                Err(bound) => bound.words(server.timeout),
+            };
+            assert_eq!(
+                said.contains("gets its password from a command"),
+                refused,
+                "{said}"
+            );
+        }
+        server.out.finish();
     }
 
     /// A secret store that keeps the call waiting (a keychain dialog nobody
