@@ -1143,6 +1143,9 @@ impl Server {
             Err(_) if late => return Err(Bounded::Late.words(self.timeout)),
             Err(failure) => return Err(words(&failure)),
         };
+        if let Some(said) = too_wide(&rows) {
+            return Err(said);
+        }
         let mut value = rows_value(&rows, max_rows);
         value["connection"] = json!(exposed.target.saved.config.name);
         value["database"] = json!(database_now);
@@ -1560,8 +1563,17 @@ fn rows_value(rows: &Rows, max_rows: u64) -> Value {
     let columns: Vec<Value> = (rows.columns.iter())
         .map(|column| json!({ "name": cut_text(&column.name).0, "type": column.type_name }))
         .collect();
+    // A statement can raise a notice per row: a few are kept, each cut.
+    let notices: Vec<Value> = (rows.notices.iter().take(MAX_NOTICES))
+        .map(
+            |notice| json!({ "severity": notice.severity, "message": cut_text(&notice.message).0 }),
+        )
+        .collect();
     let mut kept = Vec::new();
-    let (mut bytes, mut cells_cut, mut dropped) = (0, 0u64, 0u64);
+    // The columns and the notices count in the result's bytes too (review
+    // of K87: 1,500 columns made a 300 KB answer).
+    let size = |values: &[Value]| serde_json::to_string(values).map_or(0, |text| text.len());
+    let (mut bytes, mut cells_cut, mut dropped) = (size(&columns) + size(&notices), 0u64, 0u64);
     for row in print::kept(rows) {
         if bytes > RESULT_BYTES {
             dropped += 1;
@@ -1612,12 +1624,6 @@ fn rows_value(rows: &Rows, max_rows: u64) -> Value {
              of binary): each ends with [cut: …]."
         ));
     }
-    // A statement can raise a notice per row: a few are kept, each cut.
-    let notices: Vec<Value> = (rows.notices.iter().take(MAX_NOTICES))
-        .map(
-            |notice| json!({ "severity": notice.severity, "message": cut_text(&notice.message).0 }),
-        )
-        .collect();
     let notices_left_out = rows.notices.len().saturating_sub(MAX_NOTICES);
     if notices_left_out > 0 {
         notes.push(format!(
@@ -1640,6 +1646,23 @@ fn rows_value(rows: &Rows, max_rows: u64) -> Value {
         value["note"] = json!(notes.join(" "));
     }
     value
+}
+
+/// Why `rows` cannot be sent within [`RESULT_BYTES`]: their columns'
+/// names and types alone take half of it (SQLite takes 2,000 columns, each
+/// name cut at 2,000 characters).
+fn too_wide(rows: &Rows) -> Option<String> {
+    let names: usize = (rows.columns.iter())
+        .map(|column| cut_text(&column.name).0.len() + column.type_name.len() + 30)
+        .sum();
+    (names > RESULT_BYTES / 2).then(|| {
+        format!(
+            "The statement returns {} columns, whose names alone take more than half of the \
+             {RESULT_BYTES} bytes a result may hold: name fewer columns, or shorter names \
+             (AS).",
+            rows.columns.len()
+        )
+    })
 }
 
 /// A schema answer bounded to [`RESULT_BYTES`]: the items of its list past
@@ -1881,6 +1904,27 @@ mod tests {
         assert_eq!(value["rows_left_out"], json!(200 - kept));
         assert_eq!(value["truncated"], json!(true));
         assert!(value["note"].as_str().unwrap().contains("left out"));
+
+        // The columns' names and the notices count in the bytes too.
+        let cell = "v".repeat(300);
+        let cells: Vec<Option<&[u8]>> = (0..200).map(|_| Some(cell.as_bytes())).collect();
+        let mut wide = rows(&cells, &[TypeKind::Text; 200]);
+        wide.columns = Arc::from(
+            (0..200)
+                .map(|at| Column::new(format!("{at}{}", "n".repeat(200)), "text", TypeKind::Text))
+                .collect::<Vec<_>>(),
+        );
+        let value = rows_value(&wide, 100);
+        assert!(serde_json::to_string(&value).unwrap().len() < RESULT_BYTES + 2_000);
+        assert_eq!(value["rows_left_out"], json!(1));
+        assert!(too_wide(&wide).is_none());
+        wide.columns = Arc::from(
+            (0..200)
+                .map(|at| Column::new(format!("{at}{}", "n".repeat(1999)), "text", TypeKind::Text))
+                .collect::<Vec<_>>(),
+        );
+        let said = too_wide(&wide).unwrap();
+        assert!(said.contains("200 columns"), "{said}");
 
         // A stopped read: its total is not known.
         let mut stopped = rows(&[Some(b"1")], &[TypeKind::Integer]);
