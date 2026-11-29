@@ -277,7 +277,39 @@ services:
       - ./tests/fixtures/generated/tls:/kerno-tls:ro
     healthcheck: *pg-legacy-health
 
+  # Oracle (M13, K89), in the `oracle` profile: started by
+  # `scripts/test-env.sh up --oracle`. The database inside this image is
+  # Oracle AI Database Free, under Oracle's Free Use Terms and Conditions
+  # (https://www.oracle.com/downloads/licenses/oracle-free-license.html); the
+  # owner accepted starting it on 2026-11-29. The image's build files are
+  # Apache-2.0 (gvenzl/oci-oracle-free). The digest is the multi-arch index:
+  # arm64 runs natively on Apple Silicon, CI's amd64 pulls its own. Service
+  # FREEPDB1; SYS and SYSTEM take ORACLE_PASSWORD; the fixture's schemas are
+  # the users SHOP and ANALYTICS (tests/fixtures/oracle, run as SYS on the
+  # first start only). The health check is the image's own: healthy once the
+  # seed scripts have finished.
+  oracle:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim-faststart@sha256:cebd977833411a42170777d8e9ccf616a028a2bb137ae96498354ab6c7510268
+    container_name: kerno-oracle
+    environment:
+      ORACLE_PASSWORD: kerno_test_pw
+      APP_USER: kerno
+      APP_USER_PASSWORD: kerno_test_pw
+    ports:
+      - "127.0.0.1:51521:1521"
+    volumes:
+      - ./tests/fixtures/oracle:/container-entrypoint-initdb.d:ro
+      - kerno_oracle_data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 10s
+      retries: 120
+      start_period: 10s
+
 volumes:
   kerno_postgres_data:
   kerno_mysql_data:
   kerno_mariadb_data:
+  kerno_oracle_data:

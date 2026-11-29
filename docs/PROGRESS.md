@@ -2331,3 +2331,18 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   `5734dd4` green on its six jobs (the Windows tests after two test-only fixes: a file name with control
   characters, and the MCP read bound tested with few long notices instead of 450,000 short ones), the draft's
   nine files checked against `SHA256SUMS`. `packaging/homebrew` and `packaging/aur` name 2026.11.6 and its sums.
+
+## 2026-11-29 — K89 part O0: the Oracle test server
+
+- `kerno-oracle` in the compose profile `oracle` (`gvenzl/oracle-free:23-slim-faststart` by the digest of its
+  multi-arch index, Oracle AI Database Free 23.26.4, native arm64 here), `127.0.0.1:51521`, started by
+  `scripts/test-env.sh up --oracle` and named by `down`, `reset` and `status`. The owner accepted Oracle's Free
+  Use Terms on 2026-11-29; the compose file says so.
+- `tests/fixtures/oracle/`: the PostgreSQL fixture's shop and analytics as the schema users SHOP and ANALYTICS
+  (same row counts), the object kinds Oracle has (object type, VARRAY, domain, package and body, materialized
+  view, synonym, identity columns, a table without a key), `KERNO.SAMPLE_TYPES` with one column per type, the
+  1M-row table, a scratch schema KERNO_TEST and a read-only user. Applied on two fresh containers and twice in
+  place; healthy 44 to 48 s after a fresh start (seed 19 s), 10 s after a restart; about 2 GiB of memory, a
+  4.9 GB image and a 3.8 GB volume.
+- The type table is not named ALL_TYPES: a table of that name hides the dictionary view from the driver's own
+  queries and breaks every object-typed column (found while trying the driver, part 2 of K89).

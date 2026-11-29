@@ -63,6 +63,7 @@ A subagent given a part must:
 
 ```bash
 scripts/test-env.sh up          # starts the four kerno-* containers and waits for the seed (main session only)
+scripts/test-env.sh up --oracle # adds kerno-oracle (Oracle Free, about 2 GiB of memory; M13)
 scripts/test-env.sh down        # stops them (main session, end of session)
 
 nice -n 10 cargo fmt --all

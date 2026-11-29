@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Manage the kerno-* test containers.
-#   scripts/test-env.sh up [--legacy]  generate test certificates/keys, start, wait until seeded;
+#   scripts/test-env.sh up [--legacy] [--oracle]  generate test certificates/keys, start, wait until seeded;
 #                                      --legacy adds the MySQL 5.1-5.7 servers (K22) and
-#                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84)
+#                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84);
+#                                      --oracle adds Oracle AI Database Free (kerno-oracle, K89)
 #   scripts/test-env.sh down    stop and remove the containers (data volumes are kept)
 #   scripts/test-env.sh reset   down, and delete the data volumes (forces a re-seed)
 #   scripts/test-env.sh status  show the containers
@@ -65,25 +66,31 @@ case "${1:-}" in
   up)
     generate
     profile=()
-    [ "${2:-}" = "--legacy" ] && profile=(--profile legacy)
+    for opt in "${@:2}"; do
+      case "$opt" in
+        --legacy) profile+=(--profile legacy) ;;
+        --oracle) profile+=(--profile oracle) ;;
+        *) echo "unknown option: $opt" >&2; exit 2 ;;
+      esac
+    done
     nice -n 10 docker compose ${profile[@]+"${profile[@]}"} up -d --build --wait --wait-timeout 900
     docker compose ${profile[@]+"${profile[@]}"} ps
     ;;
-  # The legacy profile is named so that its containers go too.
+  # The optional profiles are named so that their containers go too.
   down)
-    docker compose --profile legacy down
+    docker compose --profile legacy --profile oracle down
     ;;
   reset)
-    docker compose --profile legacy down -v
+    docker compose --profile legacy --profile oracle down -v
     ;;
   status)
-    docker compose --profile legacy ps
+    docker compose --profile legacy --profile oracle ps
     ;;
   generate)
     generate
     ;;
   *)
-    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
