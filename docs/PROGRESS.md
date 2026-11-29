@@ -2424,3 +2424,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   secrets and the type matrix held (D-156).
 - A cancel asked while a careful connection's server check reads the text is no longer dropped (the text then
   ran whole and was shown as cancelled).
+
+## 2026-11-29 — K88, S2 and S3: SQL Server's catalog, dialect, DDL, plans and edits
+
+- The catalog of the session's database, every view named `[db].sys.…`: databases (the session's first), schemas
+  (SQL Server's own apart), tables, views, routines with their parameters, sequences, alias and table types,
+  triggers, synonyms (a new `SchemaObjects.synonyms`), the structure of a table (identity, computed, collation,
+  defaults, keys, checks, foreign keys, indexes with `INCLUDE` and filters, triggers, `MS_Description`),
+  completion, row counts and sizes, and what a drop or a rename reaches. Another database: a session on it.
+- The dialect: `1`/`0` for bits, dates through `CONVERT(…, 121)` that no `SET LANGUAGE` changes, `sp_rename`,
+  T-SQL's drops, create and alter table with defaults dropped by the name the server gave them and comments as
+  extended properties, `CREATE OR ALTER` for edited sources, `KILL`, `SAVE TRANSACTION`, the admin views.
+- DDL: module sources as the server keeps them; tables scripted from the catalog, run back on an empty database
+  into the same structure (every fixture table, and one with every odd column). Plans: `SHOWPLAN_XML` and
+  `STATISTICS XML` read into trees, the setting in a batch of its own and off again after a failure or a cancel.
+- Edits: a `rowversion` is never written and checked by every update and delete (`ColumnGeneration::RowVersion`,
+  `TableStructure::edit_key`); keys of every kind apply atomically and roll back; money is read exactly by the
+  table view and a rounded money cell is refused in words.
+- Tests: 28 unit tests in the driver (15 new), 24 integration tests (13 new), 1 new core unit test, each new one
+  seen failing under a named mutation; the suites of `kerno-core` and `kerno-mssql` pass.

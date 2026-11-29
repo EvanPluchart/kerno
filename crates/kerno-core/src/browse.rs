@@ -263,7 +263,21 @@ pub fn select_sql(
     sort: Option<(&str, bool)>,
     identity: &[String],
 ) -> Result<String> {
-    let mut sql = format!("SELECT * FROM {}", dialect.table_name(table));
+    // Every column by name only where one must be read differently (K88).
+    let list = if columns.iter().any(|c| dialect.select_column(c).is_some()) {
+        (columns.iter())
+            .map(|column| match dialect.select_column(column) {
+                Some(expression) => {
+                    format!("{expression} AS {}", dialect.quote_ident(&column.name))
+                }
+                None => dialect.quote_ident(&column.name),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        "*".to_string()
+    };
+    let mut sql = format!("SELECT {list} FROM {}", dialect.table_name(table));
     if let Some(condition) = filter.where_sql(dialect, columns)? {
         sql.push_str("\nWHERE ");
         sql.push_str(&condition);

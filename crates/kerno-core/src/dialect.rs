@@ -159,6 +159,24 @@ pub trait Dialect: Send + Sync {
         default_literal(self, value, column)
     }
 
+    /// Why `value` cannot be written to `column` or matched against it, in
+    /// words, when the driver's text of a cell is not the value itself (SQL
+    /// Server's `≈` money past what a float holds, K88); `None` when it can.
+    /// Pending edits refuse such a value before anything runs.
+    fn unwritable(&self, value: &CellValue, column: &ColumnInfo) -> Option<String> {
+        let _ = (value, column);
+        None
+    }
+
+    /// The expression the table view selects `column` with, `AS` its own
+    /// name, when the driver would not read the column exactly as it is
+    /// (SQL Server's `money`, which tiberius gives as a float); `None` for
+    /// the column itself. The default reads every column as it is.
+    fn select_column(&self, column: &ColumnInfo) -> Option<String> {
+        let _ = column;
+        None
+    }
+
     /// An `INSERT` that gives every column its default.
     fn insert_defaults(&self, table: &TableRef) -> String {
         format!("INSERT INTO {} DEFAULT VALUES", self.table_name(table))

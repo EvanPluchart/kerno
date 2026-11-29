@@ -14,7 +14,8 @@ use kerno_core::exec;
 use kerno_core::pending::Pending;
 use kerno_core::schema::{ObjectRef, RelationKind, RoutineKind, TableRef, TableStructure};
 use kerno_core::sql::{
-    CellValue, LexRules, apply_edits, apply_edits_in_transaction, edit_statements, split_statements,
+    CellValue, LexRules, apply_edits, apply_edits_in_transaction, classify, edit_statements,
+    split_statements,
 };
 use kerno_core::table_draft::{
     AutoIncrement, ColumnDraft, ForeignKeyDraft, IndexDraft, TableChange, TableDraft,
@@ -690,6 +691,95 @@ async fn plans_become_trees_with_the_costliest_node_marked() {
     assert_eq!(rows(&session, "SELECT 1").await, [[Some("1".to_string())]]);
 }
 
+/// D-156 review: a plan's text opens no door. What the app sends for a plan
+/// is read as the statement it wraps: a write is a write (STATISTICS XML
+/// runs it), a read-only connection refuses it before anything is sent; on a
+/// careful connection the server's check refuses every text that sets how
+/// statements are read, the plan's own and the same typed by the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_s_text_gets_past_no_guard_and_its_setting_never_outlives_it() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open_on(None).await;
+    let d = session.dialect();
+    for analyze in [false, true] {
+        let wrapped = classify(
+            &d.explain("DELETE FROM shop.audit_log", analyze),
+            d.lex_rules(),
+        );
+        assert!(
+            wrapped.writes && wrapped.destructive,
+            "{analyze}: {wrapped:?}"
+        );
+        let typed = format!(
+            "SET {} ON; UPDATE shop.orders SET notes = N'x' WHERE id = 1",
+            if analyze {
+                "STATISTICS XML"
+            } else {
+                "SHOWPLAN_XML"
+            }
+        );
+        assert!(classify(&typed, d.lex_rules()).writes, "{typed}");
+        for text in [d.explain("SELECT 1", analyze), typed] {
+            let refused = session.one_statement(&text).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("changes how SQL Server reads"),
+                "{refused}"
+            );
+        }
+    }
+    assert_eq!(
+        one(
+            &session,
+            "SELECT COUNT(*) FROM shop.orders WHERE notes = N'x'"
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+
+    // Cancelled while it runs: the setting goes with the statement.
+    let spid = one(&session, "SELECT @@SPID").await.unwrap();
+    let watcher = open_on(None).await;
+    let mut running = exec::run(
+        session.clone(),
+        d.explain("WAITFOR DELAY '00:00:20'", true),
+        kerno_core::exec::RowLimit::All,
+    );
+    let mut on_server = false;
+    for _ in 0..100 {
+        let waiting = one(
+            &watcher,
+            &format!(
+                "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = {spid} \
+                      AND wait_type = 'WAITFOR'"
+            ),
+        )
+        .await;
+        if waiting.as_deref() == Some("1") {
+            on_server = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(on_server, "the WAITFOR never ran");
+    session.cancel().await.unwrap();
+    let mut outcome = None;
+    while let Some(event) = running.next().await {
+        if let kerno_core::exec::ExecEvent::Finished(result) = event {
+            outcome = Some(result);
+        }
+    }
+    assert!(
+        matches!(outcome, Some(Err(Error::Cancelled))),
+        "{outcome:?}"
+    );
+    let after = exec::collect(session.clone(), "SELECT 1").await.unwrap();
+    assert_eq!(after.results.len(), 1, "a plan came back after the cancel");
+    watcher.close().await;
+}
+
 const EDITS: &str = "kerno_test_k88_edits";
 
 /// The page `SELECT * FROM table ORDER BY …` reads, as the grid holds it.
@@ -1045,6 +1135,109 @@ async fn edits_by_every_kind_of_key_apply_atomically_and_roll_back() {
             Some("10")
         );
         other.close().await;
+        session.close().await;
+    })
+    .await;
+}
+
+/// D-156: money is read exactly by the table view (as `decimal(19, 4)`),
+/// so the largest and smallest money values are keys an edit matches; a
+/// value shown rounded is refused before anything runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn money_keys_are_matched_exactly_and_a_rounded_one_is_refused() {
+    if !testing::available(MS) {
+        return;
+    }
+    const MONEY: &str = "kerno_test_k88_money";
+    let setup = open_on(None).await;
+    let drop = format!(
+        "IF SCHEMA_ID(N'{MONEY}') IS NOT NULL BEGIN DROP TABLE IF EXISTS {MONEY}.priced; \
+         DROP SCHEMA {MONEY}; END"
+    );
+    run(&setup, &drop).await;
+    run(&setup, &format!("CREATE SCHEMA {MONEY}")).await;
+    run(
+        &setup,
+        &format!(
+            "CREATE TABLE {MONEY}.priced (price money NOT NULL PRIMARY KEY, small smallmoney \
+             NULL, v int NULL); INSERT INTO {MONEY}.priced VALUES \
+             (922337203685477.5807, 214748.3647, 1), (-922337203685477.5808, -214748.3648, 2), \
+             (1.0001, 0.0001, 3)"
+        ),
+    )
+    .await;
+    then_clean(drop, async move {
+        let session = open_on(None).await;
+        let table = TableRef::new(MONEY, "priced");
+        let structure = session.table_structure(&table).await.unwrap();
+        let key = structure.edit_key().unwrap();
+        let sql = kerno_core::browse::page_sql(
+            session.dialect(),
+            &structure.columns,
+            kerno_core::browse::Page {
+                table: &table,
+                filter: &kerno_core::browse::Filter::default(),
+                sort: None,
+                identity: &key,
+                limit: 100,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            sql.starts_with(
+                "SELECT CONVERT(decimal(19, 4), [price]) AS [price], \
+             CONVERT(decimal(19, 4), [small]) AS [small], [v] FROM"
+            ),
+            "{sql}"
+        );
+        let collected = exec::collect(session.clone(), sql.as_str()).await.unwrap();
+        let result = collected.results.into_iter().next().unwrap();
+        let mut store = ResultStore::new(result.columns);
+        for batch in result.batches {
+            store.push(batch);
+        }
+        assert_eq!(store.text(0, 0), Some("-922337203685477.5808"));
+        assert_eq!(store.text(2, 0), Some("922337203685477.5807"));
+        assert_eq!(store.text(2, 1), Some("214748.3647"));
+        let mut pending = Pending::default();
+        pending.set(&store, 0, 2, CellValue::Text("20".into()));
+        pending.set(&store, 2, 2, CellValue::Text("10".into()));
+        pending.set(&store, 2, 1, CellValue::Text("-214748.3648".into()));
+        let changes = pending.changes(&store, &key).unwrap();
+        let statements =
+            edit_statements(session.dialect(), &table, &structure.columns, &changes).unwrap();
+        assert!(
+            statements
+                .iter()
+                .any(|s| s.ends_with("WHERE [price] = 922337203685477.5807")),
+            "{statements:?}"
+        );
+        apply_edits(&session, &statements)
+            .await
+            .unwrap_or_else(|failure| panic!("{failure}\n{}", statements.join("\n")));
+        assert_eq!(
+            rows(
+                &session,
+                &format!(
+                    "SELECT CONVERT(varchar(40), price, 2), CONVERT(varchar(40), small, 2), v \
+                     FROM {MONEY}.priced ORDER BY price"
+                )
+            )
+            .await,
+            [
+                ["-922337203685477.5808", "-214748.3648", "20"].map(|v| Some(v.to_string())),
+                ["1.0001", "0.0001", "3"].map(|v| Some(v.to_string())),
+                ["922337203685477.5807", "-214748.3648", "10"].map(|v| Some(v.to_string())),
+            ]
+        );
+        // A key the driver showed rounded: refused in words, nothing sent.
+        let rounded = [kerno_core::sql::RowChange::Delete {
+            key: vec![("price".into(), CellValue::Text("≈922337203685477.6".into()))],
+        }];
+        let refused =
+            edit_statements(session.dialect(), &table, &structure.columns, &rounded).unwrap_err();
+        assert!(refused.to_string().contains("shown rounded"), "{refused}");
         session.close().await;
     })
     .await;

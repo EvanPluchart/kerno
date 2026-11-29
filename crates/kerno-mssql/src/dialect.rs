@@ -163,6 +163,23 @@ impl MssqlDialect {
     }
 }
 
+/// A `money` or `smallmoney` column, which tiberius reads as a float.
+fn is_money(column: &ColumnInfo) -> bool {
+    let data_type = column.data_type.trim();
+    data_type.eq_ignore_ascii_case("money") || data_type.eq_ignore_ascii_case("smallmoney")
+}
+
+/// A cell the driver shows rounded (`≈` and a float: a money value past
+/// about 5.5·10¹¹, which several stored values give, D-156): not a value.
+fn rounded<'a>(value: &'a CellValue, column: &ColumnInfo) -> Option<&'a str> {
+    match value {
+        CellValue::Text(text) if column.kind.is_numeric() && text.trim().starts_with('≈') => {
+            Some(text.trim())
+        }
+        _ => None,
+    }
+}
+
 /// The type a temporal text is converted to for `column`: its own when it
 /// is a system type (a `datetime` key compared with a wider type would not
 /// match: SQL Server 2016 compares `datetime` at its full 1/300 s), its
@@ -288,6 +305,18 @@ impl Dialect for MssqlDialect {
     /// driver reads them in), which no `SET DATEFORMAT` or `SET LANGUAGE`
     /// changes: a plain string would be read in the session's date order.
     fn literal(&self, value: &CellValue, column: &ColumnInfo) -> String {
+        // ponytail: `literal` cannot fail, so a rounded cell becomes a
+        // statement the server refuses with these words; pending edits
+        // refuse it before anything runs (`unwritable`).
+        if let Some(text) = rounded(value, column) {
+            return format!(
+                "CAST({} AS int)",
+                self.quote_string(&format!(
+                    "Kerno does not match the rounded value {text} of column {}",
+                    column.name
+                ))
+            );
+        }
         let CellValue::Text(text) = value else {
             return default_literal(self, value, column);
         };
@@ -308,6 +337,28 @@ impl Dialect for MssqlDialect {
             }
             _ => default_literal(self, value, column),
         }
+    }
+
+    /// The driver shows a money value past about 5.5·10¹¹ rounded (`≈`).
+    fn unwritable(&self, value: &CellValue, column: &ColumnInfo) -> Option<String> {
+        let text = rounded(value, column)?;
+        Some(format!(
+            "The value {text} of column “{}” is shown rounded: SQL Server's driver reads money \
+             this large as a float, which several stored values give, so Kerno cannot write or \
+             match it exactly. The table's data view reads money exactly: edit it there.",
+            column.name
+        ))
+    }
+
+    /// `money` as `decimal(19, 4)`, which the driver reads exactly
+    /// (tiberius gives money as a float).
+    fn select_column(&self, column: &ColumnInfo) -> Option<String> {
+        is_money(column).then(|| {
+            format!(
+                "CONVERT(decimal(19, 4), {})",
+                self.quote_ident(&column.name)
+            )
+        })
     }
 
     /// `sp_rename` for tables, sequences, types and indexes; `ALTER
@@ -976,6 +1027,100 @@ mod tests {
             on_delete: "RESTRICT".into(),
         });
         assert!(d.create_table_sql(&draft).is_err());
+    }
+
+    /// D-156: a money cell shown rounded is no value: refused in words, never
+    /// written or matched; the table view reads money exactly.
+    #[test]
+    fn a_rounded_money_value_is_refused_and_money_is_read_exactly() {
+        let d = MssqlDialect;
+        let money = ColumnInfo {
+            name: "m".into(),
+            ..column("money", TypeKind::Decimal)
+        };
+        let rounded = CellValue::Text("≈922337203685477.6".into());
+        let why = d.unwritable(&rounded, &money).unwrap();
+        assert!(why.contains("shown rounded"), "{why}");
+        let literal = d.literal(&rounded, &money);
+        assert!(
+            literal.starts_with("CAST(N'Kerno does not match") && literal.ends_with(" AS int)")
+        );
+        let exact = CellValue::Text("922337203685477.5807".into());
+        assert_eq!(d.unwritable(&exact, &money), None);
+        assert_eq!(d.literal(&exact, &money), "922337203685477.5807");
+        // In a text column `≈` is a character like another.
+        let text = column("nvarchar(10)", TypeKind::Text);
+        assert_eq!(d.unwritable(&rounded, &text), None);
+        assert_eq!(d.literal(&rounded, &text), "N'≈922337203685477.6'");
+        assert_eq!(
+            d.select_column(&money).as_deref(),
+            Some("CONVERT(decimal(19, 4), [m])")
+        );
+        assert!(
+            d.select_column(&column("smallmoney", TypeKind::Decimal))
+                .is_some()
+        );
+        assert_eq!(d.select_column(&text), None);
+    }
+
+    /// What the dialect writes is read back by T-SQL's lexer as one token
+    /// of the kind it is: a name stays a name, a string a string.
+    #[test]
+    fn what_is_written_is_one_token_of_its_kind() {
+        let d = MssqlDialect;
+        let tokens = |sql: &str| -> Vec<(TokenKind, String)> {
+            lex(sql, LexRules::MSSQL)
+                .into_iter()
+                .filter(|t| t.kind != TokenKind::Whitespace)
+                .map(|t| (t.kind, sql[t.range].to_string()))
+                .collect()
+        };
+        let one = |sql: &str, kind: TokenKind| {
+            assert_eq!(tokens(sql), [(kind, sql.to_string())], "{sql}");
+        };
+        let names = [
+            "a]b",
+            "x y",
+            "é\u{2003}z",
+            "1abc",
+            "--",
+            "'",
+            "\"",
+            "[",
+            "l:",
+            "\u{1}",
+        ];
+        for name in names {
+            one(&d.quote_ident(name), TokenKind::QuotedIdent);
+        }
+        let texts = [
+            "it's", "a\u{0}b", "N'x'", "$1", "\u{a0}", "-- no", "/* c */", "€12", "]",
+        ];
+        for text in texts {
+            one(&d.quote_string(text), TokenKind::String);
+        }
+        one(&d.quote_bytes(&[0, 0xab, 0xff]), TokenKind::Number);
+        let int = column("int", TypeKind::Integer);
+        for number in ["42", "1.5e3", "0.25"] {
+            one(
+                &d.literal(&CellValue::Text(number.into()), &int),
+                TokenKind::Number,
+            );
+        }
+        let bit = column("bit", TypeKind::Boolean);
+        one(
+            &d.literal(&CellValue::Text("true".into()), &bit),
+            TokenKind::Number,
+        );
+        // A date is a call around one string, which stays whole.
+        let date = d.literal(
+            &CellValue::Text("2024-02-13 10:11:12.123".into()),
+            &column("datetime", TypeKind::DateTime),
+        );
+        assert!(
+            tokens(&date).contains(&(TokenKind::String, "N'2024-02-13 10:11:12.123'".into())),
+            "{date}"
+        );
     }
 
     #[test]

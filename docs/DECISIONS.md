@@ -4547,6 +4547,96 @@ as a read. Every finding below was one statement to the server (its plan says so
   login's rights at connect (`IS_SRVROLEMEMBER`, `HAS_PERMS_BY_NAME`) and warn when it can write; run a careful
   read inside `BEGIN TRAN … ROLLBACK` (undoes table writes, not an extended procedure's).
 
+## D-157 — SQL Server, parts S2 and S3: the catalog, the dialect, DDL, plans and edits (K88; 2026-11-29)
+
+The plan's S2 and S3 rows (M13 ▸ SQL Server ▸ Parts), on D-154's driver; proved through the `Session` and
+`Dialect` traits against `kerno-mssql` (SQL Server 2022 CU28). The engine stays not offered (D-154); S4 wires it.
+
+- **Which database.** Every catalog query names its views with the session's database, `[db].sys.…`, never
+  the current one implicitly, and uses joins rather than the functions that answer for the current database only
+  (`OBJECT_ID` with two parts, `SCHEMA_NAME`, `TYPE_NAME`, `OBJECT_DEFINITION`). A session reads the database it
+  says it is in, after a `USE` and after a reconnect (tested). Another database is read by **a session opened on
+  it**, as for PostgreSQL: `has_schemas` is true, so the navigator already opens one session per database
+  (`session_key`). Three-part names from one session were not chosen: `Session::objects` takes a schema only, the
+  login needs a user in the other database either way, and a session per database is what the app does today.
+- **The catalog** (written from Microsoft's documentation of the views, checked against DBeaver Community's
+  `ext.mssql`: `SQLServerSchema`, `SQLServerTableBase`, `SQLServerUtils`): one round trip per call, several
+  result sets in one batch. System databases are ids 1 to 4; system schemas `sys`, `INFORMATION_SCHEMA`, `guest`
+  and the fixed roles' (ids from 16384), `dbo` is not one; `is_ms_shipped` objects are left out. Row counts from
+  `sys.partitions` (heap or clustered index), sizes from `sys.allocation_units` joined on the partition for LOB
+  data and the B-tree otherwise. An indexed view stays a view (nothing to refresh). An identity is
+  `IdentityAlways` (T-SQL writes it only under `IDENTITY_INSERT`): the grid refuses it and a copied row leaves it
+  out. Defaults are the server's text (`((1))`); types as T-SQL writes them (`nvarchar(200)`, `[shop].[email]`),
+  `timestamp` as `rowversion`. Constraint definitions are T-SQL clauses (`PRIMARY KEY CLUSTERED ([id])`, `CHECK
+  (…)`), so that `add_constraint_sql` and the DDL take them as they are. `dependents`: other tables' keys and
+  objects bound to the schema (`is_schema_bound_reference`: an indexed view, a default drawing from a sequence)
+  block; other modules naming it and the synonyms pointing at it break; a type's columns and parameters block its
+  drop; a table's own checks, defaults and triggers go with its drop, its triggers break with its rename. T-SQL has
+  no `CASCADE`, so nothing is ever dropped along; `TRUNCATE … CASCADE` is refused as unsupported.
+- **Core changes.** `SchemaObjects.synonyms` (`SynonymInfo`: name and target as the server keeps it): one line in
+  the PostgreSQL and MySQL drivers, the navigator ignores it until S4. `ColumnGeneration::RowVersion` (the server
+  sets it at every write; never written: the grid, the generated `INSERT`, the data compare and the schema
+  document treat it as computed) and `TableStructure::edit_key()`: the row's identity, then its row version.
+  `Dialect::savepoint_sql`, `rollback_to_savepoint_sql`, `release_savepoint_sql` (defaults the standard's text,
+  T-SQL's `SAVE TRANSACTION` and no release): `apply_edits_in_transaction` uses them. `Dialect::unwritable` (a
+  value refused in words before a pending edit is written) and `Dialect::select_column` (how the table view reads
+  a column; `SELECT *` as before when no column needs it).
+- **Literals that no session setting changes.** A bit is `1` or `0`; a date or time is `CONVERT(<the column's
+  own type>, N'…', 121)`: style 121 is read the same under `SET LANGUAGE british` and `SET DATEFORMAT ydm`, where
+  a plain string fails (tested on the server, and by an apply under those settings). The column's own type, not
+  `datetime2`: a `datetime` key compared with a wider type misses (SQL Server 2016 compares `datetime` at 1/300 s).
+- **Money** (after D-156, which shows a money value past what a float holds as `≈…`): the table view reads
+  `money` and `smallmoney` as `CONVERT(decimal(19, 4), …)`, which the driver reads exactly, so the largest and the
+  smallest money values are keys an edit matches (tested); a `≈` cell of a numeric column is refused in words by
+  pending edits before anything runs, and `literal` (which cannot fail) writes it as a statement the server
+  refuses with those words, never as a value.
+- **Pending edits.** Keys of every kind (`uniqueidentifier`, composite, `binary(16)`, identity, money) apply in
+  one transaction and roll back when one statement fails; a row changed since it was read (its row version moved)
+  is changed by no update or delete and the apply says so; a table with triggers counts the edit's rows, not the
+  trigger's (`ROWCOUNT_BIG()` after the batch). **Not built: reading the new row back.** Nothing in the core or the
+  app reads back an applied row; `OUTPUT inserted.*` is refused on a table with a trigger for that action (334)
+  and the right form is `DECLARE @k TABLE (…); INSERT … OUTPUT inserted.<key> INTO @k …; SELECT t.* FROM t JOIN
+  @k …`, which also shows what the trigger wrote (tried with `sqlcmd`). S4 adds it if the grid needs it.
+- **DDL.** Views, routines and triggers are their source as the server keeps it (`sys.sql_modules`; SQL Server
+  stores `CREATE OR ALTER` as `CREATE` and spaces), an indexed view with its indexes after a `GO`. A table is
+  scripted from the catalog: columns (identity with its seed, computed stored or not, collation, defaults with
+  their constraints' names), keys, checks, foreign keys, indexes with `INCLUDE` and filters, comments, then its
+  triggers after `GO` (a trigger starts its batch) and a disabled one disabled. Not scripted: partitioning,
+  compression, filegroups, `WITH NOCHECK`, sparse, masked and temporal columns. Every fixture table's script, run
+  on an empty database with the editor's splitter, reads back as the same `table_structure`.
+- **Changes to tables.** `ALTER COLUMN` restates type and NULL together; a default is dropped by the name the
+  server gave it, looked up when the statement runs (`DECLARE @drop … EXEC (@drop)`, nothing when there is
+  none), and dropped and added again around a type change, which it blocks (5074); comments are `MS_Description`
+  added, updated or dropped in one statement whether it exists or not; renames are `sp_rename` with the new name as
+  a string (brackets would become part of it). Refused in words: identity turned on or off, a column moved,
+  `RESTRICT` (T-SQL's `NO ACTION` does the same), renaming a view, routine or trigger (`sp_rename` leaves the old
+  name in its source), renaming a schema. A type change under an index is the server's refusal (5074).
+- **Plans.** `explain` writes `SET SHOWPLAN_XML ON;` or `SET STATISTICS XML ON;` before the statement; the
+  session runs that setting, the statement and the setting's `OFF` as three batches (`SHOWPLAN_XML` must be alone,
+  1067: the plan said "in the same batch", wrong), the `OFF` also after a failure; a cancel replaces the
+  connection (D-154), which clears it, and when the attention is acknowledged the `OFF` follows on the same one.
+  `parse_plan` reads the XML with `quick-xml` (already in the lock through `xcb`, now a direct dependency of the
+  driver): statements and their `RelOp`s nested as the XML nests them, the estimated subtree cost, rows, the
+  object, filter, seek and join conditions; from `STATISTICS XML` the rows summed over threads, executions, and the
+  slowest thread's `ActualElapsedms` (a batch-mode operator's own time plus its inputs'). The text of a plan opens
+  no door: the classifier reads it as the statement it wraps (a write is a write, and `STATISTICS XML` runs it),
+  and the server's check refuses it on a careful connection, as the same text typed by the user (tested).
+- **Admin.** Sessions with their requests (`sys.dm_exec_sessions`, `sys.dm_exec_requests`, as DBeaver's
+  `SQLServerSessionManager`), logins and server roles, database permissions, database and table sizes,
+  `sys.configurations`, locks from the waiting requests and their ungranted lock. `KILL <n>` with `n` read as a
+  number; cancelling another session's statement is refused in words (T-SQL has no such command).
+- **The test server.** `01_setup.sql` grants the `kerno` login `CREATE ANY DATABASE`, bounded by a server trigger
+  that refuses, for that login, creating or dropping a database whose name does not start with `kerno_test_` (so it
+  can neither make another nor drop `kerno`), and `ALTER ANY CONNECTION` for `KILL`. Run twice as `sa` from the
+  worktree, nothing changed. With `CREATE ANY DATABASE` the login also sees `sys.master_files` (database sizes).
+- **Releases.** Nothing here is newer than SQL Server 2012 (`sys.sequences`, `OFFSET … FETCH`) but `CREATE OR
+  ALTER` (2016 SP1, the edited sources) and `ActualElapsedms` (2016 SP1; without it a plan has no times);
+  `STRING_AGG` (2017) is not used. Only 2022 was run.
+- **Not closed: a cancel before the statement starts.** A cancel that arrives before `execute` reaches its start
+  is lost (the review's finding of D-156). Recording it for the next statement would cancel a later one when it
+  came late; PostgreSQL's cancel request has the same window and the suites wait for the statement on the server
+  before cancelling (`docs/plans/README.md`). Left for S4 to decide with the tab's own state.
+
 ## D-154 — SQL Server, parts S0 and S1: the test server, the core's new engine, the driver's core (K88; 2026-11-29)
 
 The owner's yes of 2026-11-29 ("oui aux trois pour SQL Server et Oracle") covers `tiberius-ng`, `ACCEPT_EULA=Y`

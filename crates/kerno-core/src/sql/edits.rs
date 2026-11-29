@@ -93,7 +93,12 @@ pub(super) fn where_clause(
                      can be matched against"
                 )));
             }
-            value => format!("{ident} = {}", dialect.literal(value, info)),
+            value => {
+                if let Some(why) = dialect.unwritable(value, info) {
+                    return Err(Error::Config(why));
+                }
+                format!("{ident} = {}", dialect.literal(value, info))
+            }
         });
     }
     Ok(conditions.join(" AND "))
@@ -113,6 +118,9 @@ fn value_sql(
         return Err(Error::Config(format!(
             "the SQL expression for column \"{name}\" is empty"
         )));
+    }
+    if let Some(why) = dialect.unwritable(value, info) {
+        return Err(Error::Config(why));
     }
     Ok(dialect.literal(value, info))
 }
