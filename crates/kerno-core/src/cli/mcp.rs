@@ -955,9 +955,6 @@ impl Server {
         deadline: Instant,
         cancelled: watch::Receiver<bool>,
     ) -> Result<(run::Open, tokio::sync::OwnedMutexGuard<()>), Bounded> {
-        if let Some(database) = database {
-            command_takes(&exposed.target.saved.config, database).map_err(Bounded::Said)?;
-        }
         let guard = bounded(
             exposed.lock.clone().lock_owned(),
             deadline,
@@ -1145,27 +1142,6 @@ impl Bounded {
             Self::Said(said) => said,
         }
     }
-}
-
-/// Refused when `database`, a name the model chose, would reach the program
-/// of `config`'s password command (`${database}` in its arguments): it could
-/// be an option or a path for that program. The connection's own database
-/// passes.
-fn command_takes(config: &crate::config::ConnectionConfig, database: &str) -> Result<(), String> {
-    use crate::password::command_line;
-    if command_line(config, Some(database)) == command_line(config, None) {
-        return Ok(());
-    }
-    let own = (config.database.as_deref())
-        .filter(|own| !own.is_empty())
-        .map_or(String::new(), |own| format!(" (it opens on “{own}”)"));
-    Err(format!(
-        "Connection “{}” gets its password from a command that is given the database's name, \
-         and this server does not pass a name chosen in a call to a program of the user's. \
-         Leave out `database`{own}, or ask the user for a connection that opens on the \
-         database you need.",
-        config.name
-    ))
 }
 
 /// What to say when the secret store did not answer in time.
@@ -1870,14 +1846,15 @@ mod tests {
             },
         };
         let takes = command(&["secret/${database}"]);
-        assert!(command_takes(&takes.config, "shop").is_ok());
-        assert!(command_takes(&command(&["secret/shop"]).config, "--help").is_ok());
-        let said = command_takes(&takes.config, "--help").unwrap_err();
+        assert!(run::command_takes(&takes.config, "shop").is_ok());
+        assert!(run::command_takes(&command(&["secret/shop"]).config, "--help").is_ok());
+        let said = words(&run::command_takes(&takes.config, "--help").unwrap_err());
         assert!(
             said.contains("“Vault” gets its password from a command"),
             "{said}"
         );
         assert!(said.contains("it opens on “shop”"), "{said}");
+        assert!(!said.contains("--database"), "{said}");
 
         let kerno = Kerno::with_store(
             vec![takes],

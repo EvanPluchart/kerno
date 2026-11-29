@@ -1484,6 +1484,65 @@ fn term_and_hangup_stop_the_statement_on_the_server() {
     }
 }
 
+/// `--database` opens another database; it never reaches the arguments of
+/// the connection's password command (review of K87: `-o<path>` arrived in
+/// the program's argv). The connection's own database still runs it.
+#[cfg(unix)]
+#[test]
+fn a_database_named_for_a_run_never_reaches_a_password_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let home = Home::new();
+    let log = home.dir.path().join("arguments.log");
+    let program = home.dir.path().join("password.sh");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf '{DB_PASSWORD}\\n'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = ConnectionConfig {
+        name: "Vault".into(),
+        password_source: kerno_core::config::PasswordSource::Command {
+            program: program.display().to_string(),
+            args: vec!["${database}".into()],
+            timeout_secs: 10,
+        },
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&config, None);
+    let own = home
+        .run(&[
+            "query",
+            "Vault",
+            "select current_database()",
+            "--format",
+            "csv",
+        ])
+        .ok();
+    assert!(own.stdout.contains("kerno"), "{own:?}");
+    let named = home.run(&["query", "Vault", "select 1", "--database=kerno"]);
+    assert_eq!(named.code, 0, "{named:?}");
+    for run in [
+        home.run(&[
+            "query",
+            "Vault",
+            "select 1",
+            "--database=-o/tmp/kerno_test_k87r",
+        ]),
+        home.run(&["schema", "Vault", "--database", "postgres"]),
+    ] {
+        run.failed(1, "gets its password from a command");
+    }
+    let told = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(told, "kerno\nkerno\n", "the program was told: {told:?}");
+}
+
 #[test]
 fn a_password_asked_each_time_comes_on_stdin() {
     if !servers().contains(&Engine::Postgres) {

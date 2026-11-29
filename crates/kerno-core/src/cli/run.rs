@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::guard::{Access, Changes, Refused};
-use crate::config::{Engine, PasswordSource, Secret, Secrets, folder_path, parse_connection_url};
+use crate::config::{
+    ConnectionConfig, Engine, PasswordSource, Secret, Secrets, folder_path, parse_connection_url,
+};
 use crate::connector::{Connector, HostKeyStore};
 use crate::driver::{Driver, Session};
 use crate::environment::{self, EnvironmentDef};
@@ -457,6 +459,9 @@ impl Kerno {
         write: bool,
         database: Option<&str>,
     ) -> Result<Open, Failure> {
+        if let Some(database) = database {
+            command_takes(&target.saved.config, database)?;
+        }
         let mut config = target.saved.config.clone();
         config.read_only |= !write;
         let driver = drivers
@@ -513,6 +518,29 @@ impl Kerno {
             store,
         }
     }
+}
+
+/// Refused when `database`, the one a run names (`--database`, an MCP call's
+/// `database`), would reach the program of `config`'s password command
+/// (`${database}` in its arguments): an agent would choose an argument of
+/// the user's own program, an option or a path. The override opens another
+/// database; it never changes what the connection's programs are told. The
+/// connection's own database passes. (Review of K87.)
+pub(super) fn command_takes(config: &ConnectionConfig, database: &str) -> Result<(), Failure> {
+    use crate::password::command_line;
+    if command_line(config, Some(database)) == command_line(config, None) {
+        return Ok(());
+    }
+    let own = (config.database.as_deref())
+        .filter(|own| !own.is_empty())
+        .map_or(String::new(), |own| format!(" (it opens on “{own}”)"));
+    Err(Failure::Failed(format!(
+        "Connection “{}” gets its password from a command that is given the database's name, \
+         and Kerno does not pass a database named for this run (--database) to a program of \
+         the user's.\n\
+         Leave out --database{own}, or save a connection that opens on that database in Kerno.",
+        config.name
+    )))
 }
 
 /// What to say when `session` should be read-only on the server and its
