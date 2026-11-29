@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Manage the kerno-* test containers.
-#   scripts/test-env.sh up [--legacy] [--oracle]  generate test certificates/keys, start, wait until seeded;
+#   scripts/test-env.sh up [--legacy] [--oracle] [--redis]  generate test certificates/keys, start,
+#                                      wait until seeded;
 #                                      --legacy adds the MySQL 5.1-5.7 servers (K22) and
 #                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84);
-#                                      --oracle adds Oracle AI Database Free (kerno-oracle, K89)
+#                                      --oracle adds Oracle AI Database Free (kerno-oracle, K89);
+#                                      --redis adds Valkey, standing for Redis (kerno-redis, K90)
 #   scripts/test-env.sh down    stop and remove the containers (data volumes are kept)
 #   scripts/test-env.sh reset   down, and delete the data volumes (forces a re-seed)
 #   scripts/test-env.sh status  show the containers
@@ -70,6 +72,7 @@ case "${1:-}" in
       case "$opt" in
         --legacy) profile+=(--profile legacy) ;;
         --oracle) profile+=(--profile oracle) ;;
+        --redis) profile+=(--profile redis) ;;
         *) echo "unknown option: $opt" >&2; exit 2 ;;
       esac
     done
@@ -78,19 +81,19 @@ case "${1:-}" in
     ;;
   # The optional profiles are named so that their containers go too.
   down)
-    docker compose --profile legacy --profile oracle down
+    docker compose --profile legacy --profile oracle --profile redis down
     ;;
   reset)
-    docker compose --profile legacy --profile oracle down -v
+    docker compose --profile legacy --profile oracle --profile redis down -v
     ;;
   status)
-    docker compose --profile legacy --profile oracle ps
+    docker compose --profile legacy --profile oracle --profile redis ps
     ;;
   generate)
     generate
     ;;
   *)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

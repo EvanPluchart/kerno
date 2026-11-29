@@ -308,6 +308,31 @@ services:
       retries: 120
       start_period: 10s
 
+  # Redis (M13, K90), in the `redis` profile: started by
+  # `scripts/test-env.sh up --redis`. The server is Valkey (BSD-3-Clause), the
+  # fork of Redis 7.2.4, standing for Redis too: one engine entry serves both.
+  # The digest is the multi-arch index (amd64 and arm64 among others). Users,
+  # TLS (second port) and no persistence are in tests/fixtures/redis/valkey.conf;
+  # the entrypoint there seeds every database at each start (a few seconds), so
+  # there is no data volume. Healthy once the seed's marker key exists.
+  redis:
+    profiles: [redis]
+    image: valkey/valkey:9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
+    container_name: kerno-redis
+    entrypoint: ["sh", "/kerno-redis/entrypoint.sh"]
+    ports:
+      - "127.0.0.1:56379:6379"
+      - "127.0.0.1:56380:6380"
+    volumes:
+      - ./tests/fixtures/redis:/kerno-redis:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --user kerno --pass kerno_test_pw --no-auth-warning get kerno:seed_done | grep -q 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 2s
+
 volumes:
   kerno_postgres_data:
   kerno_mysql_data:
