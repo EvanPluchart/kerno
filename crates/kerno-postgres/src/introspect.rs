@@ -172,6 +172,7 @@ pub(crate) async fn objects(session: &PgSession, schema: &str) -> Result<SchemaO
         types: user_types(session, schema).await?,
         triggers: triggers(session, &format!("n.nspname = {}", lit(schema))).await?,
         events: Vec::<EventInfo>::new(),
+        synonyms: Vec::new(),
     })
 }
 

@@ -687,6 +687,8 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
         types,
         triggers,
         events,
+        // SQL Server's (K88): shown by part S4.
+        synonyms: _,
     } = objects;
 
     let relations_of = |kinds: &'static [RelationKind], group_kind: Group| {

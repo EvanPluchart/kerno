@@ -56,6 +56,8 @@ russh = { version = "0.65", default-features = false, features = ["ring", "flate
 # client, imported as `tiberius`. rustls without a provider (the process
 # default, ring); SQL logins only: no `winauth`, `sspi-rs` or GSSAPI.
 tiberius = { package = "tiberius-ng", version = "=0.13.2", default-features = false, features = ["tds80", "rustls-no-provider", "sql-browser-tokio"] }
+# SQL Server's XML plans (K88 S3); already in the lock through xcb.
+quick-xml = "0.41"
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: one function may expect it, the macOS Dock icon of

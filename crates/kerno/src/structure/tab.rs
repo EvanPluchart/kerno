@@ -1587,6 +1587,7 @@ fn generation_of(generation: Option<&ColumnGeneration>) -> String {
         Some(ColumnGeneration::AutoIncrement) => "auto increment".into(),
         Some(ColumnGeneration::Stored(expression)) => format!("stored: {expression}"),
         Some(ColumnGeneration::Virtual(expression)) => format!("virtual: {expression}"),
+        Some(ColumnGeneration::RowVersion) => "row version".into(),
     }
 }
 

@@ -4493,6 +4493,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "kerno-core",
+ "quick-xml",
  "tiberius-ng",
  "tokio",
  "tracing",

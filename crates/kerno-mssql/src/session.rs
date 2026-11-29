@@ -20,8 +20,8 @@ use kerno_core::config::ConnectParams;
 use kerno_core::dialect::Dialect;
 use kerno_core::exec::{ExecSink, Notice};
 use kerno_core::schema::{
-    DatabaseInfo, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects, ServerInfo, TableRef,
-    TableStructure,
+    Change, DatabaseInfo, Dependent, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects,
+    ServerInfo, TableRef, TableStructure,
 };
 use kerno_core::sql::{Catalog, LexRules, TokenKind, lex};
 use kerno_core::{AdminView, Column, DbError, Engine, Error, Result, Session, TxState};
@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::connect::{self, MssqlClient, server_error};
 use crate::dialect::MssqlDialect;
-use crate::types;
+use crate::{admin, ddl, introspect, plan, types};
 
 /// How long the server has to acknowledge a cancel before the connection is
 /// replaced.
@@ -266,6 +266,31 @@ impl MssqlSession {
         }
         Ok(())
     }
+
+    /// Every row of every result of one of Kerno's own catalog queries
+    /// (K88 S2/S3), as text. Not raced against [`Session::cancel`]: the
+    /// catalog reads are short, and the navigator stops its own sessions.
+    pub(crate) async fn catalog(&self, sql: &str) -> Result<Vec<Vec<Vec<Option<String>>>>> {
+        let mut guard = self.client.lock().await;
+        let client = guard.as_mut().ok_or_else(closed)?;
+        self.showplan_off(client).await?;
+        let read = async {
+            let results = client.simple_query(sql.to_string()).await?;
+            results.into_results().await
+        };
+        match read.await {
+            Ok(results) => Ok((results.iter())
+                .map(|rows| rows.iter().map(cells).collect())
+                .collect()),
+            Err(error) => {
+                let error = statement_error(error, sql);
+                if matches!(error, Error::Closed(_)) {
+                    *guard = None;
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 /// The columns of a result set, their type names made exact by its first
@@ -456,6 +481,11 @@ impl Session for MssqlSession {
         if let Some(lost) = unheard {
             sink.notice(lost).await?;
         }
+        // A plan's setting, alone in its batch as SQL Server wants (S3).
+        let (plan_setting, sql) = plan::reading(sql);
+        if let Some(setting) = plan_setting {
+            first_row(client, &format!("SET {setting} ON")).await?;
+        }
         self.cancel.start();
         let ran = stream(client, sql, sink, &self.cancel).await;
         self.cancel.stop();
@@ -491,6 +521,12 @@ impl Session for MssqlSession {
         if matches!(&outcome, Err(Error::Closed(_))) {
             *guard = None;
             return outcome.map(drop);
+        }
+        if let Some(setting) = plan_setting
+            && let Err(error) = first_row(client, &format!("SET {setting} OFF")).await
+        {
+            *guard = None;
+            return Err(error);
         }
         let state = match first_row(client, AFTER).await {
             Ok(row) => after(&row),
@@ -587,29 +623,24 @@ impl Session for MssqlSession {
         }
     }
 
-    // S2: `sys.databases`, the session's database first.
     async fn databases(&self) -> Result<Vec<DatabaseInfo>> {
-        Err(Error::Unsupported("listing SQL Server databases".into()))
+        introspect::databases(self).await
     }
 
-    // S2: `sys.schemas`.
     async fn schemas(&self) -> Result<Vec<SchemaInfo>> {
-        Err(Error::Unsupported("listing SQL Server schemas".into()))
+        introspect::schemas(self).await
     }
 
-    // S2: `sys.objects` and the modules.
-    async fn objects(&self, _schema: &str) -> Result<SchemaObjects> {
-        Err(Error::Unsupported("listing SQL Server objects".into()))
+    async fn objects(&self, schema: &str) -> Result<SchemaObjects> {
+        introspect::objects(self, schema).await
     }
 
-    // S2: `sys.columns`, `sys.indexes`, `sys.foreign_keys`, `sys.triggers`.
-    async fn table_structure(&self, _table: &TableRef) -> Result<TableStructure> {
-        Err(Error::Unsupported("reading SQL Server tables".into()))
+    async fn table_structure(&self, table: &TableRef) -> Result<TableStructure> {
+        introspect::table_structure(self, table).await
     }
 
-    // S3: modules from `sys.sql_modules`, tables scripted from the catalog.
-    async fn ddl(&self, _object: &ObjectRef) -> Result<String> {
-        Err(Error::Unsupported("showing SQL Server DDL".into()))
+    async fn ddl(&self, object: &ObjectRef) -> Result<String> {
+        ddl::ddl(self, object).await
     }
 
     /// SQL Server has no extensions.
@@ -617,24 +648,26 @@ impl Session for MssqlSession {
         Ok(Vec::new())
     }
 
-    // S2: one catalog query per database.
     async fn completion_catalog(&self) -> Result<Catalog> {
-        Err(Error::Unsupported("completing SQL Server names".into()))
+        introspect::completion_catalog(self).await
     }
 
-    // S3: `sys.dm_exec_sessions`, `sys.dm_tran_locks`, principals, sizes.
-    fn admin_query(&self, _view: AdminView) -> Option<String> {
-        None
+    async fn dependents(&self, change: &Change) -> Result<Vec<Dependent>> {
+        introspect::dependents(self, change).await
     }
 
-    // S3: there is no cancel of another session's statement in T-SQL.
+    fn admin_query(&self, view: AdminView) -> Option<String> {
+        Some(admin::query(view))
+    }
+
+    /// There is no cancel of another session's statement in T-SQL.
     async fn cancel_session(&self, id: &str) -> Result<()> {
         self.dialect.cancel_session_sql(id).map(drop)
     }
 
-    // S3: `KILL <spid>`.
     async fn terminate_session(&self, id: &str) -> Result<()> {
-        self.dialect.terminate_session_sql(id).map(drop)
+        let sql = self.dialect.terminate_session_sql(id)?;
+        self.catalog(&sql).await.map(drop)
     }
 }
 

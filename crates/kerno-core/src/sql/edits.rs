@@ -325,15 +325,20 @@ pub async fn apply_edits_in_transaction(
     if statements.is_empty() {
         return Ok(());
     }
-    exec::collect(session.clone(), format!("SAVEPOINT {SAVEPOINT}"))
+    let dialect = session.dialect();
+    exec::collect(session.clone(), dialect.savepoint_sql(SAVEPOINT))
         .await
         .map_err(whole)?;
     let failure = run_each(session, statements, &AtomicBool::new(false)).await;
-    let end = match failure {
-        None => format!("RELEASE SAVEPOINT {SAVEPOINT}"),
-        Some(_) => format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"),
+    let release = dialect.release_savepoint_sql(SAVEPOINT);
+    let end = match &failure {
+        None => release.clone(),
+        Some(_) => Some(dialect.rollback_to_savepoint_sql(SAVEPOINT)),
     };
-    let ended = exec::collect(session.clone(), end).await;
+    let ended = match end {
+        Some(end) => exec::collect(session.clone(), end).await,
+        None => Ok(exec::Collected::default()),
+    };
     match (failure, ended) {
         (Some(failure), Err(error)) => {
             tracing::warn!(%error, "rollback to the savepoint after a failed apply did not succeed");
@@ -342,8 +347,9 @@ pub async fn apply_edits_in_transaction(
         (Some(failure), Ok(rolled)) => {
             let failure = said_if_kept(failure, &rolled);
             // Back where it was: the savepoint is let go too.
-            let release = format!("RELEASE SAVEPOINT {SAVEPOINT}");
-            if let Err(error) = exec::collect(session.clone(), release).await {
+            if let Some(release) = release
+                && let Err(error) = exec::collect(session.clone(), release).await
+            {
                 tracing::warn!(%error, "the savepoint of a failed apply was not released");
             }
             Err(failure)

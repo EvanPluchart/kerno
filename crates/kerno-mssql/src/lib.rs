@@ -1,10 +1,13 @@
-//! Kerno's SQL Server driver (K88, D-154), on tiberius-ng: SQL logins, TLS
-//! through rustls with ring, streaming with cancel. The catalog (part S2),
-//! the dialect's DDL and plans (S3) are still to come: those methods say
-//! `Unsupported`, each marked `S2:` or `S3:`.
+//! Kerno's SQL Server driver (K88, D-154, D-157), on tiberius-ng: SQL
+//! logins, TLS through rustls with ring, streaming with cancel (part S1);
+//! the catalog (S2); the dialect, DDL, plans, edits and admin views (S3).
 
+mod admin;
 mod connect;
+mod ddl;
 mod dialect;
+mod introspect;
+mod plan;
 mod session;
 mod types;
 

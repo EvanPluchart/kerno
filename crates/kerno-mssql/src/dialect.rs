@@ -1,16 +1,186 @@
-//! What T-SQL writes differently, as far as the driver's core needs it
-//! (K88, part S1). Literals, types, plans, DDL and the catalog's own
-//! statements are part S3's: each such method says so with `S3:`.
+//! What T-SQL writes differently (K88: part S1's core, part S3's literals,
+//! plans, DDL and edits). Checked against DBeaver Community's
+//! `SQLServerTableColumnManager`, `SQLServerBaseTableManager` and
+//! `SQLServerUtils.getCommentProcedureName` (Apache-2.0): renames through
+//! `sp_rename`, comments through the extended property `MS_Description`.
 
-use kerno_core::dialect::{Dialect, IsolationLevel, hex};
+use kerno_core::dialect::{
+    DatabaseOptions, Dialect, IsolationLevel, column_list, default_literal, hex,
+};
+use kerno_core::plan::Plan;
 use kerno_core::result::TypeKind;
-use kerno_core::schema::TableRef;
-use kerno_core::sql::LexRules;
+use kerno_core::schema::{ColumnInfo, ObjectRef, RelationKind, RoutineKind, TableRef};
+use kerno_core::sql::edits::CellValue;
+use kerno_core::sql::{LexRules, TokenKind, lex};
+use kerno_core::table_draft::{
+    ColumnDraft, ForeignKeyDraft, IndexDraft, TableChange, TableDraft, present,
+};
 use kerno_core::{Engine, Error, Result};
+
+use crate::plan;
 
 /// SQL Server's dialect.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MssqlDialect;
+
+/// A module's source names the module: `sp_rename` changes the name in the
+/// catalog and leaves `sys.sql_modules` as it was, so the source would then
+/// create the old name again (Microsoft: "Renaming a stored procedure,
+/// function, view, or trigger won't change the name of the corresponding
+/// object in the definition column").
+const MODULE_RENAME: &str = "SQL Server does not rename a view, routine or trigger in its own \
+     source: drop it and create it again under the new name.";
+
+/// The date and time types T-SQL converts text to with a style.
+const TEMPORAL: [&str; 6] = [
+    "date",
+    "time",
+    "datetime",
+    "datetime2",
+    "smalldatetime",
+    "datetimeoffset",
+];
+
+impl MssqlDialect {
+    /// `EXEC sp_rename N'<what>', N'<new>', N'<kind>'`: the new name is taken
+    /// as it is, brackets and all, so it is a string, never quoted.
+    fn sp_rename(&self, what: &str, new_name: &str, kind: &str) -> String {
+        format!(
+            "EXEC sp_rename {}, {}, N'{kind}'",
+            self.quote_string(what),
+            self.quote_string(new_name)
+        )
+    }
+
+    /// The arguments that name a table (or view) and, with `column`, one of
+    /// its columns, to the extended-property procedures.
+    fn property_target(&self, table: &TableRef, level: &str, column: Option<&str>) -> String {
+        let mut target = format!(
+            "N'SCHEMA', {}, N'{level}', {}",
+            self.quote_string(&table.schema),
+            self.quote_string(&table.name)
+        );
+        if let Some(column) = column {
+            target.push_str(&format!(", N'COLUMN', {}", self.quote_string(column)));
+        }
+        target
+    }
+
+    /// Sets or removes (`None`) the comment of a table or a column: SQL
+    /// Server keeps it as the extended property `MS_Description`, added,
+    /// updated or dropped by name. One statement, whether it is there or not.
+    fn comment_sql(
+        &self,
+        table: &TableRef,
+        column: Option<&str>,
+        comment: &Option<String>,
+    ) -> String {
+        let target = self.property_target(table, "TABLE", column);
+        let (level2, name2) = match column {
+            Some(column) => ("N'COLUMN'".to_string(), self.quote_string(column)),
+            None => ("NULL".into(), "NULL".into()),
+        };
+        let exists = format!(
+            "IF EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', \
+             {}, N'TABLE', {}, {level2}, {name2}))",
+            self.quote_string(&table.schema),
+            self.quote_string(&table.name)
+        );
+        match present(comment) {
+            Some(text) => {
+                let text = self.quote_string(text);
+                format!(
+                    "{exists} EXEC sys.sp_updateextendedproperty N'MS_Description', {text}, \
+                     {target} ELSE EXEC sys.sp_addextendedproperty N'MS_Description', {text}, \
+                     {target}"
+                )
+            }
+            None => {
+                format!("{exists} EXEC sys.sp_dropextendedproperty N'MS_Description', {target}")
+            }
+        }
+    }
+
+    /// Drops the default of `column`, whatever the server named it (SQL
+    /// Server keeps a default as a constraint, and refuses to change or drop
+    /// a column that has one: 5074); nothing when it has none.
+    fn drop_default_sql(&self, table: &TableRef, column: &str) -> String {
+        let name = self.table_name(table);
+        format!(
+            "DECLARE @drop nvarchar(max) = (SELECT {} + QUOTENAME(d.name) \
+             FROM sys.default_constraints d JOIN sys.columns c \
+             ON c.object_id = d.parent_object_id AND c.column_id = d.parent_column_id \
+             WHERE d.parent_object_id = OBJECT_ID({}) AND c.name = {}) EXEC (@drop)",
+            self.quote_string(&format!("ALTER TABLE {name} DROP CONSTRAINT ")),
+            self.quote_string(&name),
+            self.quote_string(column)
+        )
+    }
+
+    /// `[name] type [IDENTITY(1, 1)] [DEFAULT e] NULL|NOT NULL`. Identity
+    /// columns always number their rows: T-SQL writes into one only under
+    /// `SET IDENTITY_INSERT`.
+    fn column_sql(&self, column: &ColumnDraft) -> String {
+        let mut sql = format!(
+            "{} {}",
+            self.quote_ident(&column.name),
+            column.data_type.trim()
+        );
+        if column.auto_increment.is_on() {
+            sql.push_str(" IDENTITY(1, 1)");
+        } else if let Some(default) = present(&column.default) {
+            sql.push_str(&format!(" DEFAULT {default}"));
+        }
+        sql.push_str(if column.nullable {
+            " NULL"
+        } else {
+            " NOT NULL"
+        });
+        sql
+    }
+
+    /// A foreign key's clause; T-SQL has no `RESTRICT` (its `NO ACTION`
+    /// refuses the change just the same).
+    fn foreign_key_sql(&self, key: &ForeignKeyDraft) -> Result<String> {
+        for action in [&key.on_update, &key.on_delete] {
+            if action.trim().eq_ignore_ascii_case("RESTRICT") {
+                return Err(Error::Unsupported(
+                    "SQL Server has no RESTRICT: NO ACTION refuses the change the same way".into(),
+                ));
+            }
+        }
+        Ok(kerno_core::dialect::foreign_key_sql(self, key))
+    }
+
+    fn create_index_sql(&self, table: &TableRef, index: &IndexDraft) -> String {
+        format!(
+            "CREATE {}INDEX {} ON {} {}",
+            if index.unique { "UNIQUE " } else { "" },
+            self.quote_ident(&index.name),
+            self.table_name(table),
+            column_list(self, &index.columns)
+        )
+    }
+}
+
+/// The type a temporal text is converted to for `column`: its own when it
+/// is a system type (a `datetime` key compared with a wider type would not
+/// match: SQL Server 2016 compares `datetime` at its full 1/300 s), its
+/// kind's widest otherwise (an alias type).
+fn temporal_type(column: &ColumnInfo) -> String {
+    let data_type = column.data_type.trim();
+    let base = data_type.split('(').next().unwrap_or_default().trim();
+    if TEMPORAL.contains(&base.to_ascii_lowercase().as_str()) {
+        return data_type.to_string();
+    }
+    match column.kind {
+        TypeKind::Date => "date",
+        TypeKind::Time => "time(7)",
+        TypeKind::DateTimeTz => "datetimeoffset(7)",
+        _ => "datetime2(7)",
+    }
+    .into()
+}
 
 impl Dialect for MssqlDialect {
     fn engine(&self) -> Engine {
@@ -41,7 +211,9 @@ impl Dialect for MssqlDialect {
         format!("0x{}", hex(bytes))
     }
 
-    // S3: the types an import creates, reviewed with the DDL.
+    /// The types an import creates. `nvarchar(max)` holds any text and
+    /// JSON (SQL Server 2016 has no JSON type), but cannot be a key or
+    /// indexed.
     fn type_for(&self, kind: TypeKind) -> &'static str {
         match kind {
             TypeKind::Integer => "bigint",
@@ -75,14 +247,19 @@ impl Dialect for MssqlDialect {
         format!("{select}{order}{}", self.limit_offset(limit, offset))
     }
 
-    // S3: `SET SHOWPLAN_XML ON` around the statement and its XML read.
-    fn explain(&self, sql: &str, _analyze: bool) -> String {
-        sql.to_string()
+    /// The plan is a setting of the session, which SQL Server wants alone in
+    /// its batch (`SHOWPLAN_XML`, error 1067): the session runs this text as
+    /// the setting on, the statement, the setting off (see
+    /// [`crate::plan::reading`]). `SHOWPLAN_XML` compiles the statement and
+    /// runs nothing; `STATISTICS XML` runs it and adds what it really did.
+    fn explain(&self, sql: &str, analyze: bool) -> String {
+        format!("{}\n{sql}", plan::prefix(analyze))
     }
 
-    // S3: until then, plans are not offered.
-    fn explain_unavailable(&self, _analyze: bool) -> Option<String> {
-        Some("Kerno does not read SQL Server's query plans yet.".into())
+    /// The XML either setting gave: actual numbers are there when the
+    /// statement ran, whatever `analyze` says.
+    fn parse_plan(&self, output: &str, _analyze: bool) -> Result<Plan> {
+        plan::parse(output)
     }
 
     /// SQL Server has no read-only session: `ApplicationIntent=ReadOnly`
@@ -92,7 +269,8 @@ impl Dialect for MssqlDialect {
         None
     }
 
-    // S2: the estimate of `sys.partitions`.
+    /// The rows of the heap or clustered index: what `sys.partitions` keeps,
+    /// counted by the server as it writes.
     fn estimated_rows_sql(&self, table: &TableRef) -> String {
         format!(
             "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID({}) \
@@ -105,30 +283,332 @@ impl Dialect for MssqlDialect {
         format!("CAST({expr} AS nvarchar(max))")
     }
 
-    // S3: renames go through `sp_rename`.
-    fn rename_sql(
-        &self,
-        _object: &kerno_core::schema::ObjectRef,
-        _new_name: &str,
-    ) -> Result<String> {
-        Err(Error::Unsupported("renaming SQL Server objects".into()))
+    /// T-SQL has no `TRUE`: a `bit` is `1` or `0`. Dates and times are
+    /// converted with style 121 (`yyyy-mm-dd hh:mi:ss.fff`, the form the
+    /// driver reads them in), which no `SET DATEFORMAT` or `SET LANGUAGE`
+    /// changes: a plain string would be read in the session's date order.
+    fn literal(&self, value: &CellValue, column: &ColumnInfo) -> String {
+        let CellValue::Text(text) = value else {
+            return default_literal(self, value, column);
+        };
+        let is = |spellings: &[&str]| {
+            spellings
+                .iter()
+                .any(|s| text.trim().eq_ignore_ascii_case(s))
+        };
+        match column.kind {
+            TypeKind::Boolean if is(&["1", "t", "true"]) => "1".into(),
+            TypeKind::Boolean if is(&["0", "f", "false"]) => "0".into(),
+            TypeKind::Date | TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz => {
+                format!(
+                    "CONVERT({}, {}, 121)",
+                    temporal_type(column),
+                    self.quote_string(text)
+                )
+            }
+            _ => default_literal(self, value, column),
+        }
     }
 
-    // S3: `CREATE TABLE` with T-SQL's identity and comments.
-    fn create_table_sql(
-        &self,
-        _draft: &kerno_core::table_draft::TableDraft,
-    ) -> Result<Vec<String>> {
-        Err(Error::Unsupported("creating SQL Server tables".into()))
+    /// `sp_rename` for tables, sequences, types and indexes; `ALTER
+    /// DATABASE … MODIFY NAME` for a database. Modules are refused (see
+    /// [`MODULE_RENAME`]), and so are schemas, which T-SQL cannot rename.
+    fn rename_sql(&self, object: &ObjectRef, new_name: &str) -> Result<String> {
+        match object {
+            ObjectRef::Relation(_, RelationKind::View | RelationKind::MaterializedView)
+            | ObjectRef::Trigger { .. }
+            | ObjectRef::Routine { .. } => Err(Error::Unsupported(MODULE_RENAME.into())),
+            ObjectRef::Relation(table, _) | ObjectRef::Sequence(table) => {
+                Ok(self.sp_rename(&self.table_name(table), new_name, "OBJECT"))
+            }
+            ObjectRef::Type(ty) => {
+                Ok(self.sp_rename(&self.table_name(ty), new_name, "USERDATATYPE"))
+            }
+            ObjectRef::Index { table, name } => Ok(self.sp_rename(
+                &format!("{}.{}", self.table_name(table), self.quote_ident(name)),
+                new_name,
+                "INDEX",
+            )),
+            ObjectRef::Database(name) => Ok(format!(
+                "ALTER DATABASE {} MODIFY NAME = {}",
+                self.quote_ident(name),
+                self.quote_ident(new_name)
+            )),
+            ObjectRef::Schema(_) => Err(Error::Unsupported(
+                "SQL Server cannot rename a schema: create the new one and move the objects \
+                 with ALTER SCHEMA … TRANSFER"
+                    .into(),
+            )),
+            ObjectRef::Event(_) => Err(Error::Unsupported("scheduled events".into())),
+        }
     }
 
-    // S3: `ALTER TABLE … ALTER COLUMN`, named defaults, extended properties.
-    fn alter_table_sql(
-        &self,
-        _table: &TableRef,
-        _changes: &[kerno_core::table_draft::TableChange],
-    ) -> Result<Vec<String>> {
-        Err(Error::Unsupported("altering SQL Server tables".into()))
+    fn drop_sql(&self, object: &ObjectRef) -> Result<String> {
+        let qualified = |schema: &str, name: &str| {
+            format!("{}.{}", self.quote_ident(schema), self.quote_ident(name))
+        };
+        Ok(match object {
+            ObjectRef::Relation(table, kind) => format!(
+                "DROP {} {}",
+                if kind.is_table() { "TABLE" } else { "VIEW" },
+                self.table_name(table)
+            ),
+            // No argument list: T-SQL has no overloading.
+            ObjectRef::Routine {
+                schema, name, kind, ..
+            } => format!(
+                "DROP {} {}",
+                match kind {
+                    RoutineKind::Procedure => "PROCEDURE",
+                    RoutineKind::Aggregate => "AGGREGATE",
+                    RoutineKind::Function | RoutineKind::Window => "FUNCTION",
+                },
+                qualified(schema, name)
+            ),
+            ObjectRef::Sequence(sequence) => format!("DROP SEQUENCE {}", self.table_name(sequence)),
+            ObjectRef::Type(ty) => format!("DROP TYPE {}", self.table_name(ty)),
+            ObjectRef::Trigger { table, name } => {
+                format!("DROP TRIGGER {}", qualified(&table.schema, name))
+            }
+            ObjectRef::Index { table, name } => format!(
+                "DROP INDEX {} ON {}",
+                self.quote_ident(name),
+                self.table_name(table)
+            ),
+            ObjectRef::Schema(name) => format!("DROP SCHEMA {}", self.quote_ident(name)),
+            ObjectRef::Database(name) => format!("DROP DATABASE {}", self.quote_ident(name)),
+            ObjectRef::Event(_) => return Err(Error::Unsupported("scheduled events".into())),
+        })
+    }
+
+    /// `KILL`, which ends the session and rolls its transaction back. The id
+    /// is a number or nothing is written.
+    fn terminate_session_sql(&self, id: &str) -> Result<String> {
+        let spid: u16 = id.trim().parse().map_err(|_| {
+            Error::Config(format!("“{}” is not a SQL Server session id", id.trim()))
+        })?;
+        Ok(format!("KILL {spid}"))
+    }
+
+    fn cancel_session_sql(&self, _id: &str) -> Result<String> {
+        Err(Error::Unsupported(
+            "SQL Server cannot stop another session's statement without ending the session: \
+             terminate it instead"
+                .into(),
+        ))
+    }
+
+    /// `COLLATE` is the one option a new database takes here.
+    fn create_database_with_sql(&self, name: &str, options: &DatabaseOptions) -> Result<String> {
+        let collation = options.collation.clone();
+        let rest = DatabaseOptions {
+            collation: None,
+            ..options.clone()
+        };
+        if rest != DatabaseOptions::default() {
+            return Err(Error::Unsupported(
+                "SQL Server takes only a collation when creating a database here".into(),
+            ));
+        }
+        let mut sql = format!("CREATE DATABASE {}", self.quote_ident(name));
+        if let Some(collation) = present(&collation) {
+            // A collation is a name, not a string: only its own characters.
+            if !collation
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(Error::Config(format!(
+                    "“{collation}” is not a collation name"
+                )));
+            }
+            sql.push_str(&format!(" COLLATE {collation}"));
+        }
+        Ok(sql)
+    }
+
+    fn database_options_sql(&self) -> Option<&'static str> {
+        Some("SELECT N'collation', name, NULL FROM sys.fn_helpcollations() ORDER BY name")
+    }
+
+    /// `CREATE OR ALTER` (SQL Server 2016 SP1) in place of the `CREATE` that
+    /// starts the edited source of a view, routine or trigger: one
+    /// statement, which keeps the object's permissions. An indexed view
+    /// loses its indexes when altered: its DDL creates them again after the
+    /// view's own `GO`.
+    fn replace_source_sql(&self, object: &ObjectRef, ddl: &str) -> Result<String> {
+        match object {
+            ObjectRef::Relation(_, RelationKind::View)
+            | ObjectRef::Routine { .. }
+            | ObjectRef::Trigger { .. } => {}
+            _ => {
+                return Err(Error::Unsupported(
+                    "editing the source of this kind of object".into(),
+                ));
+            }
+        }
+        let tokens = lex(ddl, LexRules::MSSQL);
+        let mut words = tokens.iter().filter(|t| t.kind == TokenKind::Word);
+        let Some(create) = words.next() else {
+            return Ok(ddl.to_string());
+        };
+        let word = |token: Option<&kerno_core::sql::Token>| {
+            token.map(|t| ddl[t.range.clone()].to_ascii_uppercase())
+        };
+        if !ddl[create.range.clone()].eq_ignore_ascii_case("CREATE") {
+            return Ok(ddl.to_string());
+        }
+        if word(words.next()).as_deref() == Some("OR") {
+            return Ok(ddl.to_string());
+        }
+        Ok(format!(
+            "{}CREATE OR ALTER{}",
+            &ddl[..create.range.start],
+            &ddl[create.range.end..]
+        ))
+    }
+
+    /// `CREATE TABLE` with its key and foreign keys, then its indexes, then
+    /// its comments as extended properties.
+    fn create_table_sql(&self, draft: &TableDraft) -> Result<Vec<String>> {
+        let table = &draft.table;
+        let mut items: Vec<String> = draft.columns.iter().map(|c| self.column_sql(c)).collect();
+        if !draft.primary_key.is_empty() {
+            items.push(format!(
+                "PRIMARY KEY {}",
+                column_list(self, &draft.primary_key)
+            ));
+        }
+        for key in &draft.foreign_keys {
+            items.push(self.foreign_key_sql(key)?);
+        }
+        let mut statements = vec![format!(
+            "CREATE TABLE {} (\n    {}\n)",
+            self.table_name(table),
+            items.join(",\n    ")
+        )];
+        statements.extend(
+            draft
+                .indexes
+                .iter()
+                .map(|i| self.create_index_sql(table, i)),
+        );
+        if present(&draft.comment).is_some() {
+            statements.push(self.comment_sql(table, None, &draft.comment));
+        }
+        for column in draft
+            .columns
+            .iter()
+            .filter(|c| present(&c.comment).is_some())
+        {
+            statements.push(self.comment_sql(table, Some(&column.name), &column.comment));
+        }
+        Ok(statements)
+    }
+
+    /// One statement per action, in order. A column's type and NULL are
+    /// restated together (`ALTER COLUMN` resets what it does not say); its
+    /// default is dropped by the name the server gave it, and dropped and
+    /// added again around a type change, which a default blocks. Identity
+    /// cannot be turned on or off on a column, nor columns moved.
+    fn alter_table_sql(&self, table: &TableRef, changes: &[TableChange]) -> Result<Vec<String>> {
+        let name = self.table_name(table);
+        let alter = |action: String| format!("ALTER TABLE {name} {action}");
+        let q = |ident: &str| self.quote_ident(ident);
+        let mut statements = Vec::new();
+        for change in changes {
+            match change {
+                TableChange::RenameTable { to } => {
+                    statements.push(self.sp_rename(&name, to, "OBJECT"));
+                }
+                TableChange::SetTableComment(comment) => {
+                    statements.push(self.comment_sql(table, None, comment));
+                }
+                TableChange::DropForeignKey(key) | TableChange::DropPrimaryKey(key) => {
+                    statements.push(alter(format!("DROP CONSTRAINT {}", q(key))));
+                }
+                TableChange::DropIndex(index) => {
+                    statements.push(self.drop_sql(&ObjectRef::Index {
+                        table: table.clone(),
+                        name: index.clone(),
+                    })?)
+                }
+                TableChange::DropColumn(column) => {
+                    statements.push(self.drop_default_sql(table, column));
+                    statements.push(alter(format!("DROP COLUMN {}", q(column))));
+                }
+                TableChange::RenameColumn { from, to } => {
+                    statements.push(self.sp_rename(&format!("{name}.{}", q(from)), to, "COLUMN"))
+                }
+                TableChange::AddColumn(column) => {
+                    statements.push(alter(format!("ADD {}", self.column_sql(column))));
+                    if present(&column.comment).is_some() {
+                        statements.push(self.comment_sql(
+                            table,
+                            Some(&column.name),
+                            &column.comment,
+                        ));
+                    }
+                }
+                TableChange::AlterColumn {
+                    name: column,
+                    from,
+                    to,
+                } => {
+                    let was = ColumnDraft::from(from);
+                    if was.auto_increment.is_on() != to.auto_increment.is_on() {
+                        return Err(Error::Unsupported(
+                            "SQL Server cannot turn identity on or off for an existing column: \
+                             add a new column instead"
+                                .into(),
+                        ));
+                    }
+                    let retyped = !was
+                        .data_type
+                        .trim()
+                        .eq_ignore_ascii_case(to.data_type.trim());
+                    let default_changed = present(&was.default) != present(&to.default);
+                    let had_default = present(&was.default).is_some();
+                    let drop_default = had_default && (default_changed || retyped);
+                    if drop_default {
+                        statements.push(self.drop_default_sql(table, column));
+                    }
+                    if retyped || was.nullable != to.nullable {
+                        statements.push(alter(format!(
+                            "ALTER COLUMN {} {}{}",
+                            q(column),
+                            to.data_type.trim(),
+                            if to.nullable { " NULL" } else { " NOT NULL" }
+                        )));
+                    }
+                    if let Some(default) = present(&to.default)
+                        && (drop_default || default_changed)
+                    {
+                        statements.push(alter(format!("ADD DEFAULT {default} FOR {}", q(column))));
+                    }
+                    if present(&was.comment) != present(&to.comment) {
+                        statements.push(self.comment_sql(table, Some(column), &to.comment));
+                    }
+                }
+                TableChange::AddPrimaryKey(columns) => statements.push(alter(format!(
+                    "ADD PRIMARY KEY {}",
+                    column_list(self, columns)
+                ))),
+                TableChange::AddIndex(index) => {
+                    statements.push(self.create_index_sql(table, index));
+                }
+                TableChange::AddForeignKey(key) => {
+                    statements.push(alter(format!("ADD {}", self.foreign_key_sql(key)?)));
+                }
+                TableChange::MoveColumn { .. } => {
+                    return Err(Error::Unsupported(
+                        "SQL Server cannot move a column: its position is fixed when the column \
+                         is created. Recreate the table, or use a view, to change the order."
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(statements)
     }
 
     /// Session-wide in T-SQL: the session's next transactions.
@@ -148,6 +628,19 @@ impl Dialect for MssqlDialect {
         "BEGIN TRANSACTION"
     }
 
+    fn savepoint_sql(&self, name: &str) -> String {
+        format!("SAVE TRANSACTION {name}")
+    }
+
+    fn rollback_to_savepoint_sql(&self, name: &str) -> String {
+        format!("ROLLBACK TRANSACTION {name}")
+    }
+
+    /// T-SQL has no `RELEASE`: a savepoint ends with its transaction.
+    fn release_savepoint_sql(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     fn transactional_ddl(&self) -> bool {
         true
     }
@@ -155,6 +648,8 @@ impl Dialect for MssqlDialect {
 
 #[cfg(test)]
 mod tests {
+    use kerno_core::table_draft::AutoIncrement;
+
     use super::*;
 
     #[test]
@@ -186,5 +681,308 @@ mod tests {
     #[test]
     fn there_is_no_read_only_session() {
         assert_eq!(MssqlDialect.read_only_session_sql(), None);
+    }
+
+    fn column(data_type: &str, kind: TypeKind) -> ColumnInfo {
+        ColumnInfo {
+            name: "c".into(),
+            data_type: data_type.into(),
+            kind,
+            nullable: true,
+            default: None,
+            generation: None,
+            on_update: None,
+            invisible: false,
+            primary_key_position: None,
+            comment: None,
+            collation: None,
+            enum_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn literals_are_t_sql_s_whatever_the_session_s_settings() {
+        let d = MssqlDialect;
+        let text = |value: &str| CellValue::Text(value.into());
+        let bit = column("bit", TypeKind::Boolean);
+        for (value, written) in [
+            ("true", "1"),
+            ("T", "1"),
+            ("1", "1"),
+            ("false", "0"),
+            ("0", "0"),
+        ] {
+            assert_eq!(d.literal(&text(value), &bit), written, "{value}");
+        }
+        assert_eq!(d.literal(&text("yes"), &bit), "N'yes'");
+        assert_eq!(
+            d.literal(
+                &text("2024-02-13 10:11:12.123"),
+                &column("datetime", TypeKind::DateTime)
+            ),
+            "CONVERT(datetime, N'2024-02-13 10:11:12.123', 121)"
+        );
+        assert_eq!(
+            d.literal(
+                &text("2024-02-13 10:11:12.123 +01:00"),
+                &column("datetimeoffset(3)", TypeKind::DateTimeTz)
+            ),
+            "CONVERT(datetimeoffset(3), N'2024-02-13 10:11:12.123 +01:00', 121)"
+        );
+        assert_eq!(
+            d.literal(&text("2024-02-13"), &column("[shop].[day]", TypeKind::Date)),
+            "CONVERT(date, N'2024-02-13', 121)"
+        );
+        assert_eq!(
+            d.literal(&text("12:00:00"), &column("time(3)", TypeKind::Time)),
+            "CONVERT(time(3), N'12:00:00', 121)"
+        );
+        // A key's bytes, a GUID's text, a number, an expression.
+        assert_eq!(
+            d.literal(
+                &CellValue::Bytes(vec![0, 0x10]),
+                &column("binary(16)", TypeKind::Binary)
+            ),
+            "0x0010"
+        );
+        assert_eq!(
+            d.literal(
+                &text("6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+                &column("uniqueidentifier", TypeKind::Uuid)
+            ),
+            "N'6F9619FF-8B86-D011-B42D-00C04FC964FF'"
+        );
+        assert_eq!(
+            d.literal(&text("42"), &column("int", TypeKind::Integer)),
+            "42"
+        );
+        assert_eq!(
+            d.literal(
+                &CellValue::Expression("NEWID()".into()),
+                &column("uniqueidentifier", TypeKind::Uuid)
+            ),
+            "NEWID()"
+        );
+    }
+
+    fn routine(kind: RoutineKind) -> ObjectRef {
+        ObjectRef::Routine {
+            schema: "shop".into(),
+            name: "f".into(),
+            kind,
+            identity_arguments: String::new(),
+        }
+    }
+
+    #[test]
+    fn objects_are_renamed_and_dropped_the_t_sql_way() {
+        let d = MssqlDialect;
+        let t = || TableRef::new("shop", "or'ders");
+        let table = ObjectRef::Relation(t(), RelationKind::Table);
+        assert_eq!(
+            d.rename_sql(&table, "new]name").unwrap(),
+            "EXEC sp_rename N'[shop].[or''ders]', N'new]name', N'OBJECT'"
+        );
+        assert_eq!(d.drop_sql(&table).unwrap(), "DROP TABLE [shop].[or'ders]");
+        let index = ObjectRef::Index {
+            table: t(),
+            name: "by status".into(),
+        };
+        assert_eq!(
+            d.rename_sql(&index, "by state").unwrap(),
+            "EXEC sp_rename N'[shop].[or''ders].[by status]', N'by state', N'INDEX'"
+        );
+        assert_eq!(
+            d.drop_sql(&index).unwrap(),
+            "DROP INDEX [by status] ON [shop].[or'ders]"
+        );
+        assert_eq!(
+            d.rename_sql(&ObjectRef::Type(t()), "x").unwrap(),
+            "EXEC sp_rename N'[shop].[or''ders]', N'x', N'USERDATATYPE'"
+        );
+        assert_eq!(
+            d.rename_sql(&ObjectRef::Database("a".into()), "b").unwrap(),
+            "ALTER DATABASE [a] MODIFY NAME = [b]"
+        );
+        for module in [
+            ObjectRef::Relation(t(), RelationKind::View),
+            routine(RoutineKind::Function),
+            ObjectRef::Trigger {
+                table: t(),
+                name: "tr".into(),
+            },
+        ] {
+            let refused = d.rename_sql(&module, "x").unwrap_err().to_string();
+            assert!(refused.contains("drop it and create it again"), "{refused}");
+        }
+        assert!(d.rename_sql(&ObjectRef::Schema("s".into()), "x").is_err());
+        for (object, sql) in [
+            (
+                ObjectRef::Relation(t(), RelationKind::View),
+                "DROP VIEW [shop].[or'ders]",
+            ),
+            (routine(RoutineKind::Function), "DROP FUNCTION [shop].[f]"),
+            (routine(RoutineKind::Procedure), "DROP PROCEDURE [shop].[f]"),
+            (ObjectRef::Sequence(t()), "DROP SEQUENCE [shop].[or'ders]"),
+            (ObjectRef::Type(t()), "DROP TYPE [shop].[or'ders]"),
+            (
+                ObjectRef::Trigger {
+                    table: t(),
+                    name: "tr".into(),
+                },
+                "DROP TRIGGER [shop].[tr]",
+            ),
+            (ObjectRef::Schema("s".into()), "DROP SCHEMA [s]"),
+            (ObjectRef::Database("d".into()), "DROP DATABASE [d]"),
+        ] {
+            assert_eq!(d.drop_sql(&object).unwrap(), sql);
+        }
+    }
+
+    #[test]
+    fn only_a_session_number_is_killed() {
+        let d = MssqlDialect;
+        assert_eq!(d.terminate_session_sql(" 57 ").unwrap(), "KILL 57");
+        for id in ["57; DROP TABLE t", "-1", "", "abc"] {
+            assert!(
+                matches!(d.terminate_session_sql(id), Err(Error::Config(_))),
+                "{id}"
+            );
+        }
+        assert!(matches!(
+            d.cancel_session_sql("57"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn an_edited_source_replaces_the_object() {
+        let d = MssqlDialect;
+        let view = ObjectRef::Relation(TableRef::new("s", "v"), RelationKind::View);
+        assert_eq!(
+            d.replace_source_sql(&view, "-- note\ncreate VIEW s.v AS SELECT 1")
+                .unwrap(),
+            "-- note\nCREATE OR ALTER VIEW s.v AS SELECT 1"
+        );
+        let kept = "CREATE OR ALTER PROCEDURE s.p AS SELECT 1";
+        assert_eq!(
+            d.replace_source_sql(&routine(RoutineKind::Procedure), kept)
+                .unwrap(),
+            kept
+        );
+        assert!(
+            d.replace_source_sql(
+                &ObjectRef::Relation(TableRef::new("s", "t"), RelationKind::Table),
+                "x"
+            )
+            .is_err()
+        );
+    }
+
+    fn draft_column(name: &str, data_type: &str, nullable: bool) -> ColumnDraft {
+        ColumnDraft {
+            original: None,
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable,
+            default: None,
+            comment: None,
+            auto_increment: AutoIncrement::Off,
+            on_update: None,
+            invisible: false,
+        }
+    }
+
+    #[test]
+    fn a_column_is_altered_with_its_default_dropped_by_name() {
+        let d = MssqlDialect;
+        let t = TableRef::new("s", "t");
+        let mut from = column("int", TypeKind::Integer);
+        from.default = Some("((0))".into());
+        from.comment = Some("old".into());
+        let to = ColumnDraft {
+            data_type: "bigint".into(),
+            nullable: false,
+            comment: None,
+            ..ColumnDraft::from(&from)
+        };
+        let statements = d
+            .alter_table_sql(
+                &t,
+                &[TableChange::AlterColumn {
+                    name: "c".into(),
+                    from: from.clone(),
+                    to,
+                }],
+            )
+            .unwrap();
+        assert_eq!(statements.len(), 4, "{statements:#?}");
+        assert!(statements[0].starts_with("DECLARE @drop nvarchar(max) = (SELECT N'ALTER TABLE [s].[t] DROP CONSTRAINT ' + QUOTENAME(d.name)"));
+        assert!(statements[0].ends_with("EXEC (@drop)"));
+        assert_eq!(
+            statements[1],
+            "ALTER TABLE [s].[t] ALTER COLUMN [c] bigint NOT NULL"
+        );
+        assert_eq!(
+            statements[2],
+            "ALTER TABLE [s].[t] ADD DEFAULT ((0)) FOR [c]"
+        );
+        assert!(statements[3].contains("sp_dropextendedproperty"));
+        // Identity on or off, a move: said in words.
+        let identity = TableChange::AlterColumn {
+            name: "c".into(),
+            from: from.clone(),
+            to: ColumnDraft {
+                auto_increment: AutoIncrement::On,
+                ..ColumnDraft::from(&from)
+            },
+        };
+        assert!(d.alter_table_sql(&t, &[identity]).is_err());
+        let moved = TableChange::MoveColumn {
+            name: "c".into(),
+            from: Some(from.clone()),
+            to: draft_column("c", "int", true),
+            after: None,
+        };
+        let words = d.alter_table_sql(&t, &[moved]).unwrap_err().to_string();
+        assert!(words.contains("SQL Server cannot move a column"), "{words}");
+    }
+
+    #[test]
+    fn a_table_is_created_with_identity_and_described_by_extended_properties() {
+        let d = MssqlDialect;
+        let mut draft = TableDraft::new(TableRef::new("s", "t"));
+        draft.comment = Some("it's ours".into());
+        draft.columns.push(ColumnDraft {
+            default: Some("'new'".into()),
+            comment: Some("state".into()),
+            ..draft_column("status", "varchar(20)", false)
+        });
+        let statements = d.create_table_sql(&draft).unwrap();
+        assert_eq!(
+            statements[0],
+            "CREATE TABLE [s].[t] (\n    [id] bigint IDENTITY(1, 1) NOT NULL,\n    \
+             [status] varchar(20) DEFAULT 'new' NOT NULL,\n    PRIMARY KEY ([id])\n)"
+        );
+        assert!(statements[1].contains("sp_addextendedproperty N'MS_Description', N'it''s ours', N'SCHEMA', N's', N'TABLE', N't'"));
+        assert!(statements[2].ends_with("N'COLUMN', N'status'"));
+        draft.foreign_keys.push(ForeignKeyDraft {
+            original: None,
+            name: "fk".into(),
+            columns: vec!["status".into()],
+            referenced_table: TableRef::new("s", "u"),
+            referenced_columns: vec!["code".into()],
+            on_update: "NO ACTION".into(),
+            on_delete: "RESTRICT".into(),
+        });
+        assert!(d.create_table_sql(&draft).is_err());
+    }
+
+    #[test]
+    fn savepoints_are_t_sql_s() {
+        let d = MssqlDialect;
+        assert_eq!(d.savepoint_sql("k"), "SAVE TRANSACTION k");
+        assert_eq!(d.rollback_to_savepoint_sql("k"), "ROLLBACK TRANSACTION k");
+        assert_eq!(d.release_savepoint_sql("k"), None);
     }
 }

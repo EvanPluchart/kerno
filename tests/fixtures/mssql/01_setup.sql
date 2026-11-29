@@ -12,6 +12,31 @@ GO
 IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'kerno' AND owner_sid = SUSER_SID(N'kerno'))
     ALTER AUTHORIZATION ON DATABASE::kerno TO kerno;
 GO
--- Other sessions' requests (the streaming tests, the admin views to come).
+-- Other sessions' requests (the streaming tests, the admin views), and
+-- `KILL` of a session the tests opened (K88 S3: terminate in the admin view).
 GRANT VIEW SERVER STATE TO kerno;
+GO
+GRANT ALTER ANY CONNECTION TO kerno;
+GO
+-- Databases of the tests' own (K88 S2/S3: a second database's tree, the DDL
+-- round trip): the login may create databases, and the trigger below keeps it
+-- to names starting with `kerno_test_`, for creating and for dropping, so it
+-- can neither make another nor drop `kerno` itself. It owns what it creates.
+USE master;
+GO
+GRANT CREATE ANY DATABASE TO kerno;
+GO
+CREATE OR ALTER TRIGGER kerno_test_databases_only ON ALL SERVER
+FOR CREATE_DATABASE, DROP_DATABASE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF ORIGINAL_LOGIN() = N'kerno'
+        AND EVENTDATA().value(N'(/EVENT_INSTANCE/DatabaseName)[1]', N'sysname')
+            NOT LIKE N'kerno[_]test[_]%'
+    BEGIN
+        ROLLBACK;
+        THROW 50000, N'The kerno login may create and drop only databases named kerno_test_*.', 1;
+    END
+END;
 GO

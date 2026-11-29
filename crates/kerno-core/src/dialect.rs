@@ -427,6 +427,25 @@ pub trait Dialect: Send + Sync {
         "START TRANSACTION"
     }
 
+    /// The statement that marks the savepoint `name` in the open
+    /// transaction. The default is the standard's `SAVEPOINT`; T-SQL says
+    /// `SAVE TRANSACTION`.
+    fn savepoint_sql(&self, name: &str) -> String {
+        format!("SAVEPOINT {name}")
+    }
+
+    /// The statement that takes the transaction back to the savepoint
+    /// `name`, which stays.
+    fn rollback_to_savepoint_sql(&self, name: &str) -> String {
+        format!("ROLLBACK TO SAVEPOINT {name}")
+    }
+
+    /// The statement that lets the savepoint `name` go; `None` where a
+    /// savepoint ends with its transaction (T-SQL).
+    fn release_savepoint_sql(&self, name: &str) -> Option<String> {
+        Some(format!("RELEASE SAVEPOINT {name}"))
+    }
+
     /// Whether the database stores routines (functions, procedures) and,
     /// where the engine has them, scheduled events. SQLite has neither.
     fn has_routines(&self) -> bool {

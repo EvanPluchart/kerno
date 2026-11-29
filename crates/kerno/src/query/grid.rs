@@ -177,6 +177,7 @@ impl ColumnEdit {
                         ColumnGeneration::Stored(_)
                             | ColumnGeneration::Virtual(_)
                             | ColumnGeneration::IdentityAlways
+                            | ColumnGeneration::RowVersion
                     )
                 )
             }),

@@ -445,6 +445,7 @@ fn column_rows(structure: &TableStructure) -> Vec<ColumnRow<'_>> {
                 Some(ColumnGeneration::Virtual(expression)) => {
                     Some(format!("generated: {expression}"))
                 }
+                Some(ColumnGeneration::RowVersion) => Some("row version".into()),
                 None => present(&column.default).map(str::to_string),
             };
             ColumnRow {
@@ -752,6 +753,9 @@ fn to_dbml(doc: &Document) -> String {
                     "note: {}",
                     dbml_string(&format!("generated: {expression}"))
                 )),
+                Some(ColumnGeneration::RowVersion) => {
+                    settings.push(format!("note: {}", dbml_string("row version")))
+                }
                 None => {
                     if let Some(default) = present(&column.default) {
                         settings.push(format!("default: {}", dbml_default(default)));

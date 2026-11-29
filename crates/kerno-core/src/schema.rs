@@ -335,6 +335,19 @@ pub struct SchemaObjects {
     pub triggers: Vec<TriggerInfo>,
     /// Scheduled events.
     pub events: Vec<EventInfo>,
+    /// Synonyms: other names of objects (SQL Server, K88).
+    pub synonyms: Vec<SynonymInfo>,
+}
+
+/// A synonym: a name that stands for another object (SQL Server's `CREATE
+/// SYNONYM`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SynonymInfo {
+    /// Name.
+    pub name: String,
+    /// The object it stands for, as the server keeps it (`[shop].[customers]`,
+    /// up to four parts).
+    pub target: String,
 }
 
 /// How a column gets its value when none is given.
@@ -350,6 +363,11 @@ pub enum ColumnGeneration {
     Stored(String),
     /// Computed on read from this expression.
     Virtual(String),
+    /// Set by the server at every write of its row, to tell versions apart
+    /// (SQL Server's `rowversion`, K88): never written; an edit checks the
+    /// row still has the version it was read with (see
+    /// [`TableStructure::edit_key`]).
+    RowVersion,
 }
 
 /// A column of a table or view.
@@ -497,6 +515,20 @@ impl TableStructure {
             .filter(|index| index.unique && index.predicate.is_none() && !index.columns.is_empty())
             .find(|index| index.columns.iter().all(not_null))
             .map(|index| index.columns.clone())
+    }
+
+    /// [`Self::row_identity`] and, when there is one, the
+    /// [`ColumnGeneration::RowVersion`] column after it: what an edit's
+    /// `WHERE` matches, so that a row changed since it was read is changed
+    /// by no statement and the apply says so. `None` as `row_identity`.
+    pub fn edit_key(&self) -> Option<Vec<String>> {
+        let mut key = self.row_identity()?;
+        key.extend(
+            (self.columns.iter())
+                .filter(|c| c.generation == Some(ColumnGeneration::RowVersion))
+                .map(|c| c.name.clone()),
+        );
+        Some(key)
     }
 }
 
@@ -853,6 +885,25 @@ mod tests {
     fn like_patterns_escape_their_wildcards() {
         assert_eq!(like_containing("order_totals"), "%order!_totals%");
         assert_eq!(like_containing("a%b!c"), "%a!%b!!c%");
+    }
+
+    /// K88: a row version is checked by every edit, after the key; it is no
+    /// key itself.
+    #[test]
+    fn an_edit_also_matches_the_row_version() {
+        let mut version = column("rv", false, None);
+        version.generation = Some(ColumnGeneration::RowVersion);
+        let mut structure = TableStructure {
+            columns: vec![column("id", false, Some(1)), version],
+            ..TableStructure::default()
+        };
+        assert_eq!(structure.row_identity(), Some(vec!["id".to_string()]));
+        assert_eq!(
+            structure.edit_key(),
+            Some(vec!["id".to_string(), "rv".to_string()])
+        );
+        structure.columns[0].primary_key_position = None;
+        assert_eq!(structure.edit_key(), None);
     }
 
     #[test]

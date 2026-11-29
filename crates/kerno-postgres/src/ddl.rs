@@ -148,7 +148,8 @@ fn column_line(column: &ColumnInfo, smallserial: bool) -> String {
         Some(ColumnGeneration::Virtual(expression)) => {
             line.push_str(&format!(" GENERATED ALWAYS AS ({expression}) VIRTUAL"));
         }
-        Some(ColumnGeneration::AutoIncrement) | None => {}
+        // SQL Server's only.
+        Some(ColumnGeneration::AutoIncrement | ColumnGeneration::RowVersion) | None => {}
     }
     if serial.is_none()
         && let Some(default) = &column.default
