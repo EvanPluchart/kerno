@@ -2341,8 +2341,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - `tests/fixtures/oracle/`: the PostgreSQL fixture's shop and analytics as the schema users SHOP and ANALYTICS
   (same row counts), the object kinds Oracle has (object type, VARRAY, domain, package and body, materialized
   view, synonym, identity columns, a table without a key), `KERNO.SAMPLE_TYPES` with one column per type, the
-  1M-row table, a scratch schema KERNO_TEST and a read-only user. Applied on two fresh containers and twice in
-  place; healthy 44 to 48 s after a fresh start (seed 19 s), 10 s after a restart; about 2 GiB of memory, a
+  1M-row table, a scratch schema KERNO_TEST and a read-only user. Applied on two fresh containers and run again in
+  place; healthy 48 to 61 s after a fresh start (seed 19 to 27 s), 10 s after a restart; about 2 GiB of memory, a
   4.9 GB image and a 3.8 GB volume.
 - The type table is not named ALL_TYPES: a table of that name hides the dictionary view from the driver's own
   queries and breaks every object-typed column (found while trying the driver, part 2 of K89).
@@ -2361,5 +2361,5 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   `SET TRANSACTION READ ONLY` is passed by autonomous transactions, a procedure's commit and DDL.
 - Driver gaps for the upstream report the owner may send: the zone of `TIMESTAMP WITH TIME ZONE` dropped, JSON
   key order lost, `last_warning` never cleared, unqualified dictionary views, a 1 s sleep after every failed
-  connect; LOBs come inline unless `fetch_lobs()`. ring is used when installed; a bare
-  `ClientConfig::builder()` panics once aws-lc is in the tree.
+  connect; LOBs come inline unless `fetch_lobs()`. ring is used when installed; with aws-lc in the tree
+  and no default provider installed, a bare `ClientConfig::builder()` panics.
