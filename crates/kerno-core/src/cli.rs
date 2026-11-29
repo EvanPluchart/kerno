@@ -422,6 +422,7 @@ fn run_query(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: QueryArgs) -> Res
         sql: checked.sql,
         max_rows: args.max_rows,
         deadline,
+        max_bytes: None,
     };
     let format = args.format;
     let null_text = kerno.null_text.clone();

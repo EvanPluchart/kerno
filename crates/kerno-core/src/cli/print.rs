@@ -576,6 +576,7 @@ mod tests {
             rows_affected: Some(3),
             rows_changed: Some(3),
             notices: Vec::new(),
+            too_big: false,
         }
     }
 
@@ -623,6 +624,7 @@ mod tests {
             rows_affected: Some(1),
             rows_changed: None,
             notices: Vec::new(),
+            too_big: false,
         }
     }
 

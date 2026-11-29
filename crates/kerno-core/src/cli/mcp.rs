@@ -91,6 +91,12 @@ const BINARY_BYTES: usize = 1000;
 /// JSON; the rows past it are left out and counted.
 pub const RESULT_BYTES: usize = 100_000;
 
+/// The most bytes of rows a call reads from its server, as they come: a
+/// read past them is stopped there, before its long cells are cut, so that
+/// a statement of wide rows cannot fill the memory (review of K87: 20 rows of
+/// 25 MB took 771 MB). A single row is still read whole.
+const READ_BYTES: u64 = 64 << 20;
+
 /// The most server notices one result holds (each cut as a cell is).
 const MAX_NOTICES: usize = 20;
 
@@ -1069,6 +1075,7 @@ impl Server {
             deadline: None,
             changes: Changes::Nothing,
             max_changes: 0,
+            max_bytes: Some(READ_BYTES),
         };
         let stop = {
             let mut cancelled = cancelled.clone();
@@ -1529,7 +1536,14 @@ fn rows_value(rows: &Rows, max_rows: u64) -> Value {
     }
     let stopped = matches!(rows.left_out, Some(run::LeftOut::More));
     let mut notes = Vec::new();
-    if stopped {
+    if rows.too_big {
+        notes.push(format!(
+            "The rows read passed {} MB and the statement was stopped there: its total is not \
+             known. Name fewer or shorter columns (left(column, 100), length(column)), or add a \
+             LIMIT or a WHERE.",
+            READ_BYTES >> 20
+        ));
+    } else if stopped {
         notes.push(format!(
             "The statement had more than {max_rows} rows and was stopped there: its total is \
              not known. Add a LIMIT or a WHERE, or give max_rows (at most {MAX_ROWS})."

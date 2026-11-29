@@ -1148,6 +1148,22 @@ fn the_caps_are_said() {
     assert_eq!(big["rows_left_out"], json!(1000 - kept));
     assert_eq!(big["truncated"], json!(true));
     assert!(serde_json::to_string(&big["rows"]).unwrap().len() <= 100_000);
+
+    // Wide rows are stopped as they come, not read whole and cut after
+    // (review of K87: 20 rows of 25 MB took 771 MB): 30 of 5 MB stop past 64 MB.
+    let wide = query(
+        &mut mcp,
+        "select g, repeat('w', 5000000) from generate_series(1, 30) g",
+        Some(30),
+    );
+    let kept = wide["row_count"].as_u64().unwrap();
+    assert!(kept < 30, "{kept}");
+    assert_eq!(wide["truncated"], json!(true));
+    assert_eq!(wide["rows_left_out"], Value::Null);
+    assert!(
+        wide["note"].as_str().unwrap().contains("passed 64 MB"),
+        "{wide}"
+    );
     mcp.close(Duration::from_secs(10));
 }
 

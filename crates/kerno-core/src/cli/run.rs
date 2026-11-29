@@ -845,6 +845,10 @@ pub struct QueryRequest {
     pub changes: Changes,
     /// `--max-changes`.
     pub max_changes: u64,
+    /// The most bytes of rows a read keeps (the MCP server): past them it is
+    /// stopped on the server, as past `max_rows`, so that wide rows cannot
+    /// fill the memory before they are cut. `None`: no bound.
+    pub max_bytes: Option<u64>,
 }
 
 /// How many rows a result left out.
@@ -870,6 +874,8 @@ pub struct Rows {
     /// How many rows of `batches` are kept.
     pub kept: u64,
     pub left_out: Option<LeftOut>,
+    /// A read stopped at [`QueryRequest::max_bytes`].
+    pub too_big: bool,
     /// The count the server reported (rows changed, for a write).
     pub rows_affected: Option<u64>,
     /// For a write, the rows it changed (and kept).
@@ -950,6 +956,7 @@ pub async fn query(
         let mut rows = Rows::default();
         let mut first_done = false;
         let mut seen: u64 = 0;
+        let mut kept_bytes: u64 = 0;
         loop {
             let event = tokio::select! {
                 event = execution.next() => event,
@@ -976,10 +983,12 @@ pub async fn query(
                     let before = seen;
                     seen += count;
                     if before < request.max_rows {
+                        kept_bytes += batch.memory_bytes() as u64;
                         rows.batches.push(batch);
                     }
                     rows.kept = seen.min(request.max_rows);
-                    if !writes && seen > request.max_rows {
+                    rows.too_big = request.max_bytes.is_some_and(|max| kept_bytes > max);
+                    if !writes && (seen > request.max_rows || rows.too_big) {
                         rows.left_out = Some(LeftOut::More);
                         stop(session, &mut execution).await;
                         break;
