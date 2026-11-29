@@ -7,11 +7,13 @@
 //! to its model; nothing else leaves the machine. A password is never
 //! printed, logged, or put on a command line by Kerno.
 //!
-//! [`run`] does the work without parsing or printing, for an MCP server to
-//! wrap (K87); [`args`] reads the command line and [`print`] the answers.
+//! [`run`] does the work without parsing or printing; [`mcp`] serves it to
+//! an agent over the Model Context Protocol (K87); [`args`] reads the
+//! command line and [`print`] the answers.
 
 mod args;
 mod guard;
+pub mod mcp;
 mod print;
 pub mod run;
 
@@ -36,6 +38,7 @@ Kerno on the command line: saved connections, their schema, and queries.
 Usage: kerno connections [--json]
        kerno schema <connection> [--database D] [--schema S] [--table T] [--json]
        kerno query <connection> [options] <SQL | --file FILE | ->
+       kerno mcp --connection <name> […] (an MCP server for an AI agent)
 
 <connection> is a saved connection's name or id, or a connection URL.
 Queries run read-only unless --write is given. `kerno <command> --help`
@@ -170,6 +173,12 @@ pub fn is_command(args: &[String]) -> bool {
 /// drivers the program was built with; returns the exit status. Every
 /// session, tunnel and task it opened is closed when it returns.
 pub fn main(args: &[String], drivers: &[Arc<dyn Driver>]) -> i32 {
+    if let Some(("mcp", rest)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    {
+        return mcp::main(rest, drivers);
+    }
     let command = match args::parse(args) {
         Ok(Command::Help(text)) => {
             let _ = write!(io::stdout(), "{text}");

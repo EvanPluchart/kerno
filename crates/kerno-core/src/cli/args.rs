@@ -86,7 +86,7 @@ pub const DEFAULT_MAX_ROWS: u64 = 1000;
 pub const DEFAULT_MAX_CHANGES: u64 = 100;
 
 /// The subcommands, as the first argument.
-pub const SUBCOMMANDS: [&str; 3] = ["connections", "schema", "query"];
+pub const SUBCOMMANDS: [&str; 4] = ["connections", "schema", "query", "mcp"];
 
 /// Reads the arguments after the program name, the subcommand first. `Err`
 /// is the usage error to print (exit 2).

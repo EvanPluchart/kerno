@@ -822,6 +822,7 @@ fn menus() -> Vec<Menu> {
                         command("paste_connection"),
                         command("copy_connection_url"),
                         command("copy_connection_host"),
+                        command("copy_connection_mcp_config"),
                         separator(),
                         command("new_connection_folder"),
                         command("refresh_connections"),

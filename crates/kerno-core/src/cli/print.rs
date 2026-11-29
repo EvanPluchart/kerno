@@ -445,7 +445,7 @@ fn schema_into(out: &mut dyn Write, answer: &SchemaAnswer, json: bool) -> io::Re
 }
 
 /// The kept rows, one slice of cells each.
-fn kept<'a>(rows: &'a Rows) -> impl Iterator<Item = Vec<Option<&'a [u8]>>> + 'a {
+pub(super) fn kept<'a>(rows: &'a Rows) -> impl Iterator<Item = Vec<Option<&'a [u8]>>> + 'a {
     let columns = rows.columns.len();
     (rows.batches.iter())
         .flat_map(move |batch| {

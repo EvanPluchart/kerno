@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
@@ -81,6 +82,9 @@ pub enum SidebarAction {
     CopyName,
     CopyUrl,
     CopyHost,
+    /// Copies the `.mcp.json` block that gives the connection to an AI
+    /// agent through `kerno mcp` (K87).
+    CopyMcpConfig,
     /// Stores a connection opened from a URL (`kerno <url>`), through the
     /// connection dialog.
     SaveConnection,
@@ -135,6 +139,7 @@ impl SidebarAction {
             Self::CopyName => "Name",
             Self::CopyUrl => "Connection URL",
             Self::CopyHost => "Host",
+            Self::CopyMcpConfig => "Copy MCP configuration",
             Self::SaveConnection => "Save connection…",
             Self::OpenScript(Script::Saved { name, .. } | Script::File { name, .. }) => {
                 return name.clone();
@@ -250,6 +255,7 @@ pub fn menu(
                     "Copy".into(),
                     vec![enabled(CopyName), enabled(CopyUrl), enabled(CopyHost)],
                 ),
+                enabled(CopyMcpConfig),
             ]
         }
     }
@@ -741,10 +747,72 @@ impl Sidebar {
                 // Paste in the list saves a copy of it.
                 self.copied = Some(id);
             }
+            (Subject::Connection(_), CopyMcpConfig) => {
+                if let Some(saved) = saved {
+                    Self::copy_mcp_config(&connections, saved, window, cx)
+                }
+            }
             (subject, action) => {
                 tracing::warn!(?subject, ?action, "a sidebar action on the wrong subject")
             }
         }
+    }
+
+    /// Puts on the clipboard the `.mcp.json` block that starts `kerno mcp`
+    /// for `saved` (K87, D-153), and says what it is. A connection that
+    /// `--all` leaves out (production) asks once first.
+    fn copy_mcp_config(
+        connections: &Entity<Connections>,
+        saved: SavedConnection,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        use kerno_core::cli::mcp;
+        if connections.read(cx).is_unsaved(&saved.id) {
+            window.push_notification(
+                Notification::warning(
+                    "Save this connection first: the MCP server gives saved connections only.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(program) = mcp::server_program() else {
+            window.push_notification(
+                Notification::error("The path of Kerno's program could not be read."),
+                cx,
+            );
+            return;
+        };
+        let argument = mcp::connection_argument(&saved, connections.read(cx).saved());
+        let block = mcp::config_block(&program, &[argument], false, None);
+        let name = saved.config.name.clone();
+        let copied = move |window: &mut Window, cx: &mut App| {
+            cx.write_to_clipboard(ClipboardItem::new_string(block.clone()));
+            window.push_notification(mcp_copied(&name), cx);
+        };
+        let environments = &AppState::get(cx).settings.environments;
+        if !mcp::needs_naming(&saved, environments) {
+            copied(window, cx);
+            return;
+        }
+        let copied = std::rc::Rc::new(copied);
+        let title = SharedString::from(format!("Let an AI agent read “{}”?", saved.config.name));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let copied = copied.clone();
+            alert
+                .title(title.clone())
+                .description(
+                    "This lets an AI agent read this production database through Kerno \
+                     (read-only). Copy its MCP configuration?",
+                )
+                .confirm()
+                .ok_text("Copy")
+                .on_ok(move |_, window, cx| {
+                    copied(window, cx);
+                    true
+                })
+        });
     }
 
     /// Opens the dialog to edit a connection, once its secrets are read.
@@ -913,6 +981,16 @@ pub fn scripts_of(id: &str, cx: &App) -> (Vec<SavedQuery>, Vec<PathBuf>) {
         .cloned()
         .unwrap_or_default();
     (saved, files)
+}
+
+/// What "Copy MCP configuration" says once it copied `name`'s block (the
+/// kit's notifications carry no label a test can read it by).
+pub(crate) fn mcp_copied(name: &str) -> String {
+    format!(
+        "Copied the MCP configuration of “{name}”. Paste it into a project's .mcp.json to let \
+         an AI agent read this connection through Kerno. The server it starts only reads: \
+         nothing can write through it."
+    )
 }
 
 /// Opens or closes a folder of the sidebar; remembered in the settings.
@@ -1205,6 +1283,7 @@ mod tests {
                 "Refresh (not connected)",
                 "—",
                 "Copy ▸ [Name, Connection URL, Host]",
+                "Copy MCP configuration",
             ]
         );
         let open = labels(&menu(

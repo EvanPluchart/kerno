@@ -80,6 +80,7 @@ mod k81;
 mod k82;
 mod k85;
 mod k86;
+mod k87;
 mod legacy;
 mod menus;
 mod multi_run;

@@ -88,8 +88,11 @@ connection dialog, Settings). A preview until the list below is done. Next, in o
 `kerno connections`, `kerno schema` and `kerno query` are built (K83, D-149): read-only unless `--write`, never a
 statement Kerno would ask about. Next, in this order:
 
-1. **An MCP server** (K87) over the same core (`kerno_core::cli::run`: requests in, rows out, no parsing or
-   printing), with the same rules: the saved connections, the schema levels and one statement a call as tools.
+1. **An MCP server.** Done (K87, D-153): `kerno mcp --connection NAME` serves the connections the user names
+   to an agent over stdio, read-only always, one session a call, the results bounded; `--print-config` and
+   the connection's menu "Copy MCP configuration" give the `.mcp.json` block. Next, if asked: resources (a
+   table's DDL), a session kept across a few calls when its cost matters (with the read-only and
+   single-statement proofs kept), the keychain told not to prompt (a direct dependency, the owner's call).
 2. **`--script`**, if asked: several statements in one session, with rules of its own (no `SET` that lifts the
    read-only state, a stop on the first error, one output per result).
 3. **A palette action "Install the kerno command…"** that links the binary into a folder of the user's `PATH`,

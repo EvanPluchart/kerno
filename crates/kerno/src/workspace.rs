@@ -8161,6 +8161,11 @@ impl Render for Workspace {
                     this.on_subject(SidebarAction::CopyHost, window, cx)
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::CopyConnectionMcpConfig, window, cx| {
+                    this.on_subject(SidebarAction::CopyMcpConfig, window, cx)
+                },
+            ))
             .on_action(
                 cx.listener(|this, _: &crate::actions::CopyColumnName, window, cx| {
                     this.on_grid(GridAction::CopyColumnName, window, cx)

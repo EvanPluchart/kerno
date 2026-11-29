@@ -196,6 +196,7 @@ fn sidebar_entry(subject: &Subject, action: &SidebarAction) -> Palette {
         A::CopyName => Command("copy_object_name"),
         A::CopyUrl => Command("copy_connection_url"),
         A::CopyHost => Command("copy_connection_host"),
+        A::CopyMcpConfig => Command("copy_connection_mcp_config"),
         // Editing a connection opened from a URL saves it (`Sidebar::edit`).
         A::SaveConnection => Command("edit_connection"),
         // SQL scripts ▸ (K38): one entry per script, a list; the palette's command lists the

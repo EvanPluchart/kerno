@@ -493,6 +493,28 @@ impl Kerno {
     }
 }
 
+#[cfg(test)]
+impl Kerno {
+    /// Kerno's data with `connections`, the secrets read from `store` (the
+    /// MCP server's tests).
+    pub(super) fn with_store(
+        connections: Vec<SavedConnection>,
+        store: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self {
+            paths: AppPaths {
+                data_dir: std::env::temp_dir(),
+                config_dir: std::env::temp_dir(),
+            },
+            connections,
+            environments: environment::builtin_environments(),
+            null_text: "NULL".into(),
+            no_store: false,
+            store,
+        }
+    }
+}
+
 /// What to say when `session` should be read-only on the server and its
 /// server has no such thing: MySQL before 5.6.5, MariaDB before 10.0 (no
 /// read-only transactions). Kerno's own checks still apply.
@@ -523,14 +545,16 @@ pub struct Open {
     pub session: Arc<dyn Session>,
 }
 
+/// What a connection failure says when the server wants a password and
+/// none is saved (the MCP server says it its own way).
+pub(super) const NO_PASSWORD_SAVED: &str = "The server asks for a password and none is saved: \
+     give it with --password-stdin, or save it in Kerno.";
+
 /// A connection failure in the plain words of [`explain`], with what the
 /// command line can do where the app would ask.
 fn connect_failure(error: &Error, saved: &SavedConnection) -> Failure {
     let instead = match error {
-        Error::PasswordRequired => Some(
-            "The server asks for a password and none is saved: give it with --password-stdin, or \
-             save it in Kerno.",
-        ),
+        Error::PasswordRequired => Some(NO_PASSWORD_SAVED),
         Error::Ssh(ssh) => match ssh.as_ref() {
             SshError::UnknownHostKey { .. } => Some(
                 "Connect once in Kerno, which shows the server's key and asks whether to trust it.",

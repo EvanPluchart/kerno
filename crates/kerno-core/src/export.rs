@@ -466,6 +466,14 @@ fn json_keys(columns: &[Column]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// A cell as one JSON value, as the JSON exports write it (the MCP
+/// server's rows, K87).
+pub fn json_cell(cell: Option<&[u8]>, kind: TypeKind) -> Vec<u8> {
+    let mut value = Vec::new();
+    push_json_value(&mut value, cell, kind);
+    value
+}
+
 /// Appends a cell as a JSON value.
 fn push_json_value(line: &mut Vec<u8>, cell: Option<&[u8]>, kind: TypeKind) {
     let Some(bytes) = cell else {

@@ -2285,3 +2285,21 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   to 5.7 and MariaDB 11, one on a SQLite file, three new UI tests and one extended, each part seen failing under
   its own mutation. The MySQL introspection tests now leave out other tests' scratch objects in the fixture
   database, as the PostgreSQL ones do.
+
+## 2026-11-29 — K87: `kerno mcp`, the connections you name, to an AI agent, read-only
+
+- The first half of the owner's sentence of 2026-11-26 (D-153): `kerno mcp --connection NAME` is a Model Context
+  Protocol server on standard input and output, no network listener, for Claude Code or an IDE. Its tools,
+  `connections`, `schema` and `query`, run on the command line's core and guard without `--write`: there is no
+  write and no option for one, one session a call, read-only on the server too. MCP 2026-07-28 (read at the
+  specification's site) and, after `initialize`, 2025-11-25 and 2025-06-18.
+- Nothing is given unless named; `--all` leaves production out; a name not given is "not exposed", whether it
+  exists or not. Results are bounded (100 rows by default, 1,000 at most, long cells and large results cut)
+  and say what they left out. A cancel, the time limit (30 s), the end of the input and SIGTERM, SIGHUP, SIGINT
+  stop the statement on the server. A call costs 11.8 ms on PostgreSQL on localhost (debug build).
+- `kerno mcp --print-config --connection NAME` prints the `.mcp.json` block; in the app, a connection's menu has
+  "Copy MCP configuration" (also in the palette), and a production connection asks once.
+- A MySQL older than 5.6.5 has no read-only session: the server runs no query there, only the schema tool.
+- Tests: eight unit tests, thirteen against the built binary over its pipes (PostgreSQL 17 and 9.1, MySQL 8.4
+  and 5.1 to 5.7, MariaDB, SQLite), two UI tests, each seen failing under a mutation. With the guard's write
+  flag forced on, the PostgreSQL server still refused the INSERT: its read-only session is the second line.

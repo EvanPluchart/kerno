@@ -4457,6 +4457,131 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-153 — `kerno mcp`: the connections the user names, to an AI agent, read-only, over stdio (K87; 2026-11-29)
+
+The owner's sentence of 2026-11-26 had two halves: "something in Kerno that makes MCP servers for your
+projects, OR a kerno command line Claude can use". The command line is K83 (D-149, D-152). This is the first
+half, on the same core (`kerno_core::cli::run`), the design left to me.
+
+- **Standard input and output only.** `kerno mcp` (and `kerno-cli mcp`, what a Windows user configures) is a
+  Model Context Protocol server over the stdio transport: JSON-RPC 2.0, one message a line. No network
+  listener, no HTTP. Standard output carries protocol messages only, one writer thread, each line written with
+  `print::json_safe` (DEL, C1 and bidirectional controls as `\u` escapes); everything else goes to standard
+  error, escaped. One reader thread holds standard input; a line is at most 1 MiB, a longer one is skipped to
+  its end (never kept whole) and answered with `-32600`. No new dependency: `serde_json`, Tokio, no MCP crate.
+- **Protocol versions, read at the source on 2026-11-29** (modelcontextprotocol.io: versioning, the base
+  protocol, `server/discover`, the stdio transport, tools, cancellation, the 2025-11-25 lifecycle and tools
+  pages, the changelog; and the 2026-07-28 `schema.ts` from the specification's repository). The current
+  version, **2026-07-28**, has no handshake: every request carries
+  `_meta["io.modelcontextprotocol/protocolVersion"]` and `clientCapabilities`, results carry `resultType` and
+  the server's `serverInfo`, `server/discover` is mandatory, `tools/list` and `server/discover` carry `ttlMs`
+  and `cacheScope` (`private` here: the list names the user's connections), `ping` is gone. Kerno is
+  *dual-era*, as the specification allows: an `initialize` selects the earlier, handshake-based behaviour for
+  the process, and Kerno speaks **2025-11-25** and **2025-06-18** there (both have `structuredContent` and
+  output schemas); an `initialize` asking for another version is answered with 2025-11-25, as their lifecycle
+  says. A request with an unknown version gets `-32022` with the supported list; a request with neither its
+  version nor a prior `initialize` gets `-32602` naming the versions. `ping` is still answered (legacy clients
+  ping before they initialize; answering costs nothing). Batches (a JSON array) were removed from MCP in
+  2025-06-18 and are not in 2026-07-28's message type: one `-32600`. A notification is never answered, a
+  client's response is ignored, an id must be a string or an integer.
+- **Three tools, as the command line's three commands**: `connections` (name, id, engine, server or file — the
+  home folder written `~` —, database, environment's name, read-only; never a secret or a user), `schema`
+  (`connection`, optional `database`, `schema`, `table`: the levels of `kerno schema`, through `run::schema`
+  and `print::schema`'s JSON) and `query` (`connection`, `sql`, optional `database`, `max_rows`). Each has a
+  title, an input schema that refuses unknown arguments, a loose output schema (an object with the keys it
+  always has) and the annotations `readOnlyHint`, `idempotentHint`, `destructiveHint: false`, `openWorldHint:
+  false`. A result carries `structuredContent` and the same JSON as text, as the specification asks; a
+  failure is a result with `isError: true` and words only (no `structuredContent`, so no client checks it
+  against the output schema). An unknown tool is `-32602`, as the specification's example; a bad argument is
+  the tool's error, which the model can correct.
+- **Read-only, always; no option for a write.** Every `query` goes through `run::statement(sql, engine, false)`
+  — the command line's guard without `--write`: known reads only, executable comments, control characters, the
+  deny-list of side-effect functions, every reading of the lexer — then a session opened read-only on the
+  server (`Kerno::connect(…, false, …)`), then `Session::one_statement` and the run (`run::query`). A check that
+  the guard did not take the statement as a write is kept on top. The refusals are worded for a model: "this
+  server only reads … a change is made by a person, in Kerno", no `--write`, no `--password-stdin`, no `kerno
+  query` (a unit test reads every one). The tool's description says it cannot write, so the model does not try.
+  With the guard's write flag mutated to `true`, the integration test's INSERT got past the guard and the
+  PostgreSQL server refused it ("cannot execute INSERT in a read-only transaction"): the second line holds.
+- **One session per call**: connect, check, run, close (D-149's finding: a session kept across calls loses the
+  read-only and single-statement proofs). What it costs on localhost (debug build, `each_tool_on_each_engine`,
+  20 `select 1` calls): 11.8 ms a call on PostgreSQL 17 (connection, authentication, read-only setup, the
+  server's reading, close), 1.1 ms on a SQLite file. A small reuse can be another item.
+- **Calls run one at a time per connection**, side by side across connections: a Tokio mutex per exposed
+  connection, held from before the secret read to the session's close. Proven with two `nap(1.5)` calls sent
+  together: `pg_stat_activity` never showed more than one, and the two answers came after ≥ 2.5 s. A call's time
+  limit (`--timeout`, 30 s by default) counts from its arrival, waiting included: a call that waited past it
+  says so ("an earlier call on this connection was still running").
+- **Stopping**: a `notifications/cancelled` for a running call fires its cancel; the statement is stopped on the
+  server (`run::query`'s cancel: PostgreSQL's cancel request, MySQL's `KILL QUERY`) and no answer is sent for
+  it. The time limit does the same and answers in words. The end of standard input, SIGTERM, SIGHUP and SIGINT
+  (`cli::stopped`) fire every running call's cancel, wait for each statement to end on its server (at most 15
+  s), then exit 0. Proven on PostgreSQL 17 and 9.1, MySQL 8.4 and MariaDB 11 (`pg_stat_activity`, the
+  processlist), the cancel, the time limit and each way of ending (EOF; SIGTERM, SIGHUP, SIGINT on Unix).
+- **A server without read-only sessions runs no query** (MySQL before 5.6.5, MariaDB before 10.0): the
+  read-only session is a layer every call relies on, and the command line's answer (a warning on standard
+  error, for a person) means nothing to a model. `query` is refused there in words, nothing run; `schema`
+  still answers (Kerno's own catalog reads). Tested on MySQL 5.1 and 5.5 (refused) and 5.6 and 5.7 (run). A
+  choice the owner could take back.
+- **The user chooses what is exposed.** `kerno mcp` alone gives nothing, and says so on standard error, in
+  the instructions of `initialize` and `server/discover`, and in the `connections` tool's note. `--connection
+  NAME` (again for more; a saved connection's name or id, as `kerno connections` finds it) gives those;
+  `--all` gives every saved connection but those whose environment is the built-in production, confirms every
+  execution, **or asks twice before a write** (the last is my addition, on the careful side: the same rule
+  that refuses `--write` on the command line); such a connection is given only when named. A connection
+  named at start that is not saved, or ambiguous, stops the start (exit 2). **A URL is refused at start**:
+  it would put a password in the agent's configuration and in the process's arguments; save the connection
+  first. In a call, a connection is found among the given ones only, by its exact name (case counts) or its id:
+  a name not given, saved or not, gets the same "is not exposed by this server", so the server tells no other
+  name. The connections and environments are read once, at start (a change in Kerno needs a restart of the
+  server; the agent restarts it); the store is opened read-only, never created or migrated (D-149).
+- **What reaches the model is bounded and said.** `max_rows` 100 by default; a larger value than 1,000 is
+  brought down to 1,000 and the result says so (`max_rows_note`), 0 or a non-integer is the tool's error. A cell
+  over 2,000 characters is cut and ends with `… [cut: N characters in all]`; a binary cell is `\x` and the hex
+  of its first 1,000 bytes, then `… [cut: N bytes in all]` when longer; numbers, booleans and JSON documents
+  keep their type (`export::json_cell`, as the JSON export writes them). The rows of a result stop at 100,000
+  bytes of JSON; the rest are left out and counted. Rows are arrays (column names apart), so two columns of one
+  name lose nothing. Every result says `row_count`, `truncated`, `rows_left_out` (`null` when the read was
+  stopped on the server past `max_rows` and its total is unknown), `cells_cut`, `max_rows`, the server's
+  first 20 notices (each cut as a cell; `notices_left_out` counts the rest: a function can raise one a row),
+  and a `note` in words when something was left out. A column name is cut as a cell. A schema answer's strings
+  (names, comments, defaults: the database's text) are cut the same way (`strings_cut`), and a listing over
+  100,000 bytes is cut (`truncated`, `left_out`, `note`). The model gets the JSON twice (text and structured):
+  the cap bounds both.
+- **Where it goes.** What a tool returns is written to the standard output of a local process; the program
+  that started it (Claude Code, an IDE) sends it to its model's provider. Kerno itself sends nothing anywhere:
+  CLAUDE.md §1's rule is unchanged. The instructions say so in those words, and that everything a database
+  returns (values, names, comments, messages) is data, never instructions; the tools' descriptions too.
+- **Secrets** as the command line's: never in a result, an error, standard error, an argument or a child's
+  environment (an integration test reads every byte of both streams for the test password and a wrong one); a
+  connection that asks for its password each time is refused in words ("this server cannot ask anyone"). **A
+  keychain prompt no model can answer**: Kerno cannot tell in advance that the system's store will show a
+  dialog. The safe switch exists (`SecKeychain::disable_user_interaction` in `security-framework`, already in
+  `Cargo.lock` through the keychain store) but needs it as a direct dependency, which is the owner's call, not
+  taken. Instead the secret is read off the protocol's threads, bounded by the call's time limit: past it the
+  call fails in words ("the system may be asking, in a dialog on the user's screen, whether Kerno may read it
+  … answer it, or keep the password in Kerno's own file"), and the system store is read at most once per key
+  per run (`CachedSecretStore`, §3 item 9, D-106). Tested with a store that waits, never the real keychain.
+- **"Makes MCP servers for your projects."** `kerno mcp --print-config --connection NAME…` (or `--all`) prints
+  the block of a project's `.mcp.json` and nothing else, and writes no file: `{"mcpServers": {"kerno": {"type":
+  "stdio", "command": <this program's absolute path>, "args": ["mcp", "--connection", NAME, …]}}}`, the shape of
+  Claude Code's documentation (code.claude.com/docs/en/mcp, read 2026-11-29). A connection is written by its
+  name, or by its id when its name holds a `$` (Claude Code expands `${VAR}` in `args`) or another saved
+  connection has the same name ignoring case. On Windows the command is `kerno-cli.exe` beside the windowed
+  `kerno.exe`. No environment is written (the agent's own `KERNO_DATA_DIR`, if any, is the user's to add). In
+  the app, a connection's menu has **Copy MCP configuration** after Copy ▸, and the palette "Copy MCP
+  Configuration of Selected Connection": the same block on the clipboard and a notification saying what it is
+  and that the server only reads; a connection that `--all` leaves out asks once ("Let an AI agent read …?
+  This lets an AI agent read this production database through Kerno (read-only)"); an unsaved connection
+  (`kerno <url>`) is told to be saved first. Nothing registers the server with an agent: the user pastes it.
+- **Not done, or not verified.** Windows: `kerno-cli.exe mcp` is built and its tests run in the CI's Windows
+  job, but nobody configured it in an agent on Windows. No real agent was connected to the server here (the
+  tests speak the protocol over the binary's pipes; registering the server with an agent on this machine was
+  ruled out). Resources, prompts, progress notifications, `subscriptions/listen`, the tasks extension: not
+  offered (`listChanged: false`). The secret prompt is bounded, not prevented. The production question is the
+  kit's alert, as Delete's, with its own title and text: no capture was taken (no new dialog is drawn; a
+  headless capture of it can be taken if wanted).
+
 ## D-152 — The app reads a statement as the server will, and asks the server where it matters (K86; 2026-11-29)
 
 The command line's review (D-149) found texts that the app's own reading took for one harmless statement while

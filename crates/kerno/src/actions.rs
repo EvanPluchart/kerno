@@ -357,6 +357,8 @@ gpui_kit::actions!(
         CopyConnectionUrl,
         /// Copies the host of the connection selected in the sidebar.
         CopyConnectionHost,
+        /// Copies the `.mcp.json` block that gives the selected connection to an AI agent.
+        CopyConnectionMcpConfig,
         /// Follows the system's light or dark appearance.
         UseSystemTheme,
         /// Switches to the light theme.
@@ -855,6 +857,14 @@ pub const COMMANDS: &[Command] = &[
         [],
         ["server", "address", "clipboard"],
         CopyConnectionHost
+    ),
+    command!(
+        "copy_connection_mcp_config",
+        "Copy MCP Configuration of Selected Connection",
+        "Connections",
+        [],
+        ["agent", "ai", "claude", "mcp.json", "clipboard"],
+        CopyConnectionMcpConfig
     ),
     command!(
         "open_connection",

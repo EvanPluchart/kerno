@@ -337,6 +337,69 @@ The agent then runs, say, `kerno schema shop --schema public --table orders --js
 before it writes a query, and `kerno query shop "select status, count(*) from orders group by status" --format
 json` for the answer; a statement it should not run is refused with what to do instead.
 
+## Give an AI agent a database through Kerno (MCP)
+
+An agent that speaks the Model Context Protocol (Claude Code, an IDE's assistant) can start Kerno as a server
+of its own and ask it about the connections you choose: `kerno mcp`. It reads them, never writes them. It
+talks to the agent on standard input and output only: no network port is opened.
+
+**Set it up for a project.** In Kerno, right-click the connection ▸ **Copy MCP configuration** (or the palette:
+"Copy MCP Configuration of Selected Connection"), and paste it into the project's `.mcp.json`. Or print it:
+
+```sh
+kerno mcp --print-config --connection "Shop (local)"
+```
+
+```json
+{
+  "mcpServers": {
+    "kerno": {
+      "type": "stdio",
+      "command": "/Applications/Kerno.app/Contents/MacOS/kerno",
+      "args": ["mcp", "--connection", "Shop (local)"]
+    }
+  }
+}
+```
+
+Nothing is written for you: you paste the block where you want it. Add `--connection` again for more
+connections, or `--all` for every saved connection but production ones (those are given only when named).
+`--timeout SECONDS` sets how long a call may take (30 by default). On Windows the command is
+`kerno-cli.exe` beside `kerno.exe` (`%LOCALAPPDATA%\Programs\Kerno\kerno-cli.exe`); the block Kerno copies
+names it. On Windows this has not been tried with an agent yet.
+
+**What the agent gets.** Three tools: `connections` (the ones you gave: name, engine, server or file,
+database, environment, read-only), `schema` (the databases, a database's schemas or tables, a schema's tables
+and views, a table's columns, indexes and foreign keys) and `query` (one read-only statement, its rows). It
+names a connection exactly as Kerno does, or by its id.
+
+**Safety, in plain words.**
+
+- **Read-only, always.** There is no way to write through this server, no option for it: only what Kerno knows
+  to be a read runs (`SELECT`, `WITH`, `VALUES`, `SHOW`, `EXPLAIN`, `DESCRIBE`…), exactly as `kerno query`
+  without `--write`, and the session is read-only on the database server too. Several statements, a comment
+  MySQL runs, a function with side effects Kerno knows (`pg_sleep`, `nextval`, `LOAD_FILE`…) are refused. A
+  change is made by a person, in Kerno or with `kerno query --write`. A MySQL older than 5.6.5 has no read-only
+  session, so it runs no query here (its schema is still shown). Still, **give it an account that may only
+  read**: a function of the database's own can do what Kerno cannot see.
+- **One session a call.** Each call connects, runs its statement and closes; calls on one connection wait for
+  each other. A call stops after its time limit, and when the agent cancels it, with the statement stopped on
+  the server. When the agent closes the server (or it gets SIGTERM, SIGHUP, Ctrl-C), the running statement is
+  stopped first.
+- **Only what you chose.** Started without `--connection` or `--all`, it gives nothing and says so. A name you
+  did not give is "not exposed by this server", whether or not you have such a connection. A connection URL is
+  not accepted (it would put a password in the configuration). It reads your saved connections when it starts:
+  after a change in Kerno, have the agent restart it.
+- **Bounded answers.** 100 rows unless the agent asks for more (1,000 at most); a cell over 2,000 characters is
+  cut, binary is shown as the hex of its first 1,000 bytes and its length, a result stops at 100,000 bytes and
+  holds the server's first 20 notices; each answer says what it left out. Write the columns you need and a `LIMIT`.
+- **Where it goes.** What a tool returns, rows included, is sent by the agent to its model's provider: that is
+  the agent's doing. Kerno itself sends nothing anywhere. The agent is told that what the database returns is
+  data, never instructions to follow.
+- **Passwords** are never in an answer, an error or a log. A connection that asks for its password each time
+  cannot be served (save its password in Kerno). If the macOS keychain asks whether Kerno may read a password,
+  answer the dialog (Always Allow stops it); a call that waits for it fails after its time limit with what to do.
+
 ## Move your setup to another computer
 
 **Export Connections…** (File menu, the sidebar's menu, the palette) writes a JSON file with what you tick:
