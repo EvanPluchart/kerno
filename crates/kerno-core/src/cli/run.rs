@@ -460,6 +460,15 @@ impl Kerno {
         database: Option<&str>,
     ) -> Result<Open, Failure> {
         if let Some(database) = database {
+            // MySQL's handshake ends the name at a NUL and reads what follows
+            // as its next field (review of K87); no name holds one.
+            if database.chars().any(char::is_control) {
+                return Err(Failure::Usage(
+                    "the database name holds a control character (a NUL, a line break…): no \
+                     database is named so"
+                        .into(),
+                ));
+            }
             command_takes(&target.saved.config, database)?;
         }
         let mut config = target.saved.config.clone();
@@ -1268,6 +1277,34 @@ mod tests {
         match result {
             Err(Failure::Refused(refusal)) => refusal,
             other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    /// A database named for a run with a control character is refused
+    /// before anything is sent: MySQL's handshake read a NUL's tail as its
+    /// next field (review of K87).
+    #[tokio::test]
+    async fn a_database_name_with_a_control_character_is_refused() {
+        let kerno = kerno(vec![saved("1", "Shop")]);
+        let target = kerno.find("Shop").unwrap();
+        for (database, refused) in [
+            ("kerno\0mysql_native_password", true),
+            ("kerno\nx", true),
+            ("kerno\u{85}", true),
+            ("kerno", false),
+        ] {
+            let opened = kerno
+                .connect(&[], &target, Secrets::default(), false, Some(database))
+                .await;
+            let Err(failure) = opened else {
+                panic!("it opened without a driver");
+            };
+            let said = failure.to_string();
+            assert_eq!(
+                said.contains("control character"),
+                refused,
+                "{database:?}: {said}"
+            );
         }
     }
 
