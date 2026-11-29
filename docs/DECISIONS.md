@@ -4581,6 +4581,37 @@ half, on the same core (`kerno_core::cli::run`), the design left to me.
   offered (`listChanged: false`). The secret prompt is bounded, not prevented. The production question is the
   kit's alert, as Delete's, with its own title and text: no capture was taken (no new dialog is drawn; a
   headless capture of it can be taken if wanted).
+- **Review (2026-11-29), each fix a commit with a test seen failing under its mutation.** An independent review
+  spoke the protocol to the built binary and replayed K83's and K86's exploits through `query`: all refused, the
+  rows unchanged, one parse feeding the guard and the run (duplicate JSON keys: the last wins for both). What
+  broke, and what changed:
+  - A call's `database` reached the connection's password command through `${database}` (`--help` and
+    `-o<path>` arrived in its argv), on the command line's `--database` too. `Kerno::connect` refuses a
+    database other than the connection's own when the command's arguments would change: an override opens
+    another database, it never changes what the connection's own programs are told. A name with a control
+    character is refused there too (a NUL: MySQL's handshake read the tail as its next field).
+  - A failing password command's first line of messages went to the model (one echoed a `--token=…`). The
+    coordinator's decision: a tool result says only that it failed and how it ended; the command line keeps
+    showing it to the person.
+  - The caps applied after the fetch: 20 rows of 25 MB took 771 MB. `QueryRequest::max_bytes` stops a read on
+    the server past 64 MB of rows (the MCP server; the command line passes none); one row is still read whole
+    (PostgreSQL's 1 GB field, MySQL's packet). The 100,000 bytes counted the rows only: the columns and notices
+    now count, and columns whose names take half of it are refused.
+  - `FOR SHARE`, `FOR KEY SHARE` and `LOCK IN SHARE MODE` were reads to the guard; MySQL takes the locks in a
+    read-only session (an UPDATE waited 2.5 s): refused, as `FOR UPDATE`.
+  - 10,000 pipelined calls were all spawned (about 512 blocking threads) and the late ones got the keychain's
+    words on Kerno's own file: 64 calls run at most, more are answered at once; a call that spent its time
+    waiting says so.
+  - The copied block named a connection called like a URL, or like another one's id, by that name (the server
+    did not start, or gave the other one): by its id now. Inside an AppImage it named the binary in the image's
+    mount: the image (`APPIMAGE`). A URL named in a call was echoed in the refusal, password included: refused
+    without its text. `--timeout` below 1 s is refused.
+  - What the docs promised more than was true: a connection gives what its account reads on its server, every
+    database it may open through `database` (Database ▸ "Databases shown" is the tree's, not a bound), so a
+    production database is readable through a non-production connection to the same server with the same
+    account; the GUIDE says so. Left for the owner: limiting `database` to the shown databases or the
+    connection's own; re-reading the connections per call (a connection moved to production stays given until
+    a restart, and a changed host keeps its old address with the new password read by id).
 
 ## D-152 — The app reads a statement as the server will, and asks the server where it matters (K86; 2026-11-29)
 

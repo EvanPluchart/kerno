@@ -2303,3 +2303,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Tests: eight unit tests, thirteen against the built binary over its pipes (PostgreSQL 17 and 9.1, MySQL 8.4
   and 5.1 to 5.7, MariaDB, SQLite), two UI tests, each seen failing under a mutation. With the guard's write
   flag forced on, the PostgreSQL server still refused the INSERT: its read-only session is the second line.
+
+## 2026-11-29 — K87 review: `kerno mcp` attacked as an agent would
+
+- An independent review spoke the protocol to the built binary and replayed the command line's two earlier
+  reviews through `query`: every write and hidden statement refused, nothing changed on the servers.
+- Fixed, each with its test seen failing: a database named in a call (or with `--database`) reached the
+  connection's password command and is now refused there; a NUL in that name too; a failing password
+  command's words no longer reach the model; a read stops past 64 MB of rows instead of filling the memory
+  (20 rows of 25 MB took 771 MB); locking reads (`FOR SHARE`, `LOCK IN SHARE MODE`) are refused; 64 calls at
+  most; the byte cap counts columns and notices; the copied configuration names a URL-shaped or id-shaped
+  connection by its id and an AppImage by its image; a URL in a call is not echoed.
+- The GUIDE now says that a connection gives what its account can read on its server, through `database`
+  every database that account may open, a production one on the same server included (D-153).

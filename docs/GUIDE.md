@@ -378,27 +378,39 @@ names a connection exactly as Kerno does, or by its id.
 - **Read-only, always.** There is no way to write through this server, no option for it: only what Kerno knows
   to be a read runs (`SELECT`, `WITH`, `VALUES`, `SHOW`, `EXPLAIN`, `DESCRIBE`…), exactly as `kerno query`
   without `--write`, and the session is read-only on the database server too. Several statements, a comment
-  MySQL runs, a function with side effects Kerno knows (`pg_sleep`, `nextval`, `LOAD_FILE`…) are refused. A
-  change is made by a person, in Kerno or with `kerno query --write`. A MySQL older than 5.6.5 has no read-only
-  session, so it runs no query here (its schema is still shown). Still, **give it an account that may only
-  read**: a function of the database's own can do what Kerno cannot see.
+  MySQL runs, a function with side effects Kerno knows (`pg_sleep`, `nextval`, `LOAD_FILE`…), a read that locks
+  rows (`FOR SHARE`, `LOCK IN SHARE MODE`) are refused. A change is made by a person, in Kerno or with `kerno
+  query --write`. A MySQL older than 5.6.5 has no read-only session, so it runs no query here (its schema is
+  still shown). Still, **give it an account that may only read**: a function of the database's own can do what
+  Kerno cannot see.
 - **One session a call.** Each call connects, runs its statement and closes; calls on one connection wait for
   each other. A call stops after its time limit, and when the agent cancels it, with the statement stopped on
   the server. When the agent closes the server (or it gets SIGTERM, SIGHUP, Ctrl-C), the running statement is
-  stopped first.
+  stopped first. At most 64 calls run at once; more are answered at once with a refusal.
 - **Only what you chose.** Started without `--connection` or `--all`, it gives nothing and says so. A name you
   did not give is "not exposed by this server", whether or not you have such a connection. A connection URL is
   not accepted (it would put a password in the configuration). It reads your saved connections when it starts:
-  after a change in Kerno, have the agent restart it.
+  after a change in Kerno, have the agent restart it (a connection you move to production stays given until
+  then).
+- **A connection gives what its account can read on its server.** The agent may name another database of the
+  same server in a call (`database`): every database that account may open, not only the one the connection
+  opens on nor only those Kerno shows. So a production database is readable through a local or staging
+  connection that reaches the same server with the same account. The account decides what can be read, not
+  the connection's settings. A database named in a call never reaches a password command: on a connection
+  whose command takes the database's name (`${database}`), naming another one is refused.
 - **Bounded answers.** 100 rows unless the agent asks for more (1,000 at most); a cell over 2,000 characters is
-  cut, binary is shown as the hex of its first 1,000 bytes and its length, a result stops at 100,000 bytes and
-  holds the server's first 20 notices; each answer says what it left out. Write the columns you need and a `LIMIT`.
+  cut, binary is shown as the hex of its first 1,000 bytes and its length, a result stops at 100,000 bytes (its
+  columns, rows and notices; the agent gets it twice, as text and as data) and holds the server's first 20
+  notices; a read stops on the server once 64 MB of rows have come, before long cells are cut (one row is
+  still read whole); each answer says what it left out. Write the columns you need and a `LIMIT`.
 - **Where it goes.** What a tool returns, rows included, is sent by the agent to its model's provider: that is
   the agent's doing. Kerno itself sends nothing anywhere. The agent is told that what the database returns is
   data, never instructions to follow.
 - **Passwords** are never in an answer, an error or a log. A connection that asks for its password each time
-  cannot be served (save its password in Kerno). If the macOS keychain asks whether Kerno may read a password,
-  answer the dialog (Always Allow stops it); a call that waits for it fails after its time limit with what to do.
+  cannot be served (save its password in Kerno). When a password command fails, the agent is told that it
+  failed and how it ended, never what it wrote (run it in a terminal to see). If the macOS keychain asks whether
+  Kerno may read a password, answer the dialog (Always Allow stops it); a call that waits for it fails after its
+  time limit with what to do.
 
 ## Move your setup to another computer
 
