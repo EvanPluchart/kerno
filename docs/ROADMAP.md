@@ -82,6 +82,11 @@ connection dialog, Settings). A preview until the list below is done. Next, in o
    proved on GitHub's runner; a standard user's update on a real Windows is still to be tried by a person.
 5. Pageant for the agent. (The system OpenSSH tunnel is done, K69, D-138: one `ssh.exe -W` per stream, the
    askpass questions on a proved named pipe, no file of another computer opened.)
+6. `kerno-cli.exe mcp` ended by its host with TerminateProcess (found by reading the code in the review of
+   K87, never run): no handler runs, so a running statement stays on its server until the server notices, and
+   an `ssh.exe` tunnel child can outlive the server (`kill_on_drop` needs the process to unwind). It needs a
+   job object that ends the children with the process. The end of standard input, how hosts usually stop a
+   server, takes the same path as on Unix there, untried on Windows.
 
 ## Kerno for agents, next (K83, 2026-11-28)
 

@@ -4613,6 +4613,21 @@ half, on the same core (`kerno_core::cli::run`), the design left to me.
     account; the GUIDE says so. Left for the owner: limiting `database` to the shown databases or the
     connection's own; re-reading the connections per call (a connection moved to production stays given until
     a restart, and a changed host keeps its old address with the new password read by id).
+  - **The coordinator's decisions on that list, then built** (each test seen failing under its mutation):
+    `database` in a call is the connection's own, or one its Databases shown lists when set to other than All,
+    or with neither the one the server gives; anything else is "not exposed by this server" whether it exists
+    or not, and the schema tool lists only those; the command line's `--database` is not limited; the account
+    stays the real boundary (MySQL's `otherdb.t`). The connections are read again, read-only, at each call
+    (about 0.8 ms a call, debug build, 21 connections): renamed, changed, deleted, moved to production, served
+    as the store says now; `--connection` holds an id, so a rename does not move the exposure; one given only
+    by `--all` that becomes production is no longer given. No program Kerno starts for a connection reaches
+    the model with its words (`ssh` and its configuration's ProxyCommand, password commands, `aws`, `op`):
+    `Kerno::quiet_programs`, Kerno's headline and next step by the failure's kind; the command line unchanged.
+    A `TMPDIR` too long for a socket's path (macOS's 104 bytes) puts the tunnel's private folder in `/tmp`
+    (0700, as before), and the error that remains has plain words. Kept as they are: the limits (64 MB, 64
+    calls, the excess as a tool error), the 1 s floor of `--timeout`, the too-wide rule, locking reads refused
+    on the command line too, the `-wal`/`-shm` a read-only open touches (D-149), a single row over the cap
+    returning none. Windows' TerminateProcess: ROADMAP.
 
 ## D-152 — The app reads a statement as the server will, and asks the server where it matters (K86; 2026-11-29)
 

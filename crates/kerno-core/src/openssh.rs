@@ -452,7 +452,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// socket path is limited to about 100 bytes.
 #[cfg(unix)]
 fn private_dir() -> std::io::Result<PathBuf> {
-    private_dir_in(&std::env::temp_dir())
+    private_dir_in(&socket_base(&std::env::temp_dir()))
+}
+
+/// Where the tunnel's private directory goes: `temp`, unless its sockets
+/// would pass the 104 bytes macOS allows a socket's path (the review of
+/// K87: a long `TMPDIR`, as an agent's host may set, failed with "path must
+/// be shorter than SUN_LEN"); then `/tmp`, where the directory is as
+/// private (0700, made by [`crate::private::create_dir`]).
+#[cfg(any(unix, test))]
+fn socket_base(temp: &Path) -> PathBuf {
+    // `<temp>/kerno-ssh-<12 hex>/ask`, the longest socket of a tunnel.
+    let longest = temp.join("kerno-ssh-000000000000").join("ask");
+    match longest.as_os_str().len() <= 100 {
+        true => temp.to_path_buf(),
+        false => PathBuf::from("/tmp"),
+    }
 }
 
 /// A new private directory in `base`, named `kerno-ssh-` and 12 hex digits:
@@ -966,6 +981,15 @@ fn askpass_spelling(askpass: &Path, base: &Path) -> Result<OsString, char> {
 mod tests {
     use super::*;
     use crate::config::SshClient;
+
+    /// A temporary folder too long for a socket's path gives `/tmp`.
+    #[test]
+    fn a_long_temporary_folder_gives_a_short_one_for_the_sockets() {
+        let usual = Path::new("/var/folders/x_/5ccj2w_16sj_dnhnw9945n5w0000gp/T/");
+        assert_eq!(socket_base(usual), usual);
+        let long = PathBuf::from("/private/tmp/").join("a".repeat(80));
+        assert_eq!(socket_base(&long), PathBuf::from("/tmp"));
+    }
 
     fn ssh(auth: SshAuth) -> SshConfig {
         SshConfig {

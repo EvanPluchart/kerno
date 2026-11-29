@@ -471,6 +471,13 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
                  its administrator."
                     .to_string(),
             )
+        } else if ssh_text.contains("SUN_LEN") || ssh_text.contains("path must be shorter") {
+            (
+                FailureKind::Other,
+                "The folder for temporary files has too long a path for the SSH tunnel's socket."
+                    .to_string(),
+                "Start Kerno with TMPDIR set to a shorter folder (for example /tmp).".to_string(),
+            )
         } else if ssh_text.contains("could not connect to") {
             (
                 FailureKind::SshForward,
@@ -1243,6 +1250,15 @@ mod tests {
             ssh.client = SshClient::OpenSsh;
             ssh.jump = Some("ops@jump.example.com:2200".into());
         }
+        let long = explain(
+            "SSH tunnel: could not open the askpass socket: path must be shorter than SUN_LEN",
+            &config,
+        );
+        assert_eq!(
+            long.headline,
+            "The folder for temporary files has too long a path for the SSH tunnel's socket."
+        );
+        assert!(long.next_step.contains("TMPDIR"), "{}", long.next_step);
         let cases: &[(&str, FailureKind, &str)] = &[
             (
                 "ssh: Could not resolve hostname bastion: nodename nor servname provided, or not known",

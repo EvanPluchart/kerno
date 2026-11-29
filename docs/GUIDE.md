@@ -389,15 +389,18 @@ names a connection exactly as Kerno does, or by its id.
   stopped first. At most 64 calls run at once; more are answered at once with a refusal.
 - **Only what you chose.** Started without `--connection` or `--all`, it gives nothing and says so. A name you
   did not give is "not exposed by this server", whether or not you have such a connection. A connection URL is
-  not accepted (it would put a password in the configuration). It reads your saved connections when it starts:
-  after a change in Kerno, have the agent restart it (a connection you move to production stays given until
-  then).
-- **A connection gives what its account can read on its server.** The agent may name another database of the
-  same server in a call (`database`): every database that account may open, not only the one the connection
-  opens on nor only those Kerno shows. So a production database is readable through a local or staging
-  connection that reaches the same server with the same account. The account decides what can be read, not
-  the connection's settings. A database named in a call never reaches a password command: on a connection
-  whose command takes the database's name (`${database}`), naming another one is refused.
+  not accepted (it would put a password in the configuration). It reads your saved connections at each call:
+  a connection you rename, change, delete or move to production is served as Kerno now says (one given only
+  by `--all` that becomes production is no longer given; one you named keeps being served, with its new
+  rules). A connection named at start stays that connection, whatever it is called later.
+- **The databases a call may open.** The connection's own database, and those its **Databases shown** lists
+  when you set it to other than All; with no database of its own and All, the one the server gives. Any other
+  is "not exposed by this server", whether it exists or not, and the schema tool lists only these. (The command
+  line's `--database` is yours: it is not limited.) **The account is the real boundary**, though: SQL can name
+  another database where the engine allows it (`select … from otherdb.t` on MySQL and MariaDB; PostgreSQL
+  cannot read across databases, and `dblink` is refused), so a production database is readable through a local
+  or staging connection that reaches the same server with an account that may read it. A database named in a
+  call never reaches a password command.
 - **Bounded answers.** 100 rows unless the agent asks for more (1,000 at most); a cell over 2,000 characters is
   cut, binary is shown as the hex of its first 1,000 bytes and its length, a result stops at 100,000 bytes (its
   columns, rows and notices; the agent gets it twice, as text and as data) and holds the server's first 20
@@ -407,10 +410,12 @@ names a connection exactly as Kerno does, or by its id.
   the agent's doing. Kerno itself sends nothing anywhere. The agent is told that what the database returns is
   data, never instructions to follow.
 - **Passwords** are never in an answer, an error or a log. A connection that asks for its password each time
-  cannot be served (save its password in Kerno). When a password command fails, the agent is told that it
-  failed and how it ended, never what it wrote (run it in a terminal to see). If the macOS keychain asks whether
-  Kerno may read a password, answer the dialog (Always Allow stops it); a call that waits for it fails after its
-  time limit with what to do.
+  cannot be served (save its password in Kerno). What a program Kerno starts for a connection writes (a
+  password command, `aws`, `op`, `ssh` and what your SSH configuration runs) never reaches the agent: it is told
+  what failed, in Kerno's words, and what to do; run the program, or connect in Kerno, to see it. If the macOS
+  keychain asks whether Kerno may read a password, answer the dialog (Always Allow stops it); a call that waits
+  for it fails after its time limit with what to do. A temporary folder (`TMPDIR`) whose path is too long for
+  an SSH tunnel's socket is passed over: the tunnel's private folder then goes in `/tmp`.
 
 ## Move your setup to another computer
 

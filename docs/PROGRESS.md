@@ -2316,3 +2316,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   connection by its id and an AppImage by its image; a URL in a call is not echoed.
 - The GUIDE now says that a connection gives what its account can read on its server, through `database`
   every database that account may open, a production one on the same server included (D-153).
+- Then the coordinator's decisions: a call opens only the connection's own database or those its Databases
+  shown lists ("not exposed" otherwise); the connections are read at each call, so a change in Kerno counts at
+  once (about 0.8 ms a call); no program Kerno starts (ssh, a password command) reaches the agent with its
+  words; a long `TMPDIR` no longer breaks an OpenSSH tunnel. The Windows TerminateProcess limit is in the
+  roadmap.
