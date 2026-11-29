@@ -1167,6 +1167,19 @@ fn the_caps_are_said() {
         wide["note"].as_str().unwrap().contains("passed 64 MB"),
         "{wide}"
     );
+    // A notice a row counts too: one row, 450,000 notices (about 100 MB
+    // kept before), stopped past 64 MB.
+    let noisy = query(
+        &mut mcp,
+        "select count(to_tsvector('simple', repeat('a', 3000 + g * 0))) \
+         from generate_series(1, 450000) g",
+        None,
+    );
+    assert_eq!(noisy["truncated"], json!(true), "{noisy}");
+    assert!(
+        noisy["note"].as_str().unwrap().contains("passed 64 MB"),
+        "{noisy}"
+    );
     mcp.close(Duration::from_secs(10));
 }
 

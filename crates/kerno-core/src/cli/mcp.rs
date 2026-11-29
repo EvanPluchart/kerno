@@ -1601,9 +1601,9 @@ fn rows_value(rows: &Rows, max_rows: u64) -> Value {
     let mut notes = Vec::new();
     if rows.too_big {
         notes.push(format!(
-            "The rows read passed {} MB and the statement was stopped there: its total is not \
-             known. Name fewer or shorter columns (left(column, 100), length(column)), or add a \
-             LIMIT or a WHERE.",
+            "What the statement sent (its rows, its notices) passed {} MB and it was stopped \
+             there: its total is not known. Name fewer or shorter columns (left(column, 100), \
+             length(column)), or add a LIMIT or a WHERE.",
             READ_BYTES >> 20
         ));
     } else if stopped {

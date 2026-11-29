@@ -882,9 +882,10 @@ pub struct QueryRequest {
     pub changes: Changes,
     /// `--max-changes`.
     pub max_changes: u64,
-    /// The most bytes of rows a read keeps (the MCP server): past them it is
-    /// stopped on the server, as past `max_rows`, so that wide rows cannot
-    /// fill the memory before they are cut. `None`: no bound.
+    /// The most bytes of rows and notices a read keeps (the MCP server): past
+    /// them it is stopped on the server, as past `max_rows`, so that wide
+    /// rows or a notice a row cannot fill the memory before they are cut.
+    /// `None`: no bound.
     pub max_bytes: Option<u64>,
 }
 
@@ -1037,7 +1038,23 @@ pub async fn query(
                 }
                 // Later result sets (a procedure's) are not kept.
                 Some(ExecEvent::Columns(_) | ExecEvent::Rows(_) | ExecEvent::Complete { .. }) => {}
-                Some(ExecEvent::Notice(notice)) => rows.notices.push(notice),
+                Some(ExecEvent::Notice(notice)) => {
+                    // A statement can raise a notice a row: they count too
+                    // (review of K87: 100,000 took 24 MB).
+                    if request.max_bytes.is_some() {
+                        kept_bytes += (std::mem::size_of::<Notice>()
+                            + notice.message.len()
+                            + notice.detail.as_ref().map_or(0, String::len))
+                            as u64;
+                    }
+                    rows.notices.push(notice);
+                    rows.too_big = request.max_bytes.is_some_and(|max| kept_bytes > max);
+                    if !writes && rows.too_big {
+                        rows.left_out = Some(LeftOut::More);
+                        stop(session, &mut execution).await;
+                        break;
+                    }
+                }
                 Some(ExecEvent::Finished(result)) => {
                     result.map_err(|error| sql_failure(&error))?;
                     break;
