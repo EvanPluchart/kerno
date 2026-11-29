@@ -2441,5 +2441,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Edits: a `rowversion` is never written and checked by every update and delete (`ColumnGeneration::RowVersion`,
   `TableStructure::edit_key`); keys of every kind apply atomically and roll back; money is read exactly by the
   table view and a rounded money cell is refused in words.
-- Tests: 28 unit tests in the driver (15 new), 24 integration tests (13 new), 1 new core unit test, each new one
-  seen failing under a named mutation; the suites of `kerno-core` and `kerno-mssql` pass.
+- The Properties pages of a table, a database and a schema; the admin views and `KILL`; a table without any key
+  pages in the server's order (said in D-157).
+- Tests: 28 unit tests in the driver (15 new), 25 integration tests (14 new), 1 new core unit test, each new one
+  seen failing under a named mutation; the suites of `kerno-core`, `kerno-mssql`, `kerno-postgres` and
+  `kerno-mysql` pass.

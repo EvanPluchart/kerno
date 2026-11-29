@@ -481,6 +481,73 @@ impl Dialect for MssqlDialect {
         Some("SELECT N'collation', name, NULL FROM sys.fn_helpcollations() ORDER BY name")
     }
 
+    /// From `sys.objects`, in the session's database: what SSMS's
+    /// Properties page shows first.
+    fn properties_sql(&self, table: &TableRef, _kind: RelationKind) -> Option<String> {
+        Some(format!(
+            "\
+SELECT o.type_desc AS [Kind],
+       p.name AS [Owner],
+       (SELECT SUM(x.rows) FROM sys.partitions x
+        WHERE x.object_id = o.object_id AND x.index_id IN (0, 1)) AS [Estimated rows],
+       (SELECT SUM(a.total_pages) * 8192 FROM sys.partitions x
+        JOIN sys.allocation_units a
+          ON a.container_id = CASE WHEN a.type = 2 THEN x.partition_id ELSE x.hobt_id END
+        WHERE x.object_id = o.object_id) AS [Size],
+       CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = o.object_id
+                         AND i.index_id = 0) THEN 1 ELSE 0 END AS [Heap],
+       OBJECTPROPERTY(o.object_id, 'IsSchemaBound') AS [Schema bound],
+       o.create_date AS [Created],
+       o.modify_date AS [Changed],
+       (SELECT CAST(e.value AS nvarchar(max)) FROM sys.extended_properties e
+        WHERE e.class = 1 AND e.major_id = o.object_id AND e.minor_id = 0
+          AND e.name = N'MS_Description') AS [Comment]
+FROM sys.objects o
+JOIN sys.schemas s ON s.schema_id = o.schema_id
+LEFT JOIN sys.database_principals p ON p.principal_id = COALESCE(o.principal_id, s.principal_id)
+WHERE s.name = {} AND o.name = {} AND o.type IN ('U', 'V')",
+            self.quote_string(&table.schema),
+            self.quote_string(&table.name)
+        ))
+    }
+
+    fn database_properties_sql(&self, database: &str) -> Option<String> {
+        Some(format!(
+            "\
+SELECT SUSER_SNAME(d.owner_sid) AS [Owner],
+       d.collation_name AS [Collation],
+       d.compatibility_level AS [Compatibility level],
+       d.recovery_model_desc AS [Recovery model],
+       d.state_desc AS [State],
+       d.is_read_only AS [Read only],
+       d.snapshot_isolation_state_desc AS [Snapshot isolation],
+       d.is_read_committed_snapshot_on AS [Read committed snapshot],
+       d.create_date AS [Created]
+FROM sys.databases d
+WHERE d.name = {}",
+            self.quote_string(database)
+        ))
+    }
+
+    /// In the session's database.
+    fn schema_properties_sql(&self, schema: &str) -> Option<String> {
+        Some(format!(
+            "\
+SELECT p.name AS [Owner],
+       (SELECT COUNT(*) FROM sys.tables t WHERE t.schema_id = s.schema_id) AS [Tables],
+       (SELECT COUNT(*) FROM sys.views v WHERE v.schema_id = s.schema_id) AS [Views],
+       (SELECT COUNT(*) FROM sys.objects o WHERE o.schema_id = s.schema_id
+        AND o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'AF')) AS [Routines],
+       (SELECT CAST(e.value AS nvarchar(max)) FROM sys.extended_properties e
+        WHERE e.class = 3 AND e.major_id = s.schema_id AND e.minor_id = 0
+          AND e.name = N'MS_Description') AS [Comment]
+FROM sys.schemas s
+LEFT JOIN sys.database_principals p ON p.principal_id = s.principal_id
+WHERE s.name = {}",
+            self.quote_string(schema)
+        ))
+    }
+
     /// `CREATE OR ALTER` (SQL Server 2016 SP1) in place of the `CREATE` that
     /// starts the edited source of a view, routine or trigger: one
     /// statement, which keeps the object's permissions. An indexed view

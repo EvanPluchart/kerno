@@ -4621,10 +4621,22 @@ The plan's S2 and S3 rows (M13 ▸ SQL Server ▸ Parts), on D-154's driver; pro
   slowest thread's `ActualElapsedms` (a batch-mode operator's own time plus its inputs'). The text of a plan opens
   no door: the classifier reads it as the statement it wraps (a write is a write, and `STATISTICS XML` runs it),
   and the server's check refuses it on a careful connection, as the same text typed by the user (tested).
-- **Admin.** Sessions with their requests (`sys.dm_exec_sessions`, `sys.dm_exec_requests`, as DBeaver's
+- **Admin.** The views are reads to the classifier (tested), as the grid runs them. Sessions with their requests (`sys.dm_exec_sessions`, `sys.dm_exec_requests`, as DBeaver's
   `SQLServerSessionManager`), logins and server roles, database permissions, database and table sizes,
   `sys.configurations`, locks from the waiting requests and their ungranted lock. `KILL <n>` with `n` read as a
   number; cancelling another session's statement is refused in words (T-SQL has no such command).
+- **Paging a table without any key.** With no key and no sort the table view pages under `ORDER BY (SELECT
+  NULL)`: the server's order, which nothing keeps from one page to the next, so a row may show twice or not at
+  all across pages (as a `LIMIT` without an order elsewhere); a sort orders the pages, still without a tie-break
+  (tested on `shop.audit_log`).
+- **The rest of `Dialect`.** Properties pages for a table or view, a database and a schema (from `sys.objects`,
+  `sys.databases`, `sys.schemas`; tested). Answered as before, with the reason: `origin_sql` (tiberius-ng gives no
+  base table per result column, so a query's result is never editable on SQL Server: S4 says so, or reads it with
+  `SET FMTONLY`/browse mode when tiberius-ng passes it on); `maintenance_sql` (S5's tools); `isolation_levels` (the
+  standard four: `SNAPSHOT` has no `IsolationLevel`, and the session's level read as `SNAPSHOT` parses to none);
+  extensions and enums (SQL Server has neither); `import_foreign_schema_unavailable` (no foreign data wrappers on
+  this engine: the app's menu is the PostgreSQL family's). `CREATE DATABASE` with a collation, a database renamed
+  (`ALTER DATABASE … MODIFY NAME`) and dropped were run on the server.
 - **The test server.** `01_setup.sql` grants the `kerno` login `CREATE ANY DATABASE`, bounded by a server trigger
   that refuses, for that login, creating or dropping a database whose name does not start with `kerno_test_` (so it
   can neither make another nor drop `kerno`), and `ALTER ANY CONNECTION` for `KILL`. Run twice as `sa` from the

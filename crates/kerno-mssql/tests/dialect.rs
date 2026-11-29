@@ -729,6 +729,11 @@ async fn a_plan_s_text_gets_past_no_guard_and_its_setting_never_outlives_it() {
             );
         }
     }
+    // A read's plan is no write, estimated or actual.
+    for analyze in [false, true] {
+        let read = classify(&d.explain("SELECT 1", analyze), d.lex_rules());
+        assert!(!read.writes, "{analyze}: {read:?}");
+    }
     assert_eq!(
         one(
             &session,
@@ -778,6 +783,131 @@ async fn a_plan_s_text_gets_past_no_guard_and_its_setting_never_outlives_it() {
     let after = exec::collect(session.clone(), "SELECT 1").await.unwrap();
     assert_eq!(after.results.len(), 1, "a plan came back after the cancel");
     watcher.close().await;
+}
+
+/// The one row of a Properties query, each value with its column's name.
+async fn named(session: &Arc<dyn Session>, sql: String) -> Vec<(String, Option<String>)> {
+    let collected = exec::collect(session.clone(), sql.as_str()).await.unwrap();
+    let result = &collected.results[0];
+    let row = result.rows().into_iter().next().unwrap();
+    (result.columns.iter().map(|c| c.name.clone()))
+        .zip(row)
+        .collect()
+}
+
+/// The Properties pages; a database created with a collation, renamed and
+/// dropped by the dialect's statements; a table without any key paged in no
+/// given order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn properties_databases_and_a_table_without_a_key() {
+    if !testing::available(MS) {
+        return;
+    }
+    const FIRST: &str = "kerno_test_k88_db";
+    const SECOND: &str = "kerno_test_k88_db2";
+    let home = open_on(None).await;
+    for name in [FIRST, SECOND] {
+        run(&home, &drop_database(name)).await;
+    }
+    let cleanup = format!("{}; {}", drop_database(FIRST), drop_database(SECOND));
+    then_clean(cleanup, async move {
+        let d = home.dialect();
+        let value = |fields: &[(String, Option<String>)], name: &str| {
+            fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.clone())
+        };
+        let table = TableRef::new("shop", "customers");
+        let fields = named(
+            &home,
+            d.properties_sql(&table, RelationKind::Table).unwrap(),
+        )
+        .await;
+        assert_eq!(value(&fields, "Kind").as_deref(), Some("USER_TABLE"));
+        assert_eq!(value(&fields, "Estimated rows").as_deref(), Some("500"));
+        assert_eq!(value(&fields, "Heap").as_deref(), Some("0"));
+        assert_eq!(
+            value(&fields, "Comment").as_deref(),
+            Some("People who can place orders")
+        );
+        let view = TableRef::new("shop", "product_sales");
+        let fields = named(&home, d.properties_sql(&view, RelationKind::View).unwrap()).await;
+        assert_eq!(value(&fields, "Schema bound").as_deref(), Some("1"));
+        let fields = named(&home, d.schema_properties_sql("shop").unwrap()).await;
+        assert_eq!(value(&fields, "Owner").as_deref(), Some("dbo"));
+        assert_eq!(value(&fields, "Tables").as_deref(), Some("7"));
+        assert_eq!(value(&fields, "Views").as_deref(), Some("2"));
+        assert_eq!(value(&fields, "Routines").as_deref(), Some("4"));
+
+        let options = kerno_core::dialect::DatabaseOptions {
+            collation: Some("French_CI_AS".into()),
+            ..Default::default()
+        };
+        run(&home, &d.create_database_with_sql(FIRST, &options).unwrap()).await;
+        let fields = named(&home, d.database_properties_sql(FIRST).unwrap()).await;
+        assert_eq!(value(&fields, "Collation").as_deref(), Some("French_CI_AS"));
+        assert_eq!(value(&fields, "Owner").as_deref(), Some("kerno"));
+        run(
+            &home,
+            &d.rename_sql(&ObjectRef::Database(FIRST.into()), SECOND)
+                .unwrap(),
+        )
+        .await;
+        let names: Vec<String> = (home.databases().await.unwrap().into_iter())
+            .map(|db| db.name)
+            .filter(|name| name.starts_with("kerno_test_k88_db"))
+            .collect();
+        assert_eq!(names, [SECOND]);
+        run(
+            &home,
+            &d.drop_sql(&ObjectRef::Database(SECOND.into())).unwrap(),
+        )
+        .await;
+        assert!(
+            home.databases()
+                .await
+                .unwrap()
+                .iter()
+                .all(|db| db.name != SECOND)
+        );
+
+        // No key and no sort: an order of the server's choosing, which may
+        // differ from one page to the next; a sort orders the pages.
+        let audit = TableRef::new("shop", "audit_log");
+        let structure = home.table_structure(&audit).await.unwrap();
+        let page = |sort| {
+            kerno_core::browse::page_sql(
+                d,
+                &structure.columns,
+                kerno_core::browse::Page {
+                    table: &audit,
+                    filter: &kerno_core::browse::Filter::default(),
+                    sort,
+                    identity: &[],
+                    limit: 50,
+                    offset: 50,
+                },
+            )
+            .unwrap()
+        };
+        let unordered = page(None);
+        assert_eq!(
+            unordered,
+            "SELECT * FROM [shop].[audit_log]\nORDER BY (SELECT NULL) OFFSET 50 ROWS FETCH NEXT \
+             50 ROWS ONLY"
+        );
+        let sorted = page(Some(("happened_at", true)));
+        assert_eq!(
+            sorted,
+            "SELECT * FROM [shop].[audit_log]\nORDER BY [happened_at] DESC\nOFFSET 50 ROWS FETCH \
+             NEXT 50 ROWS ONLY"
+        );
+        for sql in [unordered, sorted] {
+            run(&home, &sql).await;
+        }
+    })
+    .await;
 }
 
 const EDITS: &str = "kerno_test_k88_edits";
@@ -1273,6 +1403,8 @@ async fn the_admin_views_read_and_kill_ends_a_session_of_ours() {
             AdminView::Locks,
         ] {
             let sql = admin.admin_query(view).unwrap();
+            // The grid runs them as the user's statements: reads.
+            assert!(!classify(&sql, LexRules::MSSQL).writes, "{view:?}");
             exec::collect(admin.clone(), sql.as_str())
                 .await
                 .unwrap_or_else(|error| panic!("{view:?}: {error}"));
