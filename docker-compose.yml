@@ -357,6 +357,7 @@ services:
       timeout: 5s
       retries: 60
       start_period: 2s
+
   # SQL Server 2022 (K88), in the `mssql` profile: started and seeded by
   # `scripts/test-env.sh up --mssql` (tests/fixtures/mssql, run with the
   # image's sqlcmd; running it again changes nothing). The image is amd64
