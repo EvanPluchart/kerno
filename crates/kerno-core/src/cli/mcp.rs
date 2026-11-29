@@ -16,6 +16,7 @@
 //! another version is answered with 2025-11-25, as the lifecycle says.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -149,12 +150,12 @@ fn parse(args: &[String]) -> Result<Option<McpArgs>, String> {
             "--timeout" => {
                 let given = value(name)?;
                 match given.parse::<f64>() {
-                    Ok(seconds) if seconds > 0.0 && seconds <= 3600.0 => {
+                    Ok(seconds) if (1.0..=3600.0).contains(&seconds) => {
                         parsed.timeout = Some(Duration::from_secs_f64(seconds));
                     }
                     _ => {
                         return Err(format!(
-                            "--timeout is a number of seconds above 0, at most an hour, not {given}"
+                            "--timeout is a number of seconds from 1 to 3600 (an hour), not {given}"
                         ));
                     }
                 }
@@ -188,13 +189,17 @@ pub fn needs_naming(saved: &SavedConnection, environments: &[EnvironmentDef]) ->
 
 /// How `.mcp.json` names `saved` for `--connection`: its name, or its id
 /// where the name would not find it alone (another saved connection named
-/// alike) or where Claude Code would expand it (`${…}`).
+/// alike, a name shaped like a URL or like an id) or where Claude Code would
+/// expand it (`${…}`).
 pub fn connection_argument(saved: &SavedConnection, all: &[SavedConnection]) -> String {
     let name = &saved.config.name;
     let alike = (all.iter())
         .filter(|other| other.config.name.to_lowercase() == name.to_lowercase())
         .count();
-    match alike > 1 || name.contains('$') || name.is_empty() {
+    // A name the server would take for a URL, or for another connection's
+    // id, would not find it (review of K87).
+    let misread = name.contains("://") || all.iter().any(|other| other.id == *name);
+    match alike > 1 || name.contains('$') || name.is_empty() || misread {
         true => saved.id.clone(),
         false => name.clone(),
     }
@@ -204,12 +209,26 @@ pub fn connection_argument(saved: &SavedConnection, all: &[SavedConnection]) -> 
 /// `kerno-cli.exe` beside the windowed `kerno.exe` (D-131, D-149).
 pub fn server_program() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
+    let appimage = std::env::var_os("APPIMAGE").zip(std::env::var_os("APPDIR"));
+    Some(program_of(program, appimage))
+}
+
+/// [`server_program`] for `program` (this one): inside a running AppImage
+/// (`APPIMAGE`, `APPDIR`), the image itself, as `program` lives in a mount
+/// that ends with it (review of K87).
+fn program_of(program: PathBuf, appimage: Option<(OsString, OsString)>) -> PathBuf {
+    if let Some((image, dir)) = appimage
+        && !dir.is_empty()
+        && program.starts_with(&dir)
+    {
+        return PathBuf::from(image);
+    }
     let windowed = cfg!(windows)
         && (program.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("kerno.exe"));
-    Some(match windowed {
+    match windowed {
         true => program.with_file_name("kerno-cli.exe"),
         false => program,
-    })
+    }
 }
 
 /// The `mcpServers` block of a project's `.mcp.json` (Claude Code's shape,
@@ -955,6 +974,14 @@ impl Server {
                 ));
             }
         }
+        if wanted.contains("://") {
+            // Never echoed: a URL may hold a password (review of K87).
+            return Err(
+                "A connection URL is not taken here: name one of the connections the \
+                 connections tool lists."
+                    .into(),
+            );
+        }
         (self.exposed.iter())
             .find(|exposed| exposed.target.saved.id == wanted)
             .ok_or_else(|| {
@@ -1683,6 +1710,8 @@ mod tests {
             &["--connection", ""],
             &["--timeout", "0"],
             &["--timeout", "soon"],
+            &["--timeout", "1e-300"],
+            &["--timeout", "0.5"],
             &["--all=yes"],
             &["--write"],
             &["Shop"],
@@ -1728,6 +1757,30 @@ mod tests {
         assert_eq!(connection_argument(&all[0], &all), "Shop");
         assert_eq!(connection_argument(&all[1], &all), "2");
         assert_eq!(connection_argument(&all[2], &all), "3");
+        // Read as a URL, or as another connection's id, at start.
+        let all = vec![saved("1", "Shop"), saved("5", "a://b"), saved("6", "1")];
+        assert_eq!(connection_argument(&all[1], &all), "5");
+        assert_eq!(connection_argument(&all[2], &all), "6");
+        assert_eq!(connection_argument(&all[0], &all), "Shop");
+    }
+
+    /// Inside a running AppImage the block names the image, not its mount.
+    #[test]
+    fn an_appimage_is_named_by_its_image() {
+        let mounted = PathBuf::from("/tmp/.mount_KernoAb12/usr/bin/kerno");
+        let image = || {
+            Some((
+                "/home/u/Kerno.AppImage".into(),
+                "/tmp/.mount_KernoAb12".into(),
+            ))
+        };
+        assert_eq!(
+            program_of(mounted.clone(), image()),
+            PathBuf::from("/home/u/Kerno.AppImage")
+        );
+        let installed = PathBuf::from("/usr/bin/kerno");
+        assert_eq!(program_of(installed.clone(), image()), installed);
+        assert_eq!(program_of(mounted.clone(), None), mounted);
     }
 
     #[test]
@@ -2029,6 +2082,23 @@ mod tests {
         assert_eq!(refused["result"]["isError"], json!(true));
         calls.abort_all();
         while calls.join_next().await.is_some() {}
+        server.out.finish();
+    }
+
+    /// A URL named in a call is refused without its text: it may hold a
+    /// password. Any other name is said as it was given.
+    #[test]
+    fn a_url_in_a_call_is_never_echoed() {
+        let server = slow_server(Duration::from_secs(1));
+        let Err(said) = server.exposed("postgres://ada:kerno_secret@db/shop") else {
+            panic!("a URL was taken");
+        };
+        assert!(!said.contains("kerno_secret"), "{said}");
+        assert!(said.contains("URL is not taken"), "{said}");
+        let Err(said) = server.exposed("Elsewhere") else {
+            panic!("an unknown name was taken");
+        };
+        assert!(said.contains("“Elsewhere” is not exposed"), "{said}");
         server.out.finish();
     }
 
