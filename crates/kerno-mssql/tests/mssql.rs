@@ -477,6 +477,10 @@ async fn a_result_is_streamed_as_fast_as_it_is_asked_for() {
     let session = open().await;
     let watcher = open().await;
     let spid = spid(&session).await;
+    // In a transaction, which leaving the result loses (said below).
+    exec::collect(session.clone(), "BEGIN TRANSACTION")
+        .await
+        .unwrap();
     let mut execution = exec::run(
         session.clone(),
         "SELECT id, hash FROM analytics.big_table ORDER BY id".into(),
@@ -503,7 +507,8 @@ async fn a_result_is_streamed_as_fast_as_it_is_asked_for() {
     let (next, _) = read_rows(&mut execution, 100).await;
     assert_eq!((next[0].as_str(), next[99].as_str()), ("101", "200"));
     // Leaving it stops it on the server; the session goes on (on a new
-    // connection, see the cancel test).
+    // connection, see the cancel test), and the next statement says what the
+    // old one took with it, since nobody heard it when it went.
     drop(execution);
     until(
         "the statement gone from the server",
@@ -511,7 +516,18 @@ async fn a_result_is_streamed_as_fast_as_it_is_asked_for() {
         async || request(&watcher, &spid).await.is_none(),
     )
     .await;
-    assert_eq!(one(&session, "SELECT 3").await.as_deref(), Some("3"));
+    let next = exec::collect(session.clone(), "SELECT 3").await.unwrap();
+    assert_eq!(next.results[0].rows(), [[Some("3".to_string())]]);
+    assert_eq!(next.notices.len(), 1, "{:?}", next.notices);
+    let said = &next.notices[0].message;
+    assert!(said.contains("opened a new connection"), "{said}");
+    assert!(
+        said.contains("The open transaction was rolled back."),
+        "{said}"
+    );
+    assert_eq!(session.tx_state(), TxState::Idle);
+    let again = exec::collect(session.clone(), "SELECT 4").await.unwrap();
+    assert!(again.notices.is_empty(), "said once: {:?}", again.notices);
     session.close().await;
     watcher.close().await;
 }

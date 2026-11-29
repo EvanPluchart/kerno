@@ -4559,7 +4559,8 @@ tools (S5) are later parts.
   statement did stop on the server (tested: its request is gone within the second). The session then opens a
   new connection in place of the first, in the database it was in, and tells the consumer what went with it (a
   `WARNING` notice: temporary tables, session settings, and "the open transaction was rolled back" when one was
-  open). An attention with nothing running is acknowledged in its own message, which tiberius does read
+  open); when the consumer had gone (a result left half read), the session's next statement says it, once.
+  An attention with nothing running is acknowledged in its own message, which tiberius does read
   (tested on the wire). **Not done: the plan's "a cancelled `WAITFOR` then `SELECT 1` on the same connection"**:
   the session goes on, the connection does not. The fix is tiberius-ng's (report of K88).
 - **What tiberius-ng passes on, and what not.** Rows and result sets stream; a batch's `DONE` counts, its

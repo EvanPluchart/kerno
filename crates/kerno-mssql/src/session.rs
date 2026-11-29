@@ -107,6 +107,9 @@ pub struct MssqlSession {
     /// What the session was opened with, to open it again after a cancel
     /// (the password is kept in memory, as the session's own connection is).
     params: ConnectParams,
+    /// What a replaced connection lost, when nobody was left to hear it (the
+    /// consumer had gone): said by the next statement.
+    unheard: StdMutex<Option<Notice>>,
 }
 
 fn closed() -> Error {
@@ -183,6 +186,7 @@ impl MssqlSession {
             },
             dialect: MssqlDialect,
             params: params.clone(),
+            unheard: StdMutex::new(None),
         })
     }
 
@@ -436,6 +440,14 @@ impl Session for MssqlSession {
         let mut guard = self.client.lock().await;
         let client = guard.as_mut().ok_or_else(closed)?;
         self.showplan_off(client).await?;
+        let unheard = self
+            .unheard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(lost) = unheard {
+            sink.notice(lost).await?;
+        }
         self.cancel.start();
         let ran = stream(client, sql, sink, &self.cancel).await;
         self.cancel.stop();
@@ -455,7 +467,12 @@ impl Session for MssqlSession {
                     // tiberius-ng (`flush_done_attention`, D-154).
                     *guard = None;
                     let lost = self.reopen(&mut guard).await;
-                    let _ = sink.notice(lost).await;
+                    if sink.is_stopped() || sink.notice(lost.clone()).await.is_err() {
+                        *self
+                            .unheard
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lost);
+                    }
                 }
                 Err(Error::Cancelled)
             }
