@@ -44,7 +44,7 @@ Updates turns the check off.
 
    ```sh
    git add PKGBUILD .SRCINFO
-   git commit -m "kerno-bin 2026.11.5-1"
+   git commit -m "kerno-bin 2026.11.6-1"
    git push origin master
    ```
 

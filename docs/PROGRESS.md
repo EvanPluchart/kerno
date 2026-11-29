@@ -2327,3 +2327,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - The 32 commits of K83 to K87 and the M13 plan pushed to `main` at the owner's word ("vas y pousse").
 - Version 2026.11.6 in `Cargo.toml`, the four READMEs (the command line and `kerno mcp` named, PostgreSQL from
   9.1 in the English status line) and `docs/release-notes/v2026.11.6.md`. No tag: the release is the owner's word.
+- Published as v2026.11.6 at the owner's words ("release", then "publie"): the CI of the tagged commit
+  `5734dd4` green on its six jobs (the Windows tests after two test-only fixes: a file name with control
+  characters, and the MCP read bound tested with few long notices instead of 450,000 short ones), the draft's
+  nine files checked against `SHA256SUMS`. `packaging/homebrew` and `packaging/aur` name 2026.11.6 and its sums.
