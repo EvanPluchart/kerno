@@ -249,7 +249,176 @@ fn classify_all(tokens: &[Tok], rules: LexRules) -> StatementClass {
             class.destructive |= more.destructive;
         }
     }
+    if rules.go_batches && !tsql_definition(tokens) {
+        tsql_statements(tokens, &mut class);
+    }
     class
+}
+
+/// The T-SQL words a statement of a batch may start with: what ends the
+/// reach of an `UPDATE` or `DELETE` (its `WHERE` comes before the next).
+const TSQL_STARTS: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "DROP",
+    "TRUNCATE",
+    "CREATE",
+    "ALTER",
+    "EXEC",
+    "EXECUTE",
+    "DECLARE",
+    "SET",
+    "IF",
+    "ELSE",
+    "WHILE",
+    "BEGIN",
+    "END",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVE",
+    "PRINT",
+    "RAISERROR",
+    "THROW",
+    "WAITFOR",
+    "USE",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "RETURN",
+    "GOTO",
+    "BREAK",
+    "CONTINUE",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "KILL",
+    "BULK",
+];
+
+/// The T-SQL words that write wherever a statement of a batch starts with
+/// them (and `INTO`, of `SELECT … INTO`).
+const TSQL_WRITES: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "DROP",
+    "TRUNCATE",
+    "CREATE",
+    "ALTER",
+    "EXEC",
+    "EXECUTE",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "KILL",
+    "BULK",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "SETUSER",
+    "RECEIVE",
+    "SEND",
+    "MOVE",
+    "WRITETEXT",
+    "UPDATETEXT",
+    "ENABLE",
+    "DISABLE",
+    "INTO",
+];
+
+/// Whether the T-SQL statement defines a routine, a trigger or a view
+/// (`CREATE [OR ALTER] | ALTER` + `PROC[EDURE]`, `FUNCTION`, `TRIGGER`,
+/// `VIEW`): its body is stored, not run, and the batch holds nothing else.
+fn tsql_definition(tokens: &[Tok]) -> bool {
+    let rest = match tokens {
+        [create, or, alter, rest @ ..]
+            if create.is("CREATE") && or.is("OR") && alter.is("ALTER") =>
+        {
+            rest
+        }
+        [first, rest @ ..] if first.is_any(&["CREATE", "ALTER"]) => rest,
+        _ => return false,
+    };
+    rest.first()
+        .is_some_and(|object| object.is_any(&["PROC", "PROCEDURE", "FUNCTION", "TRIGGER", "VIEW"]))
+}
+
+/// A T-SQL batch needs no `;` between its statements (`SELECT 1 DELETE
+/// FROM t` is two), so what the first statement is says nothing of the
+/// rest: the text writes when any of [`TSQL_WRITES`] stands outside
+/// parentheses after its start, destroys when `DROP`, `TRUNCATE` or a
+/// `MERGE`'s `THEN DELETE` does, and when an `UPDATE` or `DELETE` has no
+/// `WHERE` of its own before the next statement starts ([`TSQL_STARTS`];
+/// a `CASE … ELSE … END` is the statement's own). A foreign key's `ON
+/// DELETE CASCADE` is a clause ([`tsql_clause`]), a word before `(` a
+/// function (`UPDATE(col)`). Read on the careful side: a word that only looks like a
+/// statement makes a read a write, never the other way (K88, D-154).
+fn tsql_statements(tokens: &[Tok], class: &mut StatementClass) {
+    for (index, token) in tokens.iter().enumerate() {
+        if token.depth != 0 || token.kind != TokenKind::Word {
+            continue;
+        }
+        let called = tokens
+            .get(index + 1)
+            .is_some_and(|next| is_punct(next, "("));
+        if tsql_clause(tokens, index) || called {
+            continue;
+        }
+        if index > 0 && token.is_any(TSQL_WRITES) {
+            class.writes = true;
+        }
+        let after_then = index > 0 && tokens[index - 1].is("THEN");
+        if token.is_any(&["DROP", "TRUNCATE"]) || token.is("DELETE") && after_then {
+            class.destructive = true;
+        }
+        if token.is_any(&["UPDATE", "DELETE"]) && !after_then && !tsql_where(tokens, index) {
+            class.destructive = true;
+        }
+    }
+}
+
+/// Whether the `DELETE` or `UPDATE` at `index` is a foreign key's clause
+/// (`ON DELETE CASCADE`, `ON UPDATE SET NULL`, `NO ACTION`): after `ON` and
+/// before what a key does. After `ON` alone it may start a statement (`SET
+/// NOCOUNT ON DELETE FROM t`).
+fn tsql_clause(tokens: &[Tok], index: usize) -> bool {
+    index > 0
+        && tokens[index - 1].is("ON")
+        && tokens[index].is_any(&["DELETE", "UPDATE"])
+        && tokens
+            .get(index + 1)
+            .is_some_and(|next| next.is_any(&["CASCADE", "NO", "SET", "RESTRICT"]))
+}
+
+/// Whether the `UPDATE` or `DELETE` at `index` has a `WHERE` before the
+/// next statement of the batch starts.
+fn tsql_where(tokens: &[Tok], index: usize) -> bool {
+    let update = tokens[index].is("UPDATE");
+    let mut cases = 0usize;
+    for token in &tokens[index + 1..] {
+        if token.kind == TokenKind::Semicolon {
+            return false;
+        }
+        if token.depth > 0 || token.kind != TokenKind::Word {
+            continue;
+        }
+        if token.is("CASE") {
+            cases += 1;
+        } else if cases > 0 && token.is("END") {
+            cases -= 1;
+        } else if token.is("WHERE") {
+            return true;
+        } else if cases == 0 && token.is_any(TSQL_STARTS) && !(update && token.is("SET")) {
+            return false;
+        }
+    }
+    false
 }
 
 /// The meaningful tokens of `statement`, each with the number of
@@ -558,7 +727,21 @@ fn classify_tokens(tokens: &[Tok], rules: LexRules) -> StatementClass {
                 .is_some_and(|statement| classify_tokens(statement, rules).destructive);
             class(Other, true, destroys, false)
         }
+        // T-SQL: `BEGIN` alone opens a block of statements (read with the
+        // rest of the batch, [`tsql_statements`]); `BEGIN TRAN[SACTION]`
+        // and `BEGIN DISTRIBUTED TRAN` open a transaction.
+        "BEGIN"
+            if rules.go_batches
+                && !tokens
+                    .get(1)
+                    .is_some_and(|token| token.is_any(&["TRAN", "TRANSACTION", "DISTRIBUTED"])) =>
+        {
+            other(false)
+        }
         "BEGIN" => tx(TxCommand::Begin),
+        "SAVE" if rules.go_batches => tx(TxCommand::Savepoint),
+        "EXEC" | "EXECUTE" if rules.go_batches => class(Call, true, false, false),
+        "PRINT" if rules.go_batches => other(false),
         "START" if tokens.get(1).is_some_and(|token| token.is("TRANSACTION")) => {
             tx(TxCommand::Begin)
         }
@@ -1451,6 +1634,132 @@ mod tests {
         ("KILL QUERY 12", Other, T, F, F),
         ("XA COMMIT 'x'", Other, T, F, F),
     ];
+
+    /// T-SQL (K88): a batch needs no `;` between its statements.
+    const MSSQL: &[Case] = &[
+        ("select 1", Select, F, F, T),
+        (
+            "SELECT N'delete from t; drop table t' AS x",
+            Select,
+            F,
+            F,
+            T,
+        ),
+        ("SELECT [delete] FROM [drop]", Select, F, F, T),
+        ("SELECT * FROM t /* /* */ DELETE FROM t */", Select, F, F, T),
+        (
+            "SELECT TOP (5) * FROM t WITH (NOLOCK) ORDER BY a OFFSET 0 ROWS",
+            Select,
+            F,
+            F,
+            T,
+        ),
+        // A second statement with no `;` before it.
+        ("SELECT 1 DELETE FROM t", Select, T, T, T),
+        ("SELECT 1 DELETE FROM t WHERE id = 1", Select, T, F, T),
+        ("SELECT 1 EXEC sp_who", Select, T, F, T),
+        ("SELECT 1 -- x\r DROP TABLE t", Select, T, T, T),
+        ("SET NOCOUNT ON DELETE FROM t", Set, T, T, F),
+        (
+            "SET XACT_ABORT ON UPDATE t SET a = 1 WHERE id = 1",
+            Set,
+            T,
+            F,
+            F,
+        ),
+        ("DECLARE @n int = 1 UPDATE t SET a = @n", Other, T, T, F),
+        // A WHERE belongs to the statement it stands in.
+        (
+            "UPDATE t SET a = 1 SELECT * FROM u WHERE x = 1",
+            Update,
+            T,
+            T,
+            F,
+        ),
+        ("DELETE FROM t SELECT 1 WHERE 1 = 1", Delete, T, T, F),
+        (
+            "UPDATE t SET a = CASE WHEN b = 1 THEN 2 ELSE 3 END WHERE id = 1",
+            Update,
+            T,
+            F,
+            F,
+        ),
+        (
+            "DELETE t FROM t WITH (ROWLOCK) WHERE id = 1",
+            Delete,
+            T,
+            F,
+            F,
+        ),
+        (
+            "IF 1 = 1 UPDATE t SET a = 1 ELSE SELECT 1 WHERE 1 = 1",
+            Other,
+            T,
+            T,
+            F,
+        ),
+        ("SELECT a INTO #copy FROM t", Select, T, F, F),
+        (
+            "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES u (b) ON DELETE CASCADE",
+            Ddl,
+            T,
+            F,
+            F,
+        ),
+        // Blocks and transactions.
+        ("BEGIN SELECT 1 END", Other, F, F, F),
+        ("BEGIN DELETE FROM t END", Other, T, T, F),
+        ("BEGIN TRAN", Transaction(TxCommand::Begin), F, F, F),
+        (
+            "BEGIN TRANSACTION t1",
+            Transaction(TxCommand::Begin),
+            F,
+            F,
+            F,
+        ),
+        (
+            "SAVE TRANSACTION s",
+            Transaction(TxCommand::Savepoint),
+            F,
+            F,
+            F,
+        ),
+        (
+            "BEGIN TRY DELETE FROM t WHERE id = 1 END TRY BEGIN CATCH SELECT 1 END CATCH",
+            Other,
+            T,
+            F,
+            F,
+        ),
+        // Writes of their own.
+        ("EXEC dbo.p 1", Call, T, F, F),
+        ("EXECUTE ('SELECT 1')", Call, T, F, F),
+        ("BACKUP DATABASE kerno TO DISK = N'x'", Other, T, F, F),
+        ("DBCC CHECKDB", Other, T, F, F),
+        ("KILL 53", Other, T, F, F),
+        (
+            "MERGE t USING u ON t.a = u.a WHEN MATCHED THEN DELETE;",
+            Merge,
+            T,
+            T,
+            F,
+        ),
+        ("PRINT N'hello'", Other, F, F, F),
+        // The body of a definition is stored, not run.
+        ("CREATE OR ALTER PROCEDURE p AS DELETE FROM t", Ddl, T, F, F),
+        ("CREATE TABLE t (a int) DROP TABLE u", Ddl, T, T, F),
+    ];
+
+    #[test]
+    fn t_sql_batches_are_read_statement_by_statement() {
+        let failures = check(LexRules::MSSQL, MSSQL);
+        assert!(
+            failures.is_empty(),
+            "{} wrong:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
 
     fn check(rules: LexRules, cases: &[Case]) -> Vec<String> {
         cases

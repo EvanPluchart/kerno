@@ -1,0 +1,818 @@
+//! The SQL Server driver against `kerno-mssql` (K88): connect at every TLS
+//! level, the fixture's types, streaming without reading ahead, cancel,
+//! transactions, the server's count of statements, the command line's
+//! guard. Each test skips with a `SKIPPED` line when the container is down
+//! (`scripts/test-env.sh up --mssql`). Scratch tables are `#temp` tables of
+//! the test's own session: the server drops them with it.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kerno_core::cli::run::{self, Failure, QueryRequest, Refusal};
+use kerno_core::config::{ConnectParams, TlsMode};
+use kerno_core::error::{FailureKind, explain};
+use kerno_core::exec::{self, ExecEvent, RowLimit};
+use kerno_core::{Driver, Engine, Error, Secret, Session, TxState, TypeKind, testing};
+use kerno_mssql::MssqlDriver;
+
+const MS: Engine = Engine::SqlServer;
+
+async fn connect(params: &ConnectParams) -> kerno_core::Result<Arc<dyn Session>> {
+    MssqlDriver.connect(params).await
+}
+
+async fn open() -> Arc<dyn Session> {
+    connect(&testing::params(MS))
+        .await
+        .expect("connect to kerno-mssql")
+}
+
+/// Every row of the first result of `sql`.
+async fn rows(session: &Arc<dyn Session>, sql: &str) -> Vec<Vec<Option<String>>> {
+    let collected = exec::collect(session.clone(), sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    collected
+        .results
+        .first()
+        .map(|result| result.rows())
+        .unwrap_or_default()
+}
+
+async fn one(session: &Arc<dyn Session>, sql: &str) -> Option<String> {
+    rows(session, sql)
+        .await
+        .into_iter()
+        .next()?
+        .into_iter()
+        .next()?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connects_in_the_clear_and_at_every_tls_level() {
+    if !testing::available(MS) {
+        return;
+    }
+    let encrypted = "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID";
+    let ca = testing::generated("tls/ca.crt");
+    for (mode, ca_file, expected) in [
+        (TlsMode::Disable, None, "FALSE"),
+        (TlsMode::Prefer, None, "TRUE"),
+        (TlsMode::Require, None, "TRUE"),
+        (TlsMode::VerifyCa, Some(ca.clone()), "TRUE"),
+        (TlsMode::VerifyFull, Some(ca.clone()), "TRUE"),
+    ] {
+        let mut params = testing::params(MS);
+        params.tls.mode = mode;
+        params.tls.ca_file = ca_file;
+        let session = connect(&params)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+        assert_eq!(
+            one(&session, encrypted).await.as_deref(),
+            Some(expected),
+            "{mode:?}"
+        );
+        assert!(
+            session.server().version.starts_with("SQL Server 16."),
+            "{:?}",
+            session.server()
+        );
+        assert_eq!(session.server().version_number.0, 16);
+        assert_eq!(session.database().as_deref(), Some("kerno"));
+        session.close().await;
+    }
+    // A certificate no trusted authority signed is refused, at either level.
+    for mode in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+        let mut params = testing::params(MS);
+        params.tls.mode = mode;
+        params.tls.ca_file = Some(testing::generated("tls/wrong-ca.crt"));
+        let refused = connect(&params)
+            .await
+            .err()
+            .expect("a certificate of another CA");
+        assert!(matches!(refused, Error::Tls(_)), "{mode:?}: {refused}");
+        let config = testing::config(MS);
+        assert_eq!(
+            explain(&refused.to_string(), &config).kind,
+            FailureKind::Tls
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_failures_are_said_in_plain_words() {
+    if !testing::available(MS) {
+        return;
+    }
+    let failure = |params: ConnectParams| async move {
+        let error = connect(&params).await.err().expect("a failure");
+        let mut config = testing::config(MS);
+        config.host = params.host.clone();
+        config.port = params.port;
+        config.database = params.database.clone();
+        (explain(&error.to_string(), &config), error)
+    };
+    let wrong = ConnectParams {
+        password: Some(Secret::new("not the password")),
+        ..testing::params(MS)
+    };
+    let (said, raw) = failure(wrong).await;
+    assert_eq!(said.kind, FailureKind::Authentication, "{raw}");
+    assert_eq!(
+        said.headline,
+        "The server refused the login of user “kerno”."
+    );
+    let missing = ConnectParams {
+        database: Some("kerno_test_k88_none".into()),
+        ..testing::params(MS)
+    };
+    let (said, raw) = failure(missing).await;
+    assert_eq!(said.kind, FailureKind::NoDatabase, "{raw}");
+    assert_eq!(
+        said.headline,
+        "The server could not open database “kerno_test_k88_none” for user “kerno”."
+    );
+    let refused = ConnectParams {
+        port: 1,
+        ..testing::params(MS)
+    };
+    assert_eq!(failure(refused).await.0.kind, FailureKind::Refused);
+    let unknown = ConnectParams {
+        host: "kerno-no-such-host.invalid".into(),
+        ..testing::params(MS)
+    };
+    assert_eq!(failure(unknown).await.0.kind, FailureKind::HostNotFound);
+    let asks = ConnectParams {
+        password: None,
+        ..testing::params(MS)
+    };
+    assert!(matches!(connect(&asks).await, Err(Error::PasswordRequired)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_fixture_type_reads_as_the_server_prints_it() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let collected = exec::collect(session.clone(), "SELECT * FROM dbo.all_types ORDER BY id")
+        .await
+        .unwrap();
+    let result = &collected.results[0];
+    let names: Vec<(&str, &str, TypeKind)> = (result.columns.iter())
+        .map(|column| (column.name.as_str(), column.type_name.as_str(), column.kind))
+        .collect();
+    let column = |name: &str| {
+        names
+            .iter()
+            .position(|(column, ..)| *column == name)
+            .unwrap_or_else(|| panic!("no column {name}"))
+    };
+    let cell = |row: usize, name: &str| {
+        let batch = &result.batches[0];
+        batch.cell(row, column(name)).map(<[u8]>::to_vec)
+    };
+    let text =
+        |row: usize, name: &str| cell(row, name).map(|bytes| String::from_utf8(bytes).unwrap());
+    let x9000 = "x".repeat(9000);
+    let long = format!("long {}", "é".repeat(5000));
+    let expected: &[(&str, &str, TypeKind, &str)] = &[
+        ("c_bit", "bit", TypeKind::Boolean, "1"),
+        ("c_tinyint", "tinyint", TypeKind::Integer, "255"),
+        ("c_smallint", "smallint", TypeKind::Integer, "-32768"),
+        ("c_int", "int", TypeKind::Integer, "2147483647"),
+        (
+            "c_bigint",
+            "bigint",
+            TypeKind::Integer,
+            "9223372036854775807",
+        ),
+        (
+            "c_decimal",
+            "decimal",
+            TypeKind::Decimal,
+            "12345678901234.123456",
+        ),
+        ("c_numeric", "numeric", TypeKind::Decimal, "42"),
+        ("c_money", "money", TypeKind::Decimal, "12345.6789"),
+        // A nullable smallmoney comes as `money` of 4 bytes: tiberius passes
+        // on the family, not the length.
+        ("c_smallmoney", "money", TypeKind::Decimal, "-214748.3648"),
+        ("c_real", "real", TypeKind::Float, "1.5"),
+        ("c_float", "float", TypeKind::Float, "3.141592653589793"),
+        ("c_char", "char", TypeKind::Text, "abc  "),
+        ("c_varchar", "varchar", TypeKind::Text, "varchar text"),
+        ("c_varchar_max", "varchar", TypeKind::Text, &x9000),
+        ("c_nchar", "nchar", TypeKind::Text, "é    "),
+        ("c_nvarchar", "nvarchar", TypeKind::Text, "nvarchar ☃"),
+        ("c_nvarchar_max", "nvarchar", TypeKind::Text, &long),
+        ("c_text", "text", TypeKind::Text, "old text"),
+        ("c_ntext", "ntext", TypeKind::Text, "old ntext é"),
+        ("c_date", "date", TypeKind::Date, "2023-01-31"),
+        ("c_time", "time", TypeKind::Time, "13:45:30.1234567"),
+        ("c_time3", "time", TypeKind::Time, "23:59:59.999"),
+        (
+            "c_datetime",
+            "datetime",
+            TypeKind::DateTime,
+            "2023-01-31 13:45:30.997",
+        ),
+        (
+            "c_datetime2",
+            "datetime2",
+            TypeKind::DateTime,
+            "2023-01-31 13:45:30.1234567",
+        ),
+        (
+            "c_smalldatetime",
+            "smalldatetime",
+            TypeKind::DateTime,
+            "2023-01-31 13:45:00",
+        ),
+        (
+            "c_datetimeoffset",
+            "datetimeoffset",
+            TypeKind::DateTimeTz,
+            "2023-01-31 13:45:30.1234567 +01:00",
+        ),
+        (
+            "c_uniqueidentifier",
+            "uniqueidentifier",
+            TypeKind::Uuid,
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+        ),
+        (
+            "c_xml",
+            "xml",
+            TypeKind::Other,
+            "<order id=\"1\"><item>coffee</item></order>",
+        ),
+        ("c_sql_variant", "sql_variant", TypeKind::Other, "42"),
+    ];
+    for (name, type_name, kind, value) in expected {
+        assert_eq!(names[column(name)].1, *type_name, "{name}");
+        assert_eq!(names[column(name)].2, *kind, "{name}");
+        assert_eq!(text(0, name).as_deref(), Some(*value), "{name}");
+    }
+    // Binary columns hold the bytes themselves.
+    for (name, bytes) in [
+        ("c_binary", &[0xDE, 0xAD, 0xBE, 0xEF][..]),
+        ("c_varbinary", &[0x00, 0xFF, 0x10]),
+        ("c_varbinary_max", &[1, 2, 3, 4, 5]),
+        ("c_image", &[0x89, 0x50, 0x4E, 0x47]),
+    ] {
+        assert_eq!(names[column(name)].2, TypeKind::Binary, "{name}");
+        assert_eq!(cell(0, name).as_deref(), Some(bytes), "{name}");
+    }
+    // The CLR types and rowversion: their serialised bytes, as the server
+    // sends them (their text needs `.ToString()` in the query).
+    for name in ["c_hierarchyid", "c_geometry", "c_geography", "c_rowversion"] {
+        assert_eq!(names[column(name)].2, TypeKind::Binary, "{name}");
+        assert!(
+            cell(0, name).is_some_and(|bytes| !bytes.is_empty()),
+            "{name}"
+        );
+    }
+    assert_eq!(cell(0, "c_rowversion").map(|bytes| bytes.len()), Some(8));
+    // Row 2: NULL everywhere it could be.
+    for (name, ..) in &names {
+        let empty = matches!(*name, "id" | "c_rowversion");
+        assert_eq!(cell(1, name).is_none(), !empty, "{name}");
+    }
+    // Row 3: the other ends, and empty is not NULL.
+    for (name, value) in [
+        ("c_bit", "0"),
+        ("c_tinyint", "0"),
+        ("c_smallint", "32767"),
+        ("c_int", "-2147483648"),
+        ("c_bigint", "-9223372036854775808"),
+        ("c_decimal", "-0.000001"),
+        ("c_numeric", "0"),
+        ("c_real", "-1.5"),
+        ("c_float", "1e-300"),
+        ("c_varchar", ""),
+        ("c_nvarchar", ""),
+        ("c_date", "0001-01-01"),
+        ("c_time", "00:00:00.0000000"),
+        ("c_datetime", "1753-01-01 00:00:00.000"),
+        ("c_datetime2", "9999-12-31 23:59:59.9999999"),
+        ("c_datetimeoffset", "2023-06-01 00:30:00.0000000 -05:30"),
+        ("c_sql_variant", "variant text"),
+    ] {
+        assert_eq!(text(2, name).as_deref(), Some(value), "{name}");
+    }
+    assert_eq!(cell(2, "c_varbinary"), Some(Vec::new()));
+    // The dates the server writes itself agree.
+    let server = rows(
+        &session,
+        "SELECT CONVERT(nvarchar(40), c_datetime, 121), CONVERT(nvarchar(40), c_datetimeoffset, 121), \
+         CONVERT(nvarchar(40), c_time, 121) FROM dbo.all_types WHERE id = 1",
+    )
+    .await;
+    assert_eq!(
+        server[0],
+        [
+            text(0, "c_datetime"),
+            text(0, "c_datetimeoffset"),
+            text(0, "c_time")
+        ]
+    );
+    session.close().await;
+}
+
+/// The session id of `session` (`@@SPID`).
+async fn spid(session: &Arc<dyn Session>) -> String {
+    one(session, "SELECT CAST(@@SPID AS varchar(10))")
+        .await
+        .unwrap()
+}
+
+/// What another session sees `spid` doing: its command and wait.
+async fn request(watcher: &Arc<dyn Session>, spid: &str) -> Option<(String, String)> {
+    let found = rows(
+        watcher,
+        &format!(
+            "SELECT command, ISNULL(wait_type, '') FROM sys.dm_exec_requests WHERE session_id = {spid}"
+        ),
+    )
+    .await;
+    let row = found.into_iter().next()?;
+    Some((row[0].clone()?, row[1].clone()?))
+}
+
+/// Waits until `check` holds, for at most `limit`.
+async fn until(what: &str, limit: Duration, mut check: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !check().await {
+        assert!(
+            started.elapsed() < limit,
+            "{what} did not happen in {limit:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Runs `sql` on `session` until it waits on the server, cancels it, and
+/// returns what the execution said: its notices and its outcome.
+async fn cancelled(
+    session: &Arc<dyn Session>,
+    watcher: &Arc<dyn Session>,
+    sql: &str,
+) -> (Vec<String>, kerno_core::Result<()>) {
+    let spid = spid(session).await;
+    let mut execution = exec::run(session.clone(), sql.into(), RowLimit::All);
+    until(
+        "the wait on the server",
+        Duration::from_secs(10),
+        async || {
+            request(watcher, &spid)
+                .await
+                .is_some_and(|(command, _)| command == "WAITFOR")
+        },
+    )
+    .await;
+    let asked = Instant::now();
+    session.cancel().await.unwrap();
+    let mut notices = Vec::new();
+    let mut outcome = None;
+    while let Some(event) = execution.next().await {
+        match event {
+            ExecEvent::Notice(notice) => notices.push(notice.message),
+            ExecEvent::Finished(result) => outcome = Some(result),
+            _ => {}
+        }
+    }
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    // Stopped on the server, not left to run.
+    until(
+        "the wait gone from the server",
+        Duration::from_secs(10),
+        async || request(watcher, &spid).await.is_none(),
+    )
+    .await;
+    (notices, outcome.expect("an end"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_wait_stops_on_the_server_and_the_session_goes_on() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let watcher = open().await;
+    let (notices, outcome) = cancelled(&session, &watcher, "WAITFOR DELAY '00:01:00'").await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+    // tiberius-ng 0.13.2 cannot reuse the connection after a cancel: the
+    // session opened another, and says what went with the first.
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("opened a new connection"),
+        "{notices:?}"
+    );
+    assert!(!notices[0].contains("rolled back"), "{notices:?}");
+    assert_eq!(one(&session, "SELECT 1").await.as_deref(), Some("1"));
+    assert_eq!(session.tx_state(), TxState::Idle);
+    // In the database it was in.
+    exec::collect(session.clone(), "USE master").await.unwrap();
+    let (_, outcome) = cancelled(&session, &watcher, "WAITFOR DELAY '00:01:00'").await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+    assert_eq!(
+        one(&session, "SELECT DB_NAME()").await.as_deref(),
+        Some("master")
+    );
+    assert_eq!(session.database().as_deref(), Some("master"));
+    // An open transaction is said lost.
+    exec::collect(session.clone(), "BEGIN TRANSACTION")
+        .await
+        .unwrap();
+    assert_eq!(session.tx_state(), TxState::Open);
+    let (notices, _) = cancelled(&session, &watcher, "WAITFOR DELAY '00:01:00'").await;
+    assert!(
+        notices[0].contains("The open transaction was rolled back."),
+        "{notices:?}"
+    );
+    assert_eq!(session.tx_state(), TxState::Idle);
+    assert_eq!(
+        one(&session, "SELECT @@TRANCOUNT").await.as_deref(),
+        Some("0")
+    );
+    // A cancel with nothing running does nothing.
+    session.cancel().await.unwrap();
+    assert_eq!(one(&session, "SELECT 2").await.as_deref(), Some("2"));
+    session.close().await;
+    watcher.close().await;
+}
+
+/// Reads events until `rows` rows came or the result ended.
+async fn read_rows(execution: &mut exec::Execution, rows: usize) -> (Vec<String>, bool) {
+    let mut seen = Vec::new();
+    let mut ended = false;
+    while seen.len() < rows && !ended {
+        match tokio::time::timeout(Duration::from_secs(30), execution.next())
+            .await
+            .expect("an event")
+        {
+            Some(ExecEvent::Rows(batch)) => {
+                for row in 0..batch.row_count() {
+                    seen.push(batch.text(row, 0).unwrap().to_string());
+                }
+            }
+            Some(ExecEvent::Complete { .. } | ExecEvent::Finished(_)) | None => ended = true,
+            Some(_) => {}
+        }
+    }
+    (seen, ended)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_is_streamed_as_fast_as_it_is_asked_for() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let watcher = open().await;
+    let spid = spid(&session).await;
+    let mut execution = exec::run(
+        session.clone(),
+        "SELECT id, hash FROM analytics.big_table ORDER BY id".into(),
+        RowLimit::Rows(100),
+    );
+    let (first, ended) = read_rows(&mut execution, 100).await;
+    assert_eq!((first.len(), ended), (100, false));
+    assert_eq!((first[0].as_str(), first[99].as_str()), ("1", "100"));
+    // Nothing more comes without demand.
+    let idle = tokio::time::timeout(Duration::from_millis(500), execution.next()).await;
+    assert!(idle.is_err(), "an event without demand: {idle:?}");
+    // The server waits for Kerno to read: its sends block.
+    until(
+        "the server waiting on the network",
+        Duration::from_secs(20),
+        async || {
+            request(&watcher, &spid)
+                .await
+                .is_some_and(|(_, wait)| wait == "ASYNC_NETWORK_IO")
+        },
+    )
+    .await;
+    execution.request_rows(100);
+    let (next, _) = read_rows(&mut execution, 100).await;
+    assert_eq!((next[0].as_str(), next[99].as_str()), ("101", "200"));
+    // Leaving it stops it on the server; the session goes on (on a new
+    // connection, see the cancel test).
+    drop(execution);
+    until(
+        "the statement gone from the server",
+        Duration::from_secs(10),
+        async || request(&watcher, &spid).await.is_none(),
+    )
+    .await;
+    assert_eq!(one(&session, "SELECT 3").await.as_deref(), Some("3"));
+    session.close().await;
+    watcher.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transactions_are_followed_through_trancount() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let run = async |sql: &str| {
+        exec::collect(session.clone(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        session.tx_state()
+    };
+    assert_eq!(session.tx_state(), TxState::Idle);
+    assert_eq!(run("BEGIN TRANSACTION").await, TxState::Open);
+    assert_eq!(run("BEGIN TRAN").await, TxState::Open);
+    assert_eq!(run("COMMIT").await, TxState::Open, "one level left");
+    assert_eq!(run("COMMIT").await, TxState::Idle);
+    // A transaction doomed in a batch is rolled back by the server when the
+    // batch ends (3998): it never outlives its batch as a failed one.
+    assert_eq!(run("BEGIN TRANSACTION").await, TxState::Open);
+    let doomed = "SET XACT_ABORT ON; BEGIN TRY SELECT 1 / 0; END TRY \
+                  BEGIN CATCH SELECT XACT_STATE(); END CATCH";
+    let error = exec::collect(session.clone(), doomed)
+        .await
+        .expect_err("3998");
+    assert_eq!(
+        error.db().and_then(|db| db.code.as_deref()),
+        Some("3998"),
+        "{error}"
+    );
+    assert_eq!(session.tx_state(), TxState::Idle);
+    assert_eq!(run("SET XACT_ABORT OFF").await, TxState::Idle);
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn counts_results_and_the_database_follow_each_statement() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let counts = async |sql: &str| -> Vec<(usize, Option<u64>)> {
+        let collected = exec::collect(session.clone(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        (collected.results.iter())
+            .map(|result| (result.row_count(), result.rows_affected))
+            .collect()
+    };
+    assert_eq!(
+        counts("CREATE TABLE #k88 (id int PRIMARY KEY, a int)").await,
+        [(0, Some(0))]
+    );
+    assert_eq!(
+        counts("INSERT INTO #k88 VALUES (1, 0), (2, 0), (3, 0)").await,
+        [(0, Some(3))]
+    );
+    assert_eq!(
+        counts("UPDATE #k88 SET a = 1 WHERE id > 1").await,
+        [(0, Some(2))]
+    );
+    assert_eq!(
+        counts("DELETE FROM #k88 WHERE id = 9").await,
+        [(0, Some(0))]
+    );
+    assert_eq!(
+        counts("SELECT * FROM #k88; SELECT 1 WHERE 1 = 0").await,
+        [(3, Some(3)), (0, Some(0))]
+    );
+    // A result with its columns and no row still says its columns.
+    let empty = exec::collect(session.clone(), "SELECT id, a FROM #k88 WHERE id = 9")
+        .await
+        .unwrap();
+    assert_eq!(empty.results[0].columns.len(), 2);
+    assert_eq!(empty.results[0].columns[0].type_name, "int");
+    // USE moves the session.
+    counts("USE master").await;
+    assert_eq!(session.database().as_deref(), Some("master"));
+    counts("USE kerno").await;
+    assert_eq!(session.database().as_deref(), Some("kerno"));
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_points_at_its_line_and_the_session_goes_on() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let sql = "SELECT 1\nSELECT * FROM kerno_test_k88_missing";
+    let error = exec::collect(session.clone(), sql)
+        .await
+        .expect_err("an error");
+    let db = error.db().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(db.code.as_deref(), Some("208"));
+    assert!(db.message.contains("kerno_test_k88_missing"), "{db:?}");
+    assert_eq!(db.position, Some(10), "the start of line 2");
+    assert_eq!(one(&session, "SELECT 4").await.as_deref(), Some("4"));
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_counts_the_statements_of_a_text_and_runs_none() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    exec::collect(
+        session.clone(),
+        "CREATE TABLE #k88_one (id int); INSERT INTO #k88_one VALUES (1)",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "SELECT id FROM #k88_one WHERE id > 0",
+        "SELECT N'a; DELETE FROM #k88_one' AS x",
+        "SELECT 1 /* /* */ DELETE FROM #k88_one */",
+        "SELECT 1 -- DELETE FROM #k88_one",
+        "IF 1 = 1 SELECT 1 ELSE DELETE FROM #k88_one",
+        "EXEC sp_who",
+    ] {
+        assert!(session.one_statement(sql).await.unwrap(), "{sql}");
+    }
+    for sql in [
+        "SELECT 1 DELETE FROM #k88_one",
+        "SELECT 1; DELETE FROM #k88_one",
+        "SELECT 'a' UPDATE #k88_one SET id = 2",
+        "SELECT 1 -- x\r DELETE FROM #k88_one",
+        "SELECT 1 /* x */ USE master",
+    ] {
+        assert!(!session.one_statement(sql).await.unwrap(), "{sql:?}");
+    }
+    // What the server cannot compile is its error, not "several".
+    assert!(
+        session
+            .one_statement("SELECT FROM WHERE 1 +")
+            .await
+            .is_err()
+    );
+    assert!(session.one_statement("SET SHOWPLAN_XML OFF").await.is_err());
+    // Nothing of it ran: no wait, no change, no move.
+    let started = Instant::now();
+    assert!(
+        session
+            .one_statement("WAITFOR DELAY '00:00:30'")
+            .await
+            .unwrap()
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(session.one_statement("USE master").await.unwrap());
+    assert_eq!(
+        one(&session, "SELECT DB_NAME()").await.as_deref(),
+        Some("kerno")
+    );
+    assert_eq!(
+        rows(&session, "SELECT id FROM #k88_one").await,
+        [[Some("1".to_string())]]
+    );
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_command_line_runs_one_read_and_says_there_is_no_read_only_session() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    // No read-only session on the server: said, and the MCP server, which
+    // asks the same function, runs no query here (K87's rule).
+    let said = run::no_read_only_session(&session, false).expect("said");
+    assert!(said.starts_with("SQL Server 16."), "{said}");
+    assert!(said.contains("has no read-only sessions"), "{said}");
+    assert_eq!(run::no_read_only_session(&session, true), None);
+    let request = |sql: &str| QueryRequest {
+        sql: sql.into(),
+        max_rows: 10,
+        deadline: None,
+        changes: run::statement(sql, MS, false).unwrap().changes,
+        max_changes: 0,
+        max_bytes: None,
+    };
+    // Kerno reads it as one read; the server says how many there are.
+    for sql in ["SELECT 1 AS one", "SELECT 1 AS one SELECT 2 AS two"] {
+        assert!(run::statement(sql, MS, false).is_ok(), "{sql}");
+    }
+    let read = run::query(
+        &session,
+        &request("SELECT 1 AS one"),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((read.columns[0].name.as_str(), read.kept), ("one", 1));
+    let two = run::query(
+        &session,
+        &request("SELECT 1 AS one SELECT 2 AS two"),
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(two, Err(Failure::Refused(Refusal::Several(_)))),
+        "{two:?}"
+    );
+    session.close().await;
+}
+
+/// The attention a cancel sends may cross the end of the statement: the
+/// server acknowledges one sent with nothing running, and the connection
+/// goes on (what the session relies on, K88).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attention_with_nothing_running_is_acknowledged() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    // Through the session: a statement asked to stop as it ends.
+    let mut execution = exec::run(session.clone(), "SELECT 5".into(), RowLimit::All);
+    session.cancel().await.unwrap();
+    while execution.next().await.is_some() {}
+    assert_eq!(one(&session, "SELECT 6").await.as_deref(), Some("6"));
+    session.close().await;
+    // On the wire: tiberius's own client, the result read whole first.
+    let params = testing::params(MS);
+    let mut config = tiberius::Config::new();
+    config.host(&params.host);
+    config.port(params.port);
+    config.encryption(tiberius::EncryptionLevel::NotSupported);
+    config.authentication(tiberius::AuthMethod::sql_server(
+        &params.user,
+        testing::DB_PASSWORD,
+    ));
+    let tcp = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
+        .await
+        .unwrap();
+    let mut client = tiberius::Client::connect(config, Compat(tcp))
+        .await
+        .unwrap();
+    client
+        .simple_query("SELECT 7")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), client.cancel_query())
+        .await
+        .expect("acknowledged")
+        .unwrap();
+    let row = client
+        .simple_query("SELECT 8")
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap();
+    assert_eq!(row.and_then(|row| row.get::<i32, _>(0)), Some(8));
+}
+
+/// The futures I/O traits over a Tokio stream, for tiberius's own client.
+struct Compat(tokio::net::TcpStream);
+
+impl futures_util::io::AsyncRead for Compat {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read = tokio::io::ReadBuf::new(buf);
+        std::task::ready!(tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut self.0),
+            cx,
+            &mut read
+        ))?;
+        std::task::Poll::Ready(Ok(read.filled().len()))
+    }
+}
+
+impl futures_util::io::AsyncWrite for Compat {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
+    }
+}

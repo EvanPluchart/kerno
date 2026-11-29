@@ -85,6 +85,8 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::MySql | Engine::MariaDb => "Default database (optional)",
         // A database file has no Database field: it is the file.
         Engine::Sqlite => "",
+        // S4: SQL Server's form (K88); the engine is not offered yet.
+        Engine::SqlServer => "Default database (optional)",
     }
 }
 
@@ -97,6 +99,8 @@ fn url_placeholder(engine: Engine) -> &'static str {
         Engine::MariaDb => "mariadb://user:password@host:3306/database",
         // No URL fills a database file's form (sqlite:// is still to come).
         Engine::Sqlite => "",
+        // S4: no URL opens SQL Server yet (K88).
+        Engine::SqlServer => "",
     }
 }
 
@@ -1473,6 +1477,8 @@ impl ConnectionDialog {
             Engine::MySql | Engine::MariaDb => Some("~/.my.cnf"),
             // Not drawn for a database file, which has no password.
             Engine::Sqlite => None,
+            // SQL Server's clients keep no password file of the user's.
+            Engine::SqlServer => None,
         };
         let fields = match choice {
             PasswordChoice::Keychain => note(
@@ -2031,6 +2037,7 @@ impl ConnectionDialog {
                         Engine::MySql | Engine::MariaDb => "connect_timeout is understood by the driver; any other option is a session variable set at session start (sql_mode, time_zone, …).",
                         // Not drawn for a database file, which takes no option.
                         Engine::Sqlite => "",
+                        Engine::SqlServer => "connect_timeout is the only option of SQL Server connections.",
                     }),
             ))
     }
@@ -2256,6 +2263,7 @@ fn engine_key(engine: Engine) -> &'static str {
         Engine::MySql => "mysql",
         Engine::MariaDb => "mariadb",
         Engine::Sqlite => "sqlite",
+        Engine::SqlServer => "sqlserver",
     }
 }
 

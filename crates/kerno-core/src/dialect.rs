@@ -82,6 +82,30 @@ pub trait Dialect: Send + Sync {
         }
     }
 
+    /// `select` limited to `limit` rows starting at `offset`. `select` ends
+    /// with what goes before the clause (a space, a line end), and `ordered`
+    /// says whether it has an `ORDER BY` of its own. The default appends
+    /// [`Dialect::limit_offset`]; SQL Server's `OFFSET … FETCH` needs an
+    /// `ORDER BY`, so it writes one when there is none.
+    fn paged(&self, select: &str, ordered: bool, limit: u64, offset: u64) -> String {
+        let _ = ordered;
+        format!("{select}{}", self.limit_offset(limit, offset))
+    }
+
+    /// Whether a derived table may have two columns of one name (the outer
+    /// query names neither): PostgreSQL's may; MySQL and MariaDB refuse it
+    /// (error 1060), SQL Server too (8156). The default refuses.
+    fn derived_table_takes_duplicate_names(&self) -> bool {
+        false
+    }
+
+    /// Whether a statement's own `ORDER BY` without a limit still orders a
+    /// derived table made of it: PostgreSQL keeps it; MySQL and MariaDB drop
+    /// it. The default drops it (SQL Server refuses it outright, error 1033).
+    fn derived_table_keeps_order(&self) -> bool {
+        false
+    }
+
     /// Wraps `sql` so the server returns its plan as JSON. With `analyze`
     /// the statement is executed and actual timings are included.
     fn explain(&self, sql: &str, analyze: bool) -> String;
@@ -1432,6 +1456,39 @@ mod tests {
         assert_eq!(
             alter_column(&from, renamed),
             vec!["ALTER TABLE \"s\".\"t\" ALTER COLUMN \"d\" SET NOT NULL".to_string()]
+        );
+    }
+
+    /// The five callers wrote `limit_offset` after their own separator;
+    /// through `paged` they write the same bytes (K88).
+    #[test]
+    fn the_default_page_is_the_limit_clause_after_the_text() {
+        let d = AnsiDialect;
+        for (select, limit, offset) in [("SELECT 1\n", 100, 0), ("SELECT * FROM t ", 5, 10)] {
+            for ordered in [false, true] {
+                assert_eq!(
+                    d.paged(select, ordered, limit, offset),
+                    format!("{select}{}", d.limit_offset(limit, offset))
+                );
+            }
+        }
+        assert_eq!(d.paged("SELECT 1\n", false, 3, 0), "SELECT 1\nLIMIT 3");
+        let table = TableRef::new("s", "t");
+        assert_eq!(
+            crate::ai::sample_sql(&d, &table),
+            format!(
+                "SELECT * FROM {} {}",
+                d.table_name(&table),
+                d.limit_offset(crate::ai::SAMPLE_ROWS, 0)
+            )
+        );
+        assert_eq!(
+            crate::sql::generate::select_template(&d, &table, &[], 50),
+            format!(
+                "SELECT *\nFROM {}\n{};",
+                d.table_name(&table),
+                d.limit_offset(50, 0)
+            )
         );
     }
 

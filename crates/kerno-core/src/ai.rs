@@ -607,11 +607,8 @@ impl Context {
 
 /// The statement that reads the sample rows of `table`.
 pub fn sample_sql(dialect: &dyn Dialect, table: &TableRef) -> String {
-    format!(
-        "SELECT * FROM {} {}",
-        dialect.table_name(table),
-        dialect.limit_offset(SAMPLE_ROWS, 0)
-    )
+    let select = format!("SELECT * FROM {} ", dialect.table_name(table));
+    dialect.paged(&select, false, SAMPLE_ROWS, 0)
 }
 
 /// The request body of `action` alone, an OpenAI-compatible chat completion: [`build_chat`]

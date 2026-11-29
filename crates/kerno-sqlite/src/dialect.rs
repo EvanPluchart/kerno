@@ -444,6 +444,13 @@ mod tests {
     #[test]
     fn quoting_and_literals() {
         let d = SqliteDialect;
+        // K88: a page is the limit clause after the text, byte for byte.
+        for (select, ordered) in [("SELECT 1\n", false), ("SELECT * FROM t ORDER BY 1 ", true)] {
+            assert_eq!(
+                d.paged(select, ordered, 100, 300),
+                format!("{select}{}", d.limit_offset(100, 300))
+            );
+        }
         assert_eq!(d.quote_ident("a\"b"), "\"a\"\"b\"");
         assert_eq!(d.quote_string("it's \\n"), "'it''s \\n'");
         assert_eq!(d.quote_bytes(&[0, 255]), "X'00ff'");

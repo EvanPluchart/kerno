@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Manage the kerno-* test containers.
-#   scripts/test-env.sh up [--legacy] [--oracle] [--redis]  generate test certificates/keys, start,
-#                                      wait until seeded;
+#   scripts/test-env.sh up [--legacy] [--mssql] [--oracle] [--redis]  generate test certificates/keys,
+#                                      start, wait until seeded;
 #                                      --legacy adds the MySQL 5.1-5.7 servers (K22) and
 #                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84);
+#                                      --mssql adds SQL Server 2022 (kerno-mssql, K88), seeded here;
 #                                      --oracle adds Oracle AI Database Free (kerno-oracle, K89);
 #                                      --redis adds Valkey and Redis 8 (kerno-redis, kerno-redis8, K90)
 #   scripts/test-env.sh down    stop and remove the containers (data volumes are kept)
@@ -68,32 +69,42 @@ case "${1:-}" in
   up)
     generate
     profile=()
+    mssql=0
     for opt in "${@:2}"; do
       case "$opt" in
         --legacy) profile+=(--profile legacy) ;;
+        --mssql) profile+=(--profile mssql); mssql=1 ;;
         --oracle) profile+=(--profile oracle) ;;
         --redis) profile+=(--profile redis) ;;
         *) echo "unknown option: $opt" >&2; exit 2 ;;
       esac
     done
     nice -n 10 docker compose ${profile[@]+"${profile[@]}"} up -d --build --wait --wait-timeout 900
+    if [ "$mssql" = 1 ]; then
+      # The image has no seed folder: its sqlcmd runs the fixture, each file
+      # idempotent, as sa (-I: quoted identifiers on, as the drivers have).
+      echo "Seeding kerno-mssql"
+      docker exec kerno-mssql sh -c 'for f in /kerno-fixtures/*.sql; do
+        /opt/mssql-tools18/bin/sqlcmd -C -I -b -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -i "$f" || exit 1
+      done'
+    fi
     docker compose ${profile[@]+"${profile[@]}"} ps
     ;;
   # The optional profiles are named so that their containers go too.
   down)
-    docker compose --profile legacy --profile oracle --profile redis down
+    docker compose --profile legacy --profile mssql --profile oracle --profile redis down
     ;;
   reset)
-    docker compose --profile legacy --profile oracle --profile redis down -v
+    docker compose --profile legacy --profile mssql --profile oracle --profile redis down -v
     ;;
   status)
-    docker compose --profile legacy --profile oracle --profile redis ps
+    docker compose --profile legacy --profile mssql --profile oracle --profile redis ps
     ;;
   generate)
     generate
     ;;
   *)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

@@ -86,6 +86,40 @@ const NOT_IN_A_READ: [&str; 11] = [
     "REVOKE", "INTO",
 ];
 
+/// What else a T-SQL read never holds: a batch needs no `;` between its
+/// statements, so a second one (`SELECT 1 EXEC p`) shows only by its word.
+/// The server's own count of the statements (`one_statement`) is the other
+/// line (K88, D-154).
+const NOT_IN_A_TSQL_READ: [&str; 16] = [
+    "EXEC",
+    "EXECUTE",
+    "WAITFOR",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "KILL",
+    "BULK",
+    "DENY",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "SETUSER",
+    "RECEIVE",
+    "SEND",
+    "WRITETEXT",
+    "UPDATETEXT",
+];
+
+/// T-SQL table hints that take or keep locks a plain read does not.
+const TSQL_LOCKING_HINTS: [&str; 7] = [
+    "UPDLOCK",
+    "XLOCK",
+    "HOLDLOCK",
+    "TABLOCK",
+    "TABLOCKX",
+    "SERIALIZABLE",
+    "REPEATABLEREAD",
+];
+
 /// SQLite's pragmas that only read when given their name alone: with a
 /// value, in brackets too (`user_version(5)`), most of them set it.
 const READ_PRAGMAS: [&str; 10] = [
@@ -155,9 +189,14 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
         (pair[0].is("FOR") && (pair[1].is("SHARE") || pair[1].is("KEY")))
             || (pair[0].is("LOCK") && pair[1].is("IN"))
     });
+    let (more, hints): (&[&str], &[&str]) = match engine {
+        Engine::SqlServer => (&NOT_IN_A_TSQL_READ, &TSQL_LOCKING_HINTS),
+        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => (&[], &[]),
+    };
+    let locks = locks || holds(hints);
     match first.text.as_str() {
         "SELECT" | "VALUES" | "TABLE" | "WITH" | "EXPLAIN" | "DESCRIBE" | "DESC" => {
-            !class.writes && !holds(&NOT_IN_A_READ) && !locks
+            !class.writes && !holds(&NOT_IN_A_READ) && !holds(more) && !locks
         }
         // No `SHOW` writes; `SHOW CREATE TABLE` names CREATE and only reads.
         "SHOW" => !class.writes,
@@ -268,6 +307,9 @@ const MYSQL_SIDE_EFFECTS: &[&str] = &[
     "LASTVAL",
 ];
 const SQLITE_SIDE_EFFECTS: &[&str] = &["LOAD_EXTENSION", "READFILE", "WRITEFILE", "EDIT"];
+/// SQL Server's functions that reach another server or a file, where a
+/// query may run anything (`OPENQUERY` sends its text as it is).
+const MSSQL_SIDE_EFFECTS: &[&str] = &["OPENQUERY", "OPENROWSET", "OPENDATASOURCE"];
 
 /// The first function of the engine's list that `words` call, by name:
 /// a name, then `(`, with whatever comments or spaces between (the words
@@ -281,6 +323,7 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
         Engine::Postgres => POSTGRES_SIDE_EFFECTS,
         Engine::MySql | Engine::MariaDb => MYSQL_SIDE_EFFECTS,
         Engine::Sqlite => SQLITE_SIDE_EFFECTS,
+        Engine::SqlServer => MSSQL_SIDE_EFFECTS,
     };
     let listed = |name: &str| {
         list.iter().any(|entry| match entry.strip_suffix('*') {
@@ -288,11 +331,16 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
             None => name == *entry,
         })
     };
-    // MariaDB's `NEXT VALUE FOR s` moves a sequence without a call.
+    // MariaDB's and SQL Server's `NEXT VALUE FOR s` moves a sequence
+    // without a call.
     let next_value = words.windows(3).any(|three| {
         matches!(three, [next, value, r#for] if next.is("NEXT") && value.is("VALUE") && r#for.is("FOR"))
     });
-    if next_value && matches!(engine, Engine::MySql | Engine::MariaDb) {
+    let has_next_value = match engine {
+        Engine::MySql | Engine::MariaDb | Engine::SqlServer => true,
+        Engine::Postgres | Engine::Sqlite => false,
+    };
+    if next_value && has_next_value {
         return Some("next value for".into());
     }
     // The name a function is called by, in upper case, or `None` when no
@@ -408,7 +456,20 @@ pub fn check(
         _ => return Err(Refused::NotUnderstood),
     };
     let foreign = words.iter().enumerate().skip(1).any(|(at, word)| {
-        let after_on = words[at - 1].is("ON");
+        // T-SQL needs no `;` between statements: after `ON`, a word starts
+        // one (`SET NOCOUNT ON DELETE …`) unless a key's action follows it.
+        let action = || {
+            words.get(at + 1).is_some_and(|next| {
+                ["CASCADE", "NO", "SET", "RESTRICT"]
+                    .iter()
+                    .any(|w| next.is(w))
+            })
+        };
+        let tsql = match engine {
+            Engine::SqlServer => true,
+            Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => false,
+        };
+        let after_on = words[at - 1].is("ON") && (!tsql || action());
         word.kind == TokenKind::Word
             && !after_on
             && NOT_IN_A_WRITE.contains(&word.text.as_str())

@@ -122,6 +122,14 @@ impl Dialect for PgDialect {
         true
     }
 
+    fn derived_table_takes_duplicate_names(&self) -> bool {
+        true
+    }
+
+    fn derived_table_keeps_order(&self) -> bool {
+        true
+    }
+
     fn lex_rules(&self) -> LexRules {
         LexRules::POSTGRES
     }
@@ -739,6 +747,13 @@ mod tests {
         assert_eq!(d.quote_bytes(&[]), "decode('', 'hex')");
         assert_eq!(d.limit_offset(100, 0), "LIMIT 100");
         assert_eq!(d.limit_offset(100, 300), "LIMIT 100 OFFSET 300");
+        // K88: a page is the limit clause after the text, byte for byte.
+        for (select, ordered) in [("SELECT 1\n", false), ("SELECT * FROM t ORDER BY 1 ", true)] {
+            assert_eq!(
+                d.paged(select, ordered, 100, 300),
+                format!("{select}{}", d.limit_offset(100, 300))
+            );
+        }
     }
 
     #[test]

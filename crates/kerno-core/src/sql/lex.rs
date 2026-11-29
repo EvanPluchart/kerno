@@ -40,6 +40,16 @@ pub struct LexRules {
     /// ([`LexRules::readings`] has both). `/*! …` with no version always
     /// runs.
     pub versioned_comments_run: bool,
+    /// `[name]` quotes an identifier, `]]` standing for `]` (T-SQL).
+    pub bracket_identifiers: bool,
+    /// `N'…'` is one string, of national characters (T-SQL); elsewhere the
+    /// `N` is a word before a string.
+    pub national_strings: bool,
+    /// T-SQL batches (DBeaver's `TransactSQLBatchDelimiterRule`): a line
+    /// holding only `GO`, optionally a count and a `--` comment, ends a
+    /// batch, and `;` stays inside a `BEGIN … END` or `CASE … END` and inside
+    /// a routine or view definition, whose body runs to the end of its batch.
+    pub go_batches: bool,
 }
 
 impl LexRules {
@@ -56,6 +66,9 @@ impl LexRules {
         delimiter_command: false,
         begin_blocks: false,
         versioned_comments_run: false,
+        bracket_identifiers: false,
+        national_strings: false,
+        go_batches: false,
     };
 
     /// MySQL and MariaDB.
@@ -71,6 +84,9 @@ impl LexRules {
         delimiter_command: true,
         begin_blocks: true,
         versioned_comments_run: true,
+        bracket_identifiers: false,
+        national_strings: false,
+        go_batches: false,
     };
 
     /// SQLite: `"name"` and `` `name` `` quote names, strings have no
@@ -87,6 +103,32 @@ impl LexRules {
         delimiter_command: false,
         begin_blocks: true,
         versioned_comments_run: false,
+        bracket_identifiers: false,
+        national_strings: false,
+        go_batches: false,
+    };
+
+    /// SQL Server (T-SQL): `[name]` and `"name"` quote names (`"…"` is a
+    /// string when the session sets `QUOTED_IDENTIFIER OFF`: see
+    /// [`LexRules::readings`]), `N'…'` strings, no backslash escapes, block
+    /// comments nest, a `--` comment ends at a carriage return too (read so
+    /// by SQL Server 2022: `SELECT 1 -- c\r, 2` gives two columns), `GO`
+    /// ends a batch.
+    pub const MSSQL: Self = Self {
+        dollar_quotes: false,
+        backslash_escapes: false,
+        hash_comments: false,
+        return_ends_comments: true,
+        nested_comments: true,
+        backtick_identifiers: false,
+        double_quoted_strings: false,
+        question_parameters: false,
+        delimiter_command: false,
+        begin_blocks: false,
+        versioned_comments_run: false,
+        bracket_identifiers: true,
+        national_strings: true,
+        go_batches: true,
     };
 
     /// Every way a server of these rules may read a text, these rules
@@ -122,6 +164,13 @@ impl LexRules {
                 backslash_escapes: true,
                 ..self
             });
+        } else if self.go_batches {
+            // T-SQL: `"…"` a name (`QUOTED_IDENTIFIER ON`, the drivers'
+            // default) or a string (`OFF`).
+            all.push(LexRules {
+                double_quoted_strings: !self.double_quoted_strings,
+                ..self
+            });
         }
         let mut unique = Vec::new();
         for rules in all {
@@ -140,6 +189,7 @@ impl LexRules {
             Engine::Postgres => Self::POSTGRES,
             Engine::MySql | Engine::MariaDb => Self::MYSQL,
             Engine::Sqlite => Self::SQLITE,
+            Engine::SqlServer => Self::MSSQL,
         }
     }
 }
@@ -273,6 +323,10 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
             TokenKind::QuotedIdent
         };
     }
+    if byte == b'[' && rules.bracket_identifiers {
+        *pos = scan_quoted(bytes, start, b']', false);
+        return TokenKind::QuotedIdent;
+    }
     if byte == b'`' && rules.backtick_identifiers {
         *pos = scan_quoted(bytes, start, b'`', false);
         return TokenKind::QuotedIdent;
@@ -343,6 +397,15 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
                 }
                 _ => {}
             }
+        }
+        // T-SQL national strings: N'...'.
+        if end == start + 1
+            && (byte == b'N' || byte == b'n')
+            && rules.national_strings
+            && bytes.get(end) == Some(&b'\'')
+        {
+            *pos = scan_quoted(bytes, end, b'\'', false);
+            return TokenKind::String;
         }
         // PostgreSQL escape strings: E'...' has backslash escapes.
         if end == start + 1
@@ -783,5 +846,51 @@ mod tests {
         // Both ways are among the readings of MySQL's rules.
         assert!(my.readings().contains(&skipped));
         assert_eq!(my.readings().len(), 8);
+    }
+
+    #[test]
+    fn t_sql_brackets_national_strings_and_nested_comments() {
+        let ms = LexRules::MSSQL;
+        assert_eq!(
+            kinds("select [a]]b ; c], N'it''s; x', \"q\" /* /* */ ; */ x", ms),
+            vec![
+                (Word, "select"),
+                (QuotedIdent, "[a]]b ; c]"),
+                (Punct, ","),
+                (String, "N'it''s; x'"),
+                (Punct, ","),
+                (QuotedIdent, "\"q\""),
+                (BlockComment, "/* /* */ ; */"),
+                (Word, "x"),
+            ]
+        );
+        // Elsewhere a bracket is punctuation and `N` a word before a string.
+        assert_eq!(
+            kinds("a[1] N'x'", LexRules::POSTGRES),
+            vec![
+                (Word, "a"),
+                (Punct, "["),
+                (Number, "1"),
+                (Punct, "]"),
+                (Word, "N"),
+                (String, "'x'"),
+            ]
+        );
+        // SQL Server ends a `--` comment at a carriage return (2022 reads
+        // `SELECT 1 -- c\r, 2` as two columns).
+        assert_eq!(
+            kinds("1 -- c\r, 2", ms),
+            vec![
+                (Number, "1"),
+                (LineComment, "-- c"),
+                (Punct, ","),
+                (Number, "2")
+            ]
+        );
+        // QUOTED_IDENTIFIER OFF makes `"…"` a string: both are readings.
+        let readings = ms.readings();
+        assert_eq!(readings.len(), 2);
+        assert!(readings.iter().any(|rules| rules.double_quoted_strings));
+        assert_eq!(LexRules::of(crate::config::Engine::SqlServer), ms);
     }
 }

@@ -69,6 +69,23 @@ pub fn split_statements(source: &str, rules: LexRules) -> Vec<StatementSpan> {
             continue;
         }
         let opaque = runs || matches!(token.kind, TokenKind::String | TokenKind::QuotedIdent);
+        // T-SQL: a `GO` line ends the batch, whatever is open in it.
+        if rules.go_batches
+            && let Some((line_start, line_end)) = go_line(source, token)
+        {
+            push_statement(
+                source,
+                segment_start..line_start,
+                line_end,
+                rules,
+                &mut statements,
+            );
+            segment_start = line_end;
+            cursor = line_end;
+            has_content = false;
+            blocks = Blocks::default();
+            continue;
+        }
         if rules.delimiter_command
             && !has_content
             && cursor <= token.range.start
@@ -166,6 +183,9 @@ enum Body {
     /// Nothing meaningful seen yet.
     #[default]
     Start,
+    /// A T-SQL routine, trigger or view definition: its body runs to the
+    /// end of the batch.
+    Batch,
     /// Not a routine: nothing to track.
     Plain,
     /// A routine definition whose body has not opened.
@@ -189,6 +209,11 @@ const END_OF_OTHER: &[&str] = &["IF", "LOOP", "WHILE", "REPEAT", "CASE", "FOR"];
 impl Blocks {
     /// Takes the meaningful token at `index` into account.
     fn see(&mut self, source: &str, tokens: &[Token], index: usize, rules: LexRules) {
+        if rules.go_batches {
+            self.see_tsql(source, tokens, index);
+            self.previous = Some(index);
+            return;
+        }
         let token = &tokens[index];
         let mysql = rules.begin_blocks;
         match self.state {
@@ -209,9 +234,54 @@ impl Blocks {
                     };
             }
             Body::Header | Body::Open => self.in_routine(source, tokens, index, mysql),
-            Body::Plain | Body::Closed => {}
+            Body::Plain | Body::Closed | Body::Batch => {}
         }
         self.previous = Some(index);
+    }
+
+    /// T-SQL (DBeaver's `getBlockBoundStrings`, BEGIN … END): `BEGIN` opens a
+    /// block unless it begins a transaction or a dialog (`BEGIN TRAN`,
+    /// `TRANSACTION`, `DISTRIBUTED`, `DIALOG`, `CONVERSATION`); `BEGIN TRY`
+    /// and `BEGIN CATCH` are blocks. `CASE` opens one too, since a statement
+    /// inside a block needs no `;` and the `END` of a `CASE` may come anywhere.
+    /// `END` closes the innermost one, but `END CONVERSATION`, a statement. A
+    /// definition (`CREATE [OR ALTER] | ALTER` + `PROC[EDURE]`, `FUNCTION`,
+    /// `TRIGGER`, `VIEW`) must be its batch's only statement, so its `;` never
+    /// end it: only `GO` does.
+    fn see_tsql(&mut self, source: &str, tokens: &[Token], index: usize) {
+        if self.state == Body::Start {
+            self.state = if tsql_definition(source, tokens, index) {
+                self.depth = 1;
+                Body::Batch
+            } else {
+                Body::Plain
+            };
+        }
+        if self.state == Body::Batch {
+            return;
+        }
+        let token = &tokens[index];
+        let followed_by = |words: &[&str]| {
+            next_meaningful(tokens, index).is_some_and(|next| {
+                words
+                    .iter()
+                    .any(|word| is_word(source, &tokens[next], word))
+            })
+        };
+        if is_word(source, token, "BEGIN")
+            && !followed_by(&[
+                "TRAN",
+                "TRANSACTION",
+                "DISTRIBUTED",
+                "DIALOG",
+                "CONVERSATION",
+            ])
+            || is_word(source, token, "CASE")
+        {
+            self.depth += 1;
+        } else if is_word(source, token, "END") && !followed_by(&["CONVERSATION"]) {
+            self.depth = self.depth.saturating_sub(1);
+        }
     }
 
     fn in_routine(&mut self, source: &str, tokens: &[Token], index: usize, mysql: bool) {
@@ -342,6 +412,48 @@ fn routine_header(source: &str, tokens: &[Token], index: usize) -> bool {
         .any(|word| is(next, word))
 }
 
+/// Whether the T-SQL statement starting at `index` defines a routine, a
+/// trigger or a view: `CREATE [OR ALTER]` or `ALTER`, then `PROC`,
+/// `PROCEDURE`, `FUNCTION`, `TRIGGER` or `VIEW`.
+fn tsql_definition(source: &str, tokens: &[Token], index: usize) -> bool {
+    let token = &tokens[index];
+    let mut next = next_meaningful(tokens, index);
+    if is_word(source, token, "CREATE") && next.is_some_and(|or| is_word(source, &tokens[or], "OR"))
+    {
+        next = next
+            .and_then(|or| next_meaningful(tokens, or))
+            .filter(|alter| is_word(source, &tokens[*alter], "ALTER"))
+            .and_then(|alter| next_meaningful(tokens, alter));
+    } else if !is_word(source, token, "CREATE") && !is_word(source, token, "ALTER") {
+        return false;
+    }
+    next.is_some_and(|object| {
+        ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER", "VIEW"]
+            .iter()
+            .any(|word| is_word(source, &tokens[object], word))
+    })
+}
+
+/// When `token` is the `GO` of a line that holds only it, an optional
+/// count and an optional `--` comment (T-SQL's batch separator, which the
+/// client reads, never the server), where that line starts and ends. The
+/// count is read and not acted on: Kerno runs a batch once, as DBeaver does.
+fn go_line(source: &str, token: &Token) -> Option<(usize, usize)> {
+    if token.kind != TokenKind::Word || !source[token.range.clone()].eq_ignore_ascii_case("GO") {
+        return None;
+    }
+    let before = &source[..token.range.start];
+    let line_start = before.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    if !before[line_start..].trim().is_empty() {
+        return None;
+    }
+    let after = &source[token.range.end..];
+    let line_end = token.range.end + after.find(['\n', '\r']).unwrap_or(after.len());
+    let rest = source[token.range.end..line_end].trim_start();
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+    (rest.is_empty() || rest.starts_with("--")).then_some((line_start, line_end))
+}
+
 fn is_word(source: &str, token: &Token, word: &str) -> bool {
     token.kind == TokenKind::Word && source[token.range.clone()].eq_ignore_ascii_case(word)
 }
@@ -452,6 +564,67 @@ mod tests {
 
     fn my(source: &str) -> Vec<&str> {
         texts(source, LexRules::MYSQL)
+    }
+
+    fn ms(source: &str) -> Vec<&str> {
+        texts(source, LexRules::MSSQL)
+    }
+
+    #[test]
+    fn go_lines_end_t_sql_batches() {
+        assert_eq!(
+            ms("select 1\nGO\nselect 2\n  go 3  \nselect 3\nGo -- the end\n"),
+            vec!["select 1", "select 2", "select 3"]
+        );
+        // `GO` in a string, a name, a comment, or with more on its line is
+        // not a separator.
+        assert_eq!(
+            ms("select 'a\nGO\nb', [x\nGO\ny]\n/*\nGO\n*/ select 2\nselect 1 GO\ngo x"),
+            vec!["select 'a\nGO\nb', [x\nGO\ny]\n/*\nGO\n*/ select 2\nselect 1 GO\ngo x"]
+        );
+        // Windows line ends, and `;` still splits inside a batch.
+        assert_eq!(
+            ms("select 1; select 2\r\nGO\r\nselect 3"),
+            vec!["select 1", "select 2", "select 3"]
+        );
+        // Elsewhere GO is a word.
+        assert_eq!(pg("select 1\nGO\nselect 2"), vec!["select 1\nGO\nselect 2"]);
+    }
+
+    #[test]
+    fn t_sql_blocks_and_definitions_keep_their_semicolons() {
+        assert_eq!(
+            ms("IF 1 = 1 BEGIN SELECT 1; SELECT CASE WHEN 1 = 1 THEN 2 END; END; select 3"),
+            vec![
+                "IF 1 = 1 BEGIN SELECT 1; SELECT CASE WHEN 1 = 1 THEN 2 END; END",
+                "select 3"
+            ]
+        );
+        assert_eq!(
+            ms("BEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH; BEGIN TRAN; COMMIT"),
+            vec![
+                "BEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH",
+                "BEGIN TRAN",
+                "COMMIT"
+            ]
+        );
+        // A definition is its batch's only statement: it runs to `GO`.
+        assert_eq!(
+            ms("CREATE OR ALTER PROCEDURE p AS SELECT 1; SELECT 2;\nGO\nEXEC p; select 3"),
+            vec![
+                "CREATE OR ALTER PROCEDURE p AS SELECT 1; SELECT 2;",
+                "EXEC p",
+                "select 3"
+            ]
+        );
+        assert_eq!(
+            ms("alter view v as select 1 as a; select 2"),
+            vec!["alter view v as select 1 as a; select 2"]
+        );
+        assert_eq!(
+            ms("create table t (a int); select 1"),
+            vec!["create table t (a int)", "select 1"]
+        );
     }
 
     #[test]

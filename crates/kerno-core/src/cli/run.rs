@@ -561,10 +561,10 @@ pub(super) fn command_takes(config: &ConnectionConfig, database: &str) -> Result
 
 /// What to say when `session` should be read-only on the server and its
 /// server has no such thing: MySQL before 5.6.5, MariaDB before 10.0 (no
-/// read-only transactions). Kerno's own checks still apply.
+/// read-only transactions), SQL Server (none at all: K88, D-154). Kerno's
+/// own checks still apply. A database file is opened read-only itself.
 pub fn no_read_only_session(session: &Arc<dyn Session>, writes: bool) -> Option<String> {
-    let mysql = matches!(session.engine(), Engine::MySql | Engine::MariaDb);
-    let lacks = mysql && session.dialect().read_only_session_sql().is_none();
+    let lacks = !session.engine().is_file() && session.dialect().read_only_session_sql().is_none();
     (lacks && !writes).then(|| {
         format!(
             "{} has no read-only sessions: only Kerno's own checks (one statement, known \
@@ -1214,6 +1214,7 @@ fn begin(engine: Engine) -> &'static str {
     match engine {
         Engine::MySql | Engine::MariaDb => "START TRANSACTION",
         Engine::Postgres | Engine::Sqlite => "BEGIN",
+        Engine::SqlServer => "BEGIN TRANSACTION",
     }
 }
 
@@ -1597,6 +1598,45 @@ mod tests {
             )),
             Refusal::Writes
         );
+    }
+
+    /// T-SQL needs no `;` between the statements of a batch: what is
+    /// hidden after a read's first statement is refused before anything is
+    /// sent, whatever the server would then say (K88).
+    #[test]
+    fn a_t_sql_batch_runs_only_when_kerno_sees_one_read() {
+        let ms = Engine::SqlServer;
+        assert!(statement("select id from shop.customers where id < 5", ms, false).is_ok());
+        assert!(statement("select N'exec x; delete from t' as a", ms, false).is_ok());
+        assert!(statement("select 1 /* /* */ delete from t */", ms, false).is_ok());
+        for (sql, refusal) in [
+            ("select 1 exec sp_who", Refusal::Writes),
+            ("select 1 delete from t where id = 1", Refusal::Writes),
+            ("select 1 delete from t", Refusal::Destructive),
+            ("select 1 waitfor delay '00:01:00'", Refusal::Writes),
+            ("select * from t with (updlock, holdlock)", Refusal::Writes),
+            (
+                "select * from openquery(remote, 'delete from t')",
+                Refusal::SideEffect("openquery".into()),
+            ),
+            (
+                "select next value for shop.invoice_number_seq",
+                Refusal::SideEffect("next value for".into()),
+            ),
+            ("select 1\nGO\nselect 2", Refusal::Several(2)),
+        ] {
+            assert_eq!(refused(statement(sql, ms, false)), refusal, "{sql:?}");
+        }
+        // With --write: a second statement after `ON` is not a key's clause.
+        assert_eq!(
+            refused(statement(
+                "insert into t values (1) set nocount on delete from u where a = 1",
+                ms,
+                true
+            )),
+            Refusal::NotUnderstood
+        );
+        assert!(statement("update t set a = 1 where id = 1", ms, true).is_ok());
     }
 
     /// A read is sent to a read-only session, with `--write` too: only a

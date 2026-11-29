@@ -376,6 +376,9 @@ impl TransferDialog {
         let database = database.or(meta_database).unwrap_or_default();
         let (database, schema) = match engine {
             Engine::Postgres => (database, "public".to_string()),
+            // S5: SQL Server's tables are not copied yet (K88); `dbo` is
+            // the schema a database starts with.
+            Engine::SqlServer => (database, "dbo".to_string()),
             // No schemas: the database is where the tables go.
             Engine::MySql | Engine::MariaDb | Engine::Sqlite => (String::new(), database),
         };

@@ -161,6 +161,8 @@ for scripts and agents, read-only unless asked: `kerno help` says how.
 // that way in containers); bench modes start after them; a URL goes to the running
 // instance before this one reads its data.
 fn main() {
+    // Ring as rustls's process default before any connection (K88).
+    kerno_core::install_tls_provider();
     // Run by `ssh` to ask a question for an OpenSSH tunnel: answer, end.
     if let Some(code) = kerno_core::openssh::answer_askpass() {
         std::process::exit(code);

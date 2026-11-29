@@ -114,11 +114,8 @@ pub fn select_template(
     } else {
         list(&names, "SELECT ", "")
     };
-    format!(
-        "{columns}\nFROM {}\n{};",
-        dialect.table_name(table),
-        dialect.limit_offset(limit, 0)
-    )
+    let select = format!("{columns}\nFROM {}\n", dialect.table_name(table));
+    format!("{};", dialect.paged(&select, false, limit, 0))
 }
 
 /// An `INSERT` into `table` with one `:name` parameter per column. Columns

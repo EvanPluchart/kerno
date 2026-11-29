@@ -4457,6 +4457,124 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-154 — SQL Server, parts S0 and S1: the test server, the core's new engine, the driver's core (K88; 2026-11-29)
+
+The owner's yes of 2026-11-29 ("oui aux trois pour SQL Server et Oracle") covers `tiberius-ng`, `ACCEPT_EULA=Y`
+for `mcr.microsoft.com/mssql/server` and a neutral glyph instead of Microsoft's logo (M13's Y1, Y3, Y8). This
+is the plan's S0 and S1; the catalog (S2), the dialect's DDL and plans (S3), the app's screens (S4) and the
+tools (S5) are later parts.
+
+- **The test server.** `kerno-mssql`, SQL Server 2022 16.0.4325 (CU28) pinned by digest, profile `mssql`, port
+  `127.0.0.1:51433`, amd64 only: it runs here under Docker's emulation (about 1.5 GiB, ready in about 10 s,
+  seeded in about 30 s, the million rows included). `ACCEPT_EULA=Y` is in `docker-compose.yml` with the comment
+  saying what it accepts. The image has no seed folder: `scripts/test-env.sh up --mssql` runs
+  `tests/fixtures/mssql/*.sql` with the image's `sqlcmd -I` as `sa`, every object made only when missing and
+  every table filled only while empty (run twice here: the fingerprint of every object, row count and the
+  orders' checksum identical). The login `kerno` / `kerno_test_pw` (`CHECK_POLICY = OFF`) owns database
+  `kerno` and may see other sessions' requests (`VIEW SERVER STATE`, for the streaming test and the admin views
+  to come). TLS: the image takes the test CA's certificate (`mssql.conf`, `[network] tlscert/tlskey`,
+  `forceencryption = 0`): it says "successfully loaded for encryption", and `verify-full` against it passes.
+  Only the `mssql` service was started here (`docker compose --profile mssql up -d mssql`): a whole `up` from a
+  worktree would recreate the other containers, whose mounts name the main checkout. **The whole `up --mssql`
+  of the script is therefore not run here**, its seeding loop was (the same command, by hand).
+- **Required where named.** `KERNO_REQUIRE_CONTAINERS` (a local `scripts/check.sh`) does not require
+  `kerno-mssql`: on Apple Silicon it is emulated, and `check.sh` does not start it. `KERNO_REQUIRE_SERVERS=
+  kerno-mssql` does: the Linux CI job starts it (`up --legacy --mssql`) and names it. The macOS and Windows
+  jobs do not start it; its tests skip with their `SKIPPED` line there. Not run yet: nothing was pushed.
+- **Not offered yet.** `Engine::SqlServer` (serde `sqlserver`, "SQL Server", 1433, `sa`, schemes `sqlserver://`
+  and `mssql://`) is left out of `Engine::ALL`, which is what the engine picker lists, and `Engine::is_offered`
+  says so: a connection URL naming it is refused ("not available in Kerno yet"), and so is a connection of it in
+  `ConnectionConfig::validate`, which the form, the export and the import run. Tests build it directly. The
+  driver is not registered in the app (S4 does it with the screens).
+- **Every comparison with an engine read** (`grep -rnE "[!=]= *Engine::|matches!\([^)]*Engine::"`, outside the
+  UI tests). Became `Dialect` methods with today's behaviour by default: `browse.rs` 367 (a derived table with
+  two columns of one name: `derived_table_takes_duplicate_names`, PostgreSQL's dialect true) and 386 (its own
+  `ORDER BY` kept: `derived_table_keeps_order`, PostgreSQL's true). Became exhaustive `match`es with a SQL Server
+  arm: the guard's `NEXT VALUE FOR` (SQL Server's moves a sequence too: refused) and its key-clause exemption
+  after `ON`. Refused for SQL Server first: `transfer::map_type` (its `(Postgres, _)` arm gave a SQL Server
+  target MySQL's mapping; every copy to, from or between SQL Server is refused until S5). Unchanged, and why:
+  `compare.rs` 46/48 (SQL Server has no family: refused, as SQLite), `test_data.rs` 563/605/706/856/931 and
+  `mysql_folder.rs` (MySQL's and SQLite's own types; S4 reviews test data), `tools.rs` and `backup_dialog.rs`
+  (behind `ClientFamily::of`, `None` for SQL Server: every tool refuses first, with its own words),
+  `dbeaver.rs` 545 (DBeaver's SQL Server connections are not imported: "not an engine Kerno has"),
+  `config.rs` 941 (a quoted name in a bootstrap value, PostgreSQL only: SQL Server's is refused),
+  `local_path.rs` 169 (SQLite's file), `cli/run.rs` 764 (MySQL's commit of `CREATE TABLE … SELECT`), the guard's
+  `PRAGMA`, `/*!` and `U&"…"` (other engines' syntax), the MySQL driver's six and the app's (S4's screens:
+  database dialog, backup, transfer, tasks, the connection dialog's PostgreSQL fields, the FDW dialog).
+- **TLS: ring for the whole process.** `kerno_core::install_tls_provider` installs ring as rustls's process
+  default; the app calls it first thing in `main`, the MySQL driver and the SQL Server driver before they
+  connect (the tests and the command line need nothing else). `tiberius-ng`'s `rustls-no-provider` then uses
+  it. `cargo tree` has no `aws-lc-*`, `native-tls` or `openssl` (only `openssl-probe`, already there through
+  `rustls-native-certs`); 5 packages new to the lock, as M13 counted.
+- **`Dialect::paged`**: the five callers of `limit_offset` (browse's page and distinct values, the AI sample, the
+  generated `SELECT`, test data's parent keys) give it the text ending with its separator; the default appends
+  `limit_offset`, so their SQL is byte for byte what it was (the existing browse and generate tests assert it,
+  and fail when the default adds a space). SQL Server's adds `ORDER BY (SELECT NULL)` when there is no order,
+  then `OFFSET … ROWS FETCH NEXT … ROWS ONLY`.
+- **T-SQL's lexing.** `LexRules::MSSQL`: `[name]`, `N'…'`, `"…"` a name (`QUOTED_IDENTIFIER ON`) with the
+  other reading a string, nested block comments, a `--` comment that a carriage return ends (SQL Server 2022
+  reads `SELECT 1 -- c\r, 2` as two columns), no backslash escapes. `go_batches`: a line of `GO` (a count and a
+  `--` comment allowed) ends a batch, as DBeaver's `TransactSQLBatchDelimiterRule`; the count is read and not
+  acted on (Kerno runs a batch once, as DBeaver does). `;` stays inside `BEGIN … END` (not `BEGIN TRAN`),
+  `BEGIN TRY/CATCH`, `CASE … END`, and in a routine, trigger or view definition, which runs to its `GO`.
+- **A batch needs no `;` between its statements** (`SELECT 1 DELETE FROM t` is two). The classifier, under
+  T-SQL's rules, reads every statement of the text: a write word outside brackets after its start makes it a
+  write; `DROP`, `TRUNCATE`, a `MERGE`'s `THEN DELETE`, an `UPDATE` or `DELETE` without a `WHERE` before the next
+  statement destroys; a key's `ON DELETE CASCADE` is a clause but `SET NOCOUNT ON DELETE FROM t` is not (found
+  by the test table, fixed in the guard too). `BEGIN` alone is a block, `EXEC` a call, `SAVE TRAN` a savepoint,
+  `PRINT` a read. The command line's guard refuses in a T-SQL read `EXEC`, `WAITFOR`, `BACKUP`, `DBCC`, `KILL`
+  and the other statement words, the locking hints (`UPDLOCK`, `HOLDLOCK`, …), `OPENQUERY`, `OPENROWSET`,
+  `OPENDATASOURCE` and `NEXT VALUE FOR`.
+- **`one_statement`: the server reads the text without running it.** `SET SHOWPLAN_XML ON`, the text, `SET
+  SHOWPLAN_XML OFF` (always, and again before the next statement when a check was dropped half way): SQL Server
+  compiles each statement of the batch, runs none (tried: `USE`, `SET LOCK_TIMEOUT`, `WAITFOR`, `EXEC` of a
+  procedure that inserts, `EXEC('…')`, `BEGIN TRAN` — none ran) and returns one plan per batch; Kerno counts the
+  statements directly under its `Statements` (an `IF`'s branches and a called procedure's are one level down).
+  One is `true`, several or none `false`, a compile error the server's error: a careful connection and the
+  command line run only the first. A procedure's definition counts its body's statements too (seen: three for
+  `CREATE PROCEDURE p AS SELECT 1; SELECT 2`): refused on a careful connection, the careful side. A text that
+  sets how statements are read (`SHOWPLAN_*`, `STATISTICS`, `PARSEONLY`, `NOEXEC`, `FMTONLY`) is refused
+  unchecked. What the guard cannot see, the server's count stops (`SELECT 1 AS one SELECT 2 AS two` passes
+  Kerno's reading, as two reads would, and is refused as two statements).
+- **No read-only session.** `read_only_session_sql` is `None` (`ApplicationIntent=ReadOnly` only routes to a
+  readable secondary). `cli::run::no_read_only_session` now says so for any server engine without one (it was
+  MySQL's only): the command line warns on standard error, and the MCP server, which asks the same function,
+  runs no `query` on SQL Server (schema only), as on MySQL before 5.6.5.
+- **The driver** (`crates/kerno-mssql`: `connect`, `session`, `types`, a minimal `dialect`; the catalog and the
+  DDL say `Unsupported`, each marked `S2:` or `S3:`). TLS levels: `disable` no TLS (the login included),
+  `prefer` and `require` the whole session with any certificate, `verify-ca` and `verify-full` checked against
+  the CA file or the system's authorities **and the host name**: tiberius always compares the name, so
+  `verify-ca` is `verify-full` here; its CA file holds one certificate. SQL logins only. Errors: the server's
+  number as the code (`[18456]` login failed, `[4060]` cannot open the database — it does not exist or the
+  login may not use it, both said —, `[916]`), a certificate refused as TLS, the OS's words for a host not
+  found, a refused port, and Kerno's own timeout: `error::explain` gives each its plain words (tested against
+  the server). A server error points at its line (`DbError::position`).
+- **Streaming and cancel.** One task holds the client while a statement runs (the session's mutex); `cancel`
+  only signals. The task races each next row against that signal and the consumer leaving, and a row is read
+  only once `end_row` returned (the server then waits on `ASYNC_NETWORK_IO`, seen from another session). On a
+  stop it drops the stream and sends the attention from the client it holds. **tiberius-ng 0.13.2 cannot reuse
+  the connection after that**: SQL Server ends the cancelled response, then acknowledges the attention in a
+  message of its own (seen in tiberius's trace: `Done(Error)` then `Done(Attention)`), and
+  `flush_done_attention` stops at the first message's end, so the connection is one answer behind for good. The
+  statement did stop on the server (tested: its request is gone within the second). The session then opens a
+  new connection in place of the first, in the database it was in, and tells the consumer what went with it (a
+  `WARNING` notice: temporary tables, session settings, and "the open transaction was rolled back" when one was
+  open). An attention with nothing running is acknowledged in its own message, which tiberius does read
+  (tested on the wire). **Not done: the plan's "a cancelled `WAITFOR` then `SELECT 1` on the same connection"**:
+  the session goes on, the connection does not. The fix is tiberius-ng's (report of K88).
+- **What tiberius-ng passes on, and what not.** Rows and result sets stream; a batch's `DONE` counts, its
+  `INFO` messages (`PRINT`, `RAISERROR` below 11) and the columns' lengths, precisions and scales are decoded and
+  dropped. So: after each statement the session reads `ROWCOUNT_BIG()` (the count the server keeps for the next
+  batch: 3 after a 3-row `UPDATE`, seen), `@@TRANCOUNT`, `XACT_STATE()` and `DB_NAME()` in one round trip; a
+  statement without a result set completes with that count (a batch mixing several writes gives the last
+  one's); the transaction follows `@@TRANCOUNT` (a transaction doomed inside a batch is rolled back by the
+  server when the batch ends, 3998: it never outlives it as a failed one); the database follows `USE`. Type
+  names are the family, made exact by the first row (`Intn` is `tinyint` to `bigint`; a nullable
+  `smallmoney` stays `money`). The notices panel stays empty for `PRINT`. Values are SQL Server's text forms
+  (`datetime` to the millisecond as it rounds, `datetime2`/`time`/`datetimeoffset` to their scale, the local
+  time then the offset, `uniqueidentifier` upper case, floats in their shortest form with an exponent past
+  1e16 or under 1e-5, `money` with four decimals); binary, `rowversion` and the CLR types as their bytes.
+
 ## D-153 — `kerno mcp`: the connections the user names, to an AI agent, read-only, over stdio (K87; 2026-11-29)
 
 The owner's sentence of 2026-11-26 had two halves: "something in Kerno that makes MCP servers for your

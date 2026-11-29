@@ -30,6 +30,9 @@ pub const SSH_PORT: u16 = 52222;
 /// which reaches it as `kerno-ssh:22`.
 pub const SSH_JUMP_PORT: u16 = 52223;
 
+/// The SQL Server test container (`scripts/test-env.sh up --mssql`).
+const MSSQL: &str = "kerno-mssql";
+
 /// What a SQLite test asked of a container: there is none.
 const NO_CONTAINER: &str = "SQLite has no test container: its tests open files they create";
 
@@ -42,6 +45,7 @@ pub fn port(engine: Engine) -> u16 {
         Engine::Postgres => 55432,
         Engine::MySql => 53306,
         Engine::MariaDb => 53307,
+        Engine::SqlServer => 51433,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -56,6 +60,7 @@ pub fn service_name(engine: Engine) -> &'static str {
         Engine::Postgres => "kerno-postgres",
         Engine::MySql => "kerno-mysql",
         Engine::MariaDb => "kerno-mariadb",
+        Engine::SqlServer => MSSQL,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -69,24 +74,35 @@ fn check(name: &str, port: u16) -> bool {
     if reachable(port) {
         return true;
     }
-    let legacy = if LEGACY_MYSQL
+    let flag = if LEGACY_MYSQL
         .iter()
         .chain(&LEGACY_POSTGRES)
         .any(|(legacy, _)| *legacy == name)
     {
         " --legacy"
+    } else if name == MSSQL {
+        " --mssql"
     } else {
         ""
     };
     let message = format!(
-        "container {name} is not reachable on 127.0.0.1:{port}; start it with `scripts/test-env.sh up{legacy}`"
+        "container {name} is not reachable on 127.0.0.1:{port}; start it with `scripts/test-env.sh up{flag}`"
     );
     let named = std::env::var("KERNO_REQUIRE_SERVERS").unwrap_or_default();
-    if std::env::var_os("KERNO_REQUIRE_CONTAINERS").is_some() || names(&named, name) {
+    let all = std::env::var_os("KERNO_REQUIRE_CONTAINERS").is_some();
+    if required(name, all, &named) {
         panic!("{message}");
     }
     eprintln!("SKIPPED: {message}");
     false
+}
+
+/// Whether a missing container `name` fails the test: every container
+/// with `all` (KERNO_REQUIRE_CONTAINERS) but SQL Server's, whose image is
+/// amd64 only and emulated on Apple Silicon (K88, D-154); any container
+/// `named` (KERNO_REQUIRE_SERVERS: SQL Server's on the Linux CI job).
+fn required(name: &str, all: bool, named: &str) -> bool {
+    (all && name != MSSQL) || names(named, name)
 }
 
 /// Whether the comma-separated `list` names the container `name`.
@@ -251,6 +267,7 @@ pub fn openssh_config(engine: Engine) -> ConnectionConfig {
     config.port = match engine {
         Engine::Postgres => 5432,
         Engine::MySql | Engine::MariaDb => 3306,
+        Engine::SqlServer => 1433,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     };
     config.ssh = Some(SshConfig {
@@ -1227,5 +1244,18 @@ mod tests {
         assert!(!super::names(list, "kerno-mysql57"));
         assert!(!super::names(list, "kerno-mariadb"));
         assert!(!super::names("", "kerno-postgres"));
+    }
+
+    #[test]
+    fn sql_server_is_required_only_where_it_is_named() {
+        assert!(super::required("kerno-postgres", true, ""));
+        assert!(!super::required("kerno-mssql", true, ""));
+        assert!(super::required("kerno-mssql", true, "kerno-mssql"));
+        assert!(super::required(
+            "kerno-mssql",
+            false,
+            "kerno-postgres, kerno-mssql"
+        ));
+        assert!(!super::required("kerno-postgres", false, ""));
     }
 }

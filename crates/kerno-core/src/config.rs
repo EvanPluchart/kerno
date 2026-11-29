@@ -24,10 +24,16 @@ pub enum Engine {
     MariaDb,
     /// SQLite: a database in one file, opened by Kerno itself (no server).
     Sqlite,
+    /// Microsoft SQL Server. Not offered yet: it is not in [`Engine::ALL`]
+    /// until the app shows it (K88, D-154).
+    #[serde(rename = "sqlserver")]
+    SqlServer,
 }
 
 impl Engine {
-    /// Every engine, in the order the engine picker shows them.
+    /// Every engine offered to the user, in the order the engine picker
+    /// shows them. An engine left out exists for its driver and tests only:
+    /// no connection URL or imported file opens one ([`Engine::is_offered`]).
     pub const ALL: [Engine; 4] = [
         Engine::Postgres,
         Engine::MySql,
@@ -42,14 +48,21 @@ impl Engine {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
+            Self::SqlServer => "SQL Server",
         }
+    }
+
+    /// Whether the user can make a connection of this engine: it is in
+    /// [`Engine::ALL`]. SQL Server is not yet (K88, D-154).
+    pub fn is_offered(self) -> bool {
+        Self::ALL.contains(&self)
     }
 
     /// Whether a connection is a database file on this computer rather
     /// than a server: no host, port, user, password, TLS or SSH tunnel.
     pub fn is_file(self) -> bool {
         match self {
-            Self::Postgres | Self::MySql | Self::MariaDb => false,
+            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer => false,
             Self::Sqlite => true,
         }
     }
@@ -57,7 +70,7 @@ impl Engine {
     /// Whether tables and columns can carry a comment. SQLite has none.
     pub fn has_comments(self) -> bool {
         match self {
-            Self::Postgres | Self::MySql | Self::MariaDb => true,
+            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer => true,
             Self::Sqlite => false,
         }
     }
@@ -67,6 +80,7 @@ impl Engine {
         match self {
             Self::Postgres => 5432,
             Self::MySql | Self::MariaDb => 3306,
+            Self::SqlServer => 1433,
             Self::Sqlite => 0,
         }
     }
@@ -77,6 +91,7 @@ impl Engine {
         match self {
             Self::Postgres => "postgres",
             Self::MySql | Self::MariaDb => "root",
+            Self::SqlServer => "sa",
             Self::Sqlite => "",
         }
     }
@@ -86,6 +101,7 @@ impl Engine {
             "postgres" | "postgresql" => Some(Self::Postgres),
             "mysql" => Some(Self::MySql),
             "mariadb" => Some(Self::MariaDb),
+            "sqlserver" | "mssql" => Some(Self::SqlServer),
             _ => None,
         }
     }
@@ -604,6 +620,12 @@ impl ConnectionConfig {
     /// Checks the settings are complete enough to try a connection.
     pub fn validate(&self) -> Result<()> {
         let missing = |what: &str| Err(Error::Config(format!("{what} is required")));
+        if !self.engine.is_offered() {
+            return Err(Error::Config(format!(
+                "{} connections are not available in Kerno yet",
+                self.engine.label()
+            )));
+        }
         if self.engine.is_file() {
             return self.validate_file();
         }
@@ -1529,6 +1551,7 @@ pub fn connection_url(config: &ConnectionConfig) -> String {
         Engine::Postgres => "postgresql",
         Engine::MySql => "mysql",
         Engine::MariaDb => "mariadb",
+        Engine::SqlServer => "sqlserver",
         // A database file has no server URL: its path names it.
         Engine::Sqlite => {
             return config
@@ -1587,6 +1610,12 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
             url.scheme()
         ))
     })?;
+    if !engine.is_offered() {
+        return Err(Error::Config(format!(
+            "{} connections are not available in Kerno yet",
+            engine.label()
+        )));
+    }
     let decode = |text: &str| -> Result<String> {
         percent_encoding::percent_decode_str(text)
             .decode_utf8()
@@ -1645,6 +1674,41 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_server_is_known_but_not_offered_yet() {
+        let ms = Engine::SqlServer;
+        assert_eq!(serde_json::to_string(&ms).unwrap(), "\"sqlserver\"");
+        assert_eq!(serde_json::from_str::<Engine>("\"sqlserver\"").unwrap(), ms);
+        assert_eq!(ms.label(), "SQL Server");
+        assert_eq!((ms.default_port(), ms.default_user()), (1433, "sa"));
+        assert!(!ms.is_file() && ms.has_comments());
+        assert_eq!(Engine::from_url_scheme("sqlserver"), Some(ms));
+        assert_eq!(Engine::from_url_scheme("mssql"), Some(ms));
+        // No card, no URL, no imported file makes one (D-154).
+        assert!(!Engine::ALL.contains(&ms) && !ms.is_offered());
+        let refused = parse_connection_url("mssql://sa@db.example:1433/kerno").unwrap_err();
+        assert!(refused.to_string().contains("not available"), "{refused}");
+        let config = ConnectionConfig {
+            host: "db.example".into(),
+            user: "sa".into(),
+            ..ConnectionConfig::new(ms)
+        };
+        assert!(config.validate().is_err());
+        assert!(export_connections(std::slice::from_ref(&config)).is_err());
+        let offered = ConnectionConfig {
+            engine: Engine::Postgres,
+            ..config
+        };
+        let file = export_connections(&[offered]).unwrap();
+        assert!(file.contains("\"engine\": \"postgres\""), "{file}");
+        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"sqlserver\"");
+        let refused = import_connections(&file).unwrap_err();
+        assert!(refused.to_string().contains("not available"), "{refused}");
+        for engine in Engine::ALL {
+            assert!(engine.is_offered());
+        }
+    }
 
     #[test]
     fn parses_a_full_postgres_url() {

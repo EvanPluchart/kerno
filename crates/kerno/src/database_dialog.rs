@@ -55,6 +55,8 @@ impl Field {
             Engine::MySql | Engine::MariaDb => &[Field::Encoding, Field::Collation],
             // A SQLite database is a file: the dialog never opens for it.
             Engine::Sqlite => &[],
+            // S3/S4: SQL Server's CREATE DATABASE options (K88).
+            Engine::SqlServer => &[],
         }
     }
 

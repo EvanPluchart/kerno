@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kerno", "crates/kerno-core", "crates/kerno-postgres", "crates/kerno-mysql", "crates/kerno-sqlite"]
+members = ["crates/kerno", "crates/kerno-core", "crates/kerno-postgres", "crates/kerno-mysql", "crates/kerno-sqlite", "crates/kerno-mssql"]
 
 [workspace.package]
 version = "2026.11.6"
@@ -13,6 +13,7 @@ kerno-core = { path = "crates/kerno-core" }
 kerno-postgres = { path = "crates/kerno-postgres" }
 kerno-mysql = { path = "crates/kerno-mysql" }
 kerno-sqlite = { path = "crates/kerno-sqlite" }
+kerno-mssql = { path = "crates/kerno-mssql" }
 
 # GPUI and gpui-component, pinned together through the gpui-kit facade
 # (see docs/DECISIONS.md, D-001).
@@ -51,6 +52,10 @@ tokio-postgres-rustls = "0.14"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 # No `rsa` feature: RUSTSEC-2023-0071. RSA key files are refused; agent-held RSA keys work (D-013).
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+# SQL Server (K88, D-154; the owner's yes of 2026-11-29): the pure-Rust TDS
+# client, imported as `tiberius`. rustls without a provider (the process
+# default, ring); SQL logins only: no `winauth`, `sspi-rs` or GSSAPI.
+tiberius = { package = "tiberius-ng", version = "=0.13.2", default-features = false, features = ["tds80", "rustls-no-provider", "sql-browser-tokio"] }
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: one function may expect it, the macOS Dock icon of

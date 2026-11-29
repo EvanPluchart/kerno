@@ -86,11 +86,15 @@ jobs:
           # A failed job leaves its compiled dependencies to the next run too.
           cache-on-failure: true
       - name: Start the kerno-* test containers
-        run: scripts/test-env.sh up --legacy
+        # --mssql: SQL Server 2022 (K88); ACCEPT_EULA=Y in docker-compose.yml
+        # accepts its Developer edition EULA (the owner, 2026-11-29).
+        run: scripts/test-env.sh up --legacy --mssql
       - name: Test
         run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=3
         env:
           KERNO_REQUIRE_CONTAINERS: "1"
+          # SQL Server is required here only (amd64 image: K88, D-154).
+          KERNO_REQUIRE_SERVERS: kerno-mssql
       - name: Stop the test containers
         if: always()
         run: scripts/test-env.sh down

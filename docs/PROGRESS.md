@@ -2388,3 +2388,21 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   client (the owner allowed BSL-1.0 the same day); Kerno needs no TLS feature of the crate (it hands its own rustls
   stream to `MultiplexedConnection::new_with_config`); the crate's default 500 ms response timeout loses the value
   a timed-out `BLPOP` pops later.
+
+## 2026-11-29 — K88, S0 and S1: SQL Server's test server, the core's engine, the driver's core
+
+- `kerno-mssql`: SQL Server 2022 (CU28, pinned by digest, the Developer edition's EULA accepted by the owner),
+  profile `mssql`, port 51433, TLS with the test CA; `scripts/test-env.sh up --mssql` seeds
+  `tests/fixtures/mssql` (shop, analytics, every common type, an indexed view, a synonym, a sequence, routines,
+  triggers, a table without a key, a million rows), twice without a change. Required on the Linux CI job only.
+- `Engine::SqlServer` in the core, not offered yet (no card, no URL, no import). Every comparison with an engine
+  read (D-154): two became `Dialect` methods, the transfer refuses SQL Server, the guard knows T-SQL.
+- T-SQL in the lexer, the splitter (`GO`, `BEGIN … END`, definitions to their batch's end) and the classifier
+  (a batch's statements need no `;`); `Dialect::paged`, the five callers' SQL unchanged byte for byte.
+- `crates/kerno-mssql` on tiberius-ng 0.13.2 (rustls with ring, no aws-lc): every TLS level, plain-words errors,
+  every fixture type in the server's text, streaming without reading ahead, cancel on the server, transactions
+  through `@@TRANCOUNT`, the server's own count of a text's statements (`SHOWPLAN_XML`) for careful connections
+  and the command line. tiberius-ng leaves the connection out of step after a cancel: the session opens a new
+  one and says what was lost; `PRINT` is not shown. Both are tiberius-ng's to fix (K88's report).
+- Tests: 13 unit and 11 integration tests in the driver, 9 new unit tests in the core, each seen failing under a
+  mutation; the suites of every crate touched pass.

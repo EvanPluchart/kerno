@@ -539,7 +539,8 @@ pub async fn resolve(
     let file = match config.engine {
         Engine::Postgres => env.pgpassfile.clone().or_else(|| in_home(".pgpass")),
         Engine::MySql | Engine::MariaDb => in_home(".my.cnf"),
-        Engine::Sqlite => None,
+        // SQL Server's clients keep no password file of the user's.
+        Engine::Sqlite | Engine::SqlServer => None,
     };
     let Some(file) = file else {
         return Ok(Resolved::default());
@@ -566,7 +567,7 @@ pub async fn resolve(
             pgpass_password(&text, &config.host, config.port, database, &config.user)
         }
         Engine::MySql | Engine::MariaDb => my_cnf_password(&text),
-        Engine::Sqlite => None,
+        Engine::Sqlite | Engine::SqlServer => None,
     };
     Ok(Resolved {
         origin: password

@@ -627,8 +627,8 @@ pub async fn read(session: Arc<dyn Session>, table: &TableRef) -> Result<Facts> 
             .iter()
             .map(|c| dialect.quote_ident(c))
             .collect();
-        let sql = format!(
-            "SELECT DISTINCT {} FROM {} WHERE {} ORDER BY {} {}",
+        let select = format!(
+            "SELECT DISTINCT {} FROM {} WHERE {} ORDER BY {} ",
             names.join(", "),
             dialect.table_name(&fk.referenced_table),
             names
@@ -640,8 +640,8 @@ pub async fn read(session: Arc<dyn Session>, table: &TableRef) -> Result<Facts> 
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
-            dialect.limit_offset(PARENT_KEYS as u64, 0)
         );
+        let sql = dialect.paged(&select, true, PARENT_KEYS as u64, 0);
         let mut keys = Vec::new();
         for result in exec::collect(session.clone(), sql).await?.results {
             for batch in &result.batches {

@@ -139,16 +139,19 @@ fn longest_label(column: &ColumnInfo) -> usize {
 /// documentation) and refuse arrays, ranges, geometric, network, interval
 /// and other types that have no counterpart.
 pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> {
-    if from == to {
-        return match column.kind {
+    match (from, to) {
+        // ponytail: no copy to or from SQL Server yet, between two of them
+        // neither (identity columns, its types): K88's part S5 maps them.
+        (Engine::SqlServer, _) | (_, Engine::SqlServer) => Err(Unmapped(
+            "copying tables to or from SQL Server is still to come in Kerno".into(),
+        )),
+        _ if from == to => match column.kind {
             TypeKind::Enum if to == Engine::Postgres => noted(
                 column.data_type.clone(),
                 "a user-defined type: it must exist on the target",
             ),
             _ => mapped(column.data_type.clone()),
-        };
-    }
-    match (from, to) {
+        },
         // ponytail: no type mapping to or from SQLite yet (D-102): its
         // declared types are free text; add one with tests when it comes.
         (Engine::Sqlite, _) | (_, Engine::Sqlite) => Err(Unmapped(format!(
@@ -157,7 +160,9 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
         ))),
         (Engine::Postgres, _) => postgres_to_mysql(to, column),
         (_, Engine::Postgres) => mysql_to_postgres(column),
-        _ => between_mysql_and_mariadb(to, column),
+        (Engine::MySql | Engine::MariaDb, Engine::MySql | Engine::MariaDb) => {
+            between_mysql_and_mariadb(to, column)
+        }
     }
 }
 
@@ -1425,6 +1430,21 @@ mod tests {
             map(MariaDb, MySql, "uuid", TypeKind::Uuid),
             Ok("char(36)".into())
         );
+    }
+
+    /// No copy reaches or leaves SQL Server before its mapping exists (K88's
+    /// part S5): never the MySQL mapping by default.
+    #[test]
+    fn sql_server_is_refused_both_ways_and_to_itself() {
+        use Engine::{MySql, Postgres, SqlServer};
+        for (from, to) in [
+            (Postgres, SqlServer),
+            (SqlServer, MySql),
+            (SqlServer, SqlServer),
+        ] {
+            let refused = map(from, to, "int", TypeKind::Integer).unwrap_err();
+            assert!(refused.contains("SQL Server is still to come"), "{refused}");
+        }
     }
 
     #[test]

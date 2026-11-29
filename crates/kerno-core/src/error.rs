@@ -337,19 +337,25 @@ pub const SERVER_TOO_OLD: &str = "is older than Kerno supports";
 /// pre-4.1 hash (K22); read by [`explain`].
 pub const OLD_PASSWORD_HASH: &str = "has a pre-4.1 password hash";
 
-const AUTHENTICATION: [&str; 5] = [
+/// PostgreSQL's, MySQL's, then SQL Server's "Login failed" (18456).
+const AUTHENTICATION: [&str; 6] = [
     "[28P01]",
     "[28000]",
     "1045 (28000)",
     "1698 (28000)",
+    "[18456]",
     "the server asks for a password and none was given",
 ];
 
 const NO_DATABASE: [&str; 2] = ["[3D000]", "1049 (42000)"];
 
+/// SQL Server's "Cannot open database … requested by the login": it does
+/// not exist, or the login has no user in it; the server does not say which.
+const CANNOT_OPEN_DATABASE: &str = "[4060]";
+
 /// PostgreSQL's "permission denied for database", at connect: no CONNECT
-/// privilege.
-const NOT_ALLOWED: [&str; 1] = ["[42501]"];
+/// privilege; SQL Server's "not able to access the database" (916).
+const NOT_ALLOWED: [&str; 2] = ["[42501]", "[916]"];
 
 fn any(raw: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| raw.contains(marker))
@@ -554,6 +560,18 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
             headline,
             "Ask the server's administrator for the CONNECT privilege on it, or choose another \
              database."
+                .to_string(),
+        )
+    } else if raw.contains(CANNOT_OPEN_DATABASE) {
+        let database = (config.database.as_deref())
+            .filter(|name| !name.is_empty())
+            .map_or(String::from("the database"), |name| {
+                format!("database “{name}”")
+            });
+        (
+            FailureKind::NoDatabase,
+            format!("The server could not open {database} for user “{user}”."),
+            "It does not exist, or this user may not use it: check the database name, or leave              it empty to open the user's default database."
                 .to_string(),
         )
     } else if any(raw, &NO_DATABASE) {

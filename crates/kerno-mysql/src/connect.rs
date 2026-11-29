@@ -102,9 +102,7 @@ pub(crate) async fn ssl_opts(params: &ConnectParams) -> Result<Option<SslOpts>> 
     // The client library builds its rustls configuration from the process
     // default provider, which rustls can only pick by itself when exactly
     // one is compiled in. Kerno uses ring everywhere.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    kerno_core::install_tls_provider();
 
     let mut opts = SslOpts::default();
     if tls.mode.verifies_certificate() {

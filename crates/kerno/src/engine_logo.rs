@@ -13,8 +13,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyElement, App, AssetSource, DevicePixels, Global, ImageCacheError, ImageSource, Img,
-    IntoElement as _, Pixels, RenderImage, SharedString, Size, Styled as _, SvgSize, img, px, size,
-    svg,
+    IntoElement as _, Pixels, RenderImage, SharedString, Size, Styled as _, SvgSize, div, img, px,
+    size, svg,
 };
 use kerno_core::Engine;
 
@@ -144,6 +144,9 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         Engine::MariaDb => mark(MARIADB, size, cx),
         // Single-colour too (Simple Icons), drawn the same way.
         Engine::Sqlite => mark(SQLITE, size, cx),
+        // S4: the neutral glyph (Y8: Microsoft's logo may not be used); the
+        // engine is not offered yet (K88), so an empty square of its size.
+        Engine::SqlServer => div().size(size).into_any_element(),
     }
 }
 

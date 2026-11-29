@@ -4,7 +4,6 @@
 //! Values are written as literals by the dialect, never pasted: a value
 //! typed in the filter bar cannot change the shape of the statement.
 
-use crate::config::Engine;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::result::{Column, TypeKind};
@@ -250,8 +249,8 @@ pub fn page_sql(dialect: &dyn Dialect, columns: &[ColumnInfo], page: Page<'_>) -
         page.identity,
     )?;
     sql.push('\n');
-    sql.push_str(&dialect.limit_offset(page.limit, page.offset));
-    Ok(sql)
+    let ordered = page.sort.is_some() || !page.identity.is_empty();
+    Ok(dialect.paged(&sql, ordered, page.limit, page.offset))
 }
 
 /// The `SELECT` that reads every row of `table` that `filter` keeps, in
@@ -364,7 +363,7 @@ impl Query {
         // MySQL and MariaDB refuse a derived table with two columns of one
         // name (error 1060), whatever the outer query names.
         if let Some(name) = duplicates.first()
-            && dialect.engine() != Engine::Postgres
+            && !dialect.derived_table_takes_duplicate_names()
         {
             return Err(Error::Config(format!(
                 "the result has more than one column named \"{name}\", which {} refuses in a \
@@ -383,7 +382,7 @@ impl Query {
     /// is a derived table: MySQL and MariaDB do without a `LIMIT`, so a
     /// filtered result comes back in no given order.
     pub fn drops_own_order(&self, dialect: &dyn Dialect) -> bool {
-        self.own_order && dialect.engine() != Engine::Postgres
+        self.own_order && !dialect.derived_table_keeps_order()
     }
 
     /// The statement, without its `;`.
@@ -516,11 +515,11 @@ pub fn distinct_sql(
         query.check(column)?;
     }
     let ident = dialect.quote_ident(column);
-    Ok(format!(
-        "SELECT {ident}, count(*) {}\nGROUP BY {ident}\nORDER BY 2 DESC, 1\n{}",
+    let select = format!(
+        "SELECT {ident}, count(*) {}\nGROUP BY {ident}\nORDER BY 2 DESC, 1\n",
         from_where(dialect, source, columns, filter)?,
-        dialect.limit_offset(limit, 0)
-    ))
+    );
+    Ok(dialect.paged(&select, true, limit, 0))
 }
 
 /// The condition that keeps the rows whose `column` holds one of `values`
@@ -584,6 +583,7 @@ pub fn described(columns: &[Column]) -> Vec<ColumnInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Engine;
     use crate::dialect::test_support::AnsiDialect;
 
     fn col(name: &str, kind: TypeKind) -> ColumnInfo {
@@ -811,6 +811,12 @@ mod tests {
             self.0
         }
         fn has_schemas(&self) -> bool {
+            self.0 == Engine::Postgres
+        }
+        fn derived_table_takes_duplicate_names(&self) -> bool {
+            self.0 == Engine::Postgres
+        }
+        fn derived_table_keeps_order(&self) -> bool {
             self.0 == Engine::Postgres
         }
         fn lex_rules(&self) -> crate::sql::LexRules {
