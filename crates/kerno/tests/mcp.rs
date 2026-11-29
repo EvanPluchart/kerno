@@ -1081,9 +1081,7 @@ fn the_caps_are_said() {
     ));
     let home = Home::new();
     home.server(&target, "pg");
-    // The 450,000 notices below take more than the default 30 s on a slow machine
-    // (GitHub's Windows runner): the bound under test is the 64 MB one, not the time.
-    let mut mcp = home.mcp(&["--connection", "pg", "--timeout", "300"]);
+    let mut mcp = home.mcp(&["--connection", "pg"]);
     mcp.initialize();
     // A notice a row: a few kept, each cut, the rest counted.
     let noisy = mcp.ok(
@@ -1197,14 +1195,10 @@ fn the_caps_are_said() {
         wide["note"].as_str().unwrap().contains("passed 64 MB"),
         "{wide}"
     );
-    // A notice a row counts too: one row, 450,000 notices (about 100 MB
-    // kept before), stopped past 64 MB.
-    let noisy = query(
-        &mut mcp,
-        "select count(to_tsvector('simple', repeat('a', 3000 + g * 0))) \
-         from generate_series(1, 450000) g",
-        None,
-    );
+    // Notices count too: one row, 30,000 notices of 3,000 characters (90 MB),
+    // stopped past 64 MB. Few and long: 450,000 short ones took more than a
+    // minute on GitHub's Windows runner.
+    let noisy = query(&mut mcp, &format!("select {s}.noisy(30000)"), None);
     assert_eq!(noisy["truncated"], json!(true), "{noisy}");
     assert!(
         noisy["note"].as_str().unwrap().contains("passed 64 MB"),
