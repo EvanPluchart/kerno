@@ -1193,7 +1193,7 @@ fn words(failure: &Failure) -> String {
     let refusal = match failure {
         Failure::Refused(refusal) => refusal,
         Failure::Usage(text) | Failure::Failed(text) => {
-            return text
+            return without_command_output(text)
                 .replace(
                     run::NO_PASSWORD_SAVED,
                     "The server asks for a password and none is saved: the user can save it \
@@ -1244,6 +1244,30 @@ fn words(failure: &Failure) -> String {
             .into(),
         other => other.to_string(),
     }
+}
+
+/// `text` without what a password command wrote: its first line of
+/// messages, which the command line shows a person, may echo a token or an
+/// argument of the user's own program; a model gets only that it failed and
+/// how it ended (the coordinator's decision, review of K87).
+fn without_command_output(text: &str) -> String {
+    let marker = crate::password::COMMAND_MARKER;
+    let lines: Vec<String> = (text.lines())
+        .map(|line| {
+            let Some(at) = line.find(marker) else {
+                return line.replace("Its message is below. ", "");
+            };
+            let rest = &line[at + marker.len()..];
+            match (rest.find("` failed ("), rest.find("): ")) {
+                (Some(failed), Some(end)) if failed < end => format!(
+                    "{}): what it wrote is not passed on here (run it in a terminal to see it)",
+                    &line[..at + marker.len() + end]
+                ),
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// The arguments of a call, checked against the names a tool takes.
@@ -1894,6 +1918,25 @@ mod tests {
             );
         }
         server.out.finish();
+    }
+
+    /// A failed password command's own words never reach the model, only that
+    /// it failed and how (review of K87: its message echoed a token).
+    #[test]
+    fn a_password_command_s_messages_never_reach_the_model() {
+        let said = words(&Failure::Failed(
+            "Connection “Cmd”: The password command “vault.sh” failed.\n\
+             Its message is below. Run it in a terminal to fix it.\n\
+             could not connect: the password command `vault.sh` failed (exit status 2): unknown \
+             option in: --token=kerno_secret_token"
+                .into(),
+        ));
+        assert!(!said.contains("kerno_secret_token"), "{said}");
+        assert!(!said.contains("Its message is below"), "{said}");
+        assert!(said.contains("`vault.sh` failed (exit status 2)"), "{said}");
+        assert!(said.contains("Run it in a terminal"), "{said}");
+        let late = "could not connect: the password command `op` did not finish in 10 s";
+        assert_eq!(words(&Failure::Failed(late.into())), late);
     }
 
     /// A secret store that keeps the call waiting (a keychain dialog nobody
