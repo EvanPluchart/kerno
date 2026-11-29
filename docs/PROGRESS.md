@@ -2321,3 +2321,9 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   once (about 0.8 ms a call); no program Kerno starts (ssh, a password command) reaches the agent with its
   words; a long `TMPDIR` no longer breaks an OpenSSH tunnel. The Windows TerminateProcess limit is in the
   roadmap.
+
+## 2026-11-29 — Version 2026.11.6 prepared
+
+- The 32 commits of K83 to K87 and the M13 plan pushed to `main` at the owner's word ("vas y pousse").
+- Version 2026.11.6 in `Cargo.toml`, the four READMEs (the command line and `kerno mcp` named, PostgreSQL from
+  9.1 in the English status line) and `docs/release-notes/v2026.11.6.md`. No tag: the release is the owner's word.

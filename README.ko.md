@@ -239,7 +239,9 @@ production에서는 모든 쓰기 작업에 대해 한 번 더 확인합니다. 
 ### 그 밖의 기능
 
 관리 뷰(세션, 잠금, 역할, 크기, 설정), 명령 팔레트, 메인 도구 모음, 세 가지 탭 레이아웃, 키맵 파일, 셸에서
-실행하는 `kerno <url>`도 있습니다. 각 항목을 검증하는 테스트까지 포함한 전체 목록은
+실행하는 `kerno <url>`도 있습니다. 스크립트와 AI 에이전트를 위해 `kerno` [명령줄](docs/GUIDE.md#kerno-from-the-command-line)은 창을 열지 않고
+연결 목록, 스키마 조회, 쿼리 실행을 제공하며(따로 요청하지 않으면 읽기 전용), `kerno mcp`는 지정한 연결만
+에이전트에 항상 읽기 전용으로 제공합니다. 각 항목을 검증하는 테스트까지 포함한 전체 목록은
 [docs/FEATURES.md](docs/FEATURES.md)(영문)에 있습니다.
 
 ## 개인정보 보호
@@ -301,7 +303,7 @@ Debian이나 Ubuntu에서는 먼저 `sudo scripts/install-linux-deps.sh`로 시�
 
 ## 현황
 
-버전 2026.11.5입니다. macOS(Apple Silicon)와 Linux(x86_64, arm64), 그리고 미리 보기로 Windows(x86_64)에서
+버전 2026.11.6입니다. macOS(Apple Silicon)와 Linux(x86_64, arm64), 그리고 미리 보기로 Windows(x86_64)에서
 PostgreSQL, MySQL, MariaDB, SQLite를 지원합니다. 다른 엔진, 데이터 비교 등은 [로드맵](docs/ROADMAP.md)에 있습니다.
 
 ## 라이선스

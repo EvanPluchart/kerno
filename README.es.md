@@ -250,7 +250,9 @@ SQL para que lo leas y lo ejecutes tú.
 
 Una vista de administración (sesiones, bloqueos, roles, tamaños, ajustes), una paleta de comandos, una barra de
 herramientas principal, tres disposiciones de pestañas, un archivo de atajos de teclado y `kerno <url>` desde
-la terminal. La lista completa, con la prueba que cubre cada elemento, está en
+la terminal. Para scripts y agentes de IA, la [línea de comandos](docs/GUIDE.md#kerno-from-the-command-line) `kerno` lista las
+conexiones, muestra un esquema y ejecuta una consulta sin abrir ninguna ventana, en solo lectura salvo que
+se pida otra cosa, y `kerno mcp` sirve a un agente las conexiones que usted nombra, siempre en solo lectura. La lista completa, con la prueba que cubre cada elemento, está en
 [docs/FEATURES.md](docs/FEATURES.md) (en inglés).
 
 ## Privacidad
@@ -316,7 +318,7 @@ empaquetado, las comprobaciones locales y las bases de datos de prueba se descri
 
 ## Estado
 
-Versión 2026.11.5. Cubre PostgreSQL, MySQL, MariaDB y SQLite en macOS (Apple Silicon), Linux
+Versión 2026.11.6. Cubre PostgreSQL, MySQL, MariaDB y SQLite en macOS (Apple Silicon), Linux
 (x86_64 y arm64) y, como vista previa, Windows (x86_64). Otros motores, la comparación de datos y más están
 en la [hoja de ruta](docs/ROADMAP.md).
 

@@ -253,7 +253,9 @@ l'envoi. Il n'exécute jamais rien : il insère du SQL que vous lisez et exécut
 
 Une vue d'administration (sessions, verrous, rôles, tailles, paramètres), une palette de commandes, une
 barre d'outils principale, trois dispositions d'onglets, un fichier de raccourcis, et `kerno <url>` depuis
-le terminal. La liste complète, avec le test qui couvre chaque élément, est dans
+le terminal. Pour les scripts et les agents IA, la [ligne de commande](docs/GUIDE.md#kerno-from-the-command-line) `kerno` liste les
+connexions, montre un schéma et lance une requête sans ouvrir de fenêtre, en lecture seule sauf demande
+contraire, et `kerno mcp` sert à un agent les connexions que vous nommez, toujours en lecture seule. La liste complète, avec le test qui couvre chaque élément, est dans
 [docs/FEATURES.md](docs/FEATURES.md) (en anglais).
 
 ## Vie privée
@@ -322,7 +324,7 @@ test sont décrites dans le [guide](docs/GUIDE.md#build-from-source).
 
 ## État du projet
 
-Version 2026.11.5. Elle couvre PostgreSQL, MySQL, MariaDB et SQLite sous macOS (Apple
+Version 2026.11.6. Elle couvre PostgreSQL, MySQL, MariaDB et SQLite sous macOS (Apple
 Silicon), Linux (x86_64 et arm64) et, en aperçu, Windows (x86_64). D'autres moteurs, la comparaison de
 données et d'autres fonctions sont sur la [feuille de route](docs/ROADMAP.md).
 
