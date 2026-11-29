@@ -2363,3 +2363,28 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   key order lost, `last_warning` never cleared, unqualified dictionary views, a 1 s sleep after every failed
   connect; LOBs come inline unless `fetch_lobs()`. ring is used when installed; with aws-lc in the tree
   and no default provider installed, a bare `ClientConfig::builder()` panics.
+
+## 2026-11-29 — K90, the ground for Redis and Valkey
+
+- `kerno-redis` (`valkey/valkey:9.2.1-alpine`, `127.0.0.1:56379`, TLS on 56380) and `kerno-redis8`
+  (`redis:8.12.0-alpine`, `127.0.0.1:56381`, the owner's yes of 2026-11-29) in the compose profile `redis`, both by
+  the digest of their multi-arch index, started by `scripts/test-env.sh up --redis`. One configuration, three users
+  (`default`, `kerno`, the read-only `kerno_readonly`), no persistence: `tests/fixtures/redis/entrypoint.sh` seeds
+  databases 0 to 2 at each start (every type, TTLs on keys and on a hash field, a stream with two groups and
+  pending entries, 100,000 keys under prefixes, a 1M-element list and hash, a non-UTF-8 key name; on Redis 8 also
+  JSON, Bloom, TimeSeries and vector-set keys). Healthy 2.3 to 2.6 s after a fresh start, the seed 1.5 to 1.7 s and
+  again in place, about 90 MiB each.
+- A scratch project outside the repository (`redis-trial` in the session's scratchpad, outputs in `out/`) ran
+  `redis` 1.8.3 against both servers; M13's Redis section now holds what it showed, with the parts table R1 to R6
+  for the owner's choice of screens (the key browser and the console).
+- One code path serves both servers: the same protocol, errors, commands and replies; the differences (`HELLO`'s
+  server and version, `INFO` fields, the modules of Redis 8, `ZSCAN` duplicates, `READONLY`, `SELECT` during a
+  busy script, the Lua global) are read from the server.
+- Read-only: no server-side read-only session for an ordinary user; Kerno's guard is an allow-list on the server's
+  own command table (195 commands on Valkey are flagged neither read nor write, `EVAL` and `EXEC` among them), plus
+  a read-only ACL user as the server's guard; `AUTH` inside a read-only session switched to a writing user, so the
+  console refuses it.
+- Corrections to the plan: `xxhash-rust` (BSL-1.0) is an unconditional dependency of `redis`, not of its async
+  client (the owner allowed BSL-1.0 the same day); Kerno needs no TLS feature of the crate (it hands its own rustls
+  stream to `MultiplexedConnection::new_with_config`); the crate's default 500 ms response timeout loses the value
+  a timed-out `BLPOP` pops later.
