@@ -312,7 +312,7 @@ services:
   # `scripts/test-env.sh up --redis`. The server is Valkey (BSD-3-Clause), the
   # fork of Redis 7.2.4, standing for Redis too: one engine entry serves both.
   # The digest is the multi-arch index (amd64 and arm64 among others). Users,
-  # TLS (second port) and no persistence are in tests/fixtures/redis/valkey.conf;
+  # TLS (second port) and no persistence are in tests/fixtures/redis/server.conf;
   # the entrypoint there seeds every database at each start (a few seconds), so
   # there is no data volume. Healthy once the seed's marker key exists.
   redis:
@@ -328,6 +328,31 @@ services:
       - ./tests/fixtures/generated/tls:/kerno-tls:ro
     healthcheck:
       test: ["CMD-SHELL", "valkey-cli --user kerno --pass kerno_test_pw --no-auth-warning get kerno:seed_done | grep -q 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 2s
+
+  # Redis 8 itself, beside Valkey in the same profile, so that every Redis test
+  # runs against both servers. Redis 8 is tri-licensed RSALv2 / SSPLv1 /
+  # AGPLv3; this image is used unmodified, for tests only, with the owner's yes
+  # of 2026-11-29. The digest is the multi-arch index. Same configuration,
+  # users and seed as kerno-redis, plus the keys of the modules the image
+  # bundles and loads (JSON, Bloom, TimeSeries) and a vector set
+  # (tests/fixtures/redis/seed-redis8.redis). TLS is configured but its port
+  # is not published.
+  redis8:
+    profiles: [redis]
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    container_name: kerno-redis8
+    entrypoint: ["sh", "/kerno-redis/entrypoint.sh"]
+    ports:
+      - "127.0.0.1:56381:6379"
+    volumes:
+      - ./tests/fixtures/redis:/kerno-redis:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --user kerno --pass kerno_test_pw --no-auth-warning get kerno:seed_done | grep -q 1"]
       interval: 2s
       timeout: 5s
       retries: 60

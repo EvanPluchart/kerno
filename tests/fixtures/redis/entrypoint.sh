@@ -1,12 +1,14 @@
 #!/bin/sh
-# Entrypoint of kerno-redis (K90): start Valkey through the image's own
-# entrypoint (it drops root), seed it, then wait on it. The health check reads
-# the marker key the seed writes last.
+# Entrypoint of kerno-redis and kerno-redis8 (K90): start the server through
+# the image's own entrypoint (it drops root and, on Redis 8, loads the bundled
+# modules), seed it, then wait on it. The health check reads the marker key the
+# seed writes last.
 set -eu
-docker-entrypoint.sh valkey-server /kerno-redis/valkey.conf &
+if command -v valkey-server >/dev/null; then server=valkey-server cli=valkey-cli; else server=redis-server cli=redis-cli; fi
+docker-entrypoint.sh "$server" /kerno-redis/server.conf &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true' TERM INT
-until valkey-cli --user kerno --pass kerno_test_pw --no-auth-warning ping 2>/dev/null | grep -q PONG; do
+until "$cli" --user kerno --pass kerno_test_pw --no-auth-warning ping 2>/dev/null | grep -q PONG; do
   sleep 0.2
 done
 sh /kerno-redis/seed.sh

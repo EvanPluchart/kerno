@@ -5,7 +5,7 @@
 #                                      --legacy adds the MySQL 5.1-5.7 servers (K22) and
 #                                      the PostgreSQL 9.1, 9.2, 9.6 and 12 servers (K84);
 #                                      --oracle adds Oracle AI Database Free (kerno-oracle, K89);
-#                                      --redis adds Valkey, standing for Redis (kerno-redis, K90)
+#                                      --redis adds Valkey and Redis 8 (kerno-redis, kerno-redis8, K90)
 #   scripts/test-env.sh down    stop and remove the containers (data volumes are kept)
 #   scripts/test-env.sh reset   down, and delete the data volumes (forces a re-seed)
 #   scripts/test-env.sh status  show the containers

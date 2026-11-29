@@ -1,0 +1,12 @@
+# What only kerno-redis8 holds (K90): keys of the modules Redis 8 bundles and
+# its vector sets, in database 0, after seed.valkey. Their TYPE is not one of
+# the base types, which is what Kerno's "other type" view is tried on.
+SELECT 0
+JSON.SET kerno:json:user $ "{\"name\":\"Ada\",\"langs\":[\"en\",\"fr\"],\"active\":true,\"score\":12.5,\"address\":{\"city\":\"Paris\"}}"
+BF.ADD kerno:bloom:seen alice
+BF.ADD kerno:bloom:seen bob
+TS.CREATE kerno:ts:temperature RETENTION 0 LABELS sensor kitchen
+TS.ADD kerno:ts:temperature 1764369000000 21.5
+TS.ADD kerno:ts:temperature 1764369060000 21.7
+VADD kerno:vset:items VALUES 3 0.1 0.2 0.3 item-a
+VADD kerno:vset:items VALUES 3 0.3 0.2 0.1 item-b

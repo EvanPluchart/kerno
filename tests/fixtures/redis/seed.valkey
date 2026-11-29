@@ -1,6 +1,7 @@
-# Seed of kerno-redis (K90), run by seed.sh through valkey-cli: one command per
-# line, quoted the way valkey-cli reads them ("\xff" is a byte, "\n" a newline).
-# Lines starting with # and blank lines are dropped by seed.sh. FLUSHALL first:
+# Seed of kerno-redis and kerno-redis8 (K90), run by seed.sh through valkey-cli
+# or redis-cli: one command per line, quoted the way both CLIs read them
+# ("\xff" is a byte, "\n" a newline). Only commands both servers have. Lines
+# starting with # and blank lines are dropped by seed.sh. FLUSHALL first:
 # running it again in place gives the same keys.
 
 FLUSHALL
@@ -65,7 +66,4 @@ SET db1:ttl:token abc EX 2592000
 SELECT 2
 EVAL "for i = 1, 1000 do redis.call('SET', 'db2:item:' .. i, i) end return 1000" 0
 SADD db2:set:colours cyan magenta yellow black
-
-# Last: the marker the health check and the tests read.
 SELECT 0
-SET kerno:seed_done 1
