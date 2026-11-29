@@ -254,6 +254,10 @@ pub struct Kerno {
     pub null_text: String,
     /// Kerno has no data there yet: nothing is saved, and nothing was made.
     pub no_store: bool,
+    /// A connection failure says Kerno's words only, never what a program
+    /// it started wrote (`ssh`, a ProxyCommand, a password command): the MCP
+    /// server, whose reader is a model (review of K87).
+    pub quiet_programs: bool,
     store: Arc<dyn SecretStore>,
 }
 
@@ -280,6 +284,7 @@ impl Kerno {
                 connections: Vec::new(),
                 null_text: "NULL".into(),
                 no_store: true,
+                quiet_programs: false,
                 paths,
             });
         }
@@ -324,6 +329,7 @@ impl Kerno {
             connections,
             null_text,
             no_store: false,
+            quiet_programs: false,
             paths,
         })
     }
@@ -503,7 +509,7 @@ impl Kerno {
         }
         opened
             .await
-            .map_err(|error| connect_failure(&error, &asked))
+            .map_err(|error| connect_failure(&error, &asked, self.quiet_programs))
     }
 }
 
@@ -524,6 +530,7 @@ impl Kerno {
             environments: environment::builtin_environments(),
             null_text: "NULL".into(),
             no_store: false,
+            quiet_programs: false,
             store,
         }
     }
@@ -588,8 +595,11 @@ pub(super) const NO_PASSWORD_SAVED: &str = "The server asks for a password and n
      give it with --password-stdin, or save it in Kerno.";
 
 /// A connection failure in the plain words of [`explain`], with what the
-/// command line can do where the app would ask.
-fn connect_failure(error: &Error, saved: &SavedConnection) -> Failure {
+/// command line can do where the app would ask. With `quiet`, a failure of a
+/// program Kerno started for the connection (`ssh` and what its
+/// configuration runs, a password command) says Kerno's headline and next
+/// step only: never the program's text, which may echo anything.
+pub(super) fn connect_failure(error: &Error, saved: &SavedConnection, quiet: bool) -> Failure {
     let instead = match error {
         Error::PasswordRequired => Some(NO_PASSWORD_SAVED),
         Error::Ssh(ssh) => match ssh.as_ref() {
@@ -608,6 +618,9 @@ fn connect_failure(error: &Error, saved: &SavedConnection) -> Failure {
         _ => None,
     };
     let explained = explain(&error.to_string(), &saved.config);
+    if quiet && let Some(said) = program_failure(error, &explained, &saved.config) {
+        return Failure::Failed(format!("Connection “{}”: {said}", saved.config.name));
+    }
     let mut lines = vec![format!(
         "Connection “{}”: {}",
         saved.config.name, explained.headline
@@ -620,6 +633,65 @@ fn connect_failure(error: &Error, saved: &SavedConnection) -> Failure {
         lines.push(explained.raw);
     }
     Failure::Failed(lines.join("\n"))
+}
+
+/// Kerno's own words for a failure of a program it started (`error`), by
+/// its kind alone: the names are the connection's settings, never the
+/// program's text. `None` for another failure.
+fn program_failure(
+    error: &Error,
+    explained: &crate::error::Explained,
+    config: &ConnectionConfig,
+) -> Option<String> {
+    use crate::error::FailureKind as Kind;
+    let by_command = error.to_string().contains(crate::password::COMMAND_MARKER);
+    if by_command {
+        // The headline is Kerno's (the program's name, from the settings);
+        // the exit status is Kerno's own text too.
+        let status = (error.to_string().split_once("` failed ("))
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(status, _)| status.to_string())
+            .filter(|status| status.starts_with("exit status") || status == "killed by a signal")
+            .map_or(String::new(), |status| format!(" ({status})"));
+        let headline = explained.headline.trim_end_matches('.');
+        return Some(format!(
+            "{headline}{status}.\nWhat it wrote is not passed on here: the user can run it in a \
+             terminal to see why."
+        ));
+    }
+    if !matches!(error, Error::Ssh(_)) {
+        return None;
+    }
+    let ssh = config.ssh.as_ref();
+    let server = ssh.map_or(String::new(), |ssh| match ssh.port {
+        0 => format!(" {}", ssh.host),
+        port => format!(" {}:{port}", ssh.host),
+    });
+    Some(match explained.kind {
+        Kind::SshUnreachable => format!(
+            "the SSH server{server} could not be reached.\nThe user can check the SSH host, \
+             port and configuration in Kerno."
+        ),
+        Kind::SshAuthentication => format!(
+            "the SSH server{server} refused the login, or its key needs a passphrase.\nThe \
+             user can connect once in Kerno, which says why, or load the key with ssh-add."
+        ),
+        Kind::SshHostKeyUnknown => format!(
+            "the SSH server{server} is not known yet.\nConnect once in Kerno, which shows the \
+             server's key and asks whether to trust it."
+        ),
+        Kind::SshHostKeyChanged => format!(
+            "the key of the SSH server{server} has changed.\nThis can mean someone is \
+             intercepting the connection: the user should check it in Kerno."
+        ),
+        Kind::SshForward => format!(
+            "the SSH server{server} could not open the way to the database.\nThe user can \
+             check the database host and port as the SSH server sees them, in Kerno."
+        ),
+        _ => "the SSH tunnel could not be opened.\nThe user can connect once in Kerno, which \
+              says why."
+            .to_string(),
+    })
 }
 
 /// A saved connection as `kerno connections` lists it: never a password, a
@@ -1275,6 +1347,7 @@ mod tests {
             environments: environment::builtin_environments(),
             null_text: "NULL".into(),
             no_store: false,
+            quiet_programs: false,
             store: Arc::new(secrets::MemorySecretStore::default()),
         }
     }
@@ -1641,7 +1714,7 @@ mod tests {
     #[test]
     fn connect_failures_name_the_way_out() {
         let shop = saved("1", "Shop");
-        let said = |error: Error| match connect_failure(&error, &shop) {
+        let said = |error: Error| match connect_failure(&error, &shop, false) {
             Failure::Failed(text) => text,
             other => panic!("{other:?}"),
         };

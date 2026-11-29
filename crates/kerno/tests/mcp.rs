@@ -108,8 +108,13 @@ impl Home {
             .env("KERNO_NO_UPDATE_CHECK", "1")
             .env("HOME", &home)
             .env("USERPROFILE", &home)
-            .env_remove("PGPASSFILE")
-            .env_remove("KERNO_SSH_CONFIG");
+            .env_remove("PGPASSFILE");
+        // OpenSSH reads the test's own file, never the developer's.
+        let ssh_config = self.dir.path().join("ssh_config");
+        match ssh_config.exists() {
+            true => command.env("KERNO_SSH_CONFIG", ssh_config),
+            false => command.env_remove("KERNO_SSH_CONFIG"),
+        };
         command
     }
 
@@ -757,7 +762,10 @@ fn only_what_the_user_chose_is_given() {
     named.initialize();
     let listed = named.ok("connections", json!({}));
     assert_eq!(listed["connections"].as_array().unwrap().len(), 2);
-    assert_eq!(listed["connections"][0]["environment"], "Production");
+    let live = (listed["connections"].as_array().unwrap().iter())
+        .find(|connection| connection["name"] == "Live")
+        .unwrap();
+    assert_eq!(live["environment"], "Production");
     let rows = named.ok(
         "query",
         json!({ "connection": "Live", "sql": "select id from items order by id" }),
@@ -796,7 +804,18 @@ fn each_tool_on_each_engine() {
         .collect();
     let mut args = vec!["--connection", "Notes"];
     for target in &up {
-        home.server(target, target.name);
+        // MySQL's schemas are its databases: there the connection lists
+        // the scratch one, as a call opens only what it lists (K87 review).
+        let config = ConnectionConfig {
+            name: target.name.into(),
+            port: target.port,
+            databases_shown: match target.engine {
+                Engine::Postgres => kerno_core::config::DatabasesShown::All,
+                _ => kerno_core::config::DatabasesShown::Available,
+            },
+            ..testing::config(target.engine)
+        };
+        home.save(&config, Some(DB_PASSWORD));
         args.extend(["--connection", target.name]);
     }
     let mut mcp = home.mcp(&args);
@@ -868,14 +887,23 @@ fn each_tool_on_each_engine() {
         assert_eq!(rows["rows_left_out"], json!(0));
         assert_eq!(rows["cells_cut"], json!(0));
         assert_eq!(rows["connection"], name);
-        // In another database: MySQL's own name for it.
-        let elsewhere = mcp.ok(
+        // Its own database by name; another is not exposed (review of K87:
+        // this asserted that another database opened).
+        let own = mcp.ok(
+            "query",
+            json!({ "connection": name, "database": "kerno", "sql": "select 1 as one" }),
+        );
+        assert_eq!(own["rows"], json!([[1]]));
+        let elsewhere = mcp.refused(
             "query",
             json!({ "connection": name, "database": match target.engine {
-                Engine::Postgres => "postgres", _ => scratch },
+                Engine::Postgres => "postgres", _ => "mysql" },
                     "sql": "select 1 as one" }),
         );
-        assert_eq!(elsewhere["rows"], json!([[1]]));
+        assert!(
+            elsewhere.contains("is not exposed by this server"),
+            "{elsewhere}"
+        );
     }
 
     let structure = mcp.ok("schema", json!({ "connection": "Notes", "table": "items" }));
@@ -1500,6 +1528,242 @@ fn garbage_never_stops_it() {
     // Invalid UTF-8 at the very end, without a line break.
     mcp.send_bytes(b"\xff");
     assert_eq!(mcp.close(Duration::from_secs(10)), 0);
+}
+
+/// A call opens the connection's own database, and the others only where
+/// its Databases shown lists them; any other is "not exposed", whether it
+/// exists or not (the coordinator's decision, review of K87). The schema
+/// tool lists only those.
+#[test]
+fn a_call_opens_only_the_databases_its_connection_gives() {
+    let Some(target) = servers()
+        .into_iter()
+        .find(|target| target.port == testing::port(Engine::Postgres))
+    else {
+        return;
+    };
+    let home = Home::new();
+    let config = |name: &str| ConnectionConfig {
+        name: name.into(),
+        port: target.port,
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&config("own"), Some(DB_PASSWORD));
+    home.save(
+        &ConnectionConfig {
+            databases_shown: kerno_core::config::DatabasesShown::Available,
+            ..config("listed")
+        },
+        Some(DB_PASSWORD),
+    );
+    home.save(
+        &ConnectionConfig {
+            database: None,
+            ..config("served")
+        },
+        Some(DB_PASSWORD),
+    );
+    let mut mcp = home.mcp(&["--all"]);
+    mcp.initialize();
+    let current = |mcp: &mut Mcp, connection: &str, database: &str| {
+        let sql = "select current_database()";
+        let args = json!({ "connection": connection, "sql": sql, "database": database });
+        mcp.call("query", args)
+    };
+    let opened = |mcp: &mut Mcp, connection: &str, database: &str| {
+        let result = current(mcp, connection, database);
+        assert_eq!(
+            result["isError"],
+            json!(false),
+            "{connection} {database}: {result}"
+        );
+        result["structuredContent"]["rows"][0][0].clone()
+    };
+    let refused = |mcp: &mut Mcp, connection: &str, database: &str| {
+        let result = current(mcp, connection, database);
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "{connection} {database}: {result}"
+        );
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(opened(&mut mcp, "own", "kerno"), json!("kerno"));
+    let exists = refused(&mut mcp, "own", "postgres");
+    let missing = refused(&mut mcp, "own", "kerno_test_k87_nowhere");
+    assert!(
+        exists.contains("“postgres” is not exposed by this server"),
+        "{exists}"
+    );
+    // Nothing tells whether a database exists.
+    assert_eq!(
+        exists.replace("postgres", "X"),
+        missing.replace("kerno_test_k87_nowhere", "X")
+    );
+    let databases = |mcp: &mut Mcp, connection: &str| -> Vec<String> {
+        let listed = mcp.ok("schema", json!({ "connection": connection }));
+        (listed["databases"].as_array().unwrap().iter())
+            .map(|database| database["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(databases(&mut mcp, "own"), ["kerno"]);
+    let refused_schema = mcp.refused(
+        "schema",
+        json!({ "connection": "own", "database": "postgres" }),
+    );
+    assert!(
+        refused_schema.contains("is not exposed"),
+        "{refused_schema}"
+    );
+
+    // Databases shown set: those it shows.
+    assert_eq!(opened(&mut mcp, "listed", "postgres"), json!("postgres"));
+    let shown = databases(&mut mcp, "listed");
+    assert!(
+        shown.len() > 1 && shown.contains(&"postgres".to_string()),
+        "{shown:?}"
+    );
+    assert!(!shown.contains(&"template0".to_string()), "{shown:?}");
+    refused(&mut mcp, "listed", "template0");
+    refused(&mut mcp, "listed", "kerno_test_k87_nowhere");
+
+    // No database of its own: the one the server gives, no other.
+    // (Kerno's PostgreSQL driver opens `postgres` when none is given.)
+    assert_eq!(opened(&mut mcp, "served", "postgres"), json!("postgres"));
+    refused(&mut mcp, "served", "kerno");
+    assert_eq!(databases(&mut mcp, "served"), ["postgres"]);
+    mcp.close(Duration::from_secs(10));
+}
+
+/// The connections are read at each call: a rename, a move to production,
+/// a changed file and a deletion are served as the store says now. A
+/// connection named at start is held by its id, so another taking its old
+/// name is not given (review of K87, the coordinator's decision).
+#[test]
+fn the_connections_are_read_at_each_call() {
+    let home = Home::new();
+    let first = home.sqlite("Named", None);
+    home.sqlite("Swept", None);
+    let second = home.dir.path().join("second.sqlite");
+    std::fs::copy(&first, &second).unwrap();
+    block_on(async {
+        let params = ConnectParams {
+            engine: Engine::Sqlite,
+            file: Some(second.clone()),
+            ..testing::params(Engine::Postgres)
+        };
+        let session = driver(Engine::Sqlite).connect(&params).await.unwrap();
+        exec::collect(
+            session.clone(),
+            "insert into items values (4, 'four', null)",
+        )
+        .await
+        .unwrap();
+        session.close().await;
+    });
+    let storage = || Storage::open(&home.paths().database()).unwrap();
+    let saved = |name: &str| {
+        (storage().connections().unwrap().into_iter())
+            .find(|saved| saved.config.name == name)
+            .unwrap()
+    };
+    let mut mcp = home.mcp(&["--connection", "Named", "--all"]);
+    mcp.initialize();
+    let count = |mcp: &mut Mcp, connection: &str| {
+        let sql = "select count(*) from items";
+        let result = mcp.call("query", json!({ "connection": connection, "sql": sql }));
+        match result["isError"] == json!(false) {
+            true => Ok(result["structuredContent"]["rows"][0][0].clone()),
+            false => Err(result["content"][0]["text"].as_str().unwrap().to_string()),
+        }
+    };
+    assert_eq!(count(&mut mcp, "Named"), Ok(json!(3)));
+    assert_eq!(count(&mut mcp, "Swept"), Ok(json!(3)));
+
+    // Renamed, its file changed: served under its new name, with its new file.
+    let named = saved("Named");
+    let mut moved = named.config.clone();
+    moved.name = "Renamed".into();
+    moved.file = Some(second.clone());
+    storage().save_connection(Some(&named.id), &moved).unwrap();
+    assert_eq!(count(&mut mcp, "Renamed"), Ok(json!(4)));
+    // Another connection takes the old name: not given (production, so
+    // --all leaves it out; the name alone never moves the exposure).
+    let mut taker = moved.clone();
+    taker.name = "Named".into();
+    taker.environment = PRODUCTION.into();
+    storage().save_connection(None, &taker).unwrap();
+    let said = count(&mut mcp, "Named").unwrap_err();
+    assert!(said.contains("“Named” is not exposed"), "{said}");
+    // The one named at start keeps being served in production.
+    let mut careful = moved.clone();
+    careful.environment = PRODUCTION.into();
+    storage()
+        .save_connection(Some(&named.id), &careful)
+        .unwrap();
+    assert_eq!(count(&mut mcp, "Renamed"), Ok(json!(4)));
+
+    // Given by --all only, moved to production: no longer given.
+    let swept = saved("Swept");
+    let mut live = swept.config.clone();
+    live.environment = PRODUCTION.into();
+    storage().save_connection(Some(&swept.id), &live).unwrap();
+    let said = count(&mut mcp, "Swept").unwrap_err();
+    assert!(said.contains("“Swept” is not exposed"), "{said}");
+    let listed = mcp.ok("connections", json!({}));
+    let names: Vec<&str> = (listed["connections"].as_array().unwrap().iter())
+        .map(|connection| connection["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Renamed"]);
+
+    // Deleted: gone.
+    storage().delete_connection(&named.id).unwrap();
+    let said = count(&mut mcp, "Renamed").unwrap_err();
+    assert!(said.contains("is not exposed"), "{said}");
+    mcp.close(Duration::from_secs(10));
+}
+
+/// What a program Kerno starts for a connection writes never reaches the
+/// model: a ProxyCommand's words through OpenSSH (the coordinator's
+/// decision, review of K87). The command line still shows them.
+#[cfg(unix)]
+#[test]
+fn a_tunnel_program_s_words_never_reach_the_model() {
+    if kerno_core::openssh::find_ssh(std::env::var_os("PATH").as_deref()).is_none() {
+        return;
+    }
+    let home = Home::new();
+    std::fs::write(
+        home.dir.path().join("ssh_config"),
+        "Host kerno-k87-proxy\n  ProxyCommand /bin/sh -c \"echo kerno_proxy_said_this >&2; exit 1\"\n",
+    )
+    .unwrap();
+    let config = ConnectionConfig {
+        name: "Proxied".into(),
+        ssh: Some(kerno_core::config::SshConfig {
+            host: "kerno-k87-proxy".into(),
+            port: 0,
+            user: String::new(),
+            auth: kerno_core::config::SshAuth::Agent { socket: None },
+            keepalive_secs: 30,
+            client: kerno_core::config::SshClient::OpenSsh,
+            jump: None,
+        }),
+        ..testing::config(Engine::Postgres)
+    };
+    home.save(&config, Some(DB_PASSWORD));
+    let mut mcp = home.mcp(&["--connection", "Proxied"]);
+    mcp.initialize();
+    let said = mcp.refused(
+        "query",
+        json!({ "connection": "Proxied", "sql": "select 1" }),
+    );
+    assert!(!said.contains("kerno_proxy_said_this"), "{said}");
+    assert!(said.contains("SSH"), "{said}");
+    mcp.close(Duration::from_secs(10));
+    assert!(!mcp.stdout().contains("kerno_proxy_said_this"));
+    let (_, _, cli) = home.run(&["query", "Proxied", "select 1"]);
+    assert!(cli.contains("kerno_proxy_said_this"), "{cli}");
 }
 
 /// `--print-config` prints the block, and nothing else; it writes no file.

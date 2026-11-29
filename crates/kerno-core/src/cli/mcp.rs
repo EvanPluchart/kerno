@@ -331,15 +331,21 @@ pub(super) fn main(args: &[String], drivers: &[Arc<dyn Driver>]) -> i32 {
             return 1;
         }
     };
-    let server = Arc::new(Server {
-        kerno: Arc::new(kerno),
-        drivers: drivers.to_vec(),
-        exposed,
-        timeout: args.timeout.unwrap_or(DEFAULT_TIMEOUT),
-        out: Writer::start(),
-        legacy: StdMutex::new(None),
-        running: StdMutex::new(HashMap::new()),
-    });
+    // Ids, not names: a connection renamed later is still the one named,
+    // and another taking its old name is not given (review of K87).
+    let choice = Choice {
+        named: (exposed.iter())
+            .filter(|exposed| exposed.named)
+            .map(|exposed| exposed.target.saved.id.clone())
+            .collect(),
+        all: args.all,
+    };
+    let server = Arc::new(Server::new(
+        Box::new(Kerno::open),
+        choice,
+        drivers.to_vec(),
+        args.timeout.unwrap_or(DEFAULT_TIMEOUT),
+    ));
     runtime.block_on(serve(server.clone()));
     runtime.shutdown_timeout(Duration::from_secs(2));
     server.out.finish();
@@ -360,6 +366,33 @@ struct Exposed {
     named: bool,
     /// Calls on the connection run one at a time.
     lock: Arc<Mutex<()>>,
+}
+
+/// What the user chose when the server started: the ids `--connection`
+/// named, and `--all`.
+#[derive(Debug, Clone, Default)]
+struct Choice {
+    named: Vec<String>,
+    all: bool,
+}
+
+/// The connections `choice` gives in `kerno` as it is now: those named (by
+/// id) with their current settings, and with `--all` every one that need not
+/// be named in its current environment. One deleted, or moved to an
+/// environment that must be named, is no longer given.
+fn choose(kerno: &Kerno, choice: &Choice, lock: impl Fn(&str) -> Arc<Mutex<()>>) -> Vec<Exposed> {
+    (kerno.connections.iter())
+        .filter_map(|saved| {
+            let named = choice.named.contains(&saved.id);
+            let given = named || (choice.all && !needs_naming(saved, &kerno.environments));
+            let target = kerno.find(&saved.id).ok().filter(|_| given)?;
+            Some(Exposed {
+                target,
+                named,
+                lock: lock(&saved.id),
+            })
+        })
+        .collect()
 }
 
 /// The connections `args` give: each `--connection` (a saved one's name or
@@ -516,10 +549,24 @@ fn read_input(lines: mpsc::Sender<Input>) {
     }
 }
 
-struct Server {
+/// Where the server reads Kerno's data, at each call.
+type Source = Box<dyn Fn() -> Result<Kerno, Failure> + Send + Sync>;
+
+/// Kerno's data as one call reads it, and what it gives.
+struct Now {
     kerno: Arc<Kerno>,
-    drivers: Vec<Arc<dyn Driver>>,
     exposed: Vec<Exposed>,
+}
+
+struct Server {
+    /// Kerno's data, read again (read-only) at each call: a connection
+    /// changed, renamed, deleted or moved to production in Kerno is served
+    /// as it is now (review of K87).
+    source: Source,
+    choice: Choice,
+    /// One lock per connection id: calls on it run one at a time.
+    locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    drivers: Vec<Arc<dyn Driver>>,
     timeout: Duration,
     out: Writer,
     /// The version `initialize` agreed on, for the requests that do not
@@ -578,6 +625,42 @@ fn supported() -> Vec<&'static str> {
 }
 
 impl Server {
+    fn new(
+        source: Source,
+        choice: Choice,
+        drivers: Vec<Arc<dyn Driver>>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            source,
+            choice,
+            locks: StdMutex::new(HashMap::new()),
+            drivers,
+            timeout,
+            out: Writer::start(),
+            legacy: StdMutex::new(None),
+            running: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Kerno's data now, and the connections it gives.
+    fn now(&self) -> Result<Now, String> {
+        let mut kerno = (self.source)().map_err(|failure| words(&failure))?;
+        // What a program Kerno starts writes never reaches the model.
+        kerno.quiet_programs = true;
+        let exposed = choose(&kerno, &self.choice, |id| {
+            let mut locks = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.entry(id.to_string()).or_default().clone()
+        });
+        Ok(Now {
+            kerno: Arc::new(kerno),
+            exposed,
+        })
+    }
+
     /// Answers one line: at once, or from a task for `tools/call`.
     fn handle(self: &Arc<Self>, bytes: Vec<u8>, calls: &mut tokio::task::JoinSet<()>) {
         let parse_error = |what: String| error(Value::Null, -32700, &what, None);
@@ -797,10 +880,11 @@ impl Server {
 
     /// What `initialize` and `server/discover` tell the model.
     fn instructions(&self) -> String {
-        if self.exposed.is_empty() {
+        let exposed = self.now().map(|now| now.exposed).unwrap_or_default();
+        if exposed.is_empty() {
             return format!("Kerno's database server: {}", nothing_exposed());
         }
-        let names: Vec<String> = (self.exposed.iter())
+        let names: Vec<String> = (exposed.iter())
             .map(|exposed| format!("“{}”", exposed.target.saved.config.name))
             .collect();
         format!(
@@ -908,7 +992,7 @@ impl Server {
         let outcome = match tool {
             Tool::Connections => match arguments.keys().next() {
                 Some(extra) => Err(format!("connections takes no argument ({extra})")),
-                None => Ok(self.connections()),
+                None => self.now().map(|now| now.connections()),
             },
             Tool::Schema => self.schema(arguments, deadline, cancelled).await,
             Tool::Query => self.query(arguments, deadline, cancelled).await,
@@ -928,7 +1012,9 @@ impl Server {
             }),
         }
     }
+}
 
+impl Now {
     fn connections(&self) -> Value {
         let home = crate::home::dir();
         let list: Vec<Value> = (self.exposed.iter())
@@ -991,11 +1077,15 @@ impl Server {
                 )
             })
     }
+}
 
+impl Server {
     /// Opens a session on `exposed` in `database`, read-only, within the
     /// call's bounds; the lock on the connection held until it is dropped.
+    /// A database other than those the connection gives is "not exposed".
     async fn open(
         &self,
+        kerno: &Arc<Kerno>,
         exposed: &Exposed,
         database: Option<&str>,
         deadline: Instant,
@@ -1008,7 +1098,7 @@ impl Server {
         )
         .await
         .map_err(|bound| bound.waiting())?;
-        let kerno = self.kerno.clone();
+        let reader = kerno.clone();
         let mut target = exposed.target.clone();
         // A secret store that waits on a person (a keychain dialog) cannot
         // hold the call past its time.
@@ -1017,7 +1107,7 @@ impl Server {
         // keychain's words with Kerno's own file).
         let waited = deadline.saturating_duration_since(Instant::now()) < self.timeout / 2;
         let reading = tokio::task::spawn_blocking(move || {
-            kerno
+            reader
                 .secrets(&mut target, None)
                 .map(|secrets| (target, secrets))
         });
@@ -1028,13 +1118,71 @@ impl Server {
             Err(Bounded::Late) => return Err(Bounded::Said(secret_store_late(self.timeout))),
             Err(other) => return Err(other),
         };
-        let opening = self
-            .kerno
-            .connect(&self.drivers, &target, secrets, false, database);
+        if let Some(database) = database
+            && !(self.database_given(
+                kerno,
+                &target,
+                &secrets,
+                database,
+                deadline,
+                cancelled.clone(),
+            ))
+            .await?
+        {
+            return Err(Bounded::Said(format!(
+                "Database “{database}” is not exposed by this server. The schema tool, given \
+                 only the connection, lists the databases “{}” gives; the user chooses them in \
+                 Kerno (the connection's Databases shown).",
+                target.saved.config.name
+            )));
+        }
+        let opening = kerno.connect(&self.drivers, &target, secrets, false, database);
         let open = bounded(opening, deadline, cancelled)
             .await?
             .map_err(Bounded::Failed)?;
         Ok((open, guard))
+    }
+
+    /// Whether a call may open `database` on `target` (the coordinator's
+    /// decision, review of K87): the connection's own database; with
+    /// Database ▸ "Databases shown" set to other than All, the databases it
+    /// shows; with no database of its own and All, the one the server gives
+    /// and no other. The server is asked only when needed; a failure to list
+    /// is a no.
+    async fn database_given(
+        &self,
+        kerno: &Kerno,
+        target: &Target,
+        secrets: &crate::config::Secrets,
+        database: &str,
+        deadline: Instant,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<bool, Bounded> {
+        let config = &target.saved.config;
+        let own = config.database.as_deref().filter(|own| !own.is_empty());
+        let shown = config.databases_shown;
+        if own == Some(database) {
+            return Ok(true);
+        }
+        if shown.is_all() && own.is_some() {
+            return Ok(false);
+        }
+        let opening = kerno.connect(&self.drivers, target, secrets.clone(), false, None);
+        let open = bounded(opening, deadline, cancelled.clone())
+            .await?
+            .map_err(Bounded::Failed)?;
+        let server = open.session.database();
+        let given = match shown.is_all() {
+            true => Ok(server.as_deref() == Some(database)),
+            false => match bounded(open.session.databases(), deadline, cancelled).await {
+                Ok(Ok(listed)) => Ok((shown.shown(&listed, own.or(server.as_deref())).iter())
+                    .any(|listed| listed.name == database)),
+                Ok(Err(_)) => Ok(false),
+                Err(bound) => Err(bound),
+            },
+        };
+        open.session.close().await;
+        given
     }
 
     async fn schema(
@@ -1044,7 +1192,8 @@ impl Server {
         cancelled: watch::Receiver<bool>,
     ) -> Result<Value, String> {
         let given = Given::read(arguments, &["connection", "database", "schema", "table"])?;
-        let exposed = self.exposed(&given.text("connection")?)?;
+        let now = self.now()?;
+        let exposed = now.exposed(&given.text("connection")?)?;
         let request = SchemaRequest {
             database: given.optional("database")?,
             schema: given.optional("schema")?,
@@ -1053,6 +1202,7 @@ impl Server {
         let bounded_words = |bound: Bounded| bound.words(self.timeout);
         let (open, _guard) = self
             .open(
+                &now.kerno,
                 exposed,
                 request.database.as_deref(),
                 deadline,
@@ -1066,9 +1216,15 @@ impl Server {
             let _ = open.session.cancel().await;
         }
         open.session.close().await;
-        let answer = answer
+        let mut answer = answer
             .map_err(bounded_words)?
             .map_err(|failure| words(&failure))?;
+        // Only the databases a call may open are listed.
+        if let run::SchemaAnswer::Databases { default, databases } = &mut answer
+            && exposed.target.saved.config.databases_shown.is_all()
+        {
+            databases.retain(|listed| default.as_deref() == Some(listed.name.as_str()));
+        }
         let mut printed = Vec::new();
         print::schema(&mut printed, &answer, true)
             .map_err(|failure| format!("The answer could not be written: {failure}"))?;
@@ -1090,7 +1246,8 @@ impl Server {
         cancelled: watch::Receiver<bool>,
     ) -> Result<Value, String> {
         let given = Given::read(arguments, &["connection", "sql", "database", "max_rows"])?;
-        let exposed = self.exposed(&given.text("connection")?)?;
+        let now = self.now()?;
+        let exposed = now.exposed(&given.text("connection")?)?;
         let sql = given.text("sql")?;
         let database = given.optional("database")?;
         let (max_rows, clamped) = given.max_rows()?;
@@ -1102,7 +1259,13 @@ impl Server {
         }
         let bounded_words = |bound: Bounded| bound.words(self.timeout);
         let (open, _guard) = self
-            .open(exposed, database.as_deref(), deadline, cancelled.clone())
+            .open(
+                &now.kerno,
+                exposed,
+                database.as_deref(),
+                deadline,
+                cancelled.clone(),
+            )
             .await
             .map_err(bounded_words)?;
         // A server without read-only sessions (MySQL before 5.6.5, MariaDB
@@ -1247,7 +1410,8 @@ fn words(failure: &Failure) -> String {
     let refusal = match failure {
         Failure::Refused(refusal) => refusal,
         Failure::Usage(text) | Failure::Failed(text) => {
-            return without_command_output(text)
+            return text
+                .replace("Its message is below. ", "")
                 .replace(
                     run::NO_PASSWORD_SAVED,
                     "The server asks for a password and none is saved: the user can save it \
@@ -1298,30 +1462,6 @@ fn words(failure: &Failure) -> String {
             .into(),
         other => other.to_string(),
     }
-}
-
-/// `text` without what a password command wrote: its first line of
-/// messages, which the command line shows a person, may echo a token or an
-/// argument of the user's own program; a model gets only that it failed and
-/// how it ended (the coordinator's decision, review of K87).
-fn without_command_output(text: &str) -> String {
-    let marker = crate::password::COMMAND_MARKER;
-    let lines: Vec<String> = (text.lines())
-        .map(|line| {
-            let Some(at) = line.find(marker) else {
-                return line.replace("Its message is below. ", "");
-            };
-            let rest = &line[at + marker.len()..];
-            match (rest.find("` failed ("), rest.find("): ")) {
-                (Some(failed), Some(end)) if failed < end => format!(
-                    "{}): what it wrote is not passed on here (run it in a terminal to see it)",
-                    &line[..at + marker.len() + end]
-                ),
-                _ => line.to_string(),
-            }
-        })
-        .collect();
-    lines.join("\n")
 }
 
 /// The arguments of a call, checked against the names a tool takes.
@@ -2001,23 +2141,12 @@ mod tests {
         assert!(said.contains("it opens on “shop”"), "{said}");
         assert!(!said.contains("--database"), "{said}");
 
-        let kerno = Kerno::with_store(
+        let server = server_of(
             vec![takes],
             Arc::new(crate::secrets::MemorySecretStore::default()),
+            Duration::from_secs(5),
         );
-        let server = Server {
-            exposed: vec![Exposed {
-                target: kerno.find("Vault").unwrap(),
-                named: true,
-                lock: Arc::default(),
-            }],
-            kerno: Arc::new(kerno),
-            drivers: Vec::new(),
-            timeout: Duration::from_secs(5),
-            out: Writer::start(),
-            legacy: StdMutex::new(None),
-            running: StdMutex::new(HashMap::new()),
-        };
+        let now = server.now().unwrap();
         let (_cancel, cancelled) = watch::channel(false);
         let deadline = Instant::now() + Duration::from_secs(5);
         for (database, refused) in [
@@ -2026,36 +2155,71 @@ mod tests {
             (None, false),
         ] {
             let opened = server
-                .open(&server.exposed[0], database, deadline, cancelled.clone())
+                .open(
+                    &now.kerno,
+                    &now.exposed[0],
+                    database,
+                    deadline,
+                    cancelled.clone(),
+                )
                 .await;
             let said = match opened {
                 Ok(_) => panic!("it opened without a driver"),
                 Err(bound) => bound.words(server.timeout),
             };
-            assert_eq!(
-                said.contains("gets its password from a command"),
-                refused,
-                "{said}"
-            );
+            // Since the database limit, another database is not exposed at
+            // all: it reaches neither the command nor the server.
+            let kept_out = said.contains("gets its password from a command")
+                || said.contains("is not exposed by this server");
+            assert_eq!(kept_out, refused, "{said}");
         }
         server.out.finish();
     }
 
-    /// A failed password command's own words never reach the model, only that
-    /// it failed and how (review of K87: its message echoed a token).
+    /// No program's words reach the model: a failed password command says
+    /// that it failed and how it ended, a tunnel Kerno's words for its kind
+    /// (review of K87: one echoed a `--token=…`; the coordinator's decision).
     #[test]
-    fn a_password_command_s_messages_never_reach_the_model() {
-        let said = words(&Failure::Failed(
-            "Connection “Cmd”: The password command “vault.sh” failed.\n\
-             Its message is below. Run it in a terminal to fix it.\n\
-             could not connect: the password command `vault.sh` failed (exit status 2): unknown \
-             option in: --token=kerno_secret_token"
-                .into(),
+    fn a_program_s_words_never_reach_the_model() {
+        let saved = SavedConnection {
+            id: "1".into(),
+            config: crate::config::ConnectionConfig {
+                name: "Vault".into(),
+                password_source: crate::config::PasswordSource::Command {
+                    program: "/opt/vault.sh".into(),
+                    args: Vec::new(),
+                    timeout_secs: 5,
+                },
+                ssh: Some(crate::config::SshConfig {
+                    host: "bastion".into(),
+                    port: 0,
+                    ..crate::testing::ssh(crate::config::SshAuth::Password)
+                }),
+                ..crate::config::ConnectionConfig::new(crate::config::Engine::Postgres)
+            },
+        };
+        let command = crate::Error::Connect(format!(
+            "{}vault.sh` failed (exit status 2): unknown option in: --token=kerno_secret_token",
+            crate::password::COMMAND_MARKER
         ));
-        assert!(!said.contains("kerno_secret_token"), "{said}");
-        assert!(!said.contains("Its message is below"), "{said}");
-        assert!(said.contains("`vault.sh` failed (exit status 2)"), "{said}");
-        assert!(said.contains("Run it in a terminal"), "{said}");
+        let ssh = crate::Error::Ssh(Box::new(crate::ssh::SshError::Other(
+            "OpenSSH: Could not resolve hostname kerno_secret_host: nodename nor servname".into(),
+        )));
+        for (error, says) in [
+            (&command, "“vault.sh” failed (exit status 2)."),
+            (&ssh, "the SSH server bastion could not be reached"),
+        ] {
+            let loud = run::connect_failure(error, &saved, false).to_string();
+            assert!(loud.contains("kerno_secret"), "{loud}");
+            let said = words(&run::connect_failure(error, &saved, true));
+            assert!(!said.contains("kerno_secret"), "{said}");
+            assert!(!said.contains("Its message is below"), "{said}");
+            assert!(said.contains(says), "{said}");
+            assert!(
+                said.contains("Kerno") || said.contains("terminal"),
+                "{said}"
+            );
+        }
         let late = "could not connect: the password command `op` did not finish in 10 s";
         assert_eq!(words(&Failure::Failed(late.into())), late);
     }
@@ -2086,20 +2250,23 @@ mod tests {
                 ..crate::config::ConnectionConfig::new(crate::config::Engine::Postgres)
             },
         };
-        let kerno = Kerno::with_store(vec![saved], Arc::new(Slow));
-        Server {
-            exposed: vec![Exposed {
-                target: kerno.find("Shop").unwrap(),
-                named: true,
-                lock: Arc::default(),
-            }],
-            kerno: Arc::new(kerno),
-            drivers: Vec::new(),
-            timeout,
-            out: Writer::start(),
-            legacy: StdMutex::new(None),
-            running: StdMutex::new(HashMap::new()),
-        }
+        server_of(vec![saved], Arc::new(Slow), timeout)
+    }
+
+    /// A server giving `connections`, named at start, their secrets read
+    /// from `store`; Kerno's data read anew at each call.
+    fn server_of(
+        connections: Vec<SavedConnection>,
+        store: Arc<dyn crate::secrets::SecretStore>,
+        timeout: Duration,
+    ) -> Server {
+        let choice = Choice {
+            named: connections.iter().map(|saved| saved.id.clone()).collect(),
+            all: false,
+        };
+        let source: Source =
+            Box::new(move || Ok(Kerno::with_store(connections.clone(), store.clone())));
+        Server::new(source, choice, Vec::new(), timeout)
     }
 
     /// A flood of calls is answered past [`MAX_CALLS`], not queued.
@@ -2134,12 +2301,13 @@ mod tests {
     #[test]
     fn a_url_in_a_call_is_never_echoed() {
         let server = slow_server(Duration::from_secs(1));
-        let Err(said) = server.exposed("postgres://ada:kerno_secret@db/shop") else {
+        let now = server.now().unwrap();
+        let Err(said) = now.exposed("postgres://ada:kerno_secret@db/shop") else {
             panic!("a URL was taken");
         };
         assert!(!said.contains("kerno_secret"), "{said}");
         assert!(said.contains("URL is not taken"), "{said}");
-        let Err(said) = server.exposed("Elsewhere") else {
+        let Err(said) = now.exposed("Elsewhere") else {
             panic!("an unknown name was taken");
         };
         assert!(said.contains("“Elsewhere” is not exposed"), "{said}");
@@ -2152,7 +2320,8 @@ mod tests {
     async fn a_call_that_waited_is_not_blamed_on_the_secret_store() {
         let timeout = Duration::from_millis(600);
         let server = slow_server(timeout);
-        let held = server.exposed[0].lock.clone().lock_owned().await;
+        let now = server.now().unwrap();
+        let held = now.exposed[0].lock.clone().lock_owned().await;
         let deadline = Instant::now() + timeout;
         let (_cancel, cancelled) = watch::channel(false);
         let release = tokio::spawn(async move {
@@ -2160,7 +2329,7 @@ mod tests {
             drop(held);
         });
         let Err(bound) = server
-            .open(&server.exposed[0], None, deadline, cancelled)
+            .open(&now.kerno, &now.exposed[0], None, deadline, cancelled)
             .await
         else {
             panic!("it opened");
@@ -2202,27 +2371,15 @@ mod tests {
                 ..crate::config::ConnectionConfig::new(crate::config::Engine::Postgres)
             },
         };
-        let kerno = Kerno::with_store(vec![saved], Arc::new(Waiting));
-        let target = kerno.find("Shop").unwrap();
         let timeout = Duration::from_millis(200);
-        let server = Server {
-            kerno: Arc::new(kerno),
-            drivers: Vec::new(),
-            exposed: vec![Exposed {
-                target,
-                named: true,
-                lock: Arc::default(),
-            }],
-            timeout,
-            out: Writer::start(),
-            legacy: StdMutex::new(None),
-            running: StdMutex::new(HashMap::new()),
-        };
+        let server = server_of(vec![saved], Arc::new(Waiting), timeout);
+        let now = server.now().unwrap();
         let (_cancel, cancelled) = watch::channel(false);
         let started = Instant::now();
         let opened = server
             .open(
-                &server.exposed[0],
+                &now.kerno,
+                &now.exposed[0],
                 None,
                 Instant::now() + timeout,
                 cancelled,
