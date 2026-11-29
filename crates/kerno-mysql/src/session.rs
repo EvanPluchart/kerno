@@ -98,6 +98,10 @@ pub struct MysqlSession {
     /// statement: it is not sent at all (`KILL QUERY` would find the
     /// connection idle, or busy with what is being let go).
     cancels: AtomicU64,
+    /// A statement whose result was let go ended without the read-only
+    /// check of [`MysqlSession::keep_read_only`]: the next one makes it
+    /// first (K86).
+    unverified: AtomicBool,
 }
 
 /// Why a statement stopped before its results were all delivered.
@@ -126,6 +130,10 @@ type TextResult<'a> = QueryResult<'a, 'static, TextProtocol>;
 
 /// `ER_EMPTY_QUERY`: the request held no statement.
 const EMPTY_QUERY: u16 = 1065;
+
+/// `ER_UNSUPPORTED_PS`: "This command is not supported in the prepared
+/// statement protocol yet".
+const NOT_PREPARABLE: u16 = 1295;
 
 impl MysqlSession {
     /// Connects, reads the server's identity and applies the session
@@ -176,6 +184,7 @@ impl MysqlSession {
             database: std::sync::Mutex::new(None),
             in_transaction: AtomicBool::new(false),
             cancels: AtomicU64::new(0),
+            unverified: AtomicBool::new(false),
         };
 
         // The literals below must be written for the mode the session is in.
@@ -244,6 +253,50 @@ impl MysqlSession {
                 .any(|mode| mode.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES")),
         );
         Ok(())
+    }
+
+    /// On a session opened read-only, what the server says after a
+    /// statement (K86): when the session's read-only setting is off again
+    /// (a function that sets `@@session.transaction_read_only`, say), it is
+    /// set back and the statement fails in words
+    /// ([`kerno_core::error::left_read_only`]). Outside a transaction the
+    /// next one is made read-only too, in the same request: MySQL's `SET
+    /// TRANSACTION READ WRITE` changes no variable a check can read. A check
+    /// or a repair that fails ends in [`Error::Closed`], and the caller drops
+    /// the connection. A server without read-only sessions has nothing to
+    /// check (Kerno's own refusal is all there is, K22).
+    async fn keep_read_only(&self, conn: &mut Conn, earlier: bool) -> Result<()> {
+        let caps = self.caps();
+        if !self.params.read_only || !caps.read_only_transactions {
+            return Ok(());
+        }
+        let variable = match caps.transaction_isolation_variable {
+            true => "transaction_read_only",
+            false => "tx_read_only",
+        };
+        let check = match self.in_transaction.load(Ordering::Acquire) {
+            true => format!("SELECT @@session.{variable}"),
+            false => format!("SELECT @@session.{variable}; SET TRANSACTION READ ONLY"),
+        };
+        let give_up = |error: mysql_async::Error, sql: &str| {
+            Error::Closed(format!(
+                "Kerno could not make sure the read-only session stays read-only ({}), and \
+                 closed it",
+                statement_error(error, sql)
+            ))
+        };
+        let rows = text_rows(conn, &check)
+            .await
+            .map_err(|error| give_up(error, &check))?;
+        let value = rows.first().and_then(|row| row.first().cloned().flatten());
+        if value.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let repair = "SET SESSION TRANSACTION READ ONLY";
+        text_rows(conn, repair)
+            .await
+            .map_err(|error| give_up(error, repair))?;
+        Err(kerno_core::error::left_read_only(earlier))
     }
 
     /// Records the transaction flag of the server's last status report.
@@ -597,8 +650,31 @@ impl Session for MysqlSession {
         if self.cancels.load(Ordering::Acquire) != cancels {
             return Err(Error::Cancelled);
         }
-        let outcome = self.execute_on(link.begin()?, sql, sink).await;
+        let conn = link.begin()?;
+        let earlier = match self.unverified.swap(false, Ordering::AcqRel) {
+            true => self.keep_read_only(conn, true).await,
+            false => Ok(()),
+        };
+        let outcome = match earlier {
+            Ok(()) => match self.execute_on(conn, sql, sink).await {
+                Err(Error::Cancelled) => {
+                    // Killed, or let go: the next statement checks first.
+                    self.unverified
+                        .store(self.params.read_only, Ordering::Release);
+                    Err(Error::Cancelled)
+                }
+                Err(Error::Closed(why)) => Err(Error::Closed(why)),
+                outcome => self.keep_read_only(conn, false).await.and(outcome),
+            },
+            Err(error) => Err(error),
+        };
         link.end();
+        if matches!(outcome, Err(Error::Closed(_))) && self.params.read_only {
+            // Nothing more is sent on a session that may write; the server
+            // rolls back what it held open.
+            link.conn = None;
+            self.in_transaction.store(false, Ordering::Release);
+        }
         outcome
     }
 
@@ -631,7 +707,17 @@ impl Session for MysqlSession {
             Err(error) => Err(error),
         };
         link.end();
-        outcome.map_err(|error| statement_error(error, sql))
+        match outcome {
+            // `USE`, `BEGIN`, `LOCK TABLES`, `CREATE PROCEDURE`…: the server
+            // cannot read them without running them (K86).
+            Err(mysql_async::Error::Server(server)) if server.code == NOT_PREPARABLE => {
+                Err(Error::Unsupported(format!(
+                    "the server cannot read this kind of statement before it runs it ({})",
+                    server.message
+                )))
+            }
+            outcome => outcome.map_err(|error| statement_error(error, sql)),
+        }
     }
 
     async fn ping(&self) -> Result<()> {

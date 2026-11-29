@@ -342,6 +342,16 @@ pub fn run(session: Arc<dyn Session>, sql: String, initial: RowLimit) -> Executi
     execution
 }
 
+/// An execution that ends at once with `error`, nothing sent to the
+/// server: what a check before the run refused, shown as a run's failure
+/// is (K86).
+pub fn failed(error: Error) -> Execution {
+    let (sink, execution) = channel(RowLimit::All);
+    // The channel is empty: room for one event.
+    let _ = sink.events.try_send(ExecEvent::Finished(Err(error)));
+    execution
+}
+
 /// Everything one statement returned, fully fetched.
 #[derive(Debug, Default)]
 pub struct Collected {

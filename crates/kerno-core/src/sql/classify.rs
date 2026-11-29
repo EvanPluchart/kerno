@@ -133,46 +133,90 @@ pub fn classify(statement: &str, rules: LexRules) -> StatementClass {
 /// later transaction of it (K86): a `READ WRITE` transaction mode (`SET
 /// SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`, MySQL's `SET
 /// [SESSION] TRANSACTION READ WRITE`, `BEGIN` or `START TRANSACTION READ
-/// WRITE`), a `SET` of a read-only setting (`default_transaction_read_only`,
-/// `transaction_read_only`, `tx_read_only`, `@@session.…`), SQLite's
-/// `PRAGMA query_only` given a value, and PostgreSQL's `set_config` of one.
-/// Such a statement writes nothing, so [`classify`] does not count it as a
-/// write; a read-only connection refuses it all the same, since the
-/// server's read-only session is what stops a function that writes. Read
-/// under every reading of the text.
+/// WRITE`), a `SET` or `RESET` of a read-only setting
+/// (`default_transaction_read_only`, `transaction_read_only`,
+/// `tx_read_only`, `@@session.…`, quoted or not), `RESET ALL`, `DISCARD
+/// ALL`, SQLite's `PRAGMA query_only` given a value, and any call of
+/// PostgreSQL's `set_config` (bare, quoted or qualified, whatever its
+/// arguments: a name built by `||` or `format` is not read). A `U&"…"` name
+/// counts as one of them: its escapes may spell any. Such a statement writes
+/// nothing, so [`classify`] does not count it as a write; a read-only
+/// connection refuses it all the same, since the server's read-only session
+/// is what stops a function that writes. A word list is a guard, not a
+/// proof: the drivers check the session after each statement as well
+/// (D-152). Read under every reading of the text.
 pub fn leaves_read_only(statement: &str, rules: LexRules) -> bool {
-    const SETTINGS: [&str; 4] = [
+    // MySQL's `autocommit` leaves nothing by itself, but with `SET
+    // TRANSACTION` it is how a session holds a transaction of its choosing.
+    const SETTINGS: [&str; 5] = [
         "default_transaction_read_only",
         "transaction_read_only",
         "tx_read_only",
         "query_only",
+        "autocommit",
     ];
     rules.readings().into_iter().any(|rules| {
         let tokens = nested_tokens(statement, rules);
-        let named = |token: &Tok| {
-            let text = token
+        let unquoted = |token: &Tok| {
+            token
                 .text
-                .trim_matches(['"', '`', '\''])
-                .to_ascii_lowercase();
-            SETTINGS.iter().any(|setting| text.ends_with(setting))
+                .trim_matches(['"', '`', '\'', '[', ']'])
+                .to_ascii_lowercase()
+        };
+        let escaped = |token: &Tok| {
+            token.kind == TokenKind::QuotedIdent
+                && token
+                    .text
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("u&"))
+        };
+        let named = |token: &Tok| {
+            let text = matches!(
+                token.kind,
+                TokenKind::Word | TokenKind::QuotedIdent | TokenKind::String
+            );
+            escaped(token)
+                || (text
+                    && SETTINGS
+                        .iter()
+                        .any(|setting| unquoted(token).ends_with(setting)))
         };
         let read_write = tokens
             .windows(2)
             .any(|pair| pair[0].is("READ") && pair[1].is("WRITE"));
         let first = tokens.first();
-        let sets = first.is_some_and(|first| first.is_any(&["SET", "PRAGMA"]))
-            && tokens.iter().skip(1).any(&named)
-            && (!first.is_some_and(|first| first.is("PRAGMA"))
-                || tokens
-                    .iter()
-                    .any(|token| is_punct(token, "=") || is_punct(token, "(")));
-        let configured = tokens
-            .windows(2)
-            .any(|pair| pair[0].is("SET_CONFIG") && is_punct(&pair[1], "("))
-            && tokens
-                .iter()
-                .any(|token| token.kind == TokenKind::String && named(token));
-        read_write || sets || configured
+        let starts = |word: &str| first.is_some_and(|first| first.is(word));
+        let valued = tokens
+            .iter()
+            .any(|token| is_punct(token, "=") || is_punct(token, "("));
+        let sets = starts("SET") || starts("RESET") || (starts("PRAGMA") && valued);
+        let sets = sets && tokens.iter().skip(1).any(&named);
+        let resets_all = (starts("RESET") || starts("DISCARD"))
+            && tokens.get(1).is_some_and(|token| token.is("ALL"));
+        let configures = tokens.iter().any(|token| {
+            matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
+                && (unquoted(token) == "set_config" || escaped(token))
+        });
+        read_write || sets || resets_all || configures
+    })
+}
+
+/// Whether every reading of `statement` ([`LexRules::readings`]) takes it
+/// as one statement, and none holds a comment a MySQL server runs
+/// (`/*! … */`, `/*M! … */`): what a careful connection still sends when
+/// the server cannot read the statement before it runs it (MySQL's 1295,
+/// K86).
+pub fn plainly_one(statement: &str, rules: LexRules) -> bool {
+    rules.readings().into_iter().all(|rules| {
+        super::split_statements(statement, rules).len() <= 1
+            && !lex(statement, rules).iter().any(|token| {
+                let text = &statement[token.range.clone()];
+                rules.hash_comments
+                    && token.kind == TokenKind::BlockComment
+                    && ["/*!", "/*M!", "/*m!"]
+                        .iter()
+                        .any(|marker| text.starts_with(marker))
+            })
     })
 }
 
@@ -1579,6 +1623,15 @@ mod tests {
             let class = classify(comment, my);
             assert!(class.writes && class.destructive, "{comment}: {class:?}");
         }
+        // A comment MySQL runs ends at the `*/` outside its strings: the
+        // DELETE is in it, its `;` too (K86, second pass).
+        for hidden in [
+            "select 1 /*! , '*/' ; delete from t; -- ' */",
+            "select 1 /*!50000 , '*/' ; delete from t; -- ' */",
+        ] {
+            let class = classify(hidden, my);
+            assert!(class.writes && class.destructive, "{hidden}: {class:?}");
+        }
         // What no setting reads otherwise is as before.
         for (sql, rules) in [
             ("select 'it\\'s'", my),
@@ -1612,6 +1665,35 @@ mod tests {
             ("SET SESSION tx_read_only = OFF", my),
             ("pragma query_only = 0", lite),
             ("PRAGMA query_only(false)", lite),
+            // The second pass (K86): any set_config, whatever names the
+            // setting; RESET and DISCARD of everything; quoted names.
+            (
+                "select set_config('default_transaction_' || 'read_only', 'off', false)",
+                pg,
+            ),
+            ("select set_config(format('%s', 'x'), 'off', false)", pg),
+            ("select set_config((select 'x'), 'off', false)", pg),
+            ("select set_config($1, 'off', false)", pg),
+            ("select \"set_config\"('a', 'b', false)", pg),
+            ("select pg_catalog.set_config('a', 'b', false)", pg),
+            ("select pg_catalog . \"set_config\" ('a', 'b', false)", pg),
+            ("select U&\"set\\005fconfig\"('a', 'b', false)", pg),
+            ("RESET ALL", pg),
+            ("reset default_transaction_read_only", pg),
+            ("RESET transaction_read_only", pg),
+            ("DISCARD ALL", pg),
+            ("SET \"default_transaction_read_only\" = off", pg),
+            ("SET U&\"default\\005ftransaction_read_only\" = off", pg),
+            ("SET @@transaction_read_only = 0", my),
+            ("set @@session.tx_read_only = 0", my),
+            ("SET /*!50000 SESSION TRANSACTION READ WRITE */", my),
+            ("set autocommit = 0", my),
+            ("SET @@session.autocommit = OFF", my),
+            ("pragma query_only = off", lite),
+            ("PRAGMA query_only = no", lite),
+            ("PRAGMA \"query_only\" = false", lite),
+            ("PRAGMA [query_only] = 0", lite),
+            ("PRAGMA main.query_only(0)", lite),
         ] {
             assert!(leaves_read_only(sql, rules), "{sql}");
         }
@@ -1623,8 +1705,40 @@ mod tests {
             ("start transaction read only", my),
             ("select @@session.transaction_read_only", my),
             ("pragma query_only", lite),
+            ("select 'set_config'", pg),
+            ("reset search_path", pg),
+            ("discard plans", pg),
+            ("select @@autocommit", my),
         ] {
             assert!(!leaves_read_only(sql, rules), "{sql}");
+        }
+    }
+
+    /// What a careful connection still sends when the server cannot read
+    /// it first (K86): one statement under every reading, and no comment
+    /// MySQL runs.
+    #[test]
+    fn plainly_one_statement_is_told() {
+        let (pg, my) = (LexRules::POSTGRES, LexRules::MYSQL);
+        for (sql, rules) in [
+            ("USE kerno", my),
+            ("LOCK TABLES t READ", my),
+            ("create procedure p() begin select 1; select 2; end", my),
+            ("vacuum t", pg),
+            ("select 1 /* plain */", my),
+        ] {
+            assert!(plainly_one(sql, rules), "{sql}");
+        }
+        for (sql, rules) in [
+            ("USE kerno /*! ; delete from t */", my),
+            ("USE kerno /*!99999 x */", my),
+            ("USE kerno /*M! x */", my),
+            ("use a; delete from t", my),
+            // `"…"` a name: its backslash escapes nothing, the `;` is SQL.
+            ("use \"a\\\"; delete from t; -- \"", my),
+            ("vacuum; delete from t", pg),
+        ] {
+            assert!(!plainly_one(sql, rules), "{sql}");
         }
     }
 }

@@ -34,6 +34,12 @@ pub struct LexRules {
     /// stay inside the statement (MySQL, SQLite triggers); otherwise only
     /// PostgreSQL's `BEGIN ATOMIC` is one.
     pub begin_blocks: bool,
+    /// MySQL and MariaDB: a comment the server may skip (`/*!50000 …`,
+    /// `/*M! …`, `/*m! …`) is run, so read as code to its end. When off, it
+    /// is skipped, and ends at its first `*/` as a plain comment does
+    /// ([`LexRules::readings`] has both). `/*! …` with no version always
+    /// runs.
+    pub versioned_comments_run: bool,
 }
 
 impl LexRules {
@@ -49,6 +55,7 @@ impl LexRules {
         question_parameters: false,
         delimiter_command: false,
         begin_blocks: false,
+        versioned_comments_run: false,
     };
 
     /// MySQL and MariaDB.
@@ -63,6 +70,7 @@ impl LexRules {
         question_parameters: true,
         delimiter_command: true,
         begin_blocks: true,
+        versioned_comments_run: true,
     };
 
     /// SQLite: `"name"` and `` `name` `` quote names, strings have no
@@ -78,6 +86,7 @@ impl LexRules {
         question_parameters: true,
         delimiter_command: false,
         begin_blocks: true,
+        versioned_comments_run: false,
     };
 
     /// Every way a server of these rules may read a text, these rules
@@ -99,6 +108,14 @@ impl LexRules {
                 ..rules
             };
             all.extend([escapes, names(self), names(escapes)]);
+            // A versioned comment run by one server is skipped by another.
+            let skipped: Vec<LexRules> = (all.iter())
+                .map(|rules| LexRules {
+                    versioned_comments_run: !rules.versioned_comments_run,
+                    ..*rules
+                })
+                .collect();
+            all.extend(skipped);
         } else if self.dollar_quotes {
             // PostgreSQL: backslashes escape in every string when off.
             all.push(LexRules {
@@ -233,7 +250,10 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
         return TokenKind::LineComment;
     }
     if byte == b'/' && peek(1) == Some(b'*') {
-        *pos = scan_block_comment(bytes, start, rules.nested_comments);
+        *pos = match executable_body(bytes, start, rules) {
+            Some(body) => scan_executable_comment(source, body, rules),
+            None => scan_block_comment(bytes, start, rules.nested_comments),
+        };
         return TokenKind::BlockComment;
     }
     if byte == b'\'' {
@@ -388,6 +408,43 @@ fn scan_block_comment(bytes: &[u8], start: usize, nested: bool) -> usize {
         } else {
             pos += 1;
         }
+    }
+    bytes.len()
+}
+
+/// Where the code of a comment the server runs starts, for the `/*` at
+/// `start`: after `/*!`, or `/*M!` / `/*m!` (MariaDB's), when these rules
+/// run it. `None` for a plain comment.
+fn executable_body(bytes: &[u8], start: usize, rules: LexRules) -> Option<usize> {
+    if !rules.hash_comments {
+        return None;
+    }
+    let (body, versioned) = match bytes.get(start + 2..start + 4) {
+        Some([b'M' | b'm', b'!']) => (start + 4, true),
+        _ if bytes.get(start + 2) == Some(&b'!') => (
+            start + 3,
+            bytes.get(start + 3).is_some_and(u8::is_ascii_digit),
+        ),
+        _ => return None,
+    };
+    (!versioned || rules.versioned_comments_run).then_some(body)
+}
+
+/// Scans the code of a comment the server runs, from `from`, to the `*/`
+/// that ends it: the first one outside the strings, names and comments of
+/// that code. MySQL 8.4 and MariaDB 11 read `select 1 /*! , '*/' */` as
+/// two columns, the second the text `*/`, and end `/*! , 2 -- x */` only
+/// at a `*/` on the next line; a comment they skip (`/*!99999 , 'x*/`)
+/// ends at its first `*/` (K86: run with each server's client, and through
+/// the driver in `kerno-mysql/tests/read_only.rs`).
+fn scan_executable_comment(source: &str, from: usize, rules: LexRules) -> usize {
+    let bytes = source.as_bytes();
+    let mut pos = from;
+    while pos < bytes.len() {
+        if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+            return pos + 2;
+        }
+        next_token(source, &mut pos, rules);
     }
     bytes.len()
 }
@@ -673,5 +730,58 @@ mod tests {
             spaced,
             [TokenKind::Word, TokenKind::Whitespace, TokenKind::Word]
         );
+    }
+
+    /// A comment MySQL runs is code to its end, as each server reads it
+    /// (K86): a `*/` in its strings, names or line comments ends nothing; a
+    /// versioned comment the server skips ends at its first `*/`.
+    #[test]
+    fn a_comment_the_server_runs_ends_where_its_code_ends() {
+        let comment = |sql: &str, rules| {
+            lex(sql, rules)
+                .into_iter()
+                .find(|token| token.kind == TokenKind::BlockComment)
+                .map(|token| sql[token.range].to_string())
+        };
+        let my = LexRules::MYSQL;
+        let skipped = LexRules {
+            versioned_comments_run: false,
+            ..my
+        };
+        for (sql, run, skip) in [
+            ("1 /*! , '*/' */ x", "/*! , '*/' */", "/*! , '*/' */"),
+            ("1 /*! , \"*/\" */ x", "/*! , \"*/\" */", "/*! , \"*/\" */"),
+            ("1 /*! , `*/` */ x", "/*! , `*/` */", "/*! , `*/` */"),
+            (
+                "1 /*! , 2 -- */\n */ x",
+                "/*! , 2 -- */\n */",
+                "/*! , 2 -- */\n */",
+            ),
+            (
+                "1 /*! , 2 /* c */ , 3 */ x",
+                "/*! , 2 /* c */ , 3 */",
+                "/*! , 2 /* c */ , 3 */",
+            ),
+            (
+                "1 /*!50000 , '*/' */ x",
+                "/*!50000 , '*/' */",
+                "/*!50000 , '*/",
+            ),
+            ("1 /*M! , '*/' */ x", "/*M! , '*/' */", "/*M! , '*/"),
+            ("1 /*m! , '*/' */ x", "/*m! , '*/' */", "/*m! , '*/"),
+            ("1 /* , '*/' */ x", "/* , '*/", "/* , '*/"),
+            ("1 /*! , 'a*/' , 5", "/*! , 'a*/' , 5", "/*! , 'a*/' , 5"),
+        ] {
+            assert_eq!(comment(sql, my).as_deref(), Some(run), "{sql:?}");
+            assert_eq!(comment(sql, skipped).as_deref(), Some(skip), "{sql:?}");
+        }
+        // Elsewhere `/*!` is a plain comment.
+        assert_eq!(
+            comment("1 /*! , '*/' */", LexRules::POSTGRES).as_deref(),
+            Some("/*! , '*/")
+        );
+        // Both ways are among the readings of MySQL's rules.
+        assert!(my.readings().contains(&skipped));
+        assert_eq!(my.readings().len(), 8);
     }
 }

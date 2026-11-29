@@ -2265,3 +2265,23 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   what would make its session able to write. The table view's raw filter refuses a `;` under any reading.
 - Tests: four unit tests, the driver test of the server's reading, five UI tests against PostgreSQL and MySQL,
   each part seen failing under its own mutation. The MCP server, named K86 in K83's docs, is K87.
+
+## 2026-11-29 — K86, second pass: the read-only session keeps itself, the server's check fails closed
+
+- A review of K86 found two holes, each proven by a test that failed on its code (D-152). The read-only session
+  could still be left: a `set_config` whose setting name was built (`'default_transaction_' || 'read_only'`),
+  quoted or qualified, `RESET ALL`, `DISCARD ALL`, or a function of the user's own that leaves it, after which
+  the next write ran on PostgreSQL and MariaDB. And the server's check failed open: MySQL runs a `/*! … */`
+  comment as code to the `*/` outside its strings, Kerno ended it at the first `*/`, the prepare refused the text
+  as a syntax error and the text protocol ran a hidden `SET … READ WRITE` and `DELETE` on a read-only connection.
+- Now the drivers check, after each statement of a session opened read-only, that the server still says so, set
+  it back and fail the statement in words when it does not ("Kerno turned it back on. Nothing more was run."),
+  for every caller; a careful connection sends nothing the server refused to read, and what it cannot read before
+  it runs (MySQL's `USE`, `BEGIN`…) only when Kerno reads it plainly as one statement; the lexer reads a comment
+  MySQL runs to its real end; the client refuses any `set_config`, `RESET ALL`, `DISCARD ALL` and `SET …
+  autocommit` on a read-only connection. 0.06 to 0.15 ms more a statement on read-only connections, nothing on
+  plain ones.
+- Tests: three new unit tests and two extended, four driver tests against PostgreSQL 17 and 9.1, MySQL 8.4, 5.5
+  to 5.7 and MariaDB 11, one on a SQLite file, three new UI tests and one extended, each part seen failing under
+  its own mutation. The MySQL introspection tests now leave out other tests' scratch objects in the fixture
+  database, as the PostgreSQL ones do.

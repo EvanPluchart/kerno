@@ -146,6 +146,47 @@ async fn read_only_files_and_connections() {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+/// K86, second pass (D-152): a read-only connection opens the file
+/// read-only, which no statement changes: after `PRAGMA query_only` set off
+/// in every spelling (sent to the session itself, past the app's refusal)
+/// a write is still refused, and so is one to a file attached afterwards.
+#[tokio::test]
+async fn a_read_only_file_stays_read_only_whatever_the_pragma() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, session) = fixture(dir.path()).await;
+    session.close().await;
+    let other = dir.path().join("other.db");
+    assert!(kerno_sqlite::new_database_file(&other).unwrap());
+    let reader = SqliteDriver.connect(&params(&file, true)).await.unwrap();
+    for pragma in [
+        "PRAGMA query_only = 0",
+        "PRAGMA query_only = off",
+        "PRAGMA query_only = false",
+        "PRAGMA query_only = no",
+        "PRAGMA query_only(0)",
+        "PRAGMA [query_only] = 0",
+        "PRAGMA \"query_only\" = 0",
+        "PRAGMA main.query_only = 0",
+    ] {
+        run(&reader, pragma).await.unwrap();
+        let error = run(&reader, "DELETE FROM customers").await.unwrap_err();
+        assert!(error.to_string().contains("readonly"), "{pragma}: {error}");
+    }
+    let attach = format!("ATTACH DATABASE '{}' AS other", other.display());
+    run(&reader, &attach).await.unwrap();
+    let error = run(&reader, "CREATE TABLE other.t (id int)")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("readonly"), "{error}");
+    reader.close().await;
+    let writer = open(&file).await.unwrap();
+    assert_eq!(
+        rows(&writer, "SELECT count(*) FROM customers").await,
+        [[Some("3".into())]]
+    );
+    writer.close().await;
+}
+
 /// Acceptance 1: a file another connection holds locked is told as such,
 /// after SQLite's wait for the lock.
 #[tokio::test]

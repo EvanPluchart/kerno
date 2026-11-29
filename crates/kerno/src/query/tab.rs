@@ -44,7 +44,7 @@ use kerno_core::environment;
 use kerno_core::schema::{DatabaseInfo, RelationKind, TableRef, TableStructure};
 use kerno_core::sql::{
     ApplyFailure, CellValue, RowChange, RowSql, StatementClass, StatementKind, TxCommand,
-    apply_edits, apply_edits_in_transaction, classify, leaves_read_only,
+    apply_edits, apply_edits_in_transaction, classify, leaves_read_only, plainly_one,
 };
 use kerno_core::sql::{
     LexRules, Param, ParamKey, ParamValue, bind_params, change_case, find_params, format_cleanly,
@@ -472,6 +472,52 @@ fn several_failure() -> Failure {
         detail: None,
         hint: Some("Run each statement on its own.".into()),
         position: None,
+    }
+}
+
+/// What a read-only or careful connection says of a statement the server
+/// cannot read before it runs it, when Kerno cannot be sure it is one
+/// statement either (K86).
+fn unreadable_failure() -> Failure {
+    Failure {
+        message: "The server cannot read this kind of statement before it runs it, and Kerno \
+                  cannot be sure it is one statement: on a read-only connection, or one whose \
+                  environment asks first, it is not sent."
+            .into(),
+        code: None,
+        detail: None,
+        hint: Some(
+            "Run it on its own, without a comment the server runs (/*! … */, /*M! … */).".into(),
+        ),
+        position: None,
+    }
+}
+
+/// What a careful connection does with the server's reading of a
+/// statement (K86).
+#[derive(Debug)]
+enum Checked {
+    /// One statement: it is sent.
+    Run,
+    /// Not sent, refused in words.
+    Refused(Failure),
+    /// Not sent: the server refused the text (a syntax error, which the
+    /// text protocol may still run), or the check failed (a lost
+    /// connection); its error is the statement's.
+    Failed(Error),
+}
+
+/// [`Checked`] from what [`kerno_core::Session::one_statement`] said of
+/// `sent`: it runs when the server takes it as one statement, or cannot
+/// read this kind before it runs it (MySQL's `USE`, `BEGIN`…) and nothing
+/// in the text can be read as more ([`plainly_one`]); never on an error.
+fn after_check(verdict: kerno_core::Result<bool>, sent: &str, rules: LexRules) -> Checked {
+    match verdict {
+        Ok(true) => Checked::Run,
+        Ok(false) => Checked::Refused(several_failure()),
+        Err(Error::Unsupported(_)) if plainly_one(sent, rules) => Checked::Run,
+        Err(Error::Unsupported(_)) => Checked::Refused(unreadable_failure()),
+        Err(error) => Checked::Failed(error),
     }
 }
 
@@ -3080,8 +3126,13 @@ impl QueryTab {
                     None => statement.sql.clone(),
                 };
                 // On a read-only or careful connection the server reads the
-                // statement first: one it takes as several is not sent
-                // (K86). A statement it cannot prepare goes on as before.
+                // statement first (K86): it runs only when the server takes
+                // it as one statement, or cannot read this kind before it
+                // runs (MySQL's `USE`, `BEGIN`…) and nothing in the text can
+                // be read as more. A text the server refused (a syntax error,
+                // which the text protocol may still run) is not sent: the
+                // check's own error is the statement's.
+                let mut refused_by_check = None;
                 if careful {
                     let check = {
                         let (session, sql) = (session.clone(), sent.clone());
@@ -3089,15 +3140,23 @@ impl QueryTab {
                             bridge::spawn(cx, async move { session.one_statement(&sql).await })
                         })
                     };
-                    let several = match check {
-                        Ok(check) => matches!(check.await, Ok(false)),
+                    let verdict = match check {
+                        Ok(check) => check.await,
                         Err(_) => return,
                     };
-                    if several {
+                    let refusal = match after_check(verdict, &sent, rules) {
+                        Checked::Run => None,
+                        Checked::Refused(failure) => Some(failure),
+                        Checked::Failed(error) => {
+                            refused_by_check = Some(error);
+                            None
+                        }
+                    };
+                    if let Some(refusal) = refusal {
                         let _ = this.update(cx, |this, cx| {
                             this.push_pane(
                                 statement.sql.clone(),
-                                Outcome::Failed(several_failure()),
+                                Outcome::Failed(refusal),
                                 None,
                                 None,
                             );
@@ -3110,23 +3169,30 @@ impl QueryTab {
                         continue;
                     }
                 }
-                let starting = {
-                    let (session, sql) = (session.clone(), sent.clone());
-                    cx.update(|_, cx| {
-                        crate::bench::sent(cx);
-                        // `exec::run` spawns the statement: it needs the runtime.
-                        bridge::spawn(
-                            cx,
-                            async move { exec::run(session, sql, RowLimit::Rows(page)) },
-                        )
-                    })
+                let mut execution = match refused_by_check {
+                    Some(error) => exec::failed(error),
+                    None => {
+                        let starting = {
+                            let (session, sql) = (session.clone(), sent.clone());
+                            cx.update(|_, cx| {
+                                crate::bench::sent(cx);
+                                // `exec::run` spawns the statement: it needs the runtime.
+                                bridge::spawn(cx, async move {
+                                    exec::run(session, sql, RowLimit::Rows(page))
+                                })
+                            })
+                        };
+                        let Ok(starting) = starting else { return };
+                        starting.await
+                    }
                 };
-                let Ok(starting) = starting else { return };
-                let mut execution = starting.await;
                 let demand = execution.demand();
                 // The pane of the result set being received.
                 let mut pane: Option<u64> = None;
                 let mut failed = false;
+                // The session turned its read-only mode back on (K86): the run
+                // stops here, whatever it was asked to do after an error.
+                let mut set_back = false;
                 while let Some(event) = execution.next().await {
                     let last = index + 1 == total;
                     let keep_going = this.update_in(cx, |this, window, cx| {
@@ -3237,6 +3303,7 @@ impl QueryTab {
                             }
                             ExecEvent::Finished(Err(error)) => {
                                 failed = true;
+                                set_back = matches!(error, Error::ReadOnly(_));
                                 this.receiving = None;
                                 // Rows that arrived before the failure stay; a
                                 // result without any goes.
@@ -3341,7 +3408,7 @@ impl QueryTab {
                 if failed {
                     any_failed = true;
                     cancelled |= status == HistoryStatus::Cancelled;
-                    if cancelled || !continue_on_error {
+                    if cancelled || !continue_on_error || set_back {
                         break;
                     }
                 }
@@ -8656,5 +8723,49 @@ impl QueryTab {
     #[cfg(test)]
     pub fn ai_inline(&self) -> Option<&Entity<super::ai_inline::AiInline>> {
         self.inline.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K86: a careful connection runs only what the server took as one
+    /// statement, or could not read and Kerno reads plainly as one; a
+    /// refusal of the server is never taken for "it will fail when run".
+    #[test]
+    fn the_server_check_fails_closed() {
+        let my = LexRules::MYSQL;
+        let unsupported = || Err(Error::Unsupported("1295".into()));
+        assert!(matches!(
+            after_check(Ok(true), "select 1", my),
+            Checked::Run
+        ));
+        assert!(matches!(
+            after_check(Ok(false), "select 1", my),
+            Checked::Refused(_)
+        ));
+        assert!(matches!(
+            after_check(unsupported(), "USE kerno", my),
+            Checked::Run
+        ));
+        for sql in ["USE kerno /*! ; delete from t */", "use a; delete from t"] {
+            assert!(
+                matches!(after_check(unsupported(), sql, my), Checked::Refused(_)),
+                "{sql}"
+            );
+        }
+        let syntax = DbError {
+            code: Some("1064 (42000)".into()),
+            ..DbError::message("You have an error in your SQL syntax")
+        };
+        assert!(matches!(
+            after_check(Err(syntax.into()), "select 1", my),
+            Checked::Failed(Error::Db(_))
+        ));
+        assert!(matches!(
+            after_check(Err(Error::Closed("gone".into())), "select 1", my),
+            Checked::Failed(Error::Closed(_))
+        ));
     }
 }

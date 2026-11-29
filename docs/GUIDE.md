@@ -664,12 +664,22 @@ from your environments as they stand:
   the switch wins; "Confirm every statement" and "Ask a second time" win over Settings ▸ Confirmations.
 
 A **read-only connection** refuses a statement that writes, and one that would make its session able to write
-(`SET … READ WRITE`, `SET default_transaction_read_only = off`, `BEGIN READ WRITE`, SQLite's `PRAGMA query_only =
-0`): the session stays read-only on the server, which is what stops a function that writes. Kerno reads each
-statement as the server will, whatever the session's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's
-`standard_conforming_strings`), and takes the most careful reading; on a read-only connection, or one whose
-environment asks first (Production), the server also reads each statement before Kerno sends it, and a text it
-takes as several statements is not sent: run them one by one.
+(`SET … READ WRITE`, `SET default_transaction_read_only = off`, `BEGIN READ WRITE`, `set_config`, `RESET ALL`,
+`DISCARD ALL`, MySQL's `SET autocommit`, SQLite's `PRAGMA query_only = 0`): the session stays read-only on the
+server, which is what stops a function that writes. Kerno reads each statement as the server will, whatever the
+session's settings (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, PostgreSQL's `standard_conforming_strings`), and takes
+the most careful reading; on a read-only connection, or one whose environment asks first (Production), the
+server also reads each statement before Kerno sends it, and a text it takes as several statements is not sent:
+run them one by one. A text the server refuses to read (a syntax error) is not sent either: its error is shown,
+the place marked, as when a statement fails. MySQL cannot read some kinds of statement before it runs them
+(`USE`, `BEGIN`, `LOCK TABLES`, `CREATE PROCEDURE`): Kerno sends them when it reads them plainly as one
+statement, else says "The server cannot read this kind of statement before it runs it": run it on its own,
+without a `/*! … */` comment.
+
+After each statement on a read-only connection, Kerno also asks the server whether the session is still
+read-only. A function of the database's own can turn that off; Kerno then turns it back on and stops there:
+"this statement turned the session's read-only mode off; Kerno turned it back on. Nothing more was run." On
+MySQL before 5.6.5 there is no read-only session to keep: only Kerno's own refusal stands.
 
 The connection dialog says under the Environment field what the chosen environment does ("Production: asks
 before every statement run from an editor, twice before any write, starts query tabs in manual commit, rolls

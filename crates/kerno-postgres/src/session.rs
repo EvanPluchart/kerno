@@ -6,7 +6,7 @@
 //! That protocol does not report column types, so statements that return
 //! rows are described first (`Parse`/`Describe`) to learn them.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -53,6 +53,12 @@ pub struct PgSession {
     /// `current_schema()`, as last read (C6).
     schema: std::sync::Mutex<Option<String>>,
     dialect: PgDialect,
+    /// Opened read-only (`default_transaction_read_only = on`): the session
+    /// keeps itself so after each statement (K86).
+    read_only: bool,
+    /// A statement whose result was let go ended without that check: the
+    /// next one makes it first.
+    unverified: AtomicBool,
 }
 
 const TX_IDLE: u8 = 0;
@@ -109,6 +115,8 @@ impl PgSession {
             database,
             schema: std::sync::Mutex::new(schema),
             dialect,
+            read_only: params.read_only,
+            unverified: AtomicBool::new(false),
         })
     }
 
@@ -135,6 +143,51 @@ impl PgSession {
                 outcome => return outcome,
             }
         }
+    }
+
+    /// On a read-only session, what the server says after a statement: when
+    /// the session (`default_transaction_read_only`) or its open transaction
+    /// (`transaction_read_only`) can write again, both are set back and the
+    /// statement fails in words ([`kerno_core::error::left_read_only`]). A
+    /// check or a repair that fails closes the session: nothing more is
+    /// sent on one that may write. In a failed transaction block nothing
+    /// runs until its end, which undoes what was set in it.
+    async fn keep_read_only(&self, link: &mut Link, earlier: bool) -> Result<()> {
+        if !self.read_only || self.tx_state() == TxState::Failed {
+            return Ok(());
+        }
+        let client = link.client.as_ref().ok_or_else(closed)?;
+        // SHOW takes no snapshot: after a BEGIN, `SET TRANSACTION ISOLATION
+        // LEVEL …` must still find no query run in the block.
+        let check = "SHOW default_transaction_read_only; SHOW transaction_read_only";
+        let left = match simple_rows(client, check).await {
+            Ok(rows) => rows.len() != 2 || rows.iter().any(|row| row.get(0) != Some("on")),
+            Err(Error::Closed(why)) => return Err(Error::Closed(why)),
+            Err(error) => return Err(self.give_up(link, &error)),
+        };
+        if !left {
+            return Ok(());
+        }
+        let repair = match self.tx_state() {
+            TxState::Idle => "SET SESSION default_transaction_read_only = on",
+            _ => "SET SESSION default_transaction_read_only = on; SET TRANSACTION READ ONLY",
+        };
+        if let Err(error) = simple_rows(client, repair).await {
+            return Err(self.give_up(link, &error));
+        }
+        Err(kerno_core::error::left_read_only(earlier))
+    }
+
+    /// Closes a read-only session whose read-only state cannot be checked or
+    /// set back, and says so.
+    fn give_up(&self, link: &mut Link, error: &Error) -> Error {
+        let why = format!(
+            "Kerno could not make sure the read-only session stays read-only ({error}), and \
+             closed it"
+        );
+        let _ = self.gone.set(DbError::message(why.clone()));
+        link.client = None;
+        Error::Closed(why)
     }
 
     fn set_tx_state(&self, state: TxState) {
@@ -517,6 +570,9 @@ impl Session for PgSession {
     async fn execute(&self, sql: &str, sink: &mut ExecSink) -> Result<()> {
         let cancels = self.cancels.load(Ordering::Acquire);
         let mut link = self.link.lock().await;
+        if self.unverified.swap(false, Ordering::AcqRel) {
+            self.keep_read_only(&mut link, true).await?;
+        }
         let effect = tx_effect(sql);
         let mut sent = false;
         let outcome = self.run(&mut link, sql, sink, cancels, &mut sent).await;
@@ -525,6 +581,8 @@ impl Session for PgSession {
             if !sent {
                 return outcome;
             }
+            // The server may still run it: the next statement checks first.
+            self.unverified.store(self.read_only, Ordering::Release);
             // The consumer left. The statement's remaining output is
             // discarded by the connection, in order, before the next
             // statement's answer is read.
@@ -558,6 +616,9 @@ impl Session for PgSession {
                 Err(error) => tracing::debug!(%error, "could not read the current schema"),
             }
         }
+        if !matches!(outcome, Err(Error::Closed(_))) {
+            self.keep_read_only(&mut link, false).await?;
+        }
         outcome
     }
 
@@ -572,8 +633,8 @@ impl Session for PgSession {
     async fn one_statement(&self, sql: &str) -> Result<bool> {
         let link = self.link.lock().await;
         let client = link.client.as_ref().ok_or_else(closed)?;
-        match client.prepare(sql).await {
-            Ok(_) => Ok(true),
+        let outcome = match client.prepare(sql).await {
+            Ok(_) => return Ok(true),
             Err(error)
                 if error.as_db_error().is_some_and(|db| {
                     db.code().code() == "42601" && db.message().contains("multiple commands")
@@ -582,7 +643,14 @@ impl Session for PgSession {
                 Ok(false)
             }
             Err(error) => Err(connect::statement_error(error)),
+        };
+        // A refused Parse aborts an open transaction block, as a failed
+        // statement does: the app does not then send the statement, which
+        // would have said so (K86).
+        if !matches!(outcome, Err(Error::Closed(_))) && self.tx_state() == TxState::Open {
+            self.set_tx_state(TxState::Failed);
         }
+        outcome
     }
 
     async fn ping(&self) -> Result<()> {

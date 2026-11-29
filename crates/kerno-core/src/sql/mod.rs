@@ -14,7 +14,7 @@ pub mod text;
 
 pub use classify::{
     NOT_A_SELECT, StatementClass, StatementKind, TxCommand, classify, leaves_read_only,
-    single_table_select,
+    plainly_one, single_table_select,
 };
 pub use complete::{
     Catalog, CatalogColumn, CatalogForeignKey, CatalogRelation, CatalogSchema, Completion,

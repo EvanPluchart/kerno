@@ -4457,6 +4457,135 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-152 — The app reads a statement as the server will, and asks the server where it matters (K86; 2026-11-29)
+
+The command line's review (D-149) found texts that the app's own reading took for one harmless statement while
+the server ran something else, through the lexer the app and the command line share (`kerno_core::sql`). That
+breaks CLAUDE.md §1 three ways: a read-only connection's client refusal, production's second confirmation, and
+the confirmation before a destructive statement. Each was run against the test servers before its fix.
+
+- **What the app read wrong, as it really was.** (1) PostgreSQL ends a `--` comment at a carriage return as well
+  as a line feed; Kerno only at a line feed. `select 1 as a -- x\r; commit; set session characteristics as
+  transaction read write; commit; delete … ; select 1\n, 2` was one SELECT to the app; through the simple query
+  protocol with `default_transaction_read_only = on` (how a read-only connection opens) the server deleted the
+  row. (2) MySQL starts a `-- ` comment at any control character after the dashes (a vertical tab, a NUL…);
+  Kerno only at a space: `update t set a = 9 --\v where id = 3` was an UPDATE with a WHERE to the app, and every
+  row to the server (no "without a WHERE" question). (3) MySQL's `ANSI_QUOTES` makes `"…"` a name, whose
+  backslash escapes nothing: the app never read that mode, so on a read-only connection with it `select 1 as
+  "a\"; set session transaction read write; delete … ; -- "` was one SELECT, and the server deleted a row (seen
+  in the UI test with the fixes taken out). (4) `NO_BACKSLASH_ESCAPES`: the MySQL session already reads
+  `@@session.sql_mode` and its backslash rule when the connection sends settings at connect (options, or
+  read-only) — the review's first probe, with the default rules, overstated this one — but not on a connection
+  with neither, so a server whose own default has that mode was misread there. (5) A script on a read-only
+  connection could hold `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE` (a SET, not a write to the
+  classifier): it ran, and the session then wrote for a function called later.
+- **The lexer reads as each server does.** PostgreSQL's `--` ends at `\r` too (`LexRules::return_ends_comments`;
+  its scanner's `non_newline` is `[^\n\r]`); MySQL's `--` starts before any control character; a vertical tab
+  is a space everywhere; MariaDB's `/*m!` is read as `/*M!` (when in doubt, as run). A `\r\n` line end is as
+  before; SQLite and MySQL end `--` at a line feed only (checked on the servers).
+- **One statement, every reading.** `LexRules::readings` lists the ways a session's settings can make the server
+  read a text (MySQL with and without backslash escapes, `"…"` a string or a name; PostgreSQL with
+  `standard_conforming_strings` on and off). `classify` takes the most severe of them for `writes` and
+  `destructive` (its kind is the session's own reading), so the app needs no knowledge of the session's modes to
+  be safe. The command line's checks use the same list (its second copy is gone). One classifier row changes:
+  MySQL `SELECT 'it\'s; DROP TABLE t'` now writes and destroys, which it does under `NO_BACKSLASH_ESCAPES`.
+- **The second line, where it matters.** On a connection that is read-only, or whose environment confirms
+  executions or writes (production always), the run loop of a query tab has the server read each statement
+  before it sends it (`Session::one_statement`, now `true` for one statement, `false` for several, an error
+  when it cannot tell): several are refused in words ("The server reads this as several statements, where Kerno
+  read one…"), marked refused; a statement the server cannot prepare for another reason (MySQL's 1295, a
+  mistake the server reports anyway) goes on as before. MySQL answers "syntax error" for several statements as
+  for one mistyped: several when a reading of the text has a `;` outside its strings. Every statement of such
+  a connection is checked, confirmed or not: one rule, no knowledge of what was asked. Not on a plain local
+  connection with no rule. Cost on localhost (debug build, `the_server_takes_one_statement_and_runs_none`): 0.16
+  ms on PostgreSQL 17, 0.26 ms on MySQL 8.4, 0.14 ms on MariaDB 11, 0.05 ms on SQLite, against §5's 150 ms to
+  first rows.
+- **The read-only session is kept.** `sql::leaves_read_only` tells a statement that would end it: a `READ
+  WRITE` transaction mode (`SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`, `SET [SESSION] TRANSACTION
+  READ WRITE`, `BEGIN` / `START TRANSACTION READ WRITE`), a `SET` of `default_transaction_read_only`,
+  `transaction_read_only` or `tx_read_only` (`@@session.` too), SQLite's `PRAGMA query_only` with a value,
+  PostgreSQL's `set_config` of one. A read-only connection refuses it in words ("would make its session able to
+  write"), as it refuses a write; the UI test then calls a function that writes, and the server refuses it.
+- **The table view's raw filter** refuses a `;` under every reading, and on MySQL a comment the server runs:
+  embedded in `SELECT … WHERE (…)` it can then end nothing (a `\r` there now ends the comment Kerno reads, so the
+  `;` after it is seen).
+- **Every caller of the classifier and the splitter goes through the fixed code**: they all call
+  `sql::classify` / `sql::split_statements` with a session's or an engine's rules. The query tab
+  (`query/tab.rs`): run a statement, a selection, a script (one path, `execute`), EXPLAIN ANALYZE (the wrapped
+  statement is classified), apply a source, export from a query, the transaction log's "writes", re-running a
+  result; the run on several connections (`multi_run.rs`, through the tab's own `execute`); the AI assistant's
+  SQL (`ai.rs`: split to insert it in the editor, classified when the user runs it, never run by itself); the
+  table view's result filters (`browse.rs`: `Query::new` and the raw filter); the connection form's bootstrap
+  statements (`connections/form.rs`, refused when they name the read-only state, `config::bootstrap_refusal`);
+  the navigator's templates and MySQL's generated DDL (`navigator/actions.rs`, `kerno-mysql` `ddl.rs`,
+  `dialect.rs`: SQL Kerno writes); the command line (`cli/run.rs`, `cli/guard.rs`). Execute script runs the
+  engine's own client on a file: refused on a read-only connection when it writes (unchanged); saved tasks are
+  the same tools. `tools/mysql_folder.rs` has a splitter of its own for dump files, not a guard.
+- **Second pass (review of K86, 2026-11-29): two holes, each run on the test servers before its fix.** (1) The
+  read-only session could still be left: `set_config` counted only when a string named the setting, so `select
+  set_config('default_transaction_' || 'read_only', 'off', false)`, a quoted or qualified `set_config`, `RESET
+  ALL`, `DISCARD ALL` and a function of the user's own that runs one went through; with the function, the write
+  after it ran on PostgreSQL and MariaDB 11. (2) The server's check failed open: an error from `one_statement`
+  let the statement run, on the idea that the run fails alike, and the two protocols do not. MySQL 8.4 and
+  MariaDB 11 run a `/*! … */` comment as code to the `*/` outside its strings, which Kerno ended at the first
+  `*/`: on a read-only connection `select 1 /*! , '*/' */ ; set session transaction read write; delete from t;
+  -- '` was one SELECT to Kerno, refused by the prepare as a syntax error (1064), and run by the text protocol:
+  the rows were deleted.
+- **The client refuses more, in words.** On a read-only connection: any call of `set_config` (bare, quoted,
+  qualified, a `U&"…"` name, whatever its arguments), `RESET ALL`, a `RESET` of a read-only setting, `DISCARD
+  ALL`, a quoted setting name, MySQL's `SET @@transaction_read_only` and `SET … autocommit` (with `SET
+  TRANSACTION` it holds a transaction of the session's choosing), SQLite's `PRAGMA query_only` in every spelling.
+  A word list is a guard, not a proof.
+- **The session keeps itself read-only: the proof.** In the drivers, where the read-only state is set at
+  connect, so every caller is covered (editor, table view, tools that run SQL, the command line): after each
+  statement of a session opened read-only, PostgreSQL reads `SHOW default_transaction_read_only; SHOW
+  transaction_read_only` (SHOW takes no snapshot: `BEGIN; SET TRANSACTION ISOLATION LEVEL …` still works after
+  it), MySQL and MariaDB `@@session.transaction_read_only` (`tx_read_only` before 5.7.20 and on MariaDB) and,
+  outside a transaction, send `SET TRANSACTION READ ONLY` in the same request: MySQL's `SET TRANSACTION READ
+  WRITE`, for the next transaction, changes no variable a check can read. When the mode was left, the session
+  sets it back (`SET SESSION default_transaction_read_only = on`, plus `SET TRANSACTION READ ONLY` in a block;
+  `SET SESSION TRANSACTION READ ONLY`) and the statement fails: "this connection is read-only: this statement
+  turned the session's read-only mode off; Kerno turned it back on. Nothing more was run." The run loop stops
+  there, with "continue on error" too. A statement whose result was let go before its end (a page of rows, a
+  cancel) is checked by the next one, which says so and is not run. A check or a repair that fails closes the
+  session. Proven on PostgreSQL 17 and 9.1, MySQL 8.4, 5.6 and 5.7, MariaDB 11 (`tests/read_only.rs` of each
+  driver): after each way tried, the server refuses a write. What the servers keep read-only by their own
+  rules, checked the same way: PostgreSQL's `RESET`, `RESET ALL`, `DISCARD ALL` (back to the session's start,
+  `-c default_transaction_read_only=on`), `SET ROLE`, `SET SESSION AUTHORIZATION`, `ALTER ROLE … SET` (read at
+  the next login, under the session's own setting); MySQL's `SET autocommit = 0`. On MySQL 8.4 a stored function
+  that sets `@@session.transaction_read_only = 0` changes the variable only, and the server kept refusing; on
+  MariaDB 11 it really leaves the mode. MySQL before 5.6.5 has no read-only session: nothing to check, the server
+  takes a write, Kerno's refusal is all there is (K22's warning). SQLite: the file opens read-only, which no
+  statement changes (`PRAGMA query_only = 0` in every spelling, a file attached afterwards: still refused), so
+  nothing is checked after each statement.
+- **What it costs** (debug build on this computer, another agent's tests running beside, `SELECT 1` 1,000 times,
+  plain → read-only): PostgreSQL 17 0.22 → 0.30 ms, 9.1 0.27 → 0.40 ms, MySQL 8.4 0.14 → 0.20 ms, MariaDB 11
+  0.12 → 0.25 ms, MySQL 5.6 0.11 → 0.20 ms, 5.7 0.12 → 0.27 ms; with the server's reading before each statement
+  (above), under 0.5 ms a statement against §5's 150 ms to first rows. Plain connections send nothing more. On
+  MySQL the check resets `ROW_COUNT()`, `FOUND_ROWS()` and what a later `SHOW WARNINGS` reads (Kerno forwards a
+  statement's own warnings before it).
+- **The check fails closed.** On a careful connection `one_statement` tells one (run), several (refused, as
+  before), or "cannot read this kind before it runs" (`Error::Unsupported`: MySQL's 1295, for `USE`, `BEGIN`,
+  `START TRANSACTION`, `SAVEPOINT`, `LOCK TABLES`, `UNLOCK TABLES`, `CREATE PROCEDURE`; MariaDB 11, PostgreSQL 17
+  and 9.1 prepare every kind Kerno sends, SQLite compiles every statement), which runs only when every reading
+  takes it as one statement and none holds a comment the server runs (`sql::plainly_one`), else is refused in
+  words. Any other error (a syntax error, a lost connection): not sent, the check's own error shown as the
+  statement's, its place marked in the editor. On PostgreSQL a refused Parse aborts an open block: the session
+  now says so. A `?` or `$1` Kerno did not fill in: the prepare takes it where it can type it, the text protocol
+  refuses it, nothing runs. The command line already ran only what the server took as one statement, through
+  the same `one_statement`: unchanged.
+- **The lexer reads a comment MySQL runs as the servers do** (`LexRules::versioned_comments_run`; MySQL's
+  readings go from 4 to 8): `/*! … */` is code to the `*/` outside its strings, names and comments; a versioned
+  one (`/*!50000`, `/*M!`, `/*m!`) is code when it runs and ends at its first `*/` when skipped, both read. Run
+  on MySQL 8.4 and MariaDB 11: `select 1 /*! , '*/' */` gives two columns, the second `*/`; `select 1 /*!99999 ,
+  'x*/ as b` one, named b; a `;` inside such a comment ends no statement (the text is one, and refused).
+- **Not done.** The session's `ANSI_QUOTES` and `standard_conforming_strings` are not read into the dialect: every
+  reading is checked instead. On MySQL a `START TRANSACTION READ WRITE` that reached the driver would not be
+  seen (no variable shows a transaction's mode): the client refuses it, and `CALL`, `PREPARE` and `EXECUTE`
+  count as writes, so no path reaches the driver with it. A procedure that leaves the mode and writes within one
+  `CALL` cannot be stopped after the statement: the client refuses every `CALL` on a read-only connection. A
+  function of the database's own that writes is stopped by the read-only session, not by Kerno.
+
 ## D-151 — JSON keys in a colour of their own; a script that stops its client before its end is refused (K85; 2026-11-28)
 
 Two choices the owner left to Kerno, made on 2026-11-28.
@@ -4542,74 +4671,6 @@ thing of the file (only blank space and comments after it) stays allowed.
 - **Not chosen.** The mark the client prints back at the end of its input (D-146's other way): it touches every
   restore command and has its own cases (a mark inside COPY data, an open quote). Refusing every `\q` and
   `quit` found without quoting: a dump whose rows hold the text `\q` would be refused.
-
-## D-152 — The app reads a statement as the server will, and asks the server where it matters (K86; 2026-11-29)
-
-The command line's review (D-149) found texts that the app's own reading took for one harmless statement while
-the server ran something else, through the lexer the app and the command line share (`kerno_core::sql`). That
-breaks CLAUDE.md §1 three ways: a read-only connection's client refusal, production's second confirmation, and
-the confirmation before a destructive statement. Each was run against the test servers before its fix.
-
-- **What the app read wrong, as it really was.** (1) PostgreSQL ends a `--` comment at a carriage return as well
-  as a line feed; Kerno only at a line feed. `select 1 as a -- x\r; commit; set session characteristics as
-  transaction read write; commit; delete … ; select 1\n, 2` was one SELECT to the app; through the simple query
-  protocol with `default_transaction_read_only = on` (how a read-only connection opens) the server deleted the
-  row. (2) MySQL starts a `-- ` comment at any control character after the dashes (a vertical tab, a NUL…);
-  Kerno only at a space: `update t set a = 9 --\v where id = 3` was an UPDATE with a WHERE to the app, and every
-  row to the server (no "without a WHERE" question). (3) MySQL's `ANSI_QUOTES` makes `"…"` a name, whose
-  backslash escapes nothing: the app never read that mode, so on a read-only connection with it `select 1 as
-  "a\"; set session transaction read write; delete … ; -- "` was one SELECT, and the server deleted a row (seen
-  in the UI test with the fixes taken out). (4) `NO_BACKSLASH_ESCAPES`: the MySQL session already reads
-  `@@session.sql_mode` and its backslash rule when the connection sends settings at connect (options, or
-  read-only) — the review's first probe, with the default rules, overstated this one — but not on a connection
-  with neither, so a server whose own default has that mode was misread there. (5) A script on a read-only
-  connection could hold `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE` (a SET, not a write to the
-  classifier): it ran, and the session then wrote for a function called later.
-- **The lexer reads as each server does.** PostgreSQL's `--` ends at `\r` too (`LexRules::return_ends_comments`;
-  its scanner's `non_newline` is `[^\n\r]`); MySQL's `--` starts before any control character; a vertical tab
-  is a space everywhere; MariaDB's `/*m!` is read as `/*M!` (when in doubt, as run). A `\r\n` line end is as
-  before; SQLite and MySQL end `--` at a line feed only (checked on the servers).
-- **One statement, every reading.** `LexRules::readings` lists the ways a session's settings can make the server
-  read a text (MySQL with and without backslash escapes, `"…"` a string or a name; PostgreSQL with
-  `standard_conforming_strings` on and off). `classify` takes the most severe of them for `writes` and
-  `destructive` (its kind is the session's own reading), so the app needs no knowledge of the session's modes to
-  be safe. The command line's checks use the same list (its second copy is gone). One classifier row changes:
-  MySQL `SELECT 'it\'s; DROP TABLE t'` now writes and destroys, which it does under `NO_BACKSLASH_ESCAPES`.
-- **The second line, where it matters.** On a connection that is read-only, or whose environment confirms
-  executions or writes (production always), the run loop of a query tab has the server read each statement
-  before it sends it (`Session::one_statement`, now `true` for one statement, `false` for several, an error
-  when it cannot tell): several are refused in words ("The server reads this as several statements, where Kerno
-  read one…"), marked refused; a statement the server cannot prepare for another reason (MySQL's 1295, a
-  mistake the server reports anyway) goes on as before. MySQL answers "syntax error" for several statements as
-  for one mistyped: several when a reading of the text has a `;` outside its strings. Every statement of such
-  a connection is checked, confirmed or not: one rule, no knowledge of what was asked. Not on a plain local
-  connection with no rule. Cost on localhost (debug build, `the_server_takes_one_statement_and_runs_none`): 0.16
-  ms on PostgreSQL 17, 0.26 ms on MySQL 8.4, 0.14 ms on MariaDB 11, 0.05 ms on SQLite, against §5's 150 ms to
-  first rows.
-- **The read-only session is kept.** `sql::leaves_read_only` tells a statement that would end it: a `READ
-  WRITE` transaction mode (`SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`, `SET [SESSION] TRANSACTION
-  READ WRITE`, `BEGIN` / `START TRANSACTION READ WRITE`), a `SET` of `default_transaction_read_only`,
-  `transaction_read_only` or `tx_read_only` (`@@session.` too), SQLite's `PRAGMA query_only` with a value,
-  PostgreSQL's `set_config` of one. A read-only connection refuses it in words ("would make its session able to
-  write"), as it refuses a write; the UI test then calls a function that writes, and the server refuses it.
-- **The table view's raw filter** refuses a `;` under every reading, and on MySQL a comment the server runs:
-  embedded in `SELECT … WHERE (…)` it can then end nothing (a `\r` there now ends the comment Kerno reads, so the
-  `;` after it is seen).
-- **Every caller of the classifier and the splitter goes through the fixed code**: they all call
-  `sql::classify` / `sql::split_statements` with a session's or an engine's rules. The query tab
-  (`query/tab.rs`): run a statement, a selection, a script (one path, `execute`), EXPLAIN ANALYZE (the wrapped
-  statement is classified), apply a source, export from a query, the transaction log's "writes", re-running a
-  result; the run on several connections (`multi_run.rs`, through the tab's own `execute`); the AI assistant's
-  SQL (`ai.rs`: split to insert it in the editor, classified when the user runs it, never run by itself); the
-  table view's result filters (`browse.rs`: `Query::new` and the raw filter); the connection form's bootstrap
-  statements (`connections/form.rs`, refused when they name the read-only state, `config::bootstrap_refusal`);
-  the navigator's templates and MySQL's generated DDL (`navigator/actions.rs`, `kerno-mysql` `ddl.rs`,
-  `dialect.rs`: SQL Kerno writes); the command line (`cli/run.rs`, `cli/guard.rs`). Execute script runs the
-  engine's own client on a file: refused on a read-only connection when it writes (unchanged); saved tasks are
-  the same tools. `tools/mysql_folder.rs` has a splitter of its own for dump files, not a guard.
-- **Not done.** The session's `ANSI_QUOTES` and `standard_conforming_strings` are not read into the dialect: every
-  reading is checked instead. A statement the server cannot prepare (MySQL's 1295) is not checked on a careful
-  connection. A function of the database's own that writes is stopped by the read-only session, not by Kerno.
 
 ## D-150 — Old PostgreSQL servers: one engine that adapts to the server's release, from 9.1 (K84; 2026-11-28)
 

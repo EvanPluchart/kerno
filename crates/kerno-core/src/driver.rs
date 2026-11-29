@@ -125,12 +125,14 @@ pub trait Session: Send + Sync + 'static {
 
     /// Has the server read `sql` without running it: `true` when it reads one
     /// statement, `false` when it reads several, an error when it cannot
-    /// tell (it refused the text for another reason, or the engine has no
-    /// way). PostgreSQL and MySQL prepare it (a prepared statement holds
-    /// one), SQLite compiles it and checks that nothing follows. The command
-    /// line runs only what the server takes as one statement (K83, D-149);
-    /// the app checks a statement it would send unasked to a read-only or a
-    /// careful connection (K86, D-152).
+    /// tell: [`crate::Error::Unsupported`] when the server (MySQL's 1295) or
+    /// the engine has no way to read this kind of statement without running
+    /// it, the server's own error when it refused the text (a syntax error
+    /// the text protocol may well run, K86). PostgreSQL and MySQL prepare it
+    /// (a prepared statement holds one), SQLite compiles it and checks that
+    /// nothing follows. The command line runs only what the server takes as
+    /// one statement (K83, D-149); the app checks a statement it would send
+    /// unasked to a read-only or a careful connection (K86, D-152).
     async fn one_statement(&self, _sql: &str) -> Result<bool> {
         Err(crate::Error::Unsupported(
             "this engine cannot check that a text is one statement".into(),

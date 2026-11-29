@@ -311,6 +311,23 @@ pub const OLD_SERVER_TLS: &str = "the server's TLS is older than Kerno accepts";
 /// app would otherwise show nothing, it shows that sentence (K84).
 pub const LATER_RELEASE: &str = " or later; this server is ";
 
+/// What a read-only session answers for a statement that turned its
+/// read-only mode off (K86, D-152): the driver turned it back on and ran
+/// nothing more. `earlier`: the statement was one whose result was let go
+/// before it ended, and this is said by the next statement, not run.
+pub fn left_read_only(earlier: bool) -> Error {
+    Error::ReadOnly(
+        if earlier {
+            "the statement before this one turned the session's read-only mode off; Kerno \
+             turned it back on, and did not run this one."
+        } else {
+            "this statement turned the session's read-only mode off; Kerno turned it back on. \
+             Nothing more was run."
+        }
+        .into(),
+    )
+}
+
 /// Part of the driver's message when the server's release is older than
 /// the oldest Kerno supports (PostgreSQL before 9.1, K84): `<server>
 /// <this>: <what Kerno works with>`; read by [`explain`].
