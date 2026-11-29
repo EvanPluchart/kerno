@@ -100,6 +100,9 @@ const READ_BYTES: u64 = 64 << 20;
 /// The most server notices one result holds (each cut as a cell is).
 const MAX_NOTICES: usize = 20;
 
+/// The most calls running (or waiting for their connection) at once.
+const MAX_CALLS: usize = 64;
+
 /// A call's time limit when `--timeout` is not given.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -843,6 +846,22 @@ impl Server {
                     None,
                 ));
             }
+            // Each call holds its arguments (up to a line, 1 MiB) while it
+            // waits: a flood of them is answered, not queued (review of K87:
+            // 10,000 were all spawned).
+            if running.len() >= MAX_CALLS {
+                return Some(answer(
+                    id,
+                    era,
+                    json!({
+                        "content": [{ "type": "text", "text": format!(
+                            "{MAX_CALLS} calls are already running on this server: wait for \
+                             their answers before sending more."
+                        ) }],
+                        "isError": true,
+                    }),
+                ));
+            }
             running.insert(key.clone(), cancel);
         }
         let server = self.clone();
@@ -966,6 +985,10 @@ impl Server {
         let mut target = exposed.target.clone();
         // A secret store that waits on a person (a keychain dialog) cannot
         // hold the call past its time.
+        // Most of the call's time spent waiting for earlier calls is said
+        // so, not blamed on the store (review of K87: a flood of calls got the
+        // keychain's words with Kerno's own file).
+        let waited = deadline.saturating_duration_since(Instant::now()) < self.timeout / 2;
         let reading = tokio::task::spawn_blocking(move || {
             kerno
                 .secrets(&mut target, None)
@@ -974,6 +997,7 @@ impl Server {
         let (target, secrets) = match bounded(reading, deadline, cancelled.clone()).await {
             Ok(Ok(read)) => read.map_err(Bounded::Failed)?,
             Ok(Err(_)) => return Err(Bounded::Said("Kerno's secret store failed.".into())),
+            Err(Bounded::Late) if waited => return Err(Bounded::Waiting),
             Err(Bounded::Late) => return Err(Bounded::Said(secret_store_late(self.timeout))),
             Err(other) => return Err(other),
         };
@@ -1937,6 +1961,103 @@ mod tests {
         assert!(said.contains("Run it in a terminal"), "{said}");
         let late = "could not connect: the password command `op` did not finish in 10 s";
         assert_eq!(words(&Failure::Failed(late.into())), late);
+    }
+
+    /// A store that keeps reads waiting, as a keychain dialog nobody answers.
+    struct Slow;
+    impl crate::secrets::SecretStore for Slow {
+        fn get(&self, _: &str) -> crate::Result<Option<crate::config::Secret>> {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &crate::config::Secret) -> crate::Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> crate::Result<()> {
+            Ok(())
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn slow_server(timeout: Duration) -> Server {
+        let saved = SavedConnection {
+            id: "1".into(),
+            config: crate::config::ConnectionConfig {
+                name: "Shop".into(),
+                ..crate::config::ConnectionConfig::new(crate::config::Engine::Postgres)
+            },
+        };
+        let kerno = Kerno::with_store(vec![saved], Arc::new(Slow));
+        Server {
+            exposed: vec![Exposed {
+                target: kerno.find("Shop").unwrap(),
+                named: true,
+                lock: Arc::default(),
+            }],
+            kerno: Arc::new(kerno),
+            drivers: Vec::new(),
+            timeout,
+            out: Writer::start(),
+            legacy: StdMutex::new(None),
+            running: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// A flood of calls is answered past [`MAX_CALLS`], not queued.
+    #[tokio::test]
+    async fn calls_past_the_most_at_once_are_answered_at_once() {
+        let server = Arc::new(slow_server(Duration::from_secs(1)));
+        let mut calls = tokio::task::JoinSet::new();
+        let params = || {
+            let call = json!({ "name": "query", "arguments": { "connection": "Shop", "sql": "select 1" } });
+            call.as_object().unwrap().clone()
+        };
+        for at in 0..MAX_CALLS {
+            assert!(
+                server
+                    .call(json!(at), Era::Legacy, params(), &mut calls)
+                    .is_none()
+            );
+        }
+        let refused = server
+            .call(json!("one more"), Era::Legacy, params(), &mut calls)
+            .unwrap();
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("already running"), "{refused}");
+        assert_eq!(refused["result"]["isError"], json!(true));
+        calls.abort_all();
+        while calls.join_next().await.is_some() {}
+        server.out.finish();
+    }
+
+    /// A call that spent its time waiting for an earlier one says so, not
+    /// that the system's store may be asking.
+    #[tokio::test]
+    async fn a_call_that_waited_is_not_blamed_on_the_secret_store() {
+        let timeout = Duration::from_millis(600);
+        let server = slow_server(timeout);
+        let held = server.exposed[0].lock.clone().lock_owned().await;
+        let deadline = Instant::now() + timeout;
+        let (_cancel, cancelled) = watch::channel(false);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            drop(held);
+        });
+        let Err(bound) = server
+            .open(&server.exposed[0], None, deadline, cancelled)
+            .await
+        else {
+            panic!("it opened");
+        };
+        let said = bound.words(timeout);
+        assert!(
+            said.contains("An earlier call on this connection"),
+            "{said}"
+        );
+        release.await.unwrap();
+        server.out.finish();
     }
 
     /// A secret store that keeps the call waiting (a keychain dialog nobody
