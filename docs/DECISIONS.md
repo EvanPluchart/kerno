@@ -4593,8 +4593,9 @@ half, on the same core (`kerno_core::cli::run`), the design left to me.
   - A failing password command's first line of messages went to the model (one echoed a `--token=…`). The
     coordinator's decision: a tool result says only that it failed and how it ended; the command line keeps
     showing it to the person.
-  - The caps applied after the fetch: 20 rows of 25 MB took 771 MB. `QueryRequest::max_bytes` stops a read on
-    the server past 64 MB of rows (the MCP server; the command line passes none); one row is still read whole
+  - The caps applied after the fetch: 20 rows of 25 MB took 771 MB, 100,000 notices of a built-in 24 MB.
+    `QueryRequest::max_bytes` stops a read on the server past 64 MB of rows and notices (the MCP server; the
+    command line passes none); one row is still read whole
     (PostgreSQL's 1 GB field, MySQL's packet). The 100,000 bytes counted the rows only: the columns and notices
     now count, and columns whose names take half of it are refused.
   - `FOR SHARE`, `FOR KEY SHARE` and `LOCK IN SHARE MODE` were reads to the guard; MySQL takes the locks in a

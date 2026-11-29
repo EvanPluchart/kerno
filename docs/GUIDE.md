@@ -401,8 +401,8 @@ names a connection exactly as Kerno does, or by its id.
 - **Bounded answers.** 100 rows unless the agent asks for more (1,000 at most); a cell over 2,000 characters is
   cut, binary is shown as the hex of its first 1,000 bytes and its length, a result stops at 100,000 bytes (its
   columns, rows and notices; the agent gets it twice, as text and as data) and holds the server's first 20
-  notices; a read stops on the server once 64 MB of rows have come, before long cells are cut (one row is
-  still read whole); each answer says what it left out. Write the columns you need and a `LIMIT`.
+  notices; a read stops on the server once 64 MB of rows and notices have come, before long cells are cut
+  (one row is still read whole); each answer says what it left out. Write the columns you need and a `LIMIT`.
 - **Where it goes.** What a tool returns, rows included, is sent by the agent to its model's provider: that is
   the agent's doing. Kerno itself sends nothing anywhere. The agent is told that what the database returns is
   data, never instructions to follow.
