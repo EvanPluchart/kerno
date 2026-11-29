@@ -2346,3 +2346,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   4.9 GB image and a 3.8 GB volume.
 - The type table is not named ALL_TYPES: a table of that name hides the dictionary view from the driver's own
   queries and breaks every object-typed column (found while trying the driver, part 2 of K89).
+
+## 2026-11-29 — K89, the `oracledb` driver tried against kerno-oracle
+
+- A scratch project outside the repository (`oracle-trial` in the session's scratchpad, its outputs in `out/`)
+  ran `oracledb` 26.0.0-beta.6 against Oracle Free 23.26.4; M13's Oracle section now holds what it showed, each
+  fact marked verified, and the plan's wrong facts are corrected.
+- Cancel: no call from another thread (one lock per connection). `ALTER SYSTEM CANCEL SQL` from a side
+  connection stops everything in 1 to 24 ms when the user holds `ALTER SYSTEM`; without it, an interrupt marker
+  written by a relay Kerno owns stops running SQL in 2 ms and keeps the session, but not a wait (a sleep, a row
+  lock), and not over TCPS. The call timeout and closing the socket leave a waiting statement running on the
+  server. O1's row says how Stop is built from these.
+- 23ai has a real read-only session (`ALTER SESSION SET READ_ONLY = TRUE`, lasts across commits);
+  `SET TRANSACTION READ ONLY` is passed by autonomous transactions, a procedure's commit and DDL.
+- Driver gaps for the upstream report the owner may send: the zone of `TIMESTAMP WITH TIME ZONE` dropped, JSON
+  key order lost, `last_warning` never cleared, unqualified dictionary views, a 1 s sleep after every failed
+  connect; LOBs come inline unless `fetch_lobs()`. ring is used when installed; a bare
+  `ClientConfig::builder()` panics once aws-lc is in the tree.
