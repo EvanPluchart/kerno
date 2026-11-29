@@ -286,6 +286,36 @@ impl Dialect for MssqlDialect {
         None
     }
 
+    /// The login's rights in the session's database (D-158): a fixed server
+    /// or database role that writes, a database permission that writes or
+    /// runs code, or a grant on one of its objects to the user or one of its
+    /// roles (`major_id > 0`: the `public` role's grants on system objects
+    /// are reads). Not seen: a right through a certificate or an
+    /// impersonation, and what a procedure owned by another user does.
+    fn write_rights_sql(&self) -> Option<&'static str> {
+        Some(
+            "SELECT CASE \
+             WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN N'is a member of sysadmin' \
+             WHEN HAS_PERMS_BY_NAME(NULL, NULL, N'CONTROL SERVER') = 1 \
+               THEN N'has CONTROL SERVER' \
+             WHEN IS_ROLEMEMBER(N'db_owner') = 1 THEN N'is a member of db_owner' \
+             WHEN IS_ROLEMEMBER(N'db_datawriter') = 1 THEN N'is a member of db_datawriter' \
+             WHEN IS_ROLEMEMBER(N'db_ddladmin') = 1 THEN N'is a member of db_ddladmin' \
+             WHEN EXISTS (SELECT 1 FROM sys.fn_my_permissions(NULL, N'DATABASE') \
+               WHERE permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE', \
+                 N'ALTER', N'CONTROL', N'CREATE TABLE', N'CREATE PROCEDURE', \
+                 N'CREATE FUNCTION', N'CREATE VIEW', N'ALTER ANY SCHEMA')) \
+               THEN N'may write in this database' \
+             WHEN EXISTS (SELECT 1 FROM sys.database_permissions p \
+               WHERE p.state IN ('G', 'W') AND p.major_id > 0 \
+                 AND p.permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE', \
+                   N'ALTER', N'CONTROL', N'TAKE OWNERSHIP') \
+                 AND IS_MEMBER(USER_NAME(p.grantee_principal_id)) = 1) \
+               THEN N'may write to some of its objects' \
+             END",
+        )
+    }
+
     /// The rows of the heap or clustered index: what `sys.partitions` keeps,
     /// counted by the server as it writes.
     fn estimated_rows_sql(&self, table: &TableRef) -> String {

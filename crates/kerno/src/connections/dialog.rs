@@ -85,8 +85,8 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::MySql | Engine::MariaDb => "Default database (optional)",
         // A database file has no Database field: it is the file.
         Engine::Sqlite => "",
-        // S4: SQL Server's form (K88); the engine is not offered yet.
-        Engine::SqlServer => "Default database (optional)",
+        // The login's default database when empty (often master).
+        Engine::SqlServer => "the login's default (often master)",
     }
 }
 
@@ -99,10 +99,31 @@ fn url_placeholder(engine: Engine) -> &'static str {
         Engine::MariaDb => "mariadb://user:password@host:3306/database",
         // No URL fills a database file's form (sqlite:// is still to come).
         Engine::Sqlite => "",
-        // S4: no URL opens SQL Server yet (K88).
-        Engine::SqlServer => "",
+        Engine::SqlServer => "sqlserver://user:password@host:1433/database",
     }
 }
+
+/// What the password row says for a SQL Server login (D-158): where a user
+/// would look for the other ways of logging in.
+const SQL_LOGIN_ONLY: &str = "A SQL Server login and its password. Windows authentication and \
+                              Kerberos are not available in Kerno.";
+
+/// What a careful SQL Server connection says under Read-only (D-158): SQL
+/// Server has no read-only session.
+pub const SQL_SERVER_READ_ONLY: &str = "SQL Server has no read-only session: Kerno refuses what \
+                                        it reads as a write, but a function or procedure of the \
+                                        database can still write. The real limit is the login's \
+                                        rights: use a login that may only read.";
+
+/// What SQL Server's TLS tab says of the CA file (D-154).
+const SQL_SERVER_CA_FILE: &str = "For SQL Server the CA file holds one certificate (.pem, .crt \
+                                  or .der): a file of several is not read.";
+
+/// What the Entra ID choice says: what the command must print and how the
+/// token travels.
+const ENTRA_NOTE: &str = "The command prints a Microsoft Entra ID access token (the Azure CLI's \
+                          below); it is sent over TLS in place of a SQL login, and the user \
+                          field is not used.";
 
 /// What the URL field says under it: how it fills the form (K21: a first
 /// user did not see that Fill fills the fields below).
@@ -136,6 +157,8 @@ struct Inputs {
     url: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
+    /// SQL Server: the named instance.
+    instance: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
     database: Entity<InputState>,
@@ -324,6 +347,7 @@ impl ConnectionDialog {
         let url = text("", url_placeholder(form.engine));
         let host = text(&form.host, "localhost");
         let port = text(&form.port, "");
+        let instance = text(&form.instance, "default instance");
         let user = text(&form.user, "");
         let database = text(&form.database, database_placeholder(form.engine));
         let file = text(&form.file, "~/data/shop.db");
@@ -415,7 +439,20 @@ impl ConnectionDialog {
                 this.stored_password = None;
             }
         }));
-        for input in [&host, &port, &user, &password] {
+        // SQL Server: `host\INSTANCE` in Host goes to the two fields.
+        subscriptions.push(
+            cx.subscribe_in(&host, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.form.engine == Engine::SqlServer
+                    && this.inputs.host.read(cx).value().contains('\\')
+                {
+                    let mut form = this.read_form(cx);
+                    form.split_instance();
+                    this.show_form(form, window, cx);
+                }
+            }),
+        );
+        for input in [&host, &port, &instance, &user, &password] {
             subscriptions.push(cx.subscribe(input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.forget_databases(cx);
@@ -434,6 +471,7 @@ impl ConnectionDialog {
                 url,
                 host,
                 port,
+                instance,
                 user,
                 password,
                 database,
@@ -568,6 +606,7 @@ impl ConnectionDialog {
             group: value(&i.group),
             host: value(&i.host),
             port: value(&i.port),
+            instance: value(&i.instance),
             user: value(&i.user),
             password: value(&i.password),
             database: value(&i.database),
@@ -608,6 +647,7 @@ impl ConnectionDialog {
         let i = &self.inputs;
         set(&i.host, &form.host);
         set(&i.port, &form.port);
+        set(&i.instance, &form.instance);
         set(&i.user, &form.user);
         set(&i.password, &form.password);
         set(&i.database, &form.database);
@@ -1222,6 +1262,9 @@ impl ConnectionDialog {
                                     .child(engine_logo(engine, px(24.), cx)),
                             )
                             .child(div().text_sm().child(engine.label()))
+                            .when(crate::engine_logo::is_preview(engine), |this| {
+                                this.child(preview_tag(engine, cx))
+                            })
                     })),
             )
     }
@@ -1351,6 +1394,16 @@ impl ConnectionDialog {
                             Input::new(&self.inputs.host).id("conn-host"),
                             cx,
                         )))
+                        // A named instance, found through SQL Browser; also
+                        // split from `host\INSTANCE` typed in Host.
+                        .when(self.form.engine == Engine::SqlServer, |this| {
+                            this.child(div().w(px(180.)).child(self.field(
+                                "Instance",
+                                Some(Field::Instance),
+                                Input::new(&self.inputs.instance).id("conn-instance"),
+                                cx,
+                            )))
+                        })
                         .child(div().w(px(120.)).child(self.field(
                             "Port",
                             Some(Field::Port),
@@ -1412,6 +1465,9 @@ impl ConnectionDialog {
                 Switch::new("conn-read-only")
                     .label(if file_engine {
                         "Read-only: block writes here and open the file for reading only"
+                    } else if self.form.engine == Engine::SqlServer {
+                        // No read-only session on SQL Server (D-154).
+                        "Read-only: Kerno refuses here what it reads as a write"
                     } else {
                         "Read-only: block writes here and open sessions read-only on the server"
                     })
@@ -1421,6 +1477,28 @@ impl ConnectionDialog {
                         cx.notify();
                     })),
             )
+            .when(self.careful_sql_server(cx), |this| {
+                this.child(
+                    div()
+                        .id("conn-read-only-limit")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(SQL_SERVER_READ_ONLY)
+                        .test_text(SQL_SERVER_READ_ONLY),
+                )
+            })
+    }
+
+    /// A SQL Server connection that is read-only, or whose environment asks
+    /// before writes: the dialog says how far Kerno's refusal goes (D-158).
+    fn careful_sql_server(&self, cx: &App) -> bool {
+        if self.form.engine != Engine::SqlServer {
+            return false;
+        }
+        let environments = &AppState::get(cx).settings.environments;
+        let rules = &environment::environment(environments, &self.form.environment).rules;
+        self.form.read_only || rules.read_only || rules.confirm_writes_twice
     }
 
     /// Where the password comes from (J3), as DBeaver's Authentication
@@ -1433,6 +1511,7 @@ impl ConnectionDialog {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let choice = self.form.password_choice;
+        let engine = self.form.engine;
         let view = cx.entity();
         let picker = Button::new("conn-password-source")
             .outline()
@@ -1440,7 +1519,7 @@ impl ConnectionDialog {
             .dropdown_caret(true)
             .tooltip("Where the password comes from")
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                for option in PasswordChoice::ALL {
+                for option in PasswordChoice::choices(engine) {
                     let view = view.clone();
                     menu = menu.item(
                         PopupMenuItem::new(option.label(saved_in))
@@ -1452,6 +1531,13 @@ impl ConnectionDialog {
                                     cx.notify();
                                 })
                             }),
+                    );
+                }
+                // Where a user of SQL Server looks for them (D-158).
+                if engine == Engine::SqlServer {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Windows authentication and Kerberos: not available")
+                            .disabled(true),
                     );
                 }
                 menu
@@ -1488,6 +1574,7 @@ impl ConnectionDialog {
                         "Left empty, Kerno reads {file}, as the {} tools do.",
                         self.form.engine.label()
                     ),
+                    None if engine == Engine::SqlServer => SQL_LOGIN_ONLY.into(),
                     None => "Left empty, Kerno connects without a password.".into(),
                 },
                 muted,
@@ -1499,7 +1586,7 @@ impl ConnectionDialog {
                 muted,
             )
             .into_any_element(),
-            PasswordChoice::Command => h_flex()
+            PasswordChoice::Command | PasswordChoice::EntraToken => h_flex()
                 .gap_2()
                 .flex_1()
                 .child(
@@ -1570,7 +1657,7 @@ impl ConnectionDialog {
                 cx,
             ),
         );
-        if choice == PasswordChoice::Command {
+        if choice.takes_a_command_line() {
             block = block.child(Textarea::new(&self.inputs.command_args));
         }
         if let Some(message) = errors {
@@ -1629,6 +1716,9 @@ impl ConnectionDialog {
                     ),
                 };
                 block.child(note("conn-rds-tls", text, muted))
+            })
+            .when(choice == PasswordChoice::EntraToken, |block| {
+                block.child(note("conn-entra-note", ENTRA_NOTE.into(), muted))
             })
             .child(
                 h_flex()
@@ -1710,12 +1800,32 @@ impl ConnectionDialog {
         let mode = TlsMode::ALL
             .iter()
             .position(|mode| *mode == self.form.tls_mode);
-        let explanation = match self.form.tls_mode {
-            TlsMode::Disable => "Never use TLS.",
-            TlsMode::Prefer => "Use TLS when the server offers it. The certificate is not checked.",
-            TlsMode::Require => "Require TLS. The certificate is not checked.",
-            TlsMode::VerifyCa => "Require TLS and a certificate signed by a trusted authority.",
-            TlsMode::VerifyFull => "As verify-ca, and the certificate must match the host name.",
+        let sql_server = self.form.engine == Engine::SqlServer;
+        let explanation = match (self.form.tls_mode, sql_server) {
+            // What SQL Server's driver does with each level (D-154).
+            (TlsMode::Disable, true) => {
+                "Never use TLS: the login, its password included, is sent unencrypted (unless \
+                 the server forces encryption)."
+            }
+            (TlsMode::Prefer | TlsMode::Require, true) => {
+                "TLS for the whole session. The certificate is not checked."
+            }
+            (TlsMode::VerifyCa, true) => {
+                "Require TLS and a certificate signed by the CA file below or a trusted \
+                 authority. SQL Server's driver checks the host name too: verify-ca is \
+                 verify-full here."
+            }
+            (TlsMode::Disable, false) => "Never use TLS.",
+            (TlsMode::Prefer, false) => {
+                "Use TLS when the server offers it. The certificate is not checked."
+            }
+            (TlsMode::Require, false) => "Require TLS. The certificate is not checked.",
+            (TlsMode::VerifyCa, false) => {
+                "Require TLS and a certificate signed by a trusted authority."
+            }
+            (TlsMode::VerifyFull, _) => {
+                "As verify-ca, and the certificate must match the host name."
+            }
         };
         v_flex()
             .gap_3()
@@ -1737,10 +1847,24 @@ impl ConnectionDialog {
             )
             .child(
                 div()
+                    .id("conn-tls-explanation")
+                    .test_support()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(explanation),
+                    .child(explanation)
+                    .test_text(explanation),
             )
+            .when(sql_server, |this| {
+                this.child(
+                    div()
+                        .id("conn-tls-ca-one")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SQL_SERVER_CA_FILE)
+                        .test_text(SQL_SERVER_CA_FILE),
+                )
+            })
             .child(self.file_field(
                 "CA certificate",
                 Field::CaFile,
@@ -2037,7 +2161,7 @@ impl ConnectionDialog {
                         Engine::MySql | Engine::MariaDb => "connect_timeout is understood by the driver; any other option is a session variable set at session start (sql_mode, time_zone, …).",
                         // Not drawn for a database file, which takes no option.
                         Engine::Sqlite => "",
-                        Engine::SqlServer => "connect_timeout is the only option of SQL Server connections.",
+                        Engine::SqlServer => "connect_timeout is the only free option of SQL Server connections: the instance and the way of logging in are set on the General tab.",
                     }),
             ))
     }
@@ -2224,6 +2348,7 @@ fn section_of(field: Field) -> Section {
         | Field::File
         | Field::Host
         | Field::Port
+        | Field::Instance
         | Field::User
         | Field::PasswordSource
         | Field::PasswordProgram
@@ -2255,6 +2380,26 @@ fn ssh_user_placeholder(client: SshClient) -> &'static str {
         SshClient::OpenSsh => "From your SSH configuration when empty",
         SshClient::Builtin => "User on the SSH server",
     }
+}
+
+/// The small "Preview" tag of an engine card: the engine works, and part of
+/// what Kerno does for the others is still to come (D-158).
+fn preview_tag(engine: Engine, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id(SharedString::from(format!(
+            "engine-preview-{}",
+            engine_key(engine)
+        )))
+        .test_support()
+        .flex_none()
+        .px_1()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child("Preview")
 }
 
 fn engine_key(engine: Engine) -> &'static str {
@@ -2481,6 +2626,6 @@ mod tests {
         assert!(!fills_on_paste(9, "localhost"));
         assert!(!fills_on_paste(11, "postgres://"));
         // An unknown scheme: Fill says why.
-        assert!(fills_on_paste(20, "sqlserver://db:1433/x"));
+        assert!(fills_on_paste(17, "db2://db:50000/x"));
     }
 }

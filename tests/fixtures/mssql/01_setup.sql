@@ -40,3 +40,17 @@ BEGIN
     END
 END;
 GO
+-- A login that may only read `kerno` (K88 S4): what a careful connection's
+-- check of the login's rights finds without a warning (D-158).
+IF SUSER_ID(N'kerno_reader') IS NULL
+    CREATE LOGIN kerno_reader WITH PASSWORD = N'kerno_test_pw', CHECK_POLICY = OFF,
+        DEFAULT_DATABASE = kerno;
+GO
+USE kerno;
+GO
+IF USER_ID(N'kerno_reader') IS NULL
+    CREATE USER kerno_reader FOR LOGIN kerno_reader;
+GO
+IF IS_ROLEMEMBER(N'db_datareader', N'kerno_reader') = 0
+    ALTER ROLE db_datareader ADD MEMBER kerno_reader;
+GO

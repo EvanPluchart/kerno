@@ -1449,7 +1449,11 @@ mod tests {
 
     #[test]
     fn the_same_engine_keeps_the_type() {
-        for engine in Engine::ALL {
+        // SQL Server's copies are refused until part S5 (the test above).
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|engine| *engine != Engine::SqlServer)
+        {
             assert_eq!(
                 map(engine, engine, "text[]", TypeKind::Array),
                 Ok("text[]".into())

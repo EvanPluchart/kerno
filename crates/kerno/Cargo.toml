@@ -20,6 +20,7 @@ kerno-core.workspace = true
 kerno-postgres.workspace = true
 kerno-mysql.workspace = true
 kerno-sqlite.workspace = true
+kerno-mssql.workspace = true
 gpui-kit.workspace = true
 # The types of the editor's completion API; the version the UI kit uses.
 lsp-types = "=0.97.0"

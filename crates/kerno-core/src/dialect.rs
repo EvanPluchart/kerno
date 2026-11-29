@@ -142,6 +142,15 @@ pub trait Dialect: Send + Sync {
         Some("SET SESSION TRANSACTION READ ONLY")
     }
 
+    /// For a server without read-only sessions: a query whose one cell is
+    /// NULL when the login holds none of the rights Kerno knows to write,
+    /// and otherwise says which one it holds ("is a member of db_owner").
+    /// A careful connection runs it at connect and warns when the login
+    /// can write (D-158). NULL never proves the login cannot write.
+    fn write_rights_sql(&self) -> Option<&'static str> {
+        None
+    }
+
     /// `expr` as text, for matching a pattern against a column of any
     /// type. The default is the standard cast to a character string of no
     /// given length.

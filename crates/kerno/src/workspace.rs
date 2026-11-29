@@ -5904,9 +5904,18 @@ impl Workspace {
         let mut items = vec![(StatusItem::Connection, connection, None)];
         items.extend(database.map(|database| (StatusItem::Database, database, None)));
         if read_only {
+            // SQL Server has no read-only session: a login that can write
+            // stays said here after its notice is gone (D-158).
+            let login_writes = (self.active_open())
+                .and_then(|tab| tab.connection(cx))
+                .is_some_and(|id| self.connections.read(cx).writes_because(&id).is_some());
             items.push((
                 StatusItem::ReadOnly,
-                "read-only".into(),
+                if login_writes {
+                    "read-only, but the login can write".into()
+                } else {
+                    "read-only".into()
+                },
                 Some(theme.warning),
             ));
         }

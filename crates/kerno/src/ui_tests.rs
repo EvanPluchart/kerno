@@ -83,6 +83,7 @@ mod k86;
 mod k87;
 mod legacy;
 mod menus;
+mod mssql;
 mod multi_run;
 mod mysql_folder;
 mod open_url;
@@ -160,7 +161,8 @@ fn open(cx: &mut TestAppContext, storage: Arc<Storage>) -> Fixture {
         let drivers = Drivers::default()
             .with(kerno_postgres::PostgresDriver)
             .with(kerno_mysql::MysqlDriver)
-            .with(kerno_sqlite::SqliteDriver);
+            .with(kerno_sqlite::SqliteDriver)
+            .with(kerno_mssql::MssqlDriver);
         // No user known_hosts: tests never read the developer's SSH files.
         let connections = cx.new(|_| Connections::new(saved, drivers, None));
         let tabs = storage.tabs().unwrap();
@@ -1982,8 +1984,9 @@ fn on_database(engine: Engine, database: Option<&str>, sql: &str) -> String {
             let session = match engine {
                 Engine::Postgres => kerno_postgres::PostgresDriver.connect(&params).await,
                 Engine::MySql | Engine::MariaDb => kerno_mysql::MysqlDriver.connect(&params).await,
-                kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-                    unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+                Engine::SqlServer => kerno_mssql::MssqlDriver.connect(&params).await,
+                kerno_core::Engine::Sqlite => {
+                    unreachable!("these tests run on servers")
                 }
             }
             .expect("the test server");
@@ -2003,8 +2006,17 @@ fn on_database(engine: Engine, database: Option<&str>, sql: &str) -> String {
                      LEFT(INFO, 120)) SEPARATOR '\\n') FROM information_schema.processlist \
                      WHERE ID <> CONNECTION_ID()",
                 ),
-                kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-                    unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+                Engine::SqlServer => (
+                    "SET LOCK_TIMEOUT 15000",
+                    "SELECT STRING_AGG(CONCAT_WS(' | ', s.session_id, s.login_name, \
+                     DB_NAME(s.database_id), r.status, LEFT(t.text, 120)), CHAR(10)) \
+                     FROM sys.dm_exec_sessions s \
+                     LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id \
+                     OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+                     WHERE s.is_user_process = 1 AND s.session_id <> @@SPID",
+                ),
+                kerno_core::Engine::Sqlite => {
+                    unreachable!("these tests run on servers")
                 }
             };
             kerno_core::exec::collect(session.clone(), timeout)
@@ -2068,8 +2080,13 @@ fn running_on_server(engine: Engine, marker: &str) -> bool {
             "SELECT count(*) FROM information_schema.processlist WHERE COMMAND = 'Query' \
              AND INFO LIKE '%{marker}%' AND ID <> CONNECTION_ID()"
         ),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-            unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+        Engine::SqlServer => format!(
+            "SELECT count(*) FROM sys.dm_exec_requests r \
+             CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+             WHERE t.text LIKE '%{marker}%' AND r.session_id <> @@SPID"
+        ),
+        kerno_core::Engine::Sqlite => {
+            unreachable!("these tests run on servers")
         }
     };
     on_server(engine, &sql) != "0"

@@ -52,23 +52,87 @@ impl futures_util::io::AsyncWrite for Stream {
 /// A client on a connection Kerno opened.
 pub(crate) type MssqlClient = Client<Stream>;
 
-/// Reads the driver options: `connect_timeout` (seconds) only.
-fn timeout(params: &ConnectParams) -> Result<Duration> {
-    let mut timeout = DEFAULT_CONNECT_TIMEOUT;
+/// The options of a SQL Server connection (D-158): `connect_timeout`
+/// (seconds), `instance` (a named instance, found through SQL Browser) and
+/// `authentication` (`sql-login`, the default, or `entra-id-token`: the
+/// password is a Microsoft Entra ID access token, from a command).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) timeout: Duration,
+    pub(crate) instance: Option<String>,
+    pub(crate) entra_token: bool,
+}
+
+/// The option that names a named instance (`host\INSTANCE`).
+pub const INSTANCE_OPTION: &str = "instance";
+/// The option that says how the login is made.
+pub const AUTHENTICATION_OPTION: &str = "authentication";
+/// [`AUTHENTICATION_OPTION`]'s value for an Entra ID access token.
+pub const ENTRA_ID_TOKEN: &str = "entra-id-token";
+
+/// SQL Server's standard port. With an instance name it means "ask SQL
+/// Browser"; another port is the instance's own and skips SQL Browser, as
+/// ADO.NET does.
+const DEFAULT_PORT: u16 = 1433;
+
+/// Reads the driver options; any other key is refused with its name.
+pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
+    let mut options = Options {
+        timeout: DEFAULT_CONNECT_TIMEOUT,
+        instance: None,
+        entra_token: false,
+    };
     for (key, value) in &params.options {
-        if key != "connect_timeout" {
-            return Err(Error::Config(format!(
-                "\"{key}\" is not an option of SQL Server connections (only connect_timeout)"
-            )));
+        match key.as_str() {
+            "connect_timeout" => {
+                let seconds: u64 = value.parse().map_err(|_| {
+                    Error::Config(format!(
+                        "connect_timeout must be a number of seconds, not \"{value}\""
+                    ))
+                })?;
+                options.timeout = Duration::from_secs(seconds.max(1));
+            }
+            INSTANCE_OPTION => {
+                options.instance = Some(value.trim().to_string()).filter(|name| !name.is_empty());
+            }
+            AUTHENTICATION_OPTION => match value.as_str() {
+                "sql-login" => {}
+                ENTRA_ID_TOKEN => options.entra_token = true,
+                other => {
+                    return Err(Error::Config(format!(
+                        "\"{other}\" is not a way to log in to SQL Server here (sql-login or \
+                         {ENTRA_ID_TOKEN})"
+                    )));
+                }
+            },
+            _ => {
+                return Err(Error::Config(format!(
+                    "\"{key}\" is not an option of SQL Server connections (connect_timeout, \
+                     instance and authentication are)"
+                )));
+            }
         }
-        let seconds: u64 = value.parse().map_err(|_| {
-            Error::Config(format!(
-                "connect_timeout must be a number of seconds, not \"{value}\""
-            ))
-        })?;
-        timeout = Duration::from_secs(seconds.max(1));
     }
-    Ok(timeout)
+    if options.instance.is_some() && params.tunnel.is_some() && params.port == DEFAULT_PORT {
+        return Err(Error::Config(
+            "a named instance is found through SQL Browser, which an SSH tunnel cannot reach: \
+             give the instance's port instead and leave the instance name empty"
+                .into(),
+        ));
+    }
+    if options.entra_token && params.tls.mode == TlsMode::Disable {
+        return Err(Error::Config(
+            "an Entra ID token is sent over TLS only: choose another mode than disable on the \
+             SSL / TLS tab"
+                .into(),
+        ));
+    }
+    Ok(options)
+}
+
+/// Whether the port of the named instance is asked of SQL Browser.
+fn uses_browser(params: &ConnectParams, options: &Options) -> bool {
+    options.instance.is_some() && params.port == DEFAULT_PORT && params.tunnel.is_none()
 }
 
 /// tiberius's settings for `params`. TLS (DBeaver and ADO.NET's `Encrypt`
@@ -83,18 +147,30 @@ fn timeout(params: &ConnectParams) -> Result<Duration> {
 ///
 /// The CA file holds one certificate (`.pem`, `.crt` or `.der`): tiberius
 /// reads no bundle.
-pub(crate) fn config(params: &ConnectParams) -> Result<Config> {
+pub(crate) fn config(params: &ConnectParams, options: &Options) -> Result<Config> {
     let mut config = Config::new();
     // The certificate and the login name the database host, also through a
     // tunnel, whose entrance is where the socket goes.
     config.host(&params.host);
-    config.port(params.port);
+    // No port: tiberius asks SQL Browser (UDP 1434) for the instance's.
+    // With a port of its own the name is not sent at all: the server
+    // compares the one in the pre-login with its own and closes the
+    // connection when they differ (seen with the default instance).
+    match &options.instance {
+        Some(instance) if uses_browser(params, options) => config.instance_name(instance),
+        _ => config.port(params.port),
+    }
     config.application_name("Kerno");
     if let Some(database) = params.database.as_deref().filter(|db| !db.is_empty()) {
         config.database(database);
     }
     let password = params.password.as_ref().ok_or(Error::PasswordRequired)?;
-    config.authentication(AuthMethod::sql_server(&params.user, password.expose()));
+    config.authentication(if options.entra_token {
+        // The token names who logs in: the user field is not sent.
+        AuthMethod::aad_token(password.expose().trim())
+    } else {
+        AuthMethod::sql_server(&params.user, password.expose())
+    });
     let tls = &params.tls;
     match tls.mode {
         TlsMode::Disable => config.encryption(EncryptionLevel::NotSupported),
@@ -130,20 +206,30 @@ pub(crate) fn config(params: &ConnectParams) -> Result<Config> {
 /// Opens the connection and logs in.
 pub(crate) async fn open(params: &ConnectParams) -> Result<MssqlClient> {
     kerno_core::install_tls_provider();
-    let wait = timeout(params)?;
-    let config = config(params)?;
+    let options = options(params)?;
+    let wait = options.timeout;
+    let config = config(params, &options)?;
     let tls = params.tls.mode != TlsMode::Disable;
     let attempt = async {
-        let (host, port) = match &params.tunnel {
-            None => (params.host.clone(), params.port),
-            Some(tunnel) => {
-                let entrance = tunnel.forward_once(&params.host, params.port).await?;
-                (entrance.ip().to_string(), entrance.port())
-            }
+        let tcp = if uses_browser(params, &options) {
+            use tiberius::SqlBrowser as _;
+            TcpStream::connect_named(&config)
+                .await
+                .map_err(|error| browser_error(error, params, &options))?
+        } else {
+            let (host, port) = match &params.tunnel {
+                None => (params.host.clone(), params.port),
+                Some(tunnel) => {
+                    let entrance = tunnel.forward_once(&params.host, params.port).await?;
+                    (entrance.ip().to_string(), entrance.port())
+                }
+            };
+            TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|error| {
+                    Error::Connect(format!("{}:{}: {error}", params.host, params.port))
+                })?
         };
-        let tcp = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|error| Error::Connect(format!("{}:{}: {error}", params.host, params.port)))?;
         tcp.set_nodelay(true)
             .map_err(|error| Error::io("could not set up the connection", error))?;
         Client::connect(config, Stream(tcp))
@@ -158,6 +244,26 @@ pub(crate) async fn open(params: &ConnectParams) -> Result<MssqlClient> {
             params.port,
             wait.as_secs()
         ))),
+    }
+}
+
+/// A failure while SQL Browser is asked for a named instance's port: no
+/// answer within its second (the service is off, a firewall drops UDP 1434,
+/// or the instance does not exist), or the host cannot be reached.
+fn browser_error(
+    error: tiberius::error::Error,
+    params: &ConnectParams,
+    options: &Options,
+) -> Error {
+    let instance = options.instance.as_deref().unwrap_or_default();
+    match error {
+        tiberius::error::Error::Conversion(_) => Error::Connect(format!(
+            "SQL Browser on {} did not give the port of the instance {instance} (it answers on \
+             UDP port 1434): check that the SQL Server Browser service runs and the instance's \
+             name, or give the instance's port and leave the instance name empty",
+            params.host
+        )),
+        other => Error::Connect(format!("{}\\{instance}: {other}", params.host)),
     }
 }
 
@@ -225,12 +331,37 @@ mod tests {
     }
 
     #[test]
-    fn only_the_connect_timeout_is_an_option() {
+    fn the_options_are_the_timeout_the_instance_and_the_login() {
         let mut params = params();
         params.options.insert("connect_timeout".into(), "3".into());
-        assert_eq!(timeout(&params).unwrap(), Duration::from_secs(3));
+        params
+            .options
+            .insert(INSTANCE_OPTION.into(), "SQLEXPRESS".into());
+        let read = options(&params).unwrap();
+        assert_eq!(read.timeout, Duration::from_secs(3));
+        assert_eq!(read.instance.as_deref(), Some("SQLEXPRESS"));
+        assert!(!read.entra_token);
+        // The test server's port is not 1433: it is the instance's own.
+        assert!(!uses_browser(&params, &read));
+        params.port = DEFAULT_PORT;
+        assert!(uses_browser(&params, &read));
+        params
+            .options
+            .insert(AUTHENTICATION_OPTION.into(), ENTRA_ID_TOKEN.into());
+        params.tls.mode = TlsMode::Require;
+        assert!(options(&params).unwrap().entra_token);
+        // A token is never sent in the clear.
+        params.tls.mode = TlsMode::Disable;
+        let refused = options(&params).unwrap_err().to_string();
+        assert!(refused.contains("over TLS only"), "{refused}");
+        params.tls.mode = TlsMode::Require;
+        params
+            .options
+            .insert(AUTHENTICATION_OPTION.into(), "windows".into());
+        assert!(matches!(options(&params), Err(Error::Config(_))));
+        params.options.remove(AUTHENTICATION_OPTION);
         params.options.insert("sql_mode".into(), "x".into());
-        assert!(matches!(timeout(&params), Err(Error::Config(_))));
+        assert!(matches!(options(&params), Err(Error::Config(_))));
     }
 
     #[test]
@@ -239,7 +370,11 @@ mod tests {
             password: None,
             ..params()
         };
-        assert!(matches!(config(&params), Err(Error::PasswordRequired)));
+        let options = options(&params).unwrap();
+        assert!(matches!(
+            config(&params, &options),
+            Err(Error::PasswordRequired)
+        ));
     }
 
     #[test]

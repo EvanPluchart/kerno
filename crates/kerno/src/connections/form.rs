@@ -19,6 +19,7 @@ pub enum Field {
     File,
     Host,
     Port,
+    Instance,
     User,
     PasswordSource,
     PasswordProgram,
@@ -108,16 +109,46 @@ pub enum PasswordChoice {
     RdsIam,
     /// `op read`.
     OnePassword,
+    /// SQL Server: a Microsoft Entra ID access token printed by a command
+    /// (`az account get-access-token …`), sent instead of a SQL login.
+    EntraToken,
 }
 
+/// The command the Entra ID choice starts with: the Azure CLI's token for
+/// Azure SQL (the user may change it).
+pub const ENTRA_TOKEN_COMMAND: (&str, &[&str]) = (
+    "az",
+    &[
+        "account",
+        "get-access-token",
+        "--resource",
+        "https://database.windows.net/",
+        "--query",
+        "accessToken",
+        "-o",
+        "tsv",
+    ],
+);
+
 impl PasswordChoice {
-    pub const ALL: [PasswordChoice; 5] = [
+    pub const ALL: [PasswordChoice; 6] = [
         Self::Keychain,
         Self::Ask,
         Self::Command,
         Self::RdsIam,
         Self::OnePassword,
+        Self::EntraToken,
     ];
+
+    /// The choices a connection to `engine` has: AWS RDS IAM is
+    /// PostgreSQL's and MySQL's, the Entra ID token SQL Server's.
+    pub fn choices(engine: Engine) -> impl Iterator<Item = PasswordChoice> {
+        Self::ALL.into_iter().filter(move |choice| match choice {
+            Self::RdsIam => engine != Engine::SqlServer,
+            Self::EntraToken => engine == Engine::SqlServer,
+            _ => true,
+        })
+    }
 
     /// The label; `saved_in` names where saved secrets are ("Kerno's
     /// file", "macOS Keychain"), `None` when they are in memory only.
@@ -128,12 +159,21 @@ impl PasswordChoice {
             Self::Command => "Command",
             Self::RdsIam => "AWS RDS IAM",
             Self::OnePassword => "1Password",
+            Self::EntraToken => "Entra ID token from a command",
         }
     }
 
     /// Whether a program prints the password.
     pub fn runs_a_command(self) -> bool {
-        matches!(self, Self::Command | Self::RdsIam | Self::OnePassword)
+        matches!(
+            self,
+            Self::Command | Self::RdsIam | Self::OnePassword | Self::EntraToken
+        )
+    }
+
+    /// Whether the user writes the program and its arguments.
+    pub fn takes_a_command_line(self) -> bool {
+        matches!(self, Self::Command | Self::EntraToken)
     }
 }
 
@@ -148,6 +188,9 @@ pub struct ConnectionForm {
     pub environment: String,
     pub host: String,
     pub port: String,
+    /// SQL Server: a named instance (`host\INSTANCE`), found through SQL
+    /// Browser; kept as the connection's `instance` option.
+    pub instance: String,
     pub user: String,
     pub password: String,
     pub password_choice: PasswordChoice,
@@ -244,6 +287,21 @@ impl ConnectionForm {
         );
         let (mut rds_profile, mut rds_region, mut op_reference) =
             (String::new(), String::new(), String::new());
+        // SQL Server's instance and way of logging in have fields of their
+        // own: they are not listed among the free options.
+        let mut options = config.options.clone();
+        let (instance, entra) = if config.engine == Engine::SqlServer {
+            let instance = options
+                .remove(kerno_mssql::INSTANCE_OPTION)
+                .unwrap_or_default();
+            let login = options.remove(kerno_mssql::AUTHENTICATION_OPTION);
+            (
+                instance,
+                login.as_deref() == Some(kerno_mssql::ENTRA_ID_TOKEN),
+            )
+        } else {
+            (String::new(), false)
+        };
         let password_choice = match &config.password_source {
             PasswordSource::Stored if config.save_password => PasswordChoice::Keychain,
             PasswordSource::Stored => PasswordChoice::Ask,
@@ -253,7 +311,11 @@ impl ConnectionForm {
                 timeout_secs,
             } => {
                 command = (program.clone(), args.join("\n"), timeout_secs.to_string());
-                PasswordChoice::Command
+                if entra {
+                    PasswordChoice::EntraToken
+                } else {
+                    PasswordChoice::Command
+                }
             }
             PasswordSource::RdsIam { profile, region } => {
                 rds_profile = profile.clone().unwrap_or_default();
@@ -274,6 +336,7 @@ impl ConnectionForm {
             environment: config.environment.clone(),
             host: config.host.clone(),
             port: config.port.to_string(),
+            instance,
             user: config.user.clone(),
             password: secret(&secrets.password),
             password_choice,
@@ -287,8 +350,7 @@ impl ConnectionForm {
             database: config.database.clone().unwrap_or_default(),
             databases_shown: config.databases_shown,
             file: text(&config.file),
-            options: config
-                .options
+            options: options
                 .iter()
                 .map(|(key, value)| format!("{key}={value}"))
                 .collect::<Vec<_>>()
@@ -377,6 +439,33 @@ impl ConnectionForm {
         {
             self.tls_mode = TlsMode::Require;
         }
+        // An Entra ID token goes over TLS only (SQL Server's prefer is TLS
+        // already), and starts as the Azure CLI's command.
+        if choice == PasswordChoice::EntraToken {
+            if self.tls_mode == TlsMode::Disable {
+                self.tls_mode = TlsMode::Require;
+            }
+            if self.command_program.trim().is_empty() {
+                let (program, args) = ENTRA_TOKEN_COMMAND;
+                self.command_program = program.into();
+                self.command_args = args.join("\n");
+            }
+        }
+    }
+
+    /// SQL Server: `host\INSTANCE` typed or pasted in Host is split into
+    /// the host and the instance's name (the name field keeps one typed
+    /// there).
+    pub fn split_instance(&mut self) {
+        if self.engine != Engine::SqlServer {
+            return;
+        }
+        if let Some((host, instance)) = self.host.split_once('\\') {
+            if self.instance.trim().is_empty() {
+                self.instance = instance.trim().to_string();
+            }
+            self.host = host.to_string();
+        }
     }
 
     /// The password source the fields describe, unchecked.
@@ -384,7 +473,7 @@ impl ConnectionForm {
         let trimmed = |text: &str| text.trim().to_string();
         match self.password_choice {
             PasswordChoice::Keychain | PasswordChoice::Ask => PasswordSource::Stored,
-            PasswordChoice::Command => PasswordSource::Command {
+            PasswordChoice::Command | PasswordChoice::EntraToken => PasswordSource::Command {
                 program: trimmed(&self.command_program),
                 // One argument per line, kept as typed but for its line end.
                 args: self
@@ -444,9 +533,14 @@ impl ConnectionForm {
         if let Some(mode) = parsed.tls_mode {
             self.tls_mode = mode;
         }
-        if !parsed.options.is_empty() {
-            self.options = parsed
-                .options
+        let mut options = parsed.options;
+        if parsed.engine == Engine::SqlServer
+            && let Some(instance) = options.remove(kerno_mssql::INSTANCE_OPTION)
+        {
+            self.instance = instance;
+        }
+        if !options.is_empty() {
+            self.options = options
                 .iter()
                 .map(|(key, value)| format!("{key}={value}"))
                 .collect::<Vec<_>>()
@@ -476,6 +570,11 @@ impl ConnectionForm {
     pub fn build(&self) -> Result<(ConnectionConfig, Secrets), Vec<FieldError>> {
         if self.engine.is_file() {
             return self.build_file();
+        }
+        if self.engine == Engine::SqlServer && self.host.contains('\\') {
+            let mut split = self.clone();
+            split.split_instance();
+            return split.build();
         }
         let mut errors = Vec::new();
         let required = |value: &str, field: Field, what: &str, errors: &mut Vec<FieldError>| {
@@ -543,6 +642,44 @@ impl ConnectionForm {
                     Field::Options,
                     format!("\"{line}\" is not an option: write one key=value per line"),
                 )),
+            }
+        }
+        if self.engine == Engine::SqlServer {
+            for (key, field) in [
+                (kerno_mssql::INSTANCE_OPTION, "the Instance field"),
+                (kerno_mssql::AUTHENTICATION_OPTION, "Password from"),
+            ] {
+                if options.remove(key).is_some() {
+                    errors.push(error(
+                        Field::Options,
+                        format!("\"{key}\" is set with {field} on the General tab"),
+                    ));
+                }
+            }
+            let instance = self.instance.trim();
+            if !instance.is_empty() {
+                // SQL Browser answers on UDP, which no SSH tunnel carries.
+                if self.ssh_enabled && db_port == 1433 {
+                    errors.push(error(
+                        Field::Instance,
+                        "Through an SSH tunnel, give the instance's port instead of its name \
+                         (SQL Browser, which finds it, cannot be reached through a tunnel)",
+                    ));
+                }
+                options.insert(kerno_mssql::INSTANCE_OPTION.into(), instance.to_string());
+            }
+            if self.password_choice == PasswordChoice::EntraToken {
+                options.insert(
+                    kerno_mssql::AUTHENTICATION_OPTION.into(),
+                    kerno_mssql::ENTRA_ID_TOKEN.into(),
+                );
+                if self.tls_mode == TlsMode::Disable {
+                    errors.push(error(
+                        Field::PasswordSource,
+                        "An Entra ID token is sent over TLS only: choose another mode than \
+                         disable on the SSL / TLS tab",
+                    ));
+                }
             }
         }
 
@@ -762,6 +899,8 @@ impl ConnectionForm {
             options,
             auto_commit: self.auto_commit,
             // MySQL and MariaDB have no schemas: the database is the default.
+            // SQL Server has no session setting for it: the default schema
+            // is the database user's own (D-158).
             default_schema: (self.engine == Engine::Postgres)
                 .then(|| non_empty(&self.default_schema))
                 .flatten(),
@@ -1337,5 +1476,69 @@ mod tests {
             (form.host.as_str(), form.port.as_str()),
             ("localhost", "3306")
         );
+    }
+
+    /// D-158: SQL Server's instance and its way of logging in have fields
+    /// of their own. `host\INSTANCE` is split; the instance is the
+    /// `instance` option, refused through an SSH tunnel on port 1433 (SQL
+    /// Browser cannot be reached) and refused when typed among the options;
+    /// the Entra ID token is a command whose output is the token, its
+    /// `authentication` option, TLS forced. Neither shows in the options.
+    #[test]
+    fn sql_server_has_an_instance_and_an_entra_id_token() {
+        let mut form = ConnectionForm::new(Engine::Postgres);
+        form.set_engine(Engine::SqlServer);
+        assert_eq!((form.port.as_str(), form.user.as_str()), ("1433", "sa"));
+        let choices = |engine| PasswordChoice::choices(engine).collect::<Vec<_>>();
+        assert!(!choices(Engine::SqlServer).contains(&PasswordChoice::RdsIam));
+        assert!(!choices(Engine::MySql).contains(&PasswordChoice::EntraToken));
+        form.host = "db.example\\SQLEXPRESS".into();
+        let (config, _) = form.build().unwrap();
+        assert_eq!(config.host, "db.example");
+        let option = |config: &ConnectionConfig, key| config.options.get(key).cloned();
+        assert_eq!(
+            option(&config, kerno_mssql::INSTANCE_OPTION).as_deref(),
+            Some("SQLEXPRESS")
+        );
+        let back = ConnectionForm::from_saved(&config, &Secrets::default());
+        assert_eq!(
+            (back.host.as_str(), back.instance.as_str()),
+            ("db.example", "SQLEXPRESS")
+        );
+        assert_eq!(back.options, "", "not among the free options");
+
+        form.ssh_enabled = true;
+        form.ssh_host = "bastion.example".into();
+        form.ssh_user = "ops".into();
+        form.ssh_auth = SshAuthKind::Agent;
+        form.ssh_client = SshClient::Builtin;
+        assert_eq!(fields(&form.build().unwrap_err()), [Field::Instance]);
+        form.port = "14330".into();
+        form.build().unwrap();
+        form.ssh_enabled = false;
+
+        form.options = "instance=OTHER".into();
+        assert_eq!(fields(&form.build().unwrap_err()), [Field::Options]);
+        form.options.clear();
+
+        form.tls_mode = TlsMode::Disable;
+        form.set_password_choice(PasswordChoice::EntraToken);
+        assert_eq!(form.tls_mode, TlsMode::Require, "a token goes over TLS");
+        assert_eq!(form.command_program, "az");
+        let (config, secrets) = form.build().unwrap();
+        assert_eq!(
+            option(&config, kerno_mssql::AUTHENTICATION_OPTION).as_deref(),
+            Some(kerno_mssql::ENTRA_ID_TOKEN)
+        );
+        assert!(matches!(
+            &config.password_source,
+            PasswordSource::Command { program, .. } if program == "az"
+        ));
+        assert_eq!(secrets.password, None);
+        let back = ConnectionForm::from_saved(&config, &secrets);
+        assert_eq!(back.password_choice, PasswordChoice::EntraToken);
+        assert_eq!(back.options, "");
+        form.tls_mode = TlsMode::Disable;
+        assert_eq!(fields(&form.build().unwrap_err()), [Field::PasswordSource]);
     }
 }
