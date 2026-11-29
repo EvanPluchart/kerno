@@ -148,9 +148,16 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
         return false;
     };
     let holds = |list: &[&str]| words.iter().any(|word| list.iter().any(|w| word.is(w)));
+    // A locking read (`FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`)
+    // keeps writers waiting while it runs: MySQL takes its locks in a
+    // read-only session too (review of K87: an UPDATE waited 2.5 s).
+    let locks = words.windows(2).any(|pair| {
+        (pair[0].is("FOR") && (pair[1].is("SHARE") || pair[1].is("KEY")))
+            || (pair[0].is("LOCK") && pair[1].is("IN"))
+    });
     match first.text.as_str() {
         "SELECT" | "VALUES" | "TABLE" | "WITH" | "EXPLAIN" | "DESCRIBE" | "DESC" => {
-            !class.writes && !holds(&NOT_IN_A_READ)
+            !class.writes && !holds(&NOT_IN_A_READ) && !locks
         }
         // No `SHOW` writes; `SHOW CREATE TABLE` names CREATE and only reads.
         "SHOW" => !class.writes,
@@ -815,6 +822,10 @@ mod tests {
             No(NotUnderstood),
         ),
         ("select * from t for update", No(NotUnderstood)),
+        ("select * from t for share", No(NotUnderstood)),
+        ("select * from t for key share nowait", No(NotUnderstood)),
+        ("select * from t lock in share mode", No(NotUnderstood)),
+        ("select share, lock, key from t", Read),
         ("insert into t (id) values (1)", Write),
         ("insert into t select * from u", Write),
         ("update t set a = 1 where id = 2", Write),

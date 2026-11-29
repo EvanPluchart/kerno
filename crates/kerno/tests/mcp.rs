@@ -987,6 +987,9 @@ fn every_refusal_of_the_guard() {
                 (format!("select 'a\\'; delete from {s}.items where id = 2; -- '"), "only reads"),
                 (format!("DELIMITER //\nselect 1; delete from {s}.items //"), "statements"),
                 ("select * from information_schema.tables into outfile '/tmp/k87'".into(), "only reads"),
+                // Review of K87: a locking read keeps writers waiting, read-only session or not.
+                (format!("select * from {s}.items lock in share mode"), "only reads"),
+                (format!("select * from {s}.items for share"), "only reads"),
             ]),
         }
         for (sql, says) in cases {
