@@ -95,7 +95,13 @@ impl Home {
 
     /// A SQLite file of this home, saved under `name`.
     fn sqlite(&self, name: &str) -> PathBuf {
-        let file = self.dir.path().join(format!("{name}.sqlite"));
+        // Windows takes no control character in a file name; the connection keeps its name.
+        let stem = if cfg!(windows) {
+            name.replace(char::is_control, "_")
+        } else {
+            name.to_string()
+        };
+        let file = self.dir.path().join(format!("{stem}.sqlite"));
         kerno_sqlite::new_database_file(&file).unwrap();
         let config = ConnectionConfig {
             name: name.into(),

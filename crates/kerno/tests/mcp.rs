@@ -1081,7 +1081,9 @@ fn the_caps_are_said() {
     ));
     let home = Home::new();
     home.server(&target, "pg");
-    let mut mcp = home.mcp(&["--connection", "pg"]);
+    // The 450,000 notices below take more than the default 30 s on a slow machine
+    // (GitHub's Windows runner): the bound under test is the 64 MB one, not the time.
+    let mut mcp = home.mcp(&["--connection", "pg", "--timeout", "300"]);
     mcp.initialize();
     // A notice a row: a few kept, each cut, the rest counted.
     let noisy = mcp.ok(
