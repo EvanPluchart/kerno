@@ -2417,3 +2417,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   server does (`LexRules::tsql_tokens`), tested against the server for every shape.
 - The classifier: `EXEC (…)` is a statement, `NEXT VALUE FOR` and `OPENQUERY`/`OPENROWSET`/`OPENDATASOURCE` are
   writes on SQL Server (no read-only session stops them); `kerno query --write` refuses `INSERT … EXEC`.
+- The driver: what SQL Server ran after an error in a batch is shown (its last result's rows were dropped); a
+  user's `SET NOEXEC ON` no longer makes an open transaction look closed; a `money` past 2³⁹, which tiberius-ng
+  gives as an inexact float, is marked `≈` instead of shown with wrong decimals; a binary `sql_variant` is `0x…`;
+  an error inside a called procedure no longer points at a line of the user's text. Cancel, transactions, TLS,
+  secrets and the type matrix held (D-156).

@@ -190,7 +190,11 @@ fn is_tls_failure(message: &str) -> bool {
 /// position of its line in `sql` when there is one.
 pub(crate) fn server_error(token: &tiberius::error::TokenError, sql: Option<&str>) -> Error {
     // SQL Server numbers the lines of the batch from 1.
+    // A line of a procedure the text called is the procedure's, not the
+    // text's: no position, the detail says where (review of K88, D-156).
+    let procedure = Some(token.procedure()).filter(|name| !name.is_empty());
     let position = sql
+        .filter(|_| procedure.is_none())
         .zip(usize::try_from(token.line()).ok())
         .and_then(|(sql, line)| {
             let start = match line {
@@ -200,7 +204,6 @@ pub(crate) fn server_error(token: &tiberius::error::TokenError, sql: Option<&str
             };
             Some(sql[..start].chars().count() as u32 + 1)
         });
-    let procedure = Some(token.procedure()).filter(|name| !name.is_empty());
     DbError {
         message: token.message().to_string(),
         code: Some(token.code().to_string()),

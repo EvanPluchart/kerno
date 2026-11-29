@@ -630,6 +630,27 @@ async fn a_failure_points_at_its_line_and_the_session_goes_on() {
     assert!(db.message.contains("kerno_test_k88_missing"), "{db:?}");
     assert_eq!(db.position, Some(10), "the start of line 2");
     assert_eq!(one(&session, "SELECT 4").await.as_deref(), Some("4"));
+    // An error in a procedure the text calls: its line is the procedure's,
+    // not the text's (review of K88, D-156: it pointed at line 2 here).
+    exec::collect(
+        session.clone(),
+        "CREATE PROCEDURE #kerno_test_k88_fails AS\nSELECT 1\nSELECT 1/0",
+    )
+    .await
+    .unwrap();
+    let error = exec::collect(
+        session.clone(),
+        "SELECT 1\nSELECT 2\nEXEC #kerno_test_k88_fails",
+    )
+    .await
+    .expect_err("an error");
+    let db = error.db().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(db.code.as_deref(), Some("8134"));
+    assert_eq!(db.position, None, "{db:?}");
+    assert!(
+        db.detail.as_deref().is_some_and(|d| d.ends_with("line 3")),
+        "{db:?}"
+    );
     session.close().await;
 }
 
@@ -804,6 +825,87 @@ async fn kerno_ends_tokens_where_the_server_does() {
     let sql = "SELECT 0xDELETE FROM shop.customers";
     assert!(session.one_statement(sql).await.unwrap());
     assert!(!kerno_core::sql::classify(sql, rules).writes);
+    session.close().await;
+}
+
+/// Review of K88 (D-156): SQL Server goes on with a batch after most errors,
+/// and tiberius gives the first error after the whole response. What ran after
+/// it is shown, its last result whole (its row was dropped); a user's `SET
+/// NOEXEC ON` stops the session's own reading of the state, which is kept
+/// (an open transaction was said to be closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_ran_after_an_error_and_the_state_under_noexec_are_kept() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    exec::collect(
+        session.clone(),
+        "CREATE TABLE #kerno_test_k88 (a int) INSERT INTO #kerno_test_k88 VALUES (1)",
+    )
+    .await
+    .unwrap();
+    let sql = "SELECT 1 AS a\nSELECT 1/0 AS b\nUPDATE #kerno_test_k88 SET a = 2\nSELECT 3 AS c";
+    let mut execution = exec::run(session.clone(), sql.into(), RowLimit::All);
+    let (mut columns, mut rows, mut error) = (Vec::new(), 0, None);
+    while let Some(event) = execution.next().await {
+        match event {
+            ExecEvent::Columns(cols) => columns.push(cols[0].name.clone()),
+            ExecEvent::Rows(batch) => rows += batch.row_count(),
+            ExecEvent::Finished(result) => error = result.err(),
+            _ => {}
+        }
+    }
+    assert_eq!(columns, ["a", "b", "c"]);
+    assert_eq!(rows, 2, "the rows of a and c");
+    let error = error.expect("the error");
+    assert_eq!(error.db().and_then(|db| db.code.as_deref()), Some("8134"));
+    assert_eq!(
+        one(&session, "SELECT a FROM #kerno_test_k88")
+            .await
+            .as_deref(),
+        Some("2")
+    );
+    exec::collect(session.clone(), "BEGIN TRAN").await.unwrap();
+    for sql in ["SET NOEXEC ON", "SELECT 1", "SET NOEXEC OFF"] {
+        exec::collect(session.clone(), sql).await.unwrap();
+        assert_eq!(session.tx_state(), TxState::Open, "{sql}");
+        assert_eq!(session.database().as_deref(), Some("kerno"), "{sql}");
+    }
+    exec::collect(session.clone(), "ROLLBACK").await.unwrap();
+    assert_eq!(session.tx_state(), TxState::Idle);
+    session.close().await;
+}
+
+/// Review of K88 (D-156): a value Kerno cannot show exactly says so. tiberius
+/// gives `money` as a float: past about 5.5·10¹¹ it is shown `≈`; a binary
+/// value inside a `sql_variant` (a column of kind Other) as `0x…`, not as its
+/// bytes read for text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_kerno_cannot_show_exactly_says_so() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let row = rows(
+        &session,
+        "SELECT CAST(922337203685477.5807 AS money), CAST(-922337203685477.5808 AS money), \
+         CAST(123456789012.3456 AS money), CAST(214748.3647 AS smallmoney), \
+         CAST(0x0102 AS sql_variant), CAST(N'x' AS sql_variant)",
+    )
+    .await;
+    let text: Vec<&str> = row[0].iter().map(|v| v.as_deref().unwrap()).collect();
+    assert_eq!(
+        text,
+        [
+            "≈922337203685477.6",
+            "≈-922337203685477.6",
+            "123456789012.3456",
+            "214748.3647",
+            "0x0102",
+            "x"
+        ]
+    );
     session.close().await;
 }
 

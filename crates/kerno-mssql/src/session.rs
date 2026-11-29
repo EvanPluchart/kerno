@@ -149,9 +149,14 @@ async fn first_row(client: &mut MssqlClient, sql: &str) -> Result<Vec<Option<Str
 /// (`USE`). tiberius does not pass on the counts of a batch's `DONE` tokens.
 const AFTER: &str = "SELECT ROWCOUNT_BIG(), @@TRANCOUNT, XACT_STATE(), DB_NAME()";
 
-/// The state [`AFTER`] read, and the count.
-fn after(row: &[Option<String>]) -> (Option<u64>, State) {
+/// The state [`AFTER`] read, and the count; `None` when it ran not (`SET
+/// NOEXEC`, `PARSEONLY`, `FMTONLY` or `SHOWPLAN_*` set by the user: no row,
+/// or a plan), and the last state known stays (D-156).
+fn after(row: &[Option<String>]) -> Option<(Option<u64>, State)> {
     let number = |index: usize| -> Option<i64> { row.get(index)?.as_deref()?.parse().ok() };
+    if row.len() != 4 || number(1).is_none() {
+        return None;
+    }
     let tx = match (number(1), number(2)) {
         (_, Some(-1)) => TxState::Failed,
         (Some(open), _) if open > 0 => TxState::Open,
@@ -159,7 +164,7 @@ fn after(row: &[Option<String>]) -> (Option<u64>, State) {
     };
     let count = number(0).and_then(|count| u64::try_from(count).ok());
     let database = row.get(3).cloned().flatten();
-    (count, State { tx, database })
+    Some((count, State { tx, database }))
 }
 
 impl MssqlSession {
@@ -172,7 +177,7 @@ impl MssqlSession {
         )
         .await?;
         let version = version.into_iter().next().flatten().unwrap_or_default();
-        let (_, state) = after(&first_row(&mut client, AFTER).await?);
+        let (_, state) = after(&first_row(&mut client, AFTER).await?).unwrap_or_default();
         let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
         let mut part = || parts.next().unwrap_or(0);
         Ok(Self {
@@ -299,11 +304,10 @@ async fn stream(client: &mut MssqlClient, sql: &str, sink: &mut ExecSink, cancel
             () = sink.stopped() => return Ran::Interrupted,
             item = rows.try_next() => item,
         };
-        let finished = match &item {
-            Ok(Some(QueryItem::Row(_))) => false,
-            Ok(_) => true,
-            Err(_) => false,
-        };
+        // tiberius gives a batch's first error after the whole response: what
+        // the server ran after it (SQL Server goes on after most errors) came
+        // first, and the result being read is complete (D-156).
+        let finished = !matches!(&item, Ok(Some(QueryItem::Row(_))));
         if finished && let Some((pending, _, count)) = current.take() {
             if let Some(columns) = pending
                 && sink.columns(describe(&columns, None)).await.is_err()
@@ -491,8 +495,10 @@ impl Session for MssqlSession {
                 return Err(error);
             }
         };
-        let (count, state) = state;
-        self.set_state(state);
+        let count = state.and_then(|(count, state)| {
+            self.set_state(state);
+            count
+        });
         // A statement without a result set: the count the server kept.
         if let Ok(0) = outcome {
             sink.complete(count).await?;
@@ -655,12 +661,16 @@ mod tests {
         let row = |values: [Option<&str>; 4]| -> Vec<Option<String>> {
             values.iter().map(|v| v.map(str::to_string)).collect()
         };
-        let (count, state) = after(&row([Some("3"), Some("0"), Some("0"), Some("kerno")]));
+        let (count, state) = after(&row([Some("3"), Some("0"), Some("0"), Some("kerno")])).unwrap();
         assert_eq!((count, state.tx), (Some(3), TxState::Idle));
         assert_eq!(state.database.as_deref(), Some("kerno"));
-        let (_, state) = after(&row([Some("0"), Some("2"), Some("1"), None]));
+        let (_, state) = after(&row([Some("0"), Some("2"), Some("1"), None])).unwrap();
         assert_eq!(state.tx, TxState::Open);
-        let (_, state) = after(&row([Some("0"), Some("1"), Some("-1"), None]));
+        let (_, state) = after(&row([Some("0"), Some("1"), Some("-1"), None])).unwrap();
         assert_eq!(state.tx, TxState::Failed);
+        // The user's `SET NOEXEC ON` or `SHOWPLAN_XML ON`: no row, or a
+        // plan. Nothing is known: the last state stays (D-156).
+        assert!(after(&[]).is_none());
+        assert!(after(&[Some("<ShowPlanXML/>".into())]).is_none());
     }
 }

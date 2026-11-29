@@ -73,7 +73,11 @@ pub(crate) fn type_name(ty: ColumnType, first: Option<&ColumnData<'_>>) -> &'sta
 /// the bytes of a binary value, the text of any other.
 pub(crate) fn push(builder: &mut BatchBuilder, ty: ColumnType, value: &ColumnData<'_>) {
     let text = match (ty, value) {
-        (_, ColumnData::Binary(Some(bytes))) => return builder.push_bytes(bytes),
+        // A binary value inside a `sql_variant` (kind Other) is shown as
+        // T-SQL writes it, `0x…`: its bytes would be read as text (D-156).
+        (ty, ColumnData::Binary(Some(bytes))) if kind(ty) == TypeKind::Binary => {
+            return builder.push_bytes(bytes);
+        }
         (ColumnType::Money | ColumnType::Money4, value) => money(value),
         (_, value) => text(value),
     };
@@ -115,14 +119,24 @@ pub(crate) fn text(value: &ColumnData<'_>) -> Option<String> {
 }
 
 /// A `money` column's value as SQL Server prints it: four decimals.
-/// tiberius gives it as an f64 already divided by 10⁴, exact below about
-/// 9·10¹¹. ponytail: a larger money loses its last digits; ask tiberius-ng to
-/// give it as a Numeric of scale 4 if a real one ever does.
+/// tiberius gives it as an f64 already divided by 10⁴ (`raw as f64 / 1e4`),
+/// which past about 5.5·10¹¹ more than one stored value may give: the
+/// value is then shown as `≈` and the float, never as four wrong decimals
+/// (review of K88, D-156: `922337203685477.5807` read `…477.6250`).
+/// ponytail: ask tiberius-ng to give money as a Numeric of scale 4.
 fn money(value: &ColumnData<'_>) -> Option<String> {
-    match value {
-        ColumnData::F64(value) => Some(format!("{:.4}", (*value)?)),
-        other => text(other),
-    }
+    let ColumnData::F64(value) = value else {
+        return text(value);
+    };
+    let value = (*value)?;
+    // The stored values (in 10⁻⁴) that tiberius would turn into `value`.
+    let near = (value * 1e4).round() as i64;
+    let mut stored =
+        (near.saturating_sub(2)..=near.saturating_add(2)).filter(|&raw| raw as f64 / 1e4 == value);
+    Some(match (stored.next(), stored.next()) {
+        (Some(raw), None) => numeric(Numeric::new_with_scale(i128::from(raw), 4)),
+        _ => format!("≈{value:?}"),
+    })
 }
 
 /// `-12.340`: the digits of the value with the point `scale` from the end.
@@ -289,5 +303,39 @@ mod tests {
             money(&ColumnData::F64(Some(12.5))).as_deref(),
             Some("12.5000")
         );
+    }
+
+    /// Review of K88 (D-156): a money tiberius cannot give exactly is shown
+    /// as approximate, never with four wrong decimals.
+    #[test]
+    fn a_money_is_exact_or_says_it_is_not() {
+        // What tiberius-ng 0.13.2 makes of the stored 64-bit value.
+        let shown = |raw: i64| money(&ColumnData::F64(Some(raw as f64 / 1e4))).unwrap();
+        let exact = |raw: i64| numeric(Numeric::new_with_scale(i128::from(raw), 4));
+        assert_eq!(shown(i64::MAX), "≈922337203685477.6");
+        assert_eq!(shown(i64::MIN), "≈-922337203685477.6");
+        assert_eq!(shown(1_234_567_890_123_456), "123456789012.3456");
+        assert_eq!(shown(-5), "-0.0005");
+        for start in [
+            0,
+            5_497_558_138_860_000,
+            8_000_000_000_000_000,
+            -9_007_199_254_740_000,
+        ] {
+            let mut approximate = 0;
+            for raw in start..start + 20_000 {
+                let text = shown(raw);
+                match text.strip_prefix('≈') {
+                    Some(_) => approximate += 1,
+                    None => assert_eq!(text, exact(raw), "{raw}"),
+                }
+            }
+            // Exact while one stored value gives one float.
+            assert_eq!(
+                approximate == 0,
+                start.unsigned_abs() < 5_497_558_138_880_000,
+                "{start}"
+            );
+        }
     }
 }

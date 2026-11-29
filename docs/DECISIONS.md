@@ -4500,6 +4500,46 @@ as a read. Every finding below was one statement to the server (its plan says so
   counted as nothing, the setting staying for the session), a `CREATE VIEW` or `FUNCTION` followed by anything
   (the server refuses the batch). `CREATE SCHEMA s CREATE TABLE … GRANT …` gives no plan at all and no error:
   `one_statement` answers "not one", refused on the careful side; nothing of it ran (checked in the catalog).
+- **The driver: what the server ran after an error.** SQL Server goes on with a batch after most errors (`SELECT
+  1/0` then `UPDATE t …` updates), and tiberius-ng gives the batch's first error after the whole response. The
+  session stopped at that error with the last result set unfinished: its rows were dropped (a pane of columns and
+  no row where the server sent one). The open result set is now completed before the error is returned, so what
+  ran after the error shows, then the error.
+- **The state under the user's `SET NOEXEC ON`** (or `PARSEONLY`, `FMTONLY`, `SHOWPLAN_*`, on a connection that
+  is not careful): the session's own `SELECT ROWCOUNT_BIG(), @@TRANCOUNT, …` then returns no row (or a plan), and
+  the session took that for "no transaction, no database": an open transaction was said to be closed. Such an
+  answer now keeps the last state known.
+- **Values said exactly or marked.** tiberius-ng gives `money` as `raw as f64 / 1e4`: past 2³⁹ (about 5.5·10¹¹)
+  two stored values may give one float, and `922337203685477.5807` read `922337203685477.6250`. A money is now its
+  four decimals when exactly one stored value gives that float (searched around it), and `≈` with the float
+  otherwise. A binary value inside a `sql_variant` (a column of kind Other) was pushed as bytes and shown as text
+  (`0x0102` read as two control characters): it is `0x0102`. Not changed: a `money` inside a `sql_variant` comes
+  as a float too (`12.5`, not `12.5000`; past 2³⁹ not marked: the variant does not say it was money).
+- **An error inside a called procedure** carries the procedure's line: Kerno pointed at that line of the user's
+  text. Such an error now has no position (its detail names the procedure and its line). A line inside dynamic SQL
+  (`EXEC('…')`, `sp_executesql`) cannot be told from the batch's and is still mapped onto the text.
+- **Held, tried on the server**: a cancelled `WAITFOR` ends in about 0.1 s and the next statement runs (the
+  reconnection of D-154), twice in a row, idle, racing 30 natural ends; in an open transaction the old connection
+  is gone, its update rolled back (seen from a second session), as the notice says; a read blocked on another
+  session's lock is cancelled at once; a consumer dropped after 64 rows of the million leaves the session usable at
+  once; `kerno query` stopping a read past `--max-rows` takes 0.1 s. Transactions: `XACT_ABORT` off keeps the
+  transaction after a failed insert, on rolls it back, a doomed transaction is rolled back by the server at the
+  batch's end (3998), nested `BEGIN TRAN` and a procedure that opens or commits one (266) are followed through
+  `@@TRANCOUNT`, `IMPLICIT_TRANSACTIONS` opens one on a read. TLS: a CA that did not sign the certificate and a host
+  name the certificate does not hold are refused (tiberius always checks the name); `disable` is plain on the wire
+  (`encrypt_option` FALSE). The password is in no error text and in no `Debug` of the parameters (tiberius hides
+  it in its own). Every value of the type matrix (`decimal(38,x)`, floats at their limits, `datetime2(7)`,
+  `datetimeoffset` at ±14:00, dates of year 1, `time(7)`, `sql_variant` of eleven base types, `hierarchyid` and
+  `geography` as bytes, `xml`, `rowversion`, supplementary characters, `varchar` in Cyrillic, Japanese, Greek,
+  Chinese and Hebrew collations, 8 MB `nvarchar(max)` and 16 MB `varbinary(max)`) reads as the server holds it.
+- **Not fixed, a product decision.** A cancel asked before the statement's task holds the connection (between
+  `exec::run` and its start, or while a careful connection's server check runs) is dropped, as on every engine's
+  driver: a 4 s `WAITFOR` cancelled at once ran its 4 s. And what no reading of the text sees: a scalar function
+  may run an extended stored procedure, a CLR function anything, so `SELECT dbo.f()` may write; the other engines'
+  read-only session stops that, SQL Server has none. Options for the owner: say in the dialog that a read-only SQL
+  Server connection is only as read-only as its login, and advise a login with `db_datareader` only; check the
+  login's rights at connect (`IS_SRVROLEMEMBER`, `HAS_PERMS_BY_NAME`) and warn when it can write; run a careful
+  read inside `BEGIN TRAN … ROLLBACK` (undoes table writes, not an extended procedure's).
 
 ## D-154 — SQL Server, parts S0 and S1: the test server, the core's new engine, the driver's core (K88; 2026-11-29)
 
