@@ -2660,7 +2660,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   rights check at connect, multi-run's notes, the command line's and MCP's (they refuse such a connection).
 - Tests: kerno-core 879 (all), the Oracle driver 35 + 43, the app's Oracle, connections, sidebar, tabs,
   portability, multi-run, environments, confirmation and status tests 103, `tests/cli.rs` 33, `tests/mcp.rs` 19;
-  the new ones each seen failing under a named mutation. Not done: the headless captures.
+  the new ones each seen failing under a named mutation. Not done: the headless captures (done below).
 
 ## 2026-11-30 — K90: a fixed list of known Redis and Valkey writers behind the server's table (D-169)
 
@@ -2678,3 +2678,17 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   880 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `redis` 14, `read_sweep` twice; the app's Redis UI and
   unit tests 29/29 twice; `tests/cli.rs` 33, `tests/mcp.rs` 19. No `kerno_test:*` key left in database 3.
 
+
+## 2026-11-30 — K89: the role badge's captures, and the three surfaces no test looked at (D-168)
+
+- Headless captures, light and dark, in `docs/screenshots/final/m13-oracle-sysdba-*`: SYS AS SYSDBA in local and
+  in production (the window, the toolbar's picker open, the confirmation, armed in local), the import plan's
+  line, the dialog's sentence under Role, a long name in production.
+- Looked at and fixed: the badge's red fell to 4.0-4.6:1 on the selected row and the hovered or open toolbar
+  picker; it has its own fill now (5.42:1 light, 6.20:1 dark; the ratios per surface in D-168). A connection's
+  name shrank to four letters beside SYSDBA, Production and its state; it keeps about eight now and the state's
+  word gives way.
+- Tests for the dialog's sentence (shown, then gone with None), the multi-run picker's badge and the copy
+  dialog's target list, each seen failing under a named mutation.
+- Not done: the sidebar at its 200 px minimum (a test's drag does not move the resize handle); the tab
+  toolbars' connection selectors carry no badge (the tab above them does).

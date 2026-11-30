@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AssetSource, DevicePixels, ElementId, FontWeight, Global, Hsla,
     ImageCacheError, ImageSource, Img, InteractiveElement as _, IntoElement as _,
@@ -161,6 +162,9 @@ pub fn role_badge(
             .flex_none()
             .px_1()
             .rounded_sm()
+            // The danger colour on its own fill: on the selected row, a
+            // tab bar or a hovered or open picker it fell to 3.7-4.4:1.
+            .when(on.is_none(), |badge| badge.bg(theme.background))
             .border_1()
             .border_color(color)
             .text_xs()

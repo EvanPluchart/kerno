@@ -1184,7 +1184,11 @@ fn the_dialog_says_what_a_role_is_once_picked(cx: &mut TestAppContext) {
     assert!(!app.has(cx, "conn-oracle-role-note"), "no role yet");
     app.click(cx, "conn-oracle-role");
     app.click_label(cx, "SYSDBA");
-    assert!(app.has(cx, "conn-oracle-role-note"), "{}", app.situation(cx));
+    assert!(
+        app.has(cx, "conn-oracle-role-note"),
+        "{}",
+        app.situation(cx)
+    );
     assert!(paints(
         &app,
         cx,

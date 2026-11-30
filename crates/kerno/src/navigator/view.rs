@@ -4099,10 +4099,13 @@ impl Navigator {
                             .flex_none()
                             .child(engine_logo(config.engine, px(16.), cx)),
                     )
+                    // The name keeps a few letters beside its badges (a
+                    // role, an environment): the state's word gives way
+                    // first (D-168).
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(NAME_ROOM))
                             .truncate()
                             .child(entry.item().label.clone()),
                     )
@@ -4153,7 +4156,8 @@ impl Navigator {
                         this.child(
                             div()
                                 .id(("connection-state", at))
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(state_color)
                                 .child(state_label)
@@ -4597,6 +4601,9 @@ fn name_of(node: &Node) -> String {
 
 /// The height of every row of the tree.
 const ROW_HEIGHT: f32 = 24.;
+
+/// The least width of a connection's name in its row (about eight letters).
+const NAME_ROOM: f32 = 64.;
 
 /// The folders made, the folders closed and their looks.
 type FolderSettings = (
