@@ -439,6 +439,16 @@ fn a_stop_oracle_has_not_read_offers_to_disconnect_the_tab(cx: &mut TestAppConte
     if !testing::available(ORA) {
         return;
     }
+    // A run just before this one left its disconnected session asleep on
+    // the server for up to 25 s, its insert's lock on the table held: the
+    // drop waits for it (ORA-00054), else the create below fails.
+    let waited = std::time::Instant::now();
+    while as_system("DROP TABLE kerno_test.kerno_test_stop PURGE")
+        .is_err_and(|error| error.contains("ORA-00054"))
+        && waited.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let _table = SystemScratch::new(
         &["DROP TABLE kerno_test.kerno_test_stop PURGE"],
         &["CREATE TABLE kerno_test.kerno_test_stop (id NUMBER)"],
@@ -673,11 +683,19 @@ fn a_table_without_a_key_is_edited_through_its_rowid(cx: &mut TestAppContext) {
         !rows.iter().flatten().any(|cell| cell.starts_with("AAA")),
         "the ROWID is not shown: {rows:?}"
     );
-    app.type_in_cell(cx, 0, 2, "z", "enter");
-    app.type_in_cell(cx, 1, 2, "", "enter");
+    // Rows come in ROWID order, which is not the order of the inserts when
+    // other tests write at the same time (seen under parallel runs).
+    let first = rows
+        .iter()
+        .position(|row| row.iter().any(|cell| cell == "x"))
+        .expect("the row of 'x'");
+    app.type_in_cell(cx, first, 2, "z", "enter");
+    app.type_in_cell(cx, 1 - first, 2, "", "enter");
     assert_eq!(app.pending(cx), 2);
     let tab = app.data(cx);
-    let (_, statements) = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap();
+    let (_, mut statements) = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap();
+    // In the rows' order: the `'z'` one first, whichever row it is.
+    statements.sort_by_key(|statement| !statement.contains("'z'"));
     assert!(
         statements[0].starts_with("UPDATE KERNO_TEST.KERNO_TEST_LOOSE SET B = 'z' WHERE ROWID = '"),
         "{statements:?}"
