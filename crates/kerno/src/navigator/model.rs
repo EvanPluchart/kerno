@@ -541,7 +541,16 @@ impl Tree {
         let mut container = format!("db:{database}");
         let mut path = vec![container.clone()];
         if self.has_schemas {
-            container = format!("{container}{SEP}schema:{}", table.schema);
+            // A system schema is under its folder, known once the
+            // database's schemas are read (D-160).
+            let system = format!("{container}{SEP}{}", Group::SystemSchemas.segment());
+            let folded = format!("{system}{SEP}schema:{}", table.schema);
+            if self.node(&folded).is_some() {
+                path.push(system);
+                container = folded;
+            } else {
+                container = format!("{container}{SEP}schema:{}", table.schema);
+            }
             path.push(container.clone());
         }
         let folder = match kind {
@@ -553,6 +562,28 @@ impl Tree {
         path.push(format!("{folder}{SEP}rel:{}", table.name));
         path.insert(path.len() - 1, folder);
         path
+    }
+
+    /// The id `id` stands for in the tree as it is now: the same, or, for an
+    /// id saved before the system schemas were folded (D-160), the one under
+    /// their folder.
+    pub fn current_id(&self, id: &str) -> String {
+        if self.node(id).is_some() {
+            return id.to_string();
+        }
+        let Some((database, rest)) = id.split_once(SEP) else {
+            return id.to_string();
+        };
+        if !database.starts_with("db:") || !rest.starts_with("schema:") {
+            return id.to_string();
+        }
+        let system = Group::SystemSchemas.segment();
+        let folded = format!("{database}{SEP}{system}{SEP}{rest}");
+        let schema = rest.split(SEP).next().unwrap_or(rest);
+        match self.node(&format!("{database}{SEP}{system}{SEP}{schema}")) {
+            Some(_) => folded,
+            None => id.to_string(),
+        }
     }
 
     /// Opens the way to the last node of `path` (DBeaver's "link with
@@ -2247,6 +2278,43 @@ mod tests {
         let note = &template.children[0];
         assert!(is_note(&note.id) && !is_note(&shop));
         assert_eq!(parent_of(&note.id), Some("db:template1"));
+    }
+
+    /// D-160: a table of a system schema is revealed through its folder,
+    /// and an id saved before the folder existed finds the node under it.
+    #[test]
+    fn a_system_schema_is_reached_through_its_folder() {
+        let (mut tree, _) = loaded();
+        let class = TableRef::new("pg_catalog", "pg_class");
+        let system = format!("db:kerno{SEP}system-schemas");
+        let catalog = format!("{system}{SEP}schema:pg_catalog");
+        let path = tree.relation_path("kerno", &class, RelationKind::Table);
+        assert_eq!(
+            path,
+            [
+                "db:kerno".to_string(),
+                system.clone(),
+                catalog.clone(),
+                format!("{catalog}{SEP}tables"),
+                format!("{catalog}{SEP}tables{SEP}rel:pg_class"),
+            ]
+        );
+        let Reveal::Waiting(Some(load)) = tree.reveal(&path) else {
+            panic!("the schema loads its objects");
+        };
+        assert_eq!(load.id, catalog);
+        let objects = SchemaObjects {
+            relations: vec![relation("pg_class", RelationKind::Table)],
+            ..SchemaObjects::default()
+        };
+        tree.finish(&catalog, Ok(Loaded::Objects(Box::new(objects))));
+        assert_eq!(tree.reveal(&path), Reveal::Found);
+        // Saved before the fold: the same node, under the folder now.
+        let old = format!("db:kerno{SEP}schema:pg_catalog{SEP}tables");
+        assert_eq!(tree.current_id(&old), format!("{catalog}{SEP}tables"));
+        let shop = format!("db:kerno{SEP}schema:shop");
+        assert_eq!(tree.current_id(&shop), shop);
+        assert_eq!(tree.current_id("db:gone"), "db:gone");
     }
 
     #[test]

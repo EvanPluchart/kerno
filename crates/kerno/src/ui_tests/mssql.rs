@@ -564,6 +564,65 @@ fn the_system_schemas_are_folded_under_one_node(cx: &mut TestAppContext) {
     });
 }
 
+/// D-160: a table of a system schema is still revealed in the tree (link
+/// with editor, a foreign key's table, "show in tree"), through the "System
+/// schemas" folder: PostgreSQL's `pg_catalog.pg_class`, and on SQL Server a
+/// table of `guest` (the catalog leaves out `sys`'s own views, which are
+/// the server's). Mutation: `relation_path` building the id without the
+/// folder (the reveal finds nothing).
+#[gpui_kit::test]
+fn a_table_of_a_system_schema_is_revealed_through_its_folder(cx: &mut TestAppContext) {
+    let database = "kerno_test_d160_reveal";
+    let cases: [(Engine, Option<&str>, &str, &str); 2] = [
+        (Engine::Postgres, None, "pg_catalog", "pg_class"),
+        (
+            Engine::SqlServer,
+            Some(database),
+            "guest",
+            "kerno_test_items",
+        ),
+    ];
+    for (engine, scratch, schema, table) in cases {
+        if !testing::available(engine) {
+            continue;
+        }
+        let _scratch = scratch.map(|name| {
+            scratch_database(
+                name,
+                &["CREATE TABLE guest.kerno_test_items (id int PRIMARY KEY)"],
+            )
+        });
+        let config = match scratch {
+            Some(name) => on_scratch(name),
+            None => testing::config(engine),
+        };
+        let root = config.database.clone().unwrap_or_default();
+        let app = connected_as(cx, config);
+        app.wait_until(cx, "the schemas", |app, cx| {
+            app.tree(cx)
+                .iter()
+                .any(|row| row.trim().starts_with("System schemas"))
+        });
+        let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
+        let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+        let target = Target {
+            connection,
+            database: None,
+            schema: None,
+        };
+        let revealed = TableRef::new(schema, table);
+        app.step(cx, |_, cx| {
+            navigator.update(cx, |navigator, cx| {
+                navigator.reveal(&target, &revealed, RelationKind::Table, cx)
+            })
+        });
+        let path = [root.as_str(), "System schemas", schema, "Tables", table];
+        app.wait_until(cx, "the revealed table", |app, cx| {
+            app.shows(cx, &path) && app.selected_row(cx) == Some(app.tree_row(cx, &path))
+        });
+    }
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {

@@ -1295,6 +1295,10 @@ impl Navigator {
         };
         let tree = &mut browse.tree;
         let mut loads = Vec::new();
+        // Ids saved before the system schemas were folded (D-160).
+        for id in &mut restore.open {
+            *id = tree.current_id(id);
+        }
         restore.open.retain(|id| {
             if tree.node(id).is_some() {
                 loads.extend(tree.expand(id));
