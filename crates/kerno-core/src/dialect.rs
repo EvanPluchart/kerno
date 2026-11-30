@@ -157,10 +157,13 @@ pub trait Dialect: Send + Sync {
         format!("CALL {routine}({values});\n")
     }
 
-    /// The call of the function `routine`: as a table where functions may
-    /// return rows (PostgreSQL), as a value otherwise. MySQL's (no schemas)
-    /// is written by [`crate::sql::generate::call_routine`] itself.
-    fn function_call_sql(&self, routine: &str, values: &str) -> String {
+    /// The call of the function `routine`, which returns `returns` (as
+    /// [`crate::schema::RoutineInfo::returns`] says): as a table where
+    /// functions may return rows (PostgreSQL), as a value otherwise. MySQL's
+    /// (no schemas) is written by [`crate::sql::generate::call_routine`]
+    /// itself.
+    fn function_call_sql(&self, routine: &str, values: &str, returns: Option<&str>) -> String {
+        let _ = returns;
         format!("SELECT * FROM {routine}({values});\n")
     }
 

@@ -2211,14 +2211,16 @@ impl Navigator {
                         && found.kind == kind
                         && found.identity_arguments == identity
                 })
-                .map(|found| found.arguments.clone())
+                .map(|found| (found.arguments.clone(), found.returns.clone()))
                 .ok_or_else(|| kerno_core::Error::Config(format!("{routine} is gone")))?;
+            let (arguments, returns) = arguments;
             Ok(call_routine(
                 session.dialect(),
                 &schema,
                 &routine,
                 kind,
                 &arguments,
+                returns.as_deref(),
             ))
         });
         cx.spawn_in(window, async move |this, cx| {

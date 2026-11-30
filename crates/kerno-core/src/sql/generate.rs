@@ -487,6 +487,7 @@ pub fn call_routine(
     name: &str,
     kind: RoutineKind,
     arguments: &str,
+    returns: Option<&str>,
 ) -> String {
     let routine = dialect.table_name(&TableRef::new(schema, name));
     let arguments = arguments_of(arguments);
@@ -520,7 +521,7 @@ pub fn call_routine(
     let call = match (procedure, mysql) {
         (true, _) => dialect.procedure_call_sql(&routine, &values),
         (false, true) => format!("SELECT {routine}({values});\n"),
-        (false, false) => dialect.function_call_sql(&routine, &values),
+        (false, false) => dialect.function_call_sql(&routine, &values, returns),
     };
     let read = if after.is_empty() {
         String::new()
@@ -965,7 +966,7 @@ mod tests {
 
     #[test]
     fn a_postgresql_routine_is_called_with_a_parameter_per_value() {
-        let call = |kind, arguments| call_routine(&AnsiDialect, "shop", "f", kind, arguments);
+        let call = |kind, arguments| call_routine(&AnsiDialect, "shop", "f", kind, arguments, None);
         assert_eq!(
             call(RoutineKind::Function, "p_customer_id bigint"),
             "SELECT * FROM \"shop\".\"f\"(:p_customer_id);\n"
@@ -996,7 +997,7 @@ mod tests {
 
     #[test]
     fn a_mysql_procedure_gives_variables_for_what_it_returns() {
-        let call = |kind, arguments| call_routine(&Backticks, "kerno", "p", kind, arguments);
+        let call = |kind, arguments| call_routine(&Backticks, "kerno", "p", kind, arguments, None);
         assert_eq!(
             call(
                 RoutineKind::Procedure,

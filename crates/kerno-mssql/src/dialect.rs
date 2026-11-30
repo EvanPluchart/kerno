@@ -318,10 +318,15 @@ impl Dialect for MssqlDialect {
         }
     }
 
-    /// A scalar function's value (a table-valued one is read with `SELECT *
-    /// FROM`, which the user writes).
-    fn function_call_sql(&self, routine: &str, values: &str) -> String {
-        format!("SELECT {routine}({values});\n")
+    /// A scalar function's value; a table-valued one's rows (the catalog
+    /// says it returns `TABLE`), which T-SQL reads only with `FROM`.
+    fn function_call_sql(&self, routine: &str, values: &str, returns: Option<&str>) -> String {
+        match returns {
+            Some(returns) if returns.eq_ignore_ascii_case("TABLE") => {
+                format!("SELECT * FROM {routine}({values});\n")
+            }
+            _ => format!("SELECT {routine}({values});\n"),
+        }
     }
 
     fn create_template_sql(&self, what: &str, name: &str, on: &str) -> Option<String> {
