@@ -628,7 +628,11 @@ impl ImportDialog {
         ) else {
             return;
         };
-        let (name, environment) = (saved.config.name.clone(), saved.config.environment.clone());
+        let (name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
         let sql = match self.statements(meta.dialect(), &job, &columns) {
             Ok(sql) => sql,
             Err(problem) => {
@@ -672,6 +676,7 @@ impl ImportDialog {
                 destructive: false,
                 connection: name,
                 environment,
+                role: role.clone(),
                 writes: true,
             },
             window,

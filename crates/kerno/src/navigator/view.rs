@@ -1862,8 +1862,11 @@ impl Navigator {
             connections.get(&connection)?,
             connections.meta_session(&connection)?,
         );
-        let (connection_name, environment) =
-            (saved.config.name.clone(), saved.config.environment.clone());
+        let (connection_name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
         let view = cx.entity();
         let form = database_dialog::open(meta, window, cx, move |sql, window, cx| {
             let (view, connection, node) = (view.clone(), connection.clone(), node.id.clone());
@@ -1876,6 +1879,7 @@ impl Navigator {
                     destructive: false,
                     connection: connection_name.clone(),
                     environment: environment.clone(),
+                    role: role.clone(),
                     writes: true,
                 },
                 window,
@@ -2523,8 +2527,11 @@ impl Navigator {
         if self.unavailable(connection, action, node, cx).is_some() {
             return;
         }
-        let (connection_name, environment) =
-            (saved.config.name.clone(), saved.config.environment.clone());
+        let (connection_name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
         let object = match &node.kind {
             NodeKind::Object(object) => Some(object.clone()),
             _ => None,
@@ -2915,6 +2922,7 @@ impl Navigator {
             destructive,
             connection: connection_name,
             environment,
+            role,
             writes: true,
         };
         let view = cx.entity();
@@ -4098,6 +4106,13 @@ impl Navigator {
                             .truncate()
                             .child(entry.item().label.clone()),
                     )
+                    // AS SYSDBA or SYSOPER: said where it is named (D-168).
+                    .children(crate::engine_logo::role_badge(
+                        config,
+                        ("connection-role", at),
+                        None,
+                        cx,
+                    ))
                     // Opened from a URL (`kerno <url>`): gone at quit unless
                     // its menu saves it.
                     .when(connections.is_unsaved(&saved.id), |this| {

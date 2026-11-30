@@ -603,6 +603,7 @@ impl TestDataDialog {
                 destructive: false,
                 connection: saved.config.name.clone(),
                 environment: saved.config.environment.clone(),
+                role: saved.config.role(),
                 writes: true,
             },
             window,

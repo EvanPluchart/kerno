@@ -711,6 +711,7 @@ impl ExtensionsTab {
             return;
         };
         let environment = saved.config.environment.clone();
+        let role = saved.config.role();
         let dialect = meta.dialect();
         let database = self.database().to_string();
         let sql = match &op {
@@ -812,6 +813,7 @@ impl ExtensionsTab {
             destructive,
             connection: saved.config.name.clone(),
             environment,
+            role,
             writes: true,
         };
         let view = cx.entity();

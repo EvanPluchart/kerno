@@ -84,6 +84,23 @@ impl Default for EnvironmentRules {
     }
 }
 
+impl EnvironmentRules {
+    /// These rules on a connection that connects with an administrative
+    /// role (Oracle's SYSDBA, SYSOPER) when `role`: every write is asked
+    /// twice, as production asks, whatever the environment (the owner's
+    /// answer of 2026-11-30, D-168). The one place that decides it.
+    pub fn with_role(mut self, role: bool) -> Self {
+        self.confirm_writes_twice |= role;
+        self
+    }
+}
+
+/// What a connection with an administrative role is, in plain words: the
+/// badge's tooltip, the dialog's and the import plan's sentence (D-168).
+pub fn role_note(role: &str) -> String {
+    format!("Connected AS {role}: every right on this database, whatever the user's own.")
+}
+
 /// An environment: a name, a colour for each theme, how much of the chrome
 /// it tints, and its rules. Colours are `#RRGGBB`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2835,8 +2835,8 @@ impl QueryTab {
         // so is anything that writes where the environment asks twice, and
         // every statement run from the editor where it confirms each run.
         let settings = &AppState::get(cx).settings;
-        let asks =
-            &environment::environment(&settings.environments, &saved.config.environment).rules;
+        // A role asks a write twice as production does (D-168).
+        let asks = &saved.config.rules(&settings.environments);
         let ask_destructive = settings.confirm_destructive;
         // An estimated plan that runs nothing has nothing to confirm (D-158);
         // one that may run a function is asked as the statement would be
@@ -2884,6 +2884,7 @@ impl QueryTab {
             destructive,
             connection: name,
             environment: saved.config.environment.clone(),
+            role: saved.config.role(),
             writes,
         };
         let view = cx.entity();
@@ -2945,12 +2946,11 @@ impl QueryTab {
             return false;
         };
         let settings = &AppState::get(cx).settings;
-        let environment =
-            environment::environment(&settings.environments, &saved.config.environment);
+        let rules = saved.config.rules(&settings.environments);
         saved.config.read_only
-            || environment.rules.confirm_execute
-            || environment.rules.confirm_writes_twice
-            || environment.id == environment::PRODUCTION
+            || rules.confirm_execute
+            || rules.confirm_writes_twice
+            || saved.config.environment == environment::PRODUCTION
     }
 
     fn refuse_read_only(&mut self, statement: &str, connection: &str, cx: &mut Context<Self>) {
@@ -3081,7 +3081,11 @@ impl QueryTab {
             self.start(statements, true, window, cx);
             return;
         };
-        let (name, environment) = (saved.config.name.clone(), saved.config.environment.clone());
+        let (name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
         let classes: Vec<StatementClass> = statements
             .iter()
             .map(|statement| classify(&statement.sql, rules))
@@ -3120,6 +3124,7 @@ impl QueryTab {
             destructive,
             connection: name,
             environment,
+            role,
             writes: true,
         };
         let view = cx.entity();
@@ -5192,8 +5197,8 @@ impl QueryTab {
             .target
             .as_ref()
             .and_then(|target| self.connections.read(cx).get(&target.connection));
-        let environment = saved
-            .map(|saved| saved.config.environment.clone())
+        let (environment, role) = saved
+            .map(|saved| (saved.config.environment.clone(), saved.config.role()))
             .unwrap_or_default();
         let connection = saved
             .map(|saved| saved.config.name.clone())
@@ -5233,6 +5238,7 @@ impl QueryTab {
                     .any(|change| matches!(change, RowChange::Delete { .. })),
                 connection,
                 environment,
+                role,
                 writes: true,
             },
             window,

@@ -1614,7 +1614,22 @@ impl ConnectionDialog {
     fn render_oracle_target(&self, cx: &mut Context<Self>) -> AnyElement {
         let role = self.form.role.clone();
         let view = cx.entity();
-        h_flex()
+        // What the role is, said under it once picked (D-168).
+        let note = (!role.is_empty()).then(|| {
+            let note = format!(
+                "{} Every write on it is asked twice, as on production, whatever its \
+                 environment.",
+                kerno_core::environment::role_note(&role)
+            );
+            div()
+                .id("conn-oracle-role-note")
+                .test_support()
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .child(SharedString::from(note.clone()))
+                .test_text(note)
+        });
+        let choices = h_flex()
             .id("conn-oracle-target")
             .test_support()
             .gap_3()
@@ -1655,7 +1670,11 @@ impl ConnectionDialog {
                         }
                         menu
                     }),
-            )
+            );
+        v_flex()
+            .gap_1()
+            .child(choices)
+            .children(note)
             .into_any_element()
     }
 

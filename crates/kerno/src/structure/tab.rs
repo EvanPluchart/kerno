@@ -512,6 +512,7 @@ impl StructureTab {
             return;
         };
         let environment = saved.config.environment.clone();
+        let role = saved.config.role();
         let connection = saved.config.name.clone();
         let current = self
             .structure
@@ -542,6 +543,7 @@ impl StructureTab {
                 destructive: false,
                 connection,
                 environment,
+                role,
                 writes: true,
             },
             window,

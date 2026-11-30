@@ -5687,6 +5687,13 @@ impl Workspace {
                         .flex_none()
                         .child(crate::engine_logo::engine_logo(config.engine, px(12.), cx)),
                 )
+                // AS SYSDBA or SYSOPER (D-168).
+                .children(crate::engine_logo::role_badge(
+                    config,
+                    ("tab-role", index),
+                    None,
+                    cx,
+                ))
                 .into_any_element()
         });
         // The active tab's accent marker under its title: olive on light,
@@ -6154,6 +6161,12 @@ impl Workspace {
                 .flex_none()
                 .child(crate::engine_logo::engine_logo(config.engine, px(12.), cx))
         });
+        // AS SYSDBA or SYSOPER (D-168), in the bar's text colour where the
+        // environment tints the bar.
+        let on = self.active_chrome(cx).map(|chrome| chrome.bar_text);
+        let role = saved.as_ref().and_then(|config| {
+            crate::engine_logo::role_badge(config, "status-connection-role", on, cx)
+        });
         let text = h_flex()
             .gap_1p5()
             .children(dot.map(|dot| {
@@ -6171,7 +6184,8 @@ impl Workspace {
                     .text_color(color)
                     .when(bold, |this| this.font_weight(FontWeight::SEMIBOLD))
                     .child(text.into()),
-            );
+            )
+            .children(role);
         if self.menu_entries(MenuOf::Status(item), cx).is_empty() {
             return text.into_any_element();
         }

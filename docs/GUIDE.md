@@ -207,7 +207,16 @@ logo only with its written authorisation.
 **Connecting.** Host, port (1521), user, password, and a **Service name** (a pluggable database's, such as
 `FREEPDB1` or `ORCLPDB1`) or a **SID** (the choice above the field). **Role** connects `AS SYSDBA` or `AS
 SYSOPER`, and is set in the dialog only: a pasted URL's `role` shows there for you to see, a URL opened from the
-shell never sets it, and the command line and `kerno mcp` refuse a connection that has a role. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
+shell never sets it, and the command line and `kerno mcp` refuse a connection that has a role. A connection with
+a role is never set unseen: the dialog says what it is under the Role menu, an imported connections file says
+"It connects AS SYSDBA" on that connection's line before anything is imported, and a red **SYSDBA** (or
+**SYSOPER**) badge follows its name in the sidebar, on its tabs, in the status bar, in the toolbar's connection
+picker and in the multi-run and copy pickers (its tooltip: every right on this database, whatever the user's
+own). Every write on it is asked twice, as on production, whatever its environment: the query tab, pending
+edits, the structure form, drop and truncate, CSV import, test data, the admin tab's Cancel and Terminate, a
+run on several connections; the confirmation says "This connection is AS SYSDBA". Its environment's colour is
+not changed by the role, and Read-only works as on any connection. DBeaver's import leaves Oracle connections
+out, so it never brings a role in. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
 `jdbc:oracle:thin:@host:1521:SID`) and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`)
 fill the dialog and open from the shell. Kerno always connects to one address itself (through its own relay,
 for Stop, or an SSH tunnel), so a descriptor with several addresses, a failover list or a key Kerno does not read,

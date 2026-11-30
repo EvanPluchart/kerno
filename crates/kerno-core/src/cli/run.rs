@@ -502,16 +502,11 @@ impl Kerno {
         }
         // AS SYSDBA or SYSOPER is every right at once: no read-only session
         // or guard bounds it (review of K89 O4, D-166).
-        if let Some(role) = (target.saved.config.engine == Engine::Oracle)
-            .then(|| target.saved.config.options.get("role"))
-            .flatten()
-            .filter(|role| !role.trim().is_empty())
-        {
+        if let Some(role) = target.saved.config.role() {
             return Err(Failure::Failed(format!(
-                "“{}” connects as {}, an administrative connection with every right: the \
+                "“{}” connects as {role}, an administrative connection with every right: the \
                  command line and kerno mcp do not open it. Use a connection without a Role.",
                 target.saved.config.name,
-                role.trim().to_uppercase()
             )));
         }
         let mut config = target.saved.config.clone();

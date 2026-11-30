@@ -110,15 +110,25 @@ pub fn shown(entry: Entry, on: bool, view: bool, caution: Option<&str>) -> (Stri
 }
 
 /// Why "Generate test data…" says it only writes text on connection `id`: a read-only
-/// connection, or an environment that asks twice before a write (production).
+/// connection, or one that asks twice before a write (production, a role).
 pub fn caution(connections: &Connections, id: &str, cx: &App) -> Option<String> {
     let saved = connections.get(id)?;
     if saved.config.read_only {
         return Some("read-only connection".into());
     }
     let environments = &AppState::get(cx).settings.environments;
-    let environment = kerno_core::environment::environment(environments, &saved.config.environment);
-    (environment.rules.confirm_writes_twice).then(|| environment.name.clone())
+    if !saved.config.rules(environments).confirm_writes_twice {
+        return None;
+    }
+    // A role asks twice whatever the environment (D-168): it is named.
+    Some(saved.config.role().map_or_else(
+        || {
+            kerno_core::environment::environment(environments, &saved.config.environment)
+                .name
+                .clone()
+        },
+        |role| format!("AS {role}"),
+    ))
 }
 
 /// What `entry` asks of `table` (its structure as read), or of its columns `columns` (names) for

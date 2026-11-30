@@ -1093,3 +1093,122 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// `user` on the test server, with `role` (none, SYSDBA), in the local
+/// environment.
+fn as_admin(user: &str, role: Option<&str>) -> (ConnectionConfig, Secrets) {
+    let (mut config, secrets) = as_user(user, SYSTEM_PASSWORD);
+    if let Some(role) = role {
+        config.options.insert("role".into(), role.into());
+    }
+    config.environment = kerno_core::environment::LOCAL.into();
+    (config, secrets)
+}
+
+/// The rows of the scratch table, asked of the server.
+fn sysdba_rows(table: &str) -> String {
+    as_system(&format!("SELECT COUNT(*) FROM kerno_test.{table}")).unwrap()
+}
+
+/// Runs an `INSERT` into the scratch table in a new tab.
+fn insert_in_new_tab(app: &Fixture, cx: &mut TestAppContext, table: &str) {
+    app.run_in_new_tab(
+        cx,
+        &format!("INSERT INTO kerno_test.{table} (id) VALUES (1)"),
+        "secondary-enter",
+    );
+    cx.run_until_parked();
+}
+
+/// The scratch table the writes go to, dropped at the end.
+fn sysdba_scratch(table: &str) -> SystemScratch {
+    SystemScratch::new(
+        &[&format!("DROP TABLE kerno_test.{table} PURGE")],
+        &[&format!("CREATE TABLE kerno_test.{table} (id NUMBER)")],
+    )
+}
+
+/// The owner's answer to D-166 (D-168): a connection AS SYSDBA is named with
+/// its role wherever it is named (the sidebar's row, its tab, the status
+/// bar, the toolbar's picker), the badge's tooltip says what it means; and in
+/// the local environment a write asks twice, as production does, saying
+/// why, and nothing reaches the server before the second yes. Mutations:
+/// `EnvironmentRules::with_role` a no-op (the insert runs unasked), the
+/// sidebar's badge not drawn.
+#[gpui_kit::test]
+fn a_sysdba_connection_is_named_with_its_role_and_asks_writes_twice(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const T: &str = "kerno_test_sysdba";
+    let _scratch = sysdba_scratch(T);
+    let (config, secrets) = as_admin("sys", Some("SYSDBA"));
+    let app = connected_with(cx, config, secrets);
+    let note = "Connected AS SYSDBA: every right on this database, whatever the user's own.";
+    assert_eq!(app.label_of(cx, ("connection-role", 0usize)), note);
+
+    insert_in_new_tab(&app, cx, T);
+    assert!(app.has(cx, "sql-production"), "asked twice");
+    assert_eq!(sysdba_rows(T), "0", "asked first: nothing sent");
+    assert_eq!(app.label_of(cx, "sql-production"), "AS SYSDBA");
+    assert!(
+        (0..3usize).any(|tab| app.has(cx, ("tab-role", tab))),
+        "the tab"
+    );
+    assert!(app.has(cx, "status-connection-role"), "the status bar");
+    assert!(app.has(cx, "toolbar-role"), "the toolbar's picker");
+    // The first yes arms it; still nothing sent.
+    app.click(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-production"));
+    std::thread::sleep(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(sysdba_rows(T), "0", "armed: nothing sent");
+    // The second runs it.
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the insert", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert_eq!(app.outcomes(cx), ["done, 1 affected"]);
+    assert_eq!(sysdba_rows(T), "1");
+}
+
+/// D-168: SYSTEM without a role has no badge and its write in the local
+/// environment runs unasked; PostgreSQL's and MySQL's rows, tabs, status
+/// bar and toolbar carry no badge either. Mutation: `role()` true for every
+/// connection (badges everywhere, the insert asked).
+#[gpui_kit::test]
+fn without_a_role_nothing_is_badged_or_asked(cx: &mut TestAppContext) {
+    if testing::available(ORA) {
+        const T: &str = "kerno_test_norole";
+        let _scratch = sysdba_scratch(T);
+        let (config, secrets) = as_admin("system", None);
+        let app = connected_with(cx, config, secrets);
+        assert!(!app.has(cx, ("connection-role", 0usize)));
+        insert_in_new_tab(&app, cx, T);
+        assert!(!app.has(cx, "sql-production"), "not asked");
+        app.wait_until(cx, "the insert", |app, cx| {
+            !app.running(cx) && !app.outcomes(cx).is_empty()
+        });
+        assert_eq!(sysdba_rows(T), "1", "run unasked");
+        assert!(!(0..3usize).any(|tab| app.has(cx, ("tab-role", tab))));
+        assert!(!app.has(cx, "status-connection-role"));
+        assert!(!app.has(cx, "toolbar-role"));
+    }
+    for engine in [Engine::Postgres, Engine::MySql] {
+        if !testing::available(engine) {
+            continue;
+        }
+        let app = connected(cx, engine);
+        app.run_in_new_tab(cx, "SELECT 1", "secondary-enter");
+        app.wait_until(cx, "the run", |app, cx| {
+            !app.running(cx) && !app.outcomes(cx).is_empty()
+        });
+        assert!(!app.has(cx, ("connection-role", 0usize)), "{engine:?}");
+        assert!(
+            !(0..3usize).any(|tab| app.has(cx, ("tab-role", tab))),
+            "{engine:?}"
+        );
+        assert!(!app.has(cx, "status-connection-role"), "{engine:?}");
+        assert!(!app.has(cx, "toolbar-role"), "{engine:?}");
+    }
+}

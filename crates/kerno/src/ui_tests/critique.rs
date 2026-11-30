@@ -3864,6 +3864,7 @@ fn a_slow_list_holds_the_button_then_lets_go(cx: &mut TestAppContext) {
                 destructive: true,
                 connection: "local".into(),
                 environment: "local".into(),
+                role: None,
                 writes: true,
             },
             crate::sql_confirm::Reach {
@@ -4022,6 +4023,7 @@ fn a_long_list_keeps_the_buttons_in_the_window(cx: &mut TestAppContext) {
                 destructive: true,
                 connection: "Reporting".into(),
                 environment: kerno_core::environment::PRODUCTION.into(),
+                role: None,
                 writes: true,
             },
             crate::sql_confirm::Reach {
