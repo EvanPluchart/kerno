@@ -135,9 +135,14 @@ impl RowBatch {
         assert!(column < self.columns, "column {column} out of range");
         // A row of a later batch asked of this one reads past the NULL bitmap
         // or, worse, a cell of another column (review of K89): said plainly.
-        let rows = self.row_count();
-        assert!(row < rows, "row {row} out of range ({rows} in this batch)");
         let index = row * self.columns + column;
+        // Checked by the cell's index (no division on this hot path): a
+        // finished batch holds whole rows only.
+        assert!(
+            index < self.ends.len(),
+            "row {row} out of range ({} in this batch)",
+            self.row_count()
+        );
         if self.nulls[index / 64] & (1 << (index % 64)) != 0 {
             return None;
         }
