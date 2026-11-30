@@ -173,6 +173,18 @@ impl Filter {
                         .into(),
                 ));
             }
+            // Nor what the query tab refuses on a read-only connection as
+            // acting beyond its rows: Oracle's network and file packages, a
+            // database link, an inline external table, which a read-only
+            // session lets through or which servers before 23ai have none
+            // to stop (review of K89 O4, D-166).
+            if classify(&format!("SELECT 1 FROM t WHERE {wrapped}"), rules).writes {
+                return Err(Error::Config(
+                    "the filter is one condition that only reads: it calls something that acts \
+                     beyond the rows (a package, a database link, a sequence…)"
+                        .into(),
+                ));
+            }
             // On lines of its own, so that a trailing `--` comment ends
             // with the line and not with the statement.
             parts.push(wrapped);
@@ -819,6 +831,25 @@ mod tests {
             "name = q'()) OR (1=1)'",
             "name = q'#'#'",
         ] {
+            assert!(filter(&Engined(Engine::Oracle), raw).is_ok(), "{raw:?}");
+        }
+        // What the query tab refuses on a read-only connection is refused
+        // here too, before anything is sent (review of K89 O4, D-166: the
+        // data tab reached the network and a database link on a read-only
+        // connection). Mutation: the classifier's check removed.
+        for raw in [
+            "sys.utl_inaddr.get_host_address('x.example') IS NOT NULL",
+            "a IN (SELECT a FROM t@remote)",
+            "a IN (SELECT a FROM EXTERNAL ((a NUMBER) TYPE oracle_loader \
+             DEFAULT DIRECTORY d LOCATION ('f')))",
+            "httpuritype('http://x.example/').getclob() IS NOT NULL",
+        ] {
+            assert!(
+                refused(filter(&Engined(Engine::Oracle), raw)).contains("only reads"),
+                "{raw:?}"
+            );
+        }
+        for raw in ["dbms_lob.getlength(c) > 0", "name = 'utl_http.request'"] {
             assert!(filter(&Engined(Engine::Oracle), raw).is_ok(), "{raw:?}");
         }
         for raw in ["name = q'[open", "1=1) OR (1=1", "name = q'[x]' ) OR ( 1=1"] {
