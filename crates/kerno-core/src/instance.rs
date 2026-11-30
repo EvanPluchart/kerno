@@ -83,13 +83,15 @@ pub fn redact_url(input: &str) -> String {
             if url.password().is_some() {
                 let _ = url.set_password(Some("***"));
             }
+            // Every option the URL parser takes for a secret (`sslpassword`,
+            // `token`, …), as `without_password` drops them (K90 review).
             let secret = url
                 .query_pairs()
-                .any(|(key, _)| key.eq_ignore_ascii_case("password"));
+                .any(|(key, _)| crate::config::is_secret_option(&key));
             if secret {
                 let kept: Vec<(String, String)> = url
                     .query_pairs()
-                    .map(|(key, value)| match key.eq_ignore_ascii_case("password") {
+                    .map(|(key, value)| match crate::config::is_secret_option(&key) {
                         true => (key.into_owned(), "***".to_string()),
                         false => (key.into_owned(), value.into_owned()),
                     })
@@ -247,6 +249,14 @@ mod tests {
         assert!(redacted.contains("ada:***@h"), "{redacted}");
         assert!(redacted.contains("application_name=x"), "{redacted}");
         assert_eq!(redact_url("garbage hunter2"), "(not a URL)");
+        // Every secret option, not only `password` (K90 review).
+        for url in [
+            "redis://h/0?sslpassword=hunter4",
+            "postgres://h/d?api_token=hunter5&PASSWORD=hunter6",
+        ] {
+            let redacted = redact_url(url);
+            assert!(!redacted.contains("hunter"), "{redacted}");
+        }
         // The parser's message names what is wrong, never the URL itself.
         match args(&["postgres://ada:hunter2@h/d?sslmode=nope"]) {
             Invocation::Invalid(message) => assert!(!message.contains("hunter"), "{message}"),
