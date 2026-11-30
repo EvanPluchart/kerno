@@ -651,7 +651,10 @@ mod tests {
         let held = relay.upstream.lock().unwrap();
         let asked = std::time::Instant::now();
         relay.interrupt().unwrap();
-        assert!(asked.elapsed() < Duration::from_millis(100));
+        // Its bounded tries (twenty pauses of 1 ms), which a busy machine
+        // stretches (GitHub's macOS runner took over 100 ms): what is checked
+        // is that it comes back, far from the grace's seconds.
+        assert!(asked.elapsed() < Duration::from_secs(2));
         drop(held);
         client.write_all(&data).unwrap();
         let mut rest = vec![0u8; 300 + INTERRUPT.len()];
