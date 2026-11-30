@@ -149,9 +149,10 @@ whose certificate is checked (verify-full, set for you). Windows authentication 
 without checking the certificate; verify-ca checks the host name as well (it is verify-full here); the CA file
 holds one certificate (`.pem`, `.crt` or `.der`).
 
-**Read-only, and what it is worth.** SQL Server has no read-only session. On a read-only connection, or one
-whose environment asks before writes (production), Kerno refuses what it reads as a write, but a function or a
-procedure of the database can still write: **the real limit is the login's rights.** Use a login that may only
+**Read-only, and what it is worth.** SQL Server has no read-only session. On a read-only connection Kerno
+refuses what it reads as a write, and on one whose environment asks before writes (production) it asks first,
+but a function or a procedure of the database can still write, unasked: **the real limit is the login's
+rights.** Use a login that may only
 read (`db_datareader`). Such a connection reads what the login may do in each database it opens (at connect, a
 tab or the tree opened on another database, a `USE`) and, where it can write, says so once in a notice naming the
 database and in the status bar while a tab is there ("read-only, but the login can write"); a check that fails
