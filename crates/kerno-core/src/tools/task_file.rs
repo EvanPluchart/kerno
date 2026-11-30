@@ -1,0 +1,597 @@
+//! A saved task as a file holds it (K91, D-165): the settings of a task
+//! written by hand or by a program, read with the defaults of the engine
+//! the task runs on, and checked against that engine.
+//!
+//! A task's settings are shared by every engine's tools, and `serde`'s
+//! defaults cannot know which engine a task is for: a field left out of a
+//! file took one engine's value for every task (`no_beep`, on for MySQL,
+//! made every PostgreSQL script task refuse to start). Here a field left
+//! out takes the value Kerno's own dialogs give it on the task's engine; a
+//! field of the other engine's tools, set to a value that would change what
+//! runs, is refused by its name; an option that changes nothing on this
+//! engine (the beep, how much `mysql` says) is let through; a field Kerno
+//! does not know is refused rather than dropped.
+
+use serde_json::{Map, Value};
+
+use super::{
+    BackupFormat, BackupOptions, ClientFamily, EngineBackup, GlobalBackupOptions, RestoreOptions,
+    ScriptOptions, TaskSettings, no_client_tools_text,
+};
+use crate::config::Engine;
+
+/// The fields of each kind's settings, as a file writes them.
+const BACKUP_FIELDS: [&str; 10] = [
+    "database",
+    "format",
+    "content",
+    "schemas",
+    "tables",
+    "engine",
+    "output_folder",
+    "file_pattern",
+    "extra_args",
+    "auth_user",
+];
+const GLOBAL_FIELDS: [&str; 13] = [
+    "encoding",
+    "schema_only",
+    "globals_only",
+    "roles_only",
+    "tablespaces_only",
+    "no_privileges",
+    "no_owner",
+    "role_passwords",
+    "exclude_databases",
+    "output_folder",
+    "file_pattern",
+    "extra_args",
+    "auth_user",
+];
+const RESTORE_FIELDS: [&str; 14] = [
+    "database",
+    "input",
+    "format",
+    "clean",
+    "if_exists",
+    "create",
+    "no_owner",
+    "no_privileges",
+    "jobs",
+    "single_transaction",
+    "disable_foreign_keys",
+    "leave_out_missing",
+    "extra_args",
+    "auth_user",
+];
+const SCRIPT_FIELDS: [&str; 7] = [
+    "database",
+    "input",
+    "log_level",
+    "no_beep",
+    "disable_foreign_keys",
+    "extra_args",
+    "auth_user",
+];
+/// `pg_dump`'s options in a backup's `engine` block.
+const PG_DUMP_FIELDS: [&str; 9] = [
+    "compression",
+    "encoding",
+    "inserts",
+    "no_privileges",
+    "no_owner",
+    "clean",
+    "if_exists",
+    "create",
+    "jobs",
+];
+/// `mysqldump`'s options in a backup's `engine` block.
+const MYSQLDUMP_FIELDS: [&str; 10] = [
+    "method",
+    "routines",
+    "events",
+    "triggers",
+    "extended_inserts",
+    "add_drop_table",
+    "disable_keys",
+    "hex_blob",
+    "comments",
+    "jobs",
+];
+
+/// Fields of one family's tools in a kind's settings: `(kind, field)`.
+/// `jobs` and the others not listed are every engine's.
+const PG_ONLY: [(&str, &str); 8] = [
+    ("restore", "clean"),
+    ("restore", "if_exists"),
+    ("restore", "create"),
+    ("restore", "no_owner"),
+    ("restore", "no_privileges"),
+    ("restore", "single_transaction"),
+    ("restore", "leave_out_missing"),
+    ("backup", "schemas"),
+];
+/// A script's `no_beep` and `log_level` are MySQL's too, but change nothing
+/// a run does: let through, and ignored, on PostgreSQL.
+const MYSQL_ONLY: [(&str, &str); 2] = [
+    ("restore", "disable_foreign_keys"),
+    ("execute_script", "disable_foreign_keys"),
+];
+
+/// The family whose tools a field belongs to, as words.
+fn owner(family: ClientFamily) -> &'static str {
+    match family {
+        ClientFamily::Postgres => "a PostgreSQL option",
+        ClientFamily::MySql => "a MySQL and MariaDB option",
+    }
+}
+
+/// The refusal of `field`, an option of the other family's tools, on a
+/// task that runs on `engine`.
+pub(super) fn other_engine(field: &str, of: ClientFamily, engine: Engine) -> String {
+    format!(
+        "remove \"{field}\": it is {}, and this task runs on {}",
+        owner(of),
+        engine.label()
+    )
+}
+
+/// Whether a value sets nothing: false, null, an empty list or text, or
+/// `normal` (the log level).
+fn is_off(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(on) => !on,
+        Value::Array(items) => items.is_empty(),
+        Value::String(text) => text.is_empty() || text == "normal",
+        Value::Number(_) | Value::Object(_) => false,
+    }
+}
+
+/// The settings of a task that runs on `engine`, read from a file's
+/// `{"kind": …, "settings": {…}}`: what the file leaves out takes the
+/// value Kerno's dialogs give it on `engine`; what does not fit `engine`
+/// is refused in words that name the field as the file writes it.
+pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, String> {
+    let family = ClientFamily::of(engine).ok_or_else(|| {
+        format!(
+            "{}: no task runs on a {} connection",
+            no_client_tools_text(engine),
+            engine.label()
+        )
+    })?;
+    let kind = task
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or("the task needs \"kind\": backup, global_backup, restore or execute_script")?;
+    let given = match task.get("settings") {
+        Some(Value::Object(given)) => given,
+        _ => return Err("the task needs \"settings\", an object".into()),
+    };
+    let (fields, defaults): (&[&str], Value) = match kind {
+        "backup" => (&BACKUP_FIELDS, to_value(BackupOptions::new(engine, ""))?),
+        "global_backup" if family == ClientFamily::Postgres => {
+            (&GLOBAL_FIELDS, to_value(GlobalBackupOptions::default())?)
+        }
+        "global_backup" => {
+            return Err(format!(
+                "a global backup is PostgreSQL's pg_dumpall, and this task runs on {}",
+                engine.label()
+            ));
+        }
+        "restore" => {
+            let mut options = RestoreOptions::new(engine, "", "", BackupFormat::Sql);
+            // Parallel jobs or "create database" cannot run in one
+            // transaction: a file that asks for them means outside one.
+            if given.get("jobs").is_some_and(|jobs| !jobs.is_null())
+                || given.get("create").and_then(Value::as_bool) == Some(true)
+            {
+                options.single_transaction = false;
+            }
+            (&RESTORE_FIELDS, to_value(options)?)
+        }
+        "execute_script" => (
+            &SCRIPT_FIELDS,
+            to_value(ScriptOptions::new(engine, "", ""))?,
+        ),
+        other => {
+            return Err(format!(
+                "\"kind\": \"{other}\" is not a task Kerno knows: backup, global_backup, \
+                 restore or execute_script"
+            ));
+        }
+    };
+    for (field, value) in given {
+        if !fields.contains(&field.as_str()) {
+            return Err(format!(
+                "remove \"{field}\": a {} task has no such field",
+                kind.replace('_', " ")
+            ));
+        }
+        let of = if PG_ONLY.contains(&(kind, field.as_str())) {
+            ClientFamily::Postgres
+        } else if MYSQL_ONLY.contains(&(kind, field.as_str())) {
+            ClientFamily::MySql
+        } else {
+            continue;
+        };
+        if of != family && !is_off(value) {
+            return Err(other_engine(field, of, engine));
+        }
+    }
+    let Value::Object(mut merged) = defaults else {
+        return Err("Kerno could not read its own defaults".into());
+    };
+    // The fields a task must name: never filled in.
+    for required in ["database", "input"] {
+        merged.remove(required);
+    }
+    for (field, value) in given {
+        if field == "engine" {
+            let block = engine_block(value, family, engine, merged.get("engine"))?;
+            merged.insert(field.clone(), block);
+        } else {
+            merged.insert(field.clone(), value.clone());
+        }
+    }
+    let settings: TaskSettings = serde_json::from_value(serde_json::json!({
+        "kind": kind,
+        "settings": Value::Object(merged),
+    }))
+    .map_err(|error| format!("its settings cannot be read: {error}"))?;
+    settings.fits(engine)?;
+    Ok(settings)
+}
+
+/// A backup's `engine` block: its tag the task's engine's when left out,
+/// its options over that tool's defaults; another tool's options refused.
+fn engine_block(
+    given: &Value,
+    family: ClientFamily,
+    engine: Engine,
+    defaults: Option<&Value>,
+) -> Result<Value, String> {
+    let Value::Object(given) = given else {
+        return Err("\"engine\" must be an object: the dump tool's options".into());
+    };
+    let (tag, fields, other, other_fields) = match family {
+        ClientFamily::Postgres => (
+            "postgres",
+            &PG_DUMP_FIELDS[..],
+            ClientFamily::MySql,
+            &MYSQLDUMP_FIELDS[..],
+        ),
+        ClientFamily::MySql => (
+            "mysql",
+            &MYSQLDUMP_FIELDS[..],
+            ClientFamily::Postgres,
+            &PG_DUMP_FIELDS[..],
+        ),
+    };
+    if let Some(named) = given.get("engine")
+        && named.as_str() != Some(tag)
+    {
+        return Err(format!(
+            "the backup's \"engine\" block says \"engine\": {named}, which is not this task's: \
+             it runs on {}. Write \"engine\": \"{tag}\" with its dump tool's options, or leave \
+             the block out",
+            engine.label()
+        ));
+    }
+    let mut merged = match defaults {
+        Some(Value::Object(defaults)) => defaults.clone(),
+        _ => Map::new(),
+    };
+    for (field, value) in given {
+        if field == "engine" {
+            continue;
+        }
+        if !fields.contains(&field.as_str()) {
+            return Err(if other_fields.contains(&field.as_str()) {
+                format!(
+                    "remove \"{field}\" from the backup's \"engine\" block: it is {} (its dump \
+                     tool's), and this task runs on {}",
+                    owner(other),
+                    engine.label()
+                )
+            } else {
+                format!(
+                    "remove \"{field}\" from the backup's \"engine\" block: it has no such field"
+                )
+            });
+        }
+        merged.insert(field.clone(), value.clone());
+    }
+    merged.insert("engine".into(), Value::String(tag.into()));
+    Ok(Value::Object(merged))
+}
+
+fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
+    serde_json::to_value(value)
+        .map_err(|error| format!("Kerno could not read its defaults: {error}"))
+}
+
+impl TaskSettings {
+    /// Whether these settings fit a task that runs on `engine`, or what to
+    /// change, naming the field as a task file writes it. An option that
+    /// changes nothing on `engine` (MySQL's beep and log level on
+    /// PostgreSQL) fits: it is ignored. Checked when a task is imported,
+    /// saved and run.
+    pub fn fits(&self, engine: Engine) -> Result<(), String> {
+        let family = ClientFamily::of(engine).ok_or_else(|| {
+            format!(
+                "{}: no task runs on a {} connection",
+                no_client_tools_text(engine),
+                engine.label()
+            )
+        })?;
+        let refuse = |on: bool, field: &str, of: ClientFamily| match on && of != family {
+            true => Err(other_engine(field, of, engine)),
+            false => Ok(()),
+        };
+        let format_of = |format: BackupFormat| match format {
+            BackupFormat::Custom | BackupFormat::Tar if family == ClientFamily::MySql => {
+                Err(format!(
+                    "\"format\": \"{}\" is a PostgreSQL archive, and this task runs on {}: MySQL \
+                     and MariaDB backups are \"sql\" (one file) or \"directory\" (Kerno's folder of \
+                     one file per table)",
+                    format.label().to_lowercase(),
+                    engine.label()
+                ))
+            }
+            _ => Ok(()),
+        };
+        match self {
+            Self::Backup(options) => {
+                format_of(options.format)?;
+                refuse(
+                    !options.schemas.is_empty(),
+                    "schemas",
+                    ClientFamily::Postgres,
+                )?;
+                match (&options.engine, family) {
+                    (EngineBackup::Postgres(_), ClientFamily::MySql) => Err(format!(
+                        "the backup's \"engine\" block holds pg_dump's options (\"engine\": \
+                         \"postgres\"), and this task runs on {}: write \"engine\": \"mysql\", or \
+                         leave the block out",
+                        engine.label()
+                    )),
+                    (EngineBackup::MySql(_), ClientFamily::Postgres) => Err(format!(
+                        "the backup's \"engine\" block holds mysqldump's options (\"engine\": \
+                         \"mysql\"), and this task runs on {}: write \"engine\": \"postgres\", or \
+                         leave the block out",
+                        engine.label()
+                    )),
+                    _ => Ok(()),
+                }
+            }
+            Self::GlobalBackup(_) => match family {
+                ClientFamily::Postgres => Ok(()),
+                ClientFamily::MySql => Err(format!(
+                    "a global backup is PostgreSQL's pg_dumpall, and this task runs on {}",
+                    engine.label()
+                )),
+            },
+            Self::Restore(options) => {
+                format_of(options.format)?;
+                for (on, field) in [
+                    (options.clean, "clean"),
+                    (options.if_exists, "if_exists"),
+                    (options.create, "create"),
+                    (options.no_owner, "no_owner"),
+                    (options.no_privileges, "no_privileges"),
+                    (options.single_transaction, "single_transaction"),
+                    (options.leave_out_missing, "leave_out_missing"),
+                ] {
+                    refuse(on, field, ClientFamily::Postgres)?;
+                }
+                refuse(
+                    options.disable_foreign_keys,
+                    "disable_foreign_keys",
+                    ClientFamily::MySql,
+                )
+            }
+            Self::ExecuteScript(options) => refuse(
+                options.disable_foreign_keys,
+                "disable_foreign_keys",
+                ClientFamily::MySql,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{DumpMethod, ScriptLogLevel};
+    use serde_json::json;
+
+    fn read(task: Value, engine: Engine) -> Result<TaskSettings, String> {
+        settings_from_file(&task, engine)
+    }
+
+    /// The report of 2026-11-30: a PostgreSQL script task that leaves
+    /// `no_beep` out ran with MySQL's beep and could not start.
+    #[test]
+    fn a_field_left_out_takes_the_value_of_the_task_s_engine() {
+        let script = json!({"kind": "execute_script", "settings": {
+            "database": "app", "input": "/tmp/seed.sql"}});
+        let Ok(TaskSettings::ExecuteScript(pg)) = read(script.clone(), Engine::Postgres) else {
+            panic!()
+        };
+        assert_eq!(
+            pg,
+            ScriptOptions::new(Engine::Postgres, "app", "/tmp/seed.sql")
+        );
+        assert!(!pg.no_beep);
+        let Ok(TaskSettings::ExecuteScript(my)) = read(script, Engine::MariaDb) else {
+            panic!()
+        };
+        assert!(my.no_beep);
+
+        let restore = json!({"kind": "restore", "settings": {
+            "database": "app", "input": "/tmp/app.dump"}});
+        let Ok(TaskSettings::Restore(pg)) = read(restore.clone(), Engine::Postgres) else {
+            panic!()
+        };
+        assert!(
+            pg.single_transaction,
+            "PostgreSQL restores in one transaction"
+        );
+        let Ok(TaskSettings::Restore(my)) = read(restore, Engine::MySql) else {
+            panic!()
+        };
+        assert!(!my.single_transaction);
+        // "Faster": jobs, outside one transaction.
+        let faster = json!({"kind": "restore", "settings": {
+            "database": "app", "input": "/tmp/app.dump", "jobs": 4}});
+        let Ok(TaskSettings::Restore(pg)) = read(faster, Engine::Postgres) else {
+            panic!()
+        };
+        assert_eq!((pg.jobs, pg.single_transaction), (Some(4), false));
+
+        let backup = json!({"kind": "backup", "settings": {"database": "app"}});
+        let Ok(TaskSettings::Backup(pg)) = read(backup.clone(), Engine::Postgres) else {
+            panic!()
+        };
+        assert_eq!(pg, BackupOptions::new(Engine::Postgres, "app"));
+        assert_eq!(pg.format, BackupFormat::Custom);
+        let Ok(TaskSettings::Backup(my)) = read(backup, Engine::MySql) else {
+            panic!()
+        };
+        assert_eq!(my, BackupOptions::new(Engine::MySql, "app"));
+        // A block without its tag, or with part of its options.
+        let partial = json!({"kind": "backup", "settings": {"database": "app",
+            "format": "directory", "engine": {"jobs": 4}}});
+        let Ok(TaskSettings::Backup(pg)) = read(partial.clone(), Engine::Postgres) else {
+            panic!()
+        };
+        assert!(matches!(&pg.engine, EngineBackup::Postgres(o) if o.jobs == Some(4)));
+        let Ok(TaskSettings::Backup(my)) = read(partial, Engine::MariaDb) else {
+            panic!()
+        };
+        assert!(matches!(&my.engine, EngineBackup::MySql(o)
+            if o.jobs == Some(4) && o.routines && o.method == DumpMethod::SingleTransaction));
+    }
+
+    #[test]
+    fn what_another_engine_s_tool_would_do_is_refused_by_its_name() {
+        let refused = |task: Value, engine| read(task, engine).unwrap_err();
+        assert_eq!(
+            refused(
+                json!({"kind": "execute_script", "settings": {"database": "a", "input": "/s",
+                    "disable_foreign_keys": true}}),
+                Engine::Postgres
+            ),
+            "remove \"disable_foreign_keys\": it is a MySQL and MariaDB option, and this task \
+             runs on PostgreSQL"
+        );
+        assert_eq!(
+            refused(
+                json!({"kind": "restore", "settings": {"database": "a", "input": "/r",
+                    "no_owner": true}}),
+                Engine::MySql
+            ),
+            "remove \"no_owner\": it is a PostgreSQL option, and this task runs on MySQL"
+        );
+        assert!(
+            refused(
+                json!({"kind": "backup", "settings": {"database": "a",
+                    "engine": {"method": "lock_all_tables"}}}),
+                Engine::Postgres
+            )
+            .starts_with("remove \"method\" from the backup's \"engine\" block: it is a MySQL")
+        );
+        assert!(
+            refused(
+                json!({"kind": "backup", "settings": {"database": "a",
+                    "engine": {"engine": "mysql"}}}),
+                Engine::Postgres
+            )
+            .contains("it runs on PostgreSQL")
+        );
+        assert!(
+            refused(
+                json!({"kind": "backup", "settings": {"database": "a", "format": "custom"}}),
+                Engine::MariaDb
+            )
+            .starts_with("\"format\": \"custom\" is a PostgreSQL archive")
+        );
+        assert!(
+            refused(
+                json!({"kind": "global_backup", "settings": {}}),
+                Engine::MySql
+            )
+            .contains("pg_dumpall")
+        );
+        // A field Kerno does not know is refused, never dropped.
+        assert_eq!(
+            refused(
+                json!({"kind": "restore", "settings": {"database": "a", "input": "/r",
+                    "exit_on_error": true}}),
+                Engine::Postgres
+            ),
+            "remove \"exit_on_error\": a restore task has no such field"
+        );
+        // A database and a file are always named.
+        assert!(
+            refused(
+                json!({"kind": "restore", "settings": {"input": "/r"}}),
+                Engine::Postgres
+            )
+            .contains("database")
+        );
+        // No client tools: no task.
+        for engine in [
+            Engine::Sqlite,
+            Engine::SqlServer,
+            Engine::Oracle,
+            Engine::Redis,
+        ] {
+            let why = refused(
+                json!({"kind": "backup", "settings": {"database": "a"}}),
+                engine,
+            );
+            assert!(
+                why.contains(&format!("no task runs on a {} connection", engine.label())),
+                "{why}"
+            );
+        }
+    }
+
+    /// The files people have today: the other engine's options at the
+    /// values that do nothing, and MySQL's beep on PostgreSQL, still read.
+    #[test]
+    fn options_that_change_nothing_are_let_through() {
+        let old = json!({"kind": "execute_script", "settings": {"database": "a", "input": "/s",
+            "no_beep": true, "log_level": "verbose", "disable_foreign_keys": false}});
+        let Ok(TaskSettings::ExecuteScript(options)) = read(old, Engine::Postgres) else {
+            panic!()
+        };
+        assert!(options.no_beep && options.log_level == ScriptLogLevel::Verbose);
+        let restore = json!({"kind": "restore", "settings": {"database": "a", "input": "/r",
+            "single_transaction": false, "clean": false, "jobs": null}});
+        assert!(read(restore, Engine::MySql).is_ok());
+    }
+
+    /// What a dialog saves reads back the same, on every engine.
+    #[test]
+    fn what_kerno_writes_reads_back_the_same() {
+        for engine in [Engine::Postgres, Engine::MySql, Engine::MariaDb] {
+            let mut restore = RestoreOptions::new(engine, "a", "/r", BackupFormat::Sql);
+            restore.extra_args = "--verbose".into();
+            let mut tasks = vec![
+                TaskSettings::Backup(BackupOptions::new(engine, "a")),
+                TaskSettings::Restore(restore),
+                TaskSettings::ExecuteScript(ScriptOptions::new(engine, "a", "/s")),
+            ];
+            if engine == Engine::Postgres {
+                tasks.push(TaskSettings::GlobalBackup(GlobalBackupOptions::default()));
+            }
+            for task in tasks {
+                let file = serde_json::to_value(&task).unwrap();
+                assert_eq!(read(file, engine), Ok(task));
+            }
+        }
+    }
+}

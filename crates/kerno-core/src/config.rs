@@ -1309,8 +1309,12 @@ pub fn import_connections(json: &str) -> Result<Vec<ConnectionConfig>> {
 /// [`import_connections`] with everything else the file carries: ids,
 /// folder looks, environments and tasks. Version 1 and 2 files.
 pub fn import_connections_file(json: &str) -> Result<ConnectionsFile> {
-    let file: ConnectionsFile = serde_json::from_str(json)
-        .map_err(|error| Error::Config(format!("this is not a Kerno connections file: {error}")))?;
+    let not_ours = |error: serde_json::Error| {
+        Error::Config(format!("this is not a Kerno connections file: {error}"))
+    };
+    let mut value: serde_json::Value = serde_json::from_str(json).map_err(not_ours)?;
+    task_settings_of_their_engine(&mut value)?;
+    let file: ConnectionsFile = serde_json::from_value(value).map_err(not_ours)?;
     if file.kerno_connections > CONNECTIONS_FILE_VERSION {
         return Err(Error::Config(format!(
             "this file was written by a newer version of Kerno (format {}, this version reads {})",
@@ -1365,6 +1369,91 @@ pub fn import_connections_file(json: &str) -> Result<ConnectionsFile> {
             .collect(),
         ..file
     })
+}
+
+/// Reads each task's settings with the defaults of the engine it says it
+/// runs on, and refuses what does not fit that engine, naming the task and
+/// the field (K91, [`crate::tools::settings_from_file`]): a field a file
+/// leaves out never takes another engine's value.
+fn task_settings_of_their_engine(file: &mut serde_json::Value) -> Result<()> {
+    let Some(tasks) = file
+        .get_mut("tasks")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for (index, task) in tasks.iter_mut().enumerate() {
+        let name = task
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || format!("task {}", index + 1),
+                |name| format!("task \"{name}\""),
+            );
+        let engine: Engine = task
+            .get("engine")
+            .cloned()
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "{name} needs \"engine\": the engine of the connection it runs on \
+                     (postgres, mysql, mariadb)"
+                ))
+            })
+            .and_then(|engine| {
+                serde_json::from_value(engine)
+                    .map_err(|error| Error::Config(format!("{name}: \"engine\": {error}")))
+            })?;
+        let settings = task
+            .get("settings")
+            .ok_or_else(|| Error::Config(format!("{name} needs \"settings\"")))?;
+        let read = crate::tools::settings_from_file(settings, engine)
+            .map_err(|why| Error::Config(format!("{name}: {why}")))?;
+        task["settings"] = serde_json::to_value(read)
+            .map_err(|error| Error::Config(format!("{name}: {error}")))?;
+    }
+    Ok(())
+}
+
+/// Refuses a task whose `engine` is not that of the connection it names:
+/// the connection of the file with that id, else the saved one (K91). A
+/// task whose connection is in neither is let through: it says so where it
+/// is listed, and cannot run until that connection comes.
+pub fn check_task_connections(
+    file: &ConnectionsFile,
+    saved: &[crate::storage::SavedConnection],
+) -> Result<()> {
+    for task in &file.tasks {
+        let connection = file
+            .connections
+            .iter()
+            .find(|connection| connection.id.as_deref() == Some(task.connection_id.as_str()))
+            .map(|connection| &connection.config)
+            .or_else(|| {
+                saved
+                    .iter()
+                    .find(|saved| saved.id == task.connection_id)
+                    .map(|saved| &saved.config)
+            });
+        if let Some(config) = connection
+            && config.engine != task.engine
+        {
+            return Err(Error::Config(format!(
+                "task \"{}\" says \"engine\": \"{}\", and its connection “{}” is {}: its \
+                 settings are for another engine's tools. Write the task for {}, or name a {} \
+                 connection",
+                task.name,
+                serde_json::to_value(task.engine)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                config.name,
+                config.engine.label(),
+                config.engine.label(),
+                task.engine.label()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What an import does with one item of a file.
@@ -2737,6 +2826,83 @@ mod tests {
     }
 
     const ID: &str = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+    /// K91: a task written by hand leaves fields out; each takes the value
+    /// of the engine the task runs on, never the other engine's (the report
+    /// of 2026-11-30: a PostgreSQL script task got MySQL's beep and could
+    /// not start). What does not fit the engine is refused, naming the task
+    /// and the field; a task for another engine than its connection's too.
+    #[test]
+    fn a_task_file_is_read_with_its_engine_s_defaults() {
+        let file = |engine: &str, settings: &str| {
+            let task = format!(
+                "{{\"name\": \"seed\", \"connection_id\": \"{ID}\", \"engine\": \"{engine}\", \
+                 \"settings\": {settings}}}"
+            );
+            format!("{{\"kerno_connections\": 2, \"connections\": [], \"tasks\": [{task}]}}")
+        };
+        let script = r#"{"kind": "execute_script", "settings": {"database": "app",
+            "input": "/srv/seed.sql"}}"#;
+        let read = import_connections_file(&file("postgres", script)).unwrap();
+        let crate::tools::TaskSettings::ExecuteScript(options) = &read.tasks[0].settings else {
+            panic!()
+        };
+        assert!(!options.no_beep, "PostgreSQL's default, not MySQL's");
+        let mariadb = import_connections_file(&file("mariadb", script)).unwrap();
+        let crate::tools::TaskSettings::ExecuteScript(options) = &mariadb.tasks[0].settings else {
+            panic!()
+        };
+        assert!(options.no_beep);
+
+        let error = import_connections_file(&file(
+            "postgres",
+            r#"{"kind": "restore", "settings": {"database": "app", "input": "/a.dump",
+                "disable_foreign_keys": true}}"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(
+                "task \"seed\": remove \"disable_foreign_keys\": it is a MySQL and MariaDB \
+                 option, and this task runs on PostgreSQL"
+            ),
+            "{error}"
+        );
+        let error = import_connections_file(&file("sqlserver", script))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no task runs on a SQL Server connection"),
+            "{error}"
+        );
+
+        // The connection of the file, or the saved one, decides.
+        let mut mysql = ConnectionConfig::new(Engine::MySql);
+        mysql.name = "Shop".into();
+        let mut with_mysql = read.clone();
+        with_mysql.connections.push(PortableConnection {
+            id: Some(ID.into()),
+            config: mysql.clone(),
+        });
+        let error = check_task_connections(&with_mysql, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "task \"seed\" says \"engine\": \"postgres\", and its connection “Shop” is MySQL"
+            ),
+            "{error}"
+        );
+        let saved = crate::storage::SavedConnection {
+            id: ID.into(),
+            config: mysql,
+        };
+        assert!(check_task_connections(&read, std::slice::from_ref(&saved)).is_err());
+        assert!(
+            check_task_connections(&read, &[]).is_ok(),
+            "not here yet: let through"
+        );
+    }
 
     /// J15 (DBeaver #22579): every field that could hold something of this
     /// computer or a confirmation is filled, and none of it reaches the
