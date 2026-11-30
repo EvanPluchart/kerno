@@ -790,7 +790,9 @@ impl DataTab {
             }
             VIEW => "The rows of a view are read-only here.".into(),
             _ => "Read-only: this table has no primary key and no unique index on NOT NULL \
-                  columns, so a row cannot be told from another."
+                  columns, so a row cannot be told from another. Nothing orders its rows \
+                  either: unless sorted, a read may show them in another order than the last, \
+                  a row twice or not at all."
                 .into(),
         })
     }
@@ -1119,7 +1121,9 @@ impl DataTab {
             None => Ok(EditTarget {
                 table: self.table.clone(),
                 structure: structure.clone(),
-                identity: structure.row_identity().unwrap_or_default(),
+                // With its row version (SQL Server's `rowversion`): a row
+                // changed since it was read is changed by no edit (D-157).
+                identity: structure.edit_key().unwrap_or_default(),
                 names: store
                     .columns()
                     .iter()

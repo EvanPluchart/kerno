@@ -208,10 +208,12 @@ pub(crate) struct Listing {
 /// column), aggregates and window functions.
 pub(crate) async fn listing(session: &Arc<dyn Session>, schema: &str) -> Result<Listing> {
     let dialect = session.dialect();
-    if dialect.has_schemas() {
-        // The server then prints this schema's own names unqualified, as it
-        // does on the other side; the query tab enters its schema this way.
-        let sql = format!("SET search_path TO {}", dialect.quote_ident(schema));
+    // The server then prints this schema's own names unqualified, as it
+    // does on the other side; the query tab enters its schema this way.
+    // T-SQL has no such setting (D-158).
+    if dialect.has_schemas()
+        && let Some(sql) = dialect.schema_path_sql(schema)
+    {
         crate::exec::collect(session.clone(), sql).await?;
     }
     let listed = session.objects(schema).await?;

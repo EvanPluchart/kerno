@@ -13,8 +13,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyElement, App, AssetSource, DevicePixels, Global, ImageCacheError, ImageSource, Img,
-    IntoElement as _, Pixels, RenderImage, SharedString, Size, Styled as _, SvgSize, div, img, px,
-    size, svg,
+    IntoElement as _, Pixels, RenderImage, SharedString, Size, Styled as _, SvgSize, img, px, size,
+    svg,
 };
 use kerno_core::Engine;
 
@@ -144,13 +144,30 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         Engine::MariaDb => mark(MARIADB, size, cx),
         // Single-colour too (Simple Icons), drawn the same way.
         Engine::Sqlite => mark(SQLITE, size, cx),
-        // S4: the neutral glyph (Y8: Microsoft's logo may not be used); the
-        // engine is not offered yet (K88), so an empty square of its size.
-        Engine::SqlServer => div().size(size).into_any_element(),
-        // O4: the same for Oracle (Y8: Oracle's logo may not be used); the
-        // engine is not offered yet (K89).
-        Engine::Oracle => div().size(size).into_any_element(),
+        // No logo: Microsoft allows none (M13 Y8, D-158). The neutral glyph
+        // of every engine without one, a plain cylinder in the text colour.
+        Engine::SqlServer => neutral_glyph(size, cx),
+        // O4: Oracle allows none either (Y8); the same glyph. The engine is
+        // not offered yet (K89).
+        Engine::Oracle => neutral_glyph(size, cx),
     }
+}
+
+/// The drawing shown in place of a logo the vendor does not allow (M13
+/// "Logos"): the kit's plain database cylinder, never a look-alike of the
+/// vendor's mark. The engine's name goes beside it where engines are named.
+pub fn neutral_glyph(size: Pixels, cx: &App) -> AnyElement {
+    svg()
+        .path(IconName::Database.path())
+        .size(size)
+        .text_color(cx.theme().foreground)
+        .into_any_element()
+}
+
+/// Whether `engine` is offered as a preview: part of what a user expects
+/// of it is still to come, and the engine picker says so (D-158).
+pub fn is_preview(engine: Engine) -> bool {
+    matches!(engine, Engine::SqlServer)
 }
 
 fn mark(path: &'static str, size: Pixels, cx: &App) -> AnyElement {

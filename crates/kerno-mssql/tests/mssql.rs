@@ -1045,3 +1045,141 @@ impl futures_util::io::AsyncWrite for Compat {
         tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
     }
 }
+
+/// D-158: a stop asked before a statement starts sends nothing. Asked
+/// before the driver is called, `exec::run_until` sends nothing; asked
+/// while the statement waits for its session (here behind a running
+/// `WAITFOR`), the driver reads it once the session is its own, where its
+/// cancel would have found nothing running. The row the stopped `INSERT`
+/// would add is never there. Mutations: the check of `run_until` removed
+/// (the first `INSERT` runs), the driver's `stop_asked` check removed (the
+/// second runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_asked_before_the_statement_starts_sends_nothing() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let watcher = open().await;
+    // A global temporary table: it outlives the connection the session
+    // replaces after a cancel, as long as the watcher holds it.
+    let table = "##kerno_test_s4_stop";
+    exec::collect(watcher.clone(), format!("CREATE TABLE {table} (n int)"))
+        .await
+        .unwrap();
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let ended = async |mut execution: exec::Execution| {
+        let mut outcome = None;
+        while let Some(event) = execution.next().await {
+            if let ExecEvent::Finished(result) = event {
+                outcome = Some(result);
+            }
+        }
+        outcome.expect("an end")
+    };
+
+    let stop = exec::StopFlag::default();
+    stop.ask();
+    let outcome = ended(exec::run_until(
+        session.clone(),
+        insert.clone(),
+        RowLimit::All,
+        stop,
+    ))
+    .await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+
+    // Behind a statement that holds the session.
+    let spid = spid(&session).await;
+    let waiting = exec::run(
+        session.clone(),
+        "WAITFOR DELAY '00:00:03'".into(),
+        RowLimit::All,
+    );
+    until(
+        "the wait on the server",
+        Duration::from_secs(10),
+        async || request(&watcher, &spid).await.is_some(),
+    )
+    .await;
+    let stop = exec::StopFlag::default();
+    let queued = exec::run_until(session.clone(), insert.clone(), RowLimit::All, stop.clone());
+    // Past `run_until`'s own check: the driver waits for its session.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.ask();
+    assert!(ended(waiting).await.is_ok());
+    let outcome = ended(queued).await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+    assert_eq!(
+        one(&watcher, &format!("SELECT COUNT(*) FROM {table}"))
+            .await
+            .as_deref(),
+        Some("0")
+    );
+    // The session goes on.
+    assert_eq!(one(&session, "SELECT 3").await.as_deref(), Some("3"));
+    session.close().await;
+    watcher.close().await;
+}
+
+/// D-158: test data inserted into a SQL Server table: T-SQL's savepoint
+/// (`SAVE TRANSACTION`, no release), the literals of its types (bit,
+/// `datetimeoffset`, `uniqueidentifier`, `tinyint` from 0, money) and a
+/// foreign key to a parent table. In a database of the test's own, dropped at
+/// the end (and first, after a run that died). Mutation: the insertion's
+/// savepoint written as `SAVEPOINT` again (the server refuses it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_is_inserted_with_t_sql_s_savepoints_and_literals() {
+    use kerno_core::schema::TableRef;
+    use kerno_core::test_data::{self, Plan, Settings};
+    if !testing::available(MS) {
+        return;
+    }
+    let database = "kerno_test_s4_testdata";
+    let drop = format!(
+        "IF DB_ID(N'{database}') IS NOT NULL BEGIN \
+         ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         DROP DATABASE [{database}]; END"
+    );
+    let admin = open().await;
+    exec::collect(admin.clone(), drop.clone()).await.unwrap();
+    exec::collect(admin.clone(), format!("CREATE DATABASE [{database}]"))
+        .await
+        .unwrap();
+    let mut params = testing::params(MS);
+    params.database = Some(database.into());
+    let session = connect(&params).await.unwrap();
+    for sql in [
+        "CREATE TABLE dbo.parent (id int PRIMARY KEY, code nvarchar(10) NOT NULL UNIQUE)",
+        "INSERT INTO dbo.parent VALUES (1, N'a'), (2, N'b'), (3, N'c')",
+        "CREATE TABLE dbo.child (id int IDENTITY PRIMARY KEY, email nvarchar(120) NOT NULL \
+         UNIQUE, flag bit NOT NULL, small tinyint NOT NULL, at datetimeoffset(3), \
+         u uniqueidentifier NOT NULL, price money, born date, \
+         parent_id int NOT NULL REFERENCES dbo.parent (id), rv rowversion)",
+    ] {
+        exec::collect(session.clone(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let outcome = async {
+        let facts = test_data::read(session.clone(), &TableRef::new("dbo", "child")).await?;
+        let settings = Settings {
+            rows: 150,
+            seed: 158,
+            columns: test_data::guess(&facts),
+        };
+        let plan = Plan::new(&facts, &settings).map_err(kerno_core::Error::Config)?;
+        test_data::insert(session.clone(), plan, |_| {}, Arc::default()).await
+    }
+    .await;
+    let counted = one(&session, "SELECT COUNT(DISTINCT email) FROM dbo.child").await;
+    let small = one(&session, "SELECT MIN(small) FROM dbo.child").await;
+    session.close().await;
+    exec::collect(admin.clone(), drop).await.unwrap();
+    admin.close().await;
+    let report = outcome.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(report.failed, None);
+    assert_eq!(report.inserted, 150);
+    assert_eq!(counted.as_deref(), Some("150"));
+    assert!(small.is_some_and(|small| small.parse::<i32>().unwrap() >= 0));
+}

@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use kerno_core::config::ConnectParams;
 use kerno_core::{Driver, Engine, Result, Session};
 
-pub use dialect::MssqlDialect;
+pub use connect::{AUTHENTICATION_OPTION, ENTRA_ID_TOKEN, INSTANCE_OPTION};
+pub use dialect::{MODULE_RENAME, MssqlDialect, SCHEMA_RENAME};
 pub use session::MssqlSession;
 
 /// Opens SQL Server sessions.

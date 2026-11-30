@@ -404,3 +404,34 @@ fn the_pdf_card_writes_a_pdf_on_the_paper_chosen(cx: &mut TestAppContext) {
     assert!(has(&bytes, b"/MediaBox[0 0 612 792]"));
     assert!(!has(&bytes, b"/MediaBox[0 0 595.276"));
 }
+
+/// K88 S4 (D-158): the structure of SQL Server's `shop` written as a
+/// document in each format, from the catalog.
+#[gpui_kit::test]
+fn a_sql_server_schema_is_written_as_a_document(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = connected(cx, Engine::SqlServer);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let target = Target {
+        connection,
+        database: Some("kerno".into()),
+        schema: Some("shop".into()),
+    };
+    let dialog = app.export_dialog(cx, target, Vec::new());
+    for format in Format::ALL {
+        let path: PathBuf = dir.path().join(format!("shop.{}", format.extension()));
+        app.choose(cx, &path);
+        assert_eq!(
+            app.export_now(cx, &dialog),
+            format!("done: {}", path.display())
+        );
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        for table in ["customers", "orders", "order_items", "products"] {
+            assert!(text.contains(table), "{format:?}: {table}");
+        }
+        app.on_export(cx, &dialog, |dialog, _, cx| dialog.again(cx));
+    }
+}

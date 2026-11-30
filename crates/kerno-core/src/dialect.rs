@@ -142,6 +142,68 @@ pub trait Dialect: Send + Sync {
         Some("SET SESSION TRANSACTION READ ONLY")
     }
 
+    /// For a server without read-only sessions: a query whose one cell is
+    /// NULL when the login holds none of the rights Kerno knows to write,
+    /// and otherwise says which one it holds ("is a member of db_owner").
+    /// A careful connection runs it at connect and warns when the login
+    /// can write (D-158). NULL never proves the login cannot write.
+    fn write_rights_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The call of the procedure `routine` with `values` (already written:
+    /// `:a, NULL`), as [`crate::sql::generate::call_routine`] writes it.
+    fn procedure_call_sql(&self, routine: &str, values: &str) -> String {
+        format!("CALL {routine}({values});\n")
+    }
+
+    /// The call of the function `routine`: as a table where functions may
+    /// return rows (PostgreSQL), as a value otherwise. MySQL's (no schemas)
+    /// is written by [`crate::sql::generate::call_routine`] itself.
+    fn function_call_sql(&self, routine: &str, values: &str) -> String {
+        format!("SELECT * FROM {routine}({values});\n")
+    }
+
+    /// The statement a "Create …" entry of the tree opens for this engine,
+    /// when it has its own: `what` is `function`, `procedure` or `trigger`,
+    /// `name` the new object's (with its schema), `on` the trigger's table.
+    /// `None`: the app's PostgreSQL or MySQL template.
+    fn create_template_sql(&self, what: &str, name: &str, on: &str) -> Option<String> {
+        let _ = (what, name, on);
+        None
+    }
+
+    /// The statement that makes `schema` the session's own, for an engine
+    /// with schemas: PostgreSQL's `search_path`. `None` where the session
+    /// has no such setting (T-SQL: the default schema is the user's).
+    fn schema_path_sql(&self, schema: &str) -> Option<String> {
+        Some(format!("SET search_path TO {}", self.quote_ident(schema)))
+    }
+
+    /// Whether the engine has materialized views (SQL Server's indexed
+    /// views are views): the tree shows their folder.
+    fn has_materialized_views(&self) -> bool {
+        true
+    }
+
+    /// Whether the engine has synonyms (SQL Server): the tree shows their
+    /// folder ([`crate::schema::SchemaObjects::synonyms`]).
+    fn has_synonyms(&self) -> bool {
+        false
+    }
+
+    /// Whether a drop can take what depends on the object along
+    /// (`CASCADE`): T-SQL has no such clause.
+    fn drops_with_cascade(&self) -> bool {
+        true
+    }
+
+    /// What the server says on the side that the driver does not pass on,
+    /// in words for the messages panel; `None` when every message shows.
+    fn unshown_messages(&self) -> Option<&'static str> {
+        None
+    }
+
     /// `expr` as text, for matching a pattern against a column of any
     /// type. The default is the standard cast to a character string of no
     /// given length.

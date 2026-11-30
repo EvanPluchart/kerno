@@ -2476,3 +2476,23 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   integration and 16 unit tests in the driver; each test of this fix seen failing under a named mutation. The
   limit, tested: a function of the database's with an autonomous transaction can turn read-only off, commit and
   turn it back on unseen; a 23ai read-only user stops it (ORA-28194), and is now read as read-only.
+
+## 2026-11-30 — K88, S4: SQL Server in the app, as a preview (D-158)
+
+- SQL Server is in the engine picker with a Preview tag and a neutral glyph (Microsoft allows no logo); its
+  driver is registered in the app, the command line and `kerno mcp`; `sqlserver://` and `mssql://` open it.
+- The dialog: an Instance field (`host\INSTANCE` split; SQL Browser on port 1433 only, never through a tunnel,
+  and no instance name sent with a port of its own), "Entra ID token from a command" (verify-full, refused by
+  the driver under weaker TLS, after the review of the first commit), the TLS levels in SQL Server's terms,
+  Windows authentication said as not available, the read-only limit in one sentence; at connect a careful
+  connection reads the login's rights and says once when it can write. A login that may only read is in the
+  test server's seed.
+- The query tab: plans on careful connections (the estimated one runs nothing, the statement classed without
+  Kerno's prefix), a Stop that comes before the statement starts on every engine (`exec::StopFlag`), the `PRINT`
+  note, `GO`, `@variables`, savepoints. The tree with Synonyms and without Materialized views or Extensions;
+  edits checked by the row version; the form's DDL in one transaction; the admin tab without Cancel query. CSV
+  import and test data through the dialect's savepoints; the schema document and a tab given a schema without
+  `search_path`; a procedure's call as `EXEC` and T-SQL CREATE templates; `PRINT` said in the run's messages.
+- Tests: 14 UI tests against `kerno-mssql` (twelve in `ui_tests/mssql.rs`, one of them on four engines, one each
+  in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, two driver tests (a Stop before
+  the start, test data inserted) and unit tests; 41 mutations, each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).

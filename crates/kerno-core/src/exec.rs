@@ -7,7 +7,7 @@
 //! server blocks on its side, and memory stays bounded by what was fetched.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc};
@@ -60,10 +60,30 @@ struct Demand {
 
 const UNLIMITED: u64 = u64::MAX;
 
+/// A stop the consumer may ask for before its statement started (D-158):
+/// [`run_until`] sends nothing once it is asked, and a driver that can
+/// reads it again through [`ExecSink::stop_asked`] once its session is its
+/// own, so that a cancel which found nothing running is not lost.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    /// Asks the statement not to start, or to stop.
+    pub fn ask(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether a stop was asked.
+    pub fn is_asked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// The driver's end of an execution.
 pub struct ExecSink {
     events: mpsc::Sender<ExecEvent>,
     demand: Arc<Demand>,
+    stop: StopFlag,
     builder: BatchBuilder,
     /// Rows flushed in the current result set, to grow the batch size.
     flushed_batches: u32,
@@ -151,6 +171,14 @@ impl ExecSink {
     /// Whether the consumer is gone.
     pub fn is_stopped(&self) -> bool {
         self.events.is_closed()
+    }
+
+    /// Whether the consumer asked to stop before the statement started
+    /// ([`StopFlag`]). A driver whose own cancel only reaches a statement
+    /// already running reads it once it holds its session, right before it
+    /// sends the statement, and then sends nothing.
+    pub fn stop_asked(&self) -> bool {
+        self.stop.is_asked()
     }
 
     /// Resolves when the consumer goes away. Drivers race this against the
@@ -313,6 +341,7 @@ pub fn channel(initial: RowLimit) -> (ExecSink, Execution) {
         ExecSink {
             events: tx,
             demand: demand.clone(),
+            stop: StopFlag::default(),
             builder: BatchBuilder::new(0),
             flushed_batches: 0,
             last_flush: Instant::now(),
@@ -331,9 +360,28 @@ pub fn channel(initial: RowLimit) -> (ExecSink, Execution) {
 /// If the returned [`Execution`] is dropped before the statement ends, the
 /// driver cancels the statement on the server (see [`Session::execute`]).
 pub fn run(session: Arc<dyn Session>, sql: String, initial: RowLimit) -> Execution {
+    run_until(session, sql, initial, StopFlag::default())
+}
+
+/// [`run`] that `stop` can stop before the statement starts: asked before
+/// the driver is called, nothing is sent and the execution ends with
+/// [`Error::Cancelled`]; asked later, the driver reads it
+/// ([`ExecSink::stop_asked`]) or the consumer's cancel reaches the
+/// statement. Must be called from within the Tokio runtime.
+pub fn run_until(
+    session: Arc<dyn Session>,
+    sql: String,
+    initial: RowLimit,
+    stop: StopFlag,
+) -> Execution {
     let (mut sink, execution) = channel(initial);
+    sink.stop = stop;
     tokio::spawn(async move {
-        let mut result = session.execute(&sql, &mut sink).await;
+        let mut result = if sink.stop_asked() {
+            Err(Error::Cancelled)
+        } else {
+            session.execute(&sql, &mut sink).await
+        };
         if result.is_ok() {
             result = sink.flush_all().await.map_err(Error::from);
         }

@@ -518,9 +518,9 @@ pub fn call_routine(
         .collect();
     let values = values.join(", ");
     let call = match (procedure, mysql) {
-        (true, _) => format!("CALL {routine}({values});\n"),
+        (true, _) => dialect.procedure_call_sql(&routine, &values),
         (false, true) => format!("SELECT {routine}({values});\n"),
-        (false, false) => format!("SELECT * FROM {routine}({values});\n"),
+        (false, false) => dialect.function_call_sql(&routine, &values),
     };
     let read = if after.is_empty() {
         String::new()

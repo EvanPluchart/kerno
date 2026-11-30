@@ -47,6 +47,12 @@ not alter them.
 | `mariadb.svg` | MariaDB sea lion, single colour | Simple Icons 15.22.0, `icons/mariadb.svg` (https://simpleicons.org, artwork files released under CC0-1.0) | `477435746bb2024048c7b71529f615fb70d7e679618f37bac49f78fd07e67dfe` |
 | `sqlite.svg` | SQLite feather, single colour | Simple Icons 15.22.0, `icons/sqlite.svg` (https://raw.githubusercontent.com/simple-icons/simple-icons/15.22.0/icons/sqlite.svg, artwork files released under CC0-1.0) | `71d4153bc9661dfe6b92dad70f737ec2b6c7c839311e502b4ca66fe664fe12b6` |
 
+**SQL Server has no logo** (M13 Y8, D-158): Microsoft allows its logos and product icons only under an express
+licence, and Simple Icons dropped the mark in 13.0.0. Kerno draws a neutral database cylinder (the UI kit's own
+Lucide `database` icon, ISC) in the theme's text colour wherever a logo would be, with the name "SQL Server"
+where engines are named; nothing that looks like Microsoft's mark. SQL Server is a trademark of the Microsoft
+group of companies, named here only to say which server Kerno connects to.
+
 The PostgreSQL and MySQL logos keep their official colours. The MariaDB and SQLite marks are single-colour and
 are drawn in one flat colour, dark on light surfaces and light on dark ones, as the vendors' own black and
 reversed variants are.

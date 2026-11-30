@@ -28,8 +28,12 @@ pub struct MssqlDialect;
 /// create the old name again (Microsoft: "Renaming a stored procedure,
 /// function, view, or trigger won't change the name of the corresponding
 /// object in the definition column").
-const MODULE_RENAME: &str = "SQL Server does not rename a view, routine or trigger in its own \
+pub const MODULE_RENAME: &str = "SQL Server does not rename a view, routine or trigger in its own \
      source: drop it and create it again under the new name.";
+
+/// Why a schema is not renamed: T-SQL has no statement for it.
+pub const SCHEMA_RENAME: &str = "SQL Server cannot rename a schema: create the new one and move \
+     the objects with ALTER SCHEMA … TRANSFER";
 
 /// The date and time types T-SQL converts text to with a style.
 const TEMPORAL: [&str; 6] = [
@@ -184,6 +188,26 @@ fn rounded<'a>(value: &'a CellValue, column: &ColumnInfo) -> Option<&'a str> {
 /// is a system type (a `datetime` key compared with a wider type would not
 /// match: SQL Server 2016 compares `datetime` at its full 1/300 s), its
 /// kind's widest otherwise (an alias type).
+/// `text` with its trailing UTC offset written `+hh:mm`: `+01` and `+0130`
+/// become `+01:00` and `+01:30`; anything else is kept as it is.
+fn full_offset(text: &str) -> String {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    let sign = |at: usize| matches!(bytes[at], b'+' | b'-');
+    let n = bytes.len();
+    // A time before it: `…:ss+01`, `…ss.fff+0130`, `… +01`.
+    let after_time =
+        |at: usize| at > 0 && (bytes[at - 1].is_ascii_digit() || bytes[at - 1] == b' ');
+    if n >= 3 && sign(n - 3) && digits(n - 2..n) && after_time(n - 3) && text.contains(':') {
+        return format!("{text}:00");
+    }
+    if n >= 5 && sign(n - 5) && digits(n - 4..n) && after_time(n - 5) && text.contains(':') {
+        return format!("{}:{}", &text[..n - 2], &text[n - 2..]);
+    }
+    text.to_string()
+}
+
 fn temporal_type(column: &ColumnInfo) -> String {
     let data_type = column.data_type.trim();
     let base = data_type.split('(').next().unwrap_or_default().trim();
@@ -286,6 +310,92 @@ impl Dialect for MssqlDialect {
         None
     }
 
+    /// T-SQL runs a procedure with `EXEC`, its arguments without brackets.
+    fn procedure_call_sql(&self, routine: &str, values: &str) -> String {
+        match values {
+            "" => format!("EXEC {routine};\n"),
+            values => format!("EXEC {routine} {values};\n"),
+        }
+    }
+
+    /// A scalar function's value (a table-valued one is read with `SELECT *
+    /// FROM`, which the user writes).
+    fn function_call_sql(&self, routine: &str, values: &str) -> String {
+        format!("SELECT {routine}({values});\n")
+    }
+
+    fn create_template_sql(&self, what: &str, name: &str, on: &str) -> Option<String> {
+        Some(match what {
+            "function" => format!(
+                "CREATE FUNCTION {name}(@value int)\nRETURNS int\nAS\nBEGIN\n    RETURN @value;\nEND;\n"
+            ),
+            "procedure" => {
+                format!("CREATE PROCEDURE {name}\nAS\nBEGIN\n    SET NOCOUNT ON;\nEND;\n")
+            }
+            "trigger" => format!(
+                "CREATE TRIGGER {name}\nON {on}\nAFTER INSERT, UPDATE\nAS\nBEGIN\n    SET NOCOUNT ON;\nEND;\n"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// No session schema in T-SQL: the default schema is the user's.
+    fn schema_path_sql(&self, _schema: &str) -> Option<String> {
+        None
+    }
+
+    /// An indexed view stays a view (D-157).
+    fn has_materialized_views(&self) -> bool {
+        false
+    }
+
+    fn has_synonyms(&self) -> bool {
+        true
+    }
+
+    /// T-SQL drops one object at a time (D-157).
+    fn drops_with_cascade(&self) -> bool {
+        false
+    }
+
+    /// tiberius-ng decodes a batch's `INFO` tokens and drops them (D-154).
+    fn unshown_messages(&self) -> Option<&'static str> {
+        Some(
+            "SQL Server's PRINT messages (and RAISERROR below severity 11) are not shown yet: \
+             the driver Kerno uses does not pass them on.",
+        )
+    }
+
+    /// The login's rights in the session's database (D-158): a fixed server
+    /// or database role that writes, a database permission that writes or
+    /// runs code, or a grant on one of its objects to the user or one of its
+    /// roles (`major_id > 0`: the `public` role's grants on system objects
+    /// are reads). Not seen: a right through a certificate or an
+    /// impersonation, and what a procedure owned by another user does.
+    fn write_rights_sql(&self) -> Option<&'static str> {
+        Some(
+            "SELECT CASE \
+             WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN N'is a member of sysadmin' \
+             WHEN HAS_PERMS_BY_NAME(NULL, NULL, N'CONTROL SERVER') = 1 \
+               THEN N'has CONTROL SERVER' \
+             WHEN IS_ROLEMEMBER(N'db_owner') = 1 THEN N'is a member of db_owner' \
+             WHEN IS_ROLEMEMBER(N'db_datawriter') = 1 THEN N'is a member of db_datawriter' \
+             WHEN IS_ROLEMEMBER(N'db_ddladmin') = 1 THEN N'is a member of db_ddladmin' \
+             WHEN EXISTS (SELECT 1 FROM sys.fn_my_permissions(NULL, N'DATABASE') \
+               WHERE permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE', \
+                 N'ALTER', N'CONTROL', N'CREATE TABLE', N'CREATE PROCEDURE', \
+                 N'CREATE FUNCTION', N'CREATE VIEW', N'ALTER ANY SCHEMA')) \
+               THEN N'may write in this database' \
+             WHEN EXISTS (SELECT 1 FROM sys.database_permissions p \
+               WHERE p.state IN ('G', 'W') AND p.major_id > 0 \
+                 AND p.permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE', \
+                   N'ALTER', N'CONTROL', N'TAKE OWNERSHIP') \
+                 AND IS_MEMBER(USER_NAME(p.grantee_principal_id)) = 1) \
+               THEN N'may write to some of its objects' \
+             END",
+        )
+    }
+
     /// The rows of the heap or clustered index: what `sys.partitions` keeps,
     /// counted by the server as it writes.
     fn estimated_rows_sql(&self, table: &TableRef) -> String {
@@ -328,13 +438,20 @@ impl Dialect for MssqlDialect {
         match column.kind {
             TypeKind::Boolean if is(&["1", "t", "true"]) => "1".into(),
             TypeKind::Boolean if is(&["0", "f", "false"]) => "0".into(),
-            TypeKind::Date | TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz => {
+            TypeKind::Date | TypeKind::Time | TypeKind::DateTime => {
                 format!(
                     "CONVERT({}, {}, 121)",
                     temporal_type(column),
                     self.quote_string(text)
                 )
             }
+            // Style 121 reads an offset as `+hh:mm` only: `+01` (PostgreSQL's
+            // way, and test data's) fails to convert (241, D-158).
+            TypeKind::DateTimeTz => format!(
+                "CONVERT({}, {}, 121)",
+                temporal_type(column),
+                self.quote_string(&full_offset(text))
+            ),
             _ => default_literal(self, value, column),
         }
     }
@@ -385,11 +502,7 @@ impl Dialect for MssqlDialect {
                 self.quote_ident(name),
                 self.quote_ident(new_name)
             )),
-            ObjectRef::Schema(_) => Err(Error::Unsupported(
-                "SQL Server cannot rename a schema: create the new one and move the objects \
-                 with ALTER SCHEMA … TRANSFER"
-                    .into(),
-            )),
+            ObjectRef::Schema(_) => Err(Error::Unsupported(SCHEMA_RENAME.into())),
             ObjectRef::Event(_) => Err(Error::Unsupported("scheduled events".into())),
         }
     }
@@ -847,6 +960,21 @@ mod tests {
             ),
             "CONVERT(datetimeoffset(3), N'2024-02-13 10:11:12.123 +01:00', 121)"
         );
+        // PostgreSQL's short offsets, which style 121 refuses (D-158).
+        let tz = column("datetimeoffset(3)", TypeKind::DateTimeTz);
+        for (given, written) in [
+            ("2024-02-18 16:18:52+00", "2024-02-18 16:18:52+00:00"),
+            ("2024-02-18 16:18:52.5-05", "2024-02-18 16:18:52.5-05:00"),
+            ("2024-02-18 16:18:52+0530", "2024-02-18 16:18:52+05:30"),
+            ("2024-02-18 16:18:52 +01", "2024-02-18 16:18:52 +01:00"),
+            ("2024-02-18", "2024-02-18"),
+        ] {
+            assert_eq!(
+                d.literal(&text(given), &tz),
+                format!("CONVERT(datetimeoffset(3), N'{written}', 121)"),
+                "{given}"
+            );
+        }
         assert_eq!(
             d.literal(&text("2024-02-13"), &column("[shop].[day]", TypeKind::Date)),
             "CONVERT(date, N'2024-02-13', 121)"

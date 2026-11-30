@@ -2008,4 +2008,22 @@ mod tests {
             }
         );
     }
+
+    /// T-SQL (D-158): a `GO` line stays a line of its own between the
+    /// batches, brackets and `N'…'` come back as written, and `@variables`
+    /// keep their case.
+    #[test]
+    fn t_sql_keeps_its_batches_brackets_and_variables() {
+        let sql = "declare @Total int = 1 select [Order Id], N'é' from [shop].[orders]\n\
+                   go\nselect @Total";
+        let formatted = format_sql(sql, LexRules::MSSQL);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert!(
+            lines.contains(&"GO") || lines.contains(&"go"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("[Order Id]") && formatted.contains("N'é'"));
+        assert!(formatted.contains("[shop].[orders]") && formatted.contains("@Total"));
+        assert_eq!(format_sql(&formatted, LexRules::MSSQL), formatted);
+    }
 }

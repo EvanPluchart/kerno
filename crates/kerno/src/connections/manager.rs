@@ -183,6 +183,20 @@ struct Runtime {
     password_origin: Option<String>,
     /// Reconnecting after a loss: the attempts that failed so far.
     reconnect: Option<u32>,
+    /// The login's rights were read for this run (D-158): said once, not at
+    /// each reconnection.
+    rights_said: bool,
+    /// What that reading found the login may write, when it may.
+    writes_because: Option<String>,
+}
+
+/// Whether `config` is a connection where a write must not slip through:
+/// read-only, or in an environment that starts read-only or asks twice
+/// before a write (production).
+pub fn careful(config: &ConnectionConfig, cx: &App) -> bool {
+    let environments = &AppState::get(cx).settings.environments;
+    let rules = &kerno_core::environment::environment(environments, &config.environment).rules;
+    config.read_only || rules.read_only || rules.confirm_writes_twice
 }
 
 /// The saved connections and their live state.
@@ -322,6 +336,12 @@ impl Connections {
             .unwrap_or(Status::Disconnected)
     }
 
+    /// What the check of a careful connection's login found it may write
+    /// ("is a member of db_owner"), once it found one (D-158).
+    pub fn writes_because(&self, id: &str) -> Option<&str> {
+        self.runtime.get(id)?.writes_because.as_deref()
+    }
+
     /// The navigator's session of a connected connection.
     pub fn meta_session(&self, id: &str) -> Option<Arc<dyn Session>> {
         self.runtime.get(id)?.meta.clone()
@@ -409,6 +429,10 @@ impl Connections {
                     // What was typed is what the next connect uses.
                     let runtime = this.runtime.entry(id.clone()).or_default();
                     runtime.secrets = Some(secrets);
+                    // Another login, or another way of logging in: its
+                    // rights are read again at the next connect (D-158).
+                    runtime.rights_said = false;
+                    runtime.writes_because = None;
                     if trusted_fingerprint.is_some() {
                         runtime.trusted_fingerprint = trusted_fingerprint;
                     }
@@ -1021,6 +1045,56 @@ impl Connections {
         });
     }
 
+    /// Reads the rights of a careful connection's login on a server without
+    /// read-only sessions, off the UI thread, and warns once when it can
+    /// write (D-158). A check that fails warns too: nothing was proved.
+    fn check_rights(
+        &mut self,
+        id: &str,
+        config: &ConnectionConfig,
+        meta: Arc<dyn Session>,
+        sql: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime.entry(id.to_string()).or_default().rights_said = true;
+        let (id, name) = (id.to_string(), config.name.clone());
+        let engine = config.engine.label();
+        let reading = bridge::spawn(cx, async move {
+            let collected = kerno_core::exec::collect(meta, sql).await?;
+            Ok::<_, Error>(
+                collected
+                    .results
+                    .last()
+                    .and_then(|result| result.rows().first()?.first().cloned())
+                    .flatten(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let found = reading.await;
+            if let Ok(Some(right)) = &found {
+                let right = right.clone();
+                let _ = this.update(cx, |this, _| {
+                    this.runtime.entry(id).or_default().writes_because = Some(right);
+                });
+            }
+            let message = match found {
+                Ok(None) => return,
+                Ok(Some(right)) => format!(
+                    "{name}: this {engine} login can write (it {right}). {engine} has no \
+                     read-only session: Kerno refuses what it reads as a write, but a function \
+                     or procedure of the database can still write. Connect with a login that \
+                     may only read."
+                ),
+                Err(error) => format!(
+                    "{name}: Kerno could not read what this {engine} login may do ({error}). \
+                     {engine} has no read-only session: the login's rights are the real limit."
+                ),
+            };
+            let _ = this.update(cx, |_, cx| cx.emit(ConnectionsEvent::Warned { message }));
+        })
+        .detach();
+    }
+
     fn finish_attempt(
         &mut self,
         id: &str,
@@ -1038,8 +1112,24 @@ impl Connections {
         match outcome {
             Ok((connector, meta)) => {
                 let version = meta.server().named(meta.engine());
+                // SQL Server has no read-only sessions either: the login's
+                // rights are read, and a login that can write is said once
+                // (D-158).
+                let rights_sql = meta.dialect().write_rights_sql();
+                if let Some(sql) = rights_sql
+                    && careful(config, cx)
+                    && !self
+                        .runtime
+                        .get(id)
+                        .is_some_and(|runtime| runtime.rights_said)
+                {
+                    self.check_rights(id, config, meta.clone(), sql, cx);
+                }
                 // MySQL before 5.6.5 has no read-only sessions (K22).
-                if config.read_only && meta.dialect().read_only_session_sql().is_none() {
+                if rights_sql.is_none()
+                    && config.read_only
+                    && meta.dialect().read_only_session_sql().is_none()
+                {
                     cx.emit(ConnectionsEvent::Warned {
                         message: format!(
                             "{}: this server ({version}) cannot make a session read-only. Kerno \

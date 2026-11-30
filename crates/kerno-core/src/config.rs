@@ -24,8 +24,7 @@ pub enum Engine {
     MariaDb,
     /// SQLite: a database in one file, opened by Kerno itself (no server).
     Sqlite,
-    /// Microsoft SQL Server. Not offered yet: it is not in [`Engine::ALL`]
-    /// until the app shows it (K88, D-154).
+    /// Microsoft SQL Server, offered as a preview (K88, D-154, D-158).
     #[serde(rename = "sqlserver")]
     SqlServer,
     /// Oracle Database, 12c and later. Not offered yet: it is not in
@@ -37,11 +36,12 @@ impl Engine {
     /// Every engine offered to the user, in the order the engine picker
     /// shows them. An engine left out exists for its driver and tests only:
     /// no connection URL or imported file opens one ([`Engine::is_offered`]).
-    pub const ALL: [Engine; 4] = [
+    pub const ALL: [Engine; 5] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
         Engine::Sqlite,
+        Engine::SqlServer,
     ];
 
     /// Name shown to the user.
@@ -57,8 +57,7 @@ impl Engine {
     }
 
     /// Whether the user can make a connection of this engine: it is in
-    /// [`Engine::ALL`]. SQL Server is not yet (K88, D-154), nor Oracle (K89,
-    /// D-155).
+    /// [`Engine::ALL`]. Oracle is not yet (K89, D-155).
     pub fn is_offered(self) -> bool {
         Self::ALL.contains(&self)
     }
@@ -1611,13 +1610,14 @@ pub struct ParsedUrl {
     pub options: BTreeMap<String, String>,
 }
 
-/// Parses `postgres://`, `postgresql://`, `mysql://` and `mariadb://` URLs.
+/// Parses `postgres://`, `postgresql://`, `mysql://`, `mariadb://`,
+/// `sqlserver://` and `mssql://` URLs.
 pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
     let bad = |why: &str| Error::Config(format!("not a connection URL: {why}"));
     let url = url::Url::parse(input.trim()).map_err(|e| bad(&e.to_string()))?;
     let engine = Engine::from_url_scheme(url.scheme()).ok_or_else(|| {
         bad(&format!(
-            "unknown scheme \"{}\" (expected postgres, postgresql, mysql or mariadb)",
+            "unknown scheme \"{}\" (expected postgres, postgresql, mysql, mariadb, sqlserver or mssql)",
             url.scheme()
         ))
     })?;
@@ -1725,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn sql_server_is_known_but_not_offered_yet() {
+    fn sql_server_is_offered_and_its_urls_open_it() {
         let ms = Engine::SqlServer;
         assert_eq!(serde_json::to_string(&ms).unwrap(), "\"sqlserver\"");
         assert_eq!(serde_json::from_str::<Engine>("\"sqlserver\"").unwrap(), ms);
@@ -1734,26 +1734,32 @@ mod tests {
         assert!(!ms.is_file() && ms.has_comments());
         assert_eq!(Engine::from_url_scheme("sqlserver"), Some(ms));
         assert_eq!(Engine::from_url_scheme("mssql"), Some(ms));
-        // No card, no URL, no imported file makes one (D-154).
-        assert!(!Engine::ALL.contains(&ms) && !ms.is_offered());
-        let refused = parse_connection_url("mssql://sa@db.example:1433/kerno").unwrap_err();
-        assert!(refused.to_string().contains("not available"), "{refused}");
+        // A card in the picker, URLs, imported files (D-158).
+        assert!(Engine::ALL.contains(&ms) && ms.is_offered());
+        for url in [
+            "mssql://sa@db.example:1433/kerno",
+            "sqlserver://sa@db.example/kerno?instance=SQLEXPRESS",
+        ] {
+            let parsed = parse_connection_url(url).unwrap();
+            assert_eq!(parsed.engine, ms, "{url}");
+            assert_eq!(parsed.host.as_deref(), Some("db.example"));
+            assert_eq!(parsed.database.as_deref(), Some("kerno"));
+        }
+        let parsed = parse_connection_url("sqlserver://db.example/?instance=SQLEXPRESS").unwrap();
+        assert_eq!(
+            parsed.options.get("instance").map(String::as_str),
+            Some("SQLEXPRESS")
+        );
         let config = ConnectionConfig {
             host: "db.example".into(),
             user: "sa".into(),
             ..ConnectionConfig::new(ms)
         };
-        assert!(config.validate().is_err());
-        assert!(export_connections(std::slice::from_ref(&config)).is_err());
-        let offered = ConnectionConfig {
-            engine: Engine::Postgres,
-            ..config
-        };
-        let file = export_connections(&[offered]).unwrap();
-        assert!(file.contains("\"engine\": \"postgres\""), "{file}");
-        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"sqlserver\"");
-        let refused = import_connections(&file).unwrap_err();
-        assert!(refused.to_string().contains("not available"), "{refused}");
+        config.validate().unwrap();
+        let file = export_connections(std::slice::from_ref(&config)).unwrap();
+        assert!(file.contains("\"engine\": \"sqlserver\""), "{file}");
+        let imported = import_connections(&file).unwrap();
+        assert_eq!(imported[0].engine, ms);
         for engine in Engine::ALL {
             assert!(engine.is_offered());
         }

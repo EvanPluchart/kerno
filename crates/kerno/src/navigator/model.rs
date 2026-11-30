@@ -23,6 +23,8 @@ pub enum Group {
     Procedures,
     Routines,
     Sequences,
+    /// SQL Server's synonyms (K88 S4).
+    Synonyms,
     Types,
     Triggers,
     Events,
@@ -44,6 +46,7 @@ impl Group {
             Group::Procedures => "Procedures",
             Group::Routines => "Routines",
             Group::Sequences => "Sequences",
+            Group::Synonyms => "Synonyms",
             Group::Types => "Types",
             Group::Triggers => "Triggers",
             Group::Events => "Events",
@@ -82,6 +85,13 @@ pub enum NodeKind {
     /// under the table it points at ("References"): `other` is the table
     /// at the other end.
     ForeignKey { name: String, other: TableRef },
+    /// A SQL Server synonym: `target` as the server keeps it; `opens` the
+    /// table or view of the same schema it stands for, when it is one.
+    Synonym {
+        name: String,
+        target: String,
+        opens: Option<(TableRef, RelationKind)>,
+    },
 }
 
 /// The children of a node.
@@ -196,6 +206,9 @@ pub struct Tree {
     /// The engine has no stored routines or events (SQLite): no folders
     /// for them.
     no_routines: bool,
+    /// Folders of kinds the engine has no object of (SQL Server's
+    /// materialized views, everyone else's synonyms).
+    hidden: Vec<Group>,
     roots: Vec<Node>,
     filter: String,
     /// The connection's object filters, by [`filter_key`].
@@ -212,6 +225,8 @@ impl Tree {
     pub fn new(has_schemas: bool) -> Self {
         Self {
             has_schemas,
+            // Synonyms are SQL Server's: shown where the dialect says so.
+            hidden: vec![Group::Synonyms],
             ..Self::default()
         }
     }
@@ -220,6 +235,13 @@ impl Tree {
     /// (see [`kerno_core::Dialect::has_routines`]).
     pub fn with_routines(mut self, routines: bool) -> Self {
         self.no_routines = !routines;
+        self
+    }
+
+    /// The tree without the folders of `groups` (see
+    /// [`kerno_core::Dialect::has_synonyms`]).
+    pub fn hiding(mut self, groups: Vec<Group>) -> Self {
+        self.hidden = groups;
         self
     }
 
@@ -376,12 +398,20 @@ impl Tree {
     /// Stores the answer to a load.
     pub fn finish(&mut self, id: &str, outcome: Result<Loaded, String>) {
         let (has_schemas, routines) = (self.has_schemas, !self.no_routines);
+        let hidden = self.hidden.clone();
         let Some(node) = self.node_mut(id) else {
             return;
         };
         node.children = match outcome {
             Err(message) => Children::Failed(message),
-            Ok(Loaded::Schemas(schemas)) => Children::Loaded(schema_nodes(node, schemas)),
+            Ok(Loaded::Schemas(schemas)) => Children::Loaded(
+                schema_nodes(node, schemas)
+                    .into_iter()
+                    .filter(|child| {
+                        !matches!(child.kind, NodeKind::Group(kind) if hidden.contains(&kind))
+                    })
+                    .collect(),
+            ),
             Ok(Loaded::Objects(objects)) => {
                 let mut groups = object_groups(node, *objects, has_schemas);
                 if !routines {
@@ -389,6 +419,9 @@ impl Tree {
                         !matches!(group.kind, NodeKind::Group(Group::Routines | Group::Events))
                     });
                 }
+                groups.retain(
+                    |group| !matches!(group.kind, NodeKind::Group(kind) if hidden.contains(&kind)),
+                );
                 Children::Loaded(groups)
             }
             Ok(Loaded::Structure(structure)) => {
@@ -664,6 +697,51 @@ fn extension_nodes(group: &Node, extensions: Vec<ExtensionInfo>) -> Vec<Node> {
 }
 
 /// A folder holding `children`, with their number as its hint.
+/// The table a synonym stands for, read from its target as SQL Server
+/// keeps it (`[shop].[customers]`, `customers`): `None` past two parts (an
+/// object of another database or server).
+fn synonym_target(target: &str, schema: &str) -> Option<TableRef> {
+    let mut parts = Vec::new();
+    let mut rest = target.trim();
+    while !rest.is_empty() {
+        let (part, after) = match rest.strip_prefix('[') {
+            Some(quoted) => {
+                // `]]` is a `]` inside a bracketed name.
+                let mut name = String::new();
+                let mut chars = quoted.char_indices().peekable();
+                let mut end = None;
+                while let Some((at, c)) = chars.next() {
+                    if c == ']' {
+                        if chars.peek().is_some_and(|(_, next)| *next == ']') {
+                            chars.next();
+                            name.push(']');
+                            continue;
+                        }
+                        end = Some(at + 1);
+                        break;
+                    }
+                    name.push(c);
+                }
+                (name, &quoted[end?..])
+            }
+            None => {
+                let end = rest.find('.').unwrap_or(rest.len());
+                (rest[..end].to_string(), &rest[end..])
+            }
+        };
+        parts.push(part);
+        rest = after.strip_prefix('.').unwrap_or(after);
+        if !after.is_empty() && !after.starts_with('.') {
+            return None;
+        }
+    }
+    match parts.as_slice() {
+        [name] => Some(TableRef::new(schema.to_string(), name.clone())),
+        [owner, name] => Some(TableRef::new(owner.clone(), name.clone())),
+        _ => None,
+    }
+}
+
 fn group(parent: &Node, kind: Group, build: impl FnOnce(&Node) -> Vec<Node>) -> Node {
     let mut node = child(parent, &kind.segment(), NodeKind::Group(kind), kind.label());
     let children = build(&node);
@@ -687,8 +765,7 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
         types,
         triggers,
         events,
-        // SQL Server's (K88): shown by part S4.
-        synonyms: _,
+        synonyms,
     } = objects;
 
     let relations_of = |kinds: &'static [RelationKind], group_kind: Group| {
@@ -810,6 +887,33 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
         ));
         groups.push(routines_of(&[RoutineKind::Procedure], Group::Procedures));
         groups.push(sequences_group);
+        // Hidden by the tree where the engine has none (`Tree::hiding`).
+        groups.push(group(parent, Group::Synonyms, |folder| {
+            synonyms
+                .iter()
+                .map(|synonym| {
+                    let opens = synonym_target(&synonym.target, &schema).and_then(|table| {
+                        let relation = relations.iter().find(|relation| {
+                            relation.name == table.name && table.schema == schema
+                        })?;
+                        Some((table, relation.kind))
+                    });
+                    Node {
+                        hint: Some(format!("for {}", synonym.target)),
+                        ..child(
+                            folder,
+                            &format!("synonym:{}", synonym.name),
+                            NodeKind::Synonym {
+                                name: synonym.name.clone(),
+                                target: synonym.target.clone(),
+                                opens,
+                            },
+                            synonym.name.clone(),
+                        )
+                    }
+                })
+                .collect()
+        }));
         groups.push(group(parent, Group::Types, |folder| {
             types
                 .iter()
@@ -1338,7 +1442,8 @@ pub fn filter_name(node: &Node) -> Option<&str> {
         NodeKind::Extension { name, .. }
         | NodeKind::Column { name, .. }
         | NodeKind::Constraint { name, .. }
-        | NodeKind::ForeignKey { name, .. } => name,
+        | NodeKind::ForeignKey { name, .. }
+        | NodeKind::Synonym { name, .. } => name,
         NodeKind::Group(_) | NodeKind::EnumValue { .. } => return None,
     })
 }

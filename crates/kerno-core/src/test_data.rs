@@ -709,6 +709,10 @@ fn integer_bounds(facts: &Facts, column: &ColumnInfo) -> (i128, i128) {
     if facts.is_mysql() && t.starts_with("year") {
         return (1901, 2155);
     }
+    // SQL Server's `tinyint` holds 0 to 255.
+    if facts.engine == Engine::SqlServer && t == "tinyint" {
+        return (0, 255);
+    }
     let bits = if t.starts_with("tinyint") {
         8
     } else if t.starts_with("smallint") || t == "int2" {
@@ -2080,16 +2084,20 @@ pub async fn insert(
                 Some(Ok(batch)) => batch,
                 Some(Err(problem)) => return Err(Error::Config(problem)),
             };
-            run(&session, &format!("SAVEPOINT {SAVEPOINT}")).await?;
+            // The dialect's words: T-SQL's `SAVE TRANSACTION`, no release.
+            let dialect = session.dialect();
+            run(&session, &dialect.savepoint_sql(SAVEPOINT)).await?;
             match run(&session, &format!("{head} {}", tuples.join(", "))).await {
                 Ok(()) => {
-                    run(&session, &format!("RELEASE SAVEPOINT {SAVEPOINT}")).await?;
+                    if let Some(release) = dialect.release_savepoint_sql(SAVEPOINT) {
+                        run(&session, &release).await?;
+                    }
                     inserted += tuples.len() as u64;
                     progress(inserted);
                 }
                 Err(_) if cancel.load(Ordering::Acquire) => return Err(Error::Cancelled),
                 Err(error) if error.db().is_some() => {
-                    run(&session, &format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}")).await?;
+                    run(&session, &dialect.rollback_to_savepoint_sql(SAVEPOINT)).await?;
                     for (offset, tuple) in tuples.iter().enumerate() {
                         match run(&session, &format!("{head} {tuple}")).await {
                             Ok(()) => {}
@@ -2462,6 +2470,9 @@ mod tests {
             ("integer", Engine::Postgres, (-2147483648, 2147483647)),
             ("tinyint(4)", Engine::MySql, (-128, 127)),
             ("tinyint unsigned", Engine::MySql, (0, 255)),
+            // SQL Server's tinyint has no sign (D-158).
+            ("tinyint", Engine::SqlServer, (0, 255)),
+            ("smallint", Engine::SqlServer, (-32768, 32767)),
             ("mediumint", Engine::MariaDb, (-8388608, 8388607)),
             ("bigint unsigned", Engine::MySql, (0, 18446744073709551615)),
             ("year", Engine::MySql, (1901, 2155)),

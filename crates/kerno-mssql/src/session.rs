@@ -487,12 +487,19 @@ impl Session for MssqlSession {
             first_row(client, &format!("SET {setting} ON")).await?;
         }
         self.cancel.start();
-        let ran = stream(client, sql, sink, &self.cancel).await;
+        // A stop asked before the statement started found nothing running
+        // to signal: read here, once a cancel can reach it, and nothing is
+        // sent (D-158).
+        let ran = match sink.stop_asked() {
+            true => None,
+            false => Some(stream(client, sql, sink, &self.cancel).await),
+        };
         self.cancel.stop();
         let outcome = match ran {
-            Ran::Done(results) => Ok(results),
-            Ran::Failed(error) => Err(statement_error(error, sql)),
-            Ran::Interrupted => {
+            None => Err(Error::Cancelled),
+            Some(Ran::Done(results)) => Ok(results),
+            Some(Ran::Failed(error)) => Err(statement_error(error, sql)),
+            Some(Ran::Interrupted) => {
                 let acknowledged =
                     tokio::time::timeout(ATTENTION_WAIT, client.cancel_query()).await;
                 if !matches!(acknowledged, Ok(Ok(()))) {

@@ -191,9 +191,8 @@ fn driver(engine: Engine) -> Arc<dyn Driver> {
         Engine::Postgres => Arc::new(kerno_postgres::PostgresDriver),
         Engine::MySql | Engine::MariaDb => Arc::new(kerno_mysql::MysqlDriver),
         Engine::Sqlite => Arc::new(kerno_sqlite::SqliteDriver),
-        Engine::SqlServer | Engine::Oracle => {
-            unreachable!("SQL Server and Oracle are not among these tests' servers")
-        }
+        Engine::SqlServer => Arc::new(kerno_mssql::MssqlDriver),
+        Engine::Oracle => unreachable!("Oracle is not among these tests' servers"),
     }
 }
 
@@ -1617,4 +1616,72 @@ fn kerno_cli_runs_the_same_commands() {
     );
     let usage = finish(home.start(env!("CARGO_BIN_EXE_kerno-cli"), &["query"], None));
     assert_eq!(usage.code, 2, "{usage:?}");
+}
+
+/// K88 S4 (D-154, D-158): a SQL Server connection through the command line.
+/// It is listed with its engine; its schema is read level by level; a read
+/// runs and says on standard error that only Kerno's checks keep it from
+/// writing (SQL Server has no read-only session); a write without
+/// `--write`, and a read that writes (`SELECT … INTO`), are refused.
+#[test]
+fn sql_server_is_listed_described_and_read() {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let home = Home::new();
+    let name = "Shop on SQL Server";
+    home.server(Engine::SqlServer, name);
+    let listed = home.run(&["connections", "--json"]).ok().json();
+    assert_eq!(listed[0]["engine"], "sqlserver", "{listed}");
+    assert_eq!(listed[0]["port"], testing::port(Engine::SqlServer));
+
+    let databases = home.run(&["schema", name, "--json"]).ok().json();
+    assert!(
+        (databases["databases"].as_array().unwrap().iter())
+            .any(|database| database["name"] == "kerno" && database["default"] == true),
+        "{databases}"
+    );
+    let schemas = home
+        .run(&["schema", name, "--database", "kerno", "--json"])
+        .ok()
+        .json();
+    assert!(
+        (schemas["schemas"].as_array().unwrap().iter()).any(|schema| schema["name"] == "shop"),
+        "{schemas}"
+    );
+    let relations = home
+        .run(&["schema", name, "--schema", "shop", "--json"])
+        .ok()
+        .json();
+    assert!(
+        (relations["relations"].as_array().unwrap().iter())
+            .any(|relation| relation["name"] == "customers"),
+        "{relations}"
+    );
+
+    let read = home
+        .run(&[
+            "query",
+            name,
+            "SELECT TOP (2) email FROM shop.customers ORDER BY id",
+            "--format",
+            "csv",
+        ])
+        .ok();
+    assert_eq!(
+        read.stdout, "email\r\ncustomer1@example.com\r\ncustomer2@example.com\r\n",
+        "{read:?}"
+    );
+    assert!(
+        read.stderr.contains("has no read-only sessions"),
+        "{read:?}"
+    );
+    home.run(&["query", name, "DELETE FROM shop.reviews WHERE id = -1"])
+        .failed(1, "Add --write to run it");
+    let into = home.run(&[
+        "query",
+        name,
+        "SELECT email INTO kerno_test_s4_into FROM shop.customers",
+    ]);
+    assert_eq!(into.code, 1, "{into:?}");
 }

@@ -9,6 +9,7 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 
 - [Supported servers](#supported-servers)
 - [SQLite](#sqlite)
+- [SQL Server (preview)](#sql-server-preview)
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
@@ -38,7 +39,9 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 ## Supported servers
 
 PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
-5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). There is one MySQL engine to pick, whatever the
+5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
+CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). There is one
+MySQL engine to pick, whatever the
 release: Kerno reads the server's version when it connects ("Connected to MySQL 5.1.73") and uses what that
 release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
 release it needs, instead of a syntax error:
@@ -118,6 +121,69 @@ work as on the other engines, with these differences:
 - Not there yet: backup and restore, the Tools ▸ menu (ANALYZE, VACUUM, integrity check), the administration
   tab, copying tables to or from another connection, opening a file from the shell (`kerno shop.db`),
   attached databases, and editing the rows of a query result (a table's data tab edits them).
+
+## SQL Server (preview)
+
+SQL Server is in the engine picker with a **Preview** tag: connecting, browsing, querying, plans, editing data
+and tables, and the administration tab work; the client tools and a few other parts are still to come, listed
+below. Kerno shows a plain database cylinder where other engines have their logo: Microsoft allows its logo only
+under a licence.
+
+**Connecting.** Host, port (1433), an optional **Instance** (a named instance: `host\INSTANCE` typed in Host is
+split into the two fields), user, password, database (**List…** shows the server's). With an instance and port
+1433, Kerno asks SQL Browser (UDP port 1434) for the instance's port; with another port, that port is the
+instance's own and SQL Browser is not asked. Through an SSH tunnel give the port: SQL Browser cannot be reached
+through one. `sqlserver://user@host:1433/database` and `mssql://…` URLs fill the dialog and open from the shell
+(`?instance=NAME` for an instance). Logins are SQL Server logins; **Entra ID token from a command** runs a
+command whose output is an access token (it starts as the Azure CLI's `az account get-access-token --resource
+https://database.windows.net/ --query accessToken -o tsv`) and sends it in place of a login, only to a server
+whose certificate is checked (verify-full, set for you). Windows authentication and Kerberos are not available.
+
+**TLS.** disable sends the login, password included, unencrypted; prefer and require encrypt the whole session
+without checking the certificate; verify-ca checks the host name as well (it is verify-full here); the CA file
+holds one certificate (`.pem`, `.crt` or `.der`).
+
+**Read-only, and what it is worth.** SQL Server has no read-only session. On a read-only connection, or one
+whose environment asks before writes (production), Kerno refuses what it reads as a write, but a function or a
+procedure of the database can still write: **the real limit is the login's rights.** Use a login that may only
+read (`db_datareader`). At connect such a connection reads what the login may do and, when it can write, says so
+once in a notice and in the status bar ("read-only, but the login can write"). Saying nothing proves nothing.
+
+**What works, and how it differs.**
+
+- The tree: databases (the login's first), schemas, then Tables, Views, Functions, Procedures, Sequences,
+  Synonyms, Types and Triggers; columns and indexes under each table. A synonym opens the table or view of its
+  schema it stands for. An indexed view is a view: there is no Materialized views folder.
+- The editor: `GO` on a line of its own ends a batch, and each batch is run and shown on its own; `@name` is a
+  T-SQL variable, never a parameter Kerno asks for (it lives as long as its batch: write `DECLARE @n int = 4`
+  and the `SELECT` that uses it without a `;` between them). `:name` and `?` are Kerno's parameters, as on the
+  other engines. Manual commit, savepoints (`SAVE TRANSACTION`) and the transaction state (`@@TRANCOUNT`) work.
+- Messages: SQL Server's `PRINT` messages (and `RAISERROR` below severity 11) are not shown yet; a run that
+  holds one says so in its messages. The tab's schema picker orders completion only: an unqualified name is the
+  login's default schema (often `dbo`). A cancelled statement ends the connection under it (Kerno's driver
+  cannot reuse it): Kerno opens another in the same database and says what went with the first (temporary tables, session settings, an open
+  transaction, which was rolled back).
+- Plans: Explain shows the estimated plan (it runs nothing, also on a read-only or production connection);
+  Explain Analyze runs the statement and is treated as the statement is (refused on a read-only connection when
+  it writes, asked twice on production).
+- Table data: an edit's `WHERE` carries the row's `rowversion`, so a row someone else changed since it was read
+  is changed by no statement and Apply says so. Identity, computed and row-version columns take no value. A
+  table without a key is read-only, and with no sort nothing orders its rows. The rows of a query result are not
+  editable (the driver does not say which table a column comes from).
+- Structure: the table form changes columns, defaults (dropped by the name the server gave them), keys, indexes,
+  foreign keys and comments, in one transaction. Not possible, and said: moving a column, turning identity on or
+  off, renaming a view, a routine, a trigger (the old name would stay in its source: drop and create it again)
+  or a schema.
+- Administration: sessions, locks and who blocks whom, logins and roles with their grants, sizes, settings;
+  Terminate is `KILL`, shown and confirmed. There is no "Cancel query" for another session: SQL Server cannot stop
+  another session's statement without ending the session.
+- Export, CSV import, test data, the ER diagram and the schema document work. The command line (`kerno schema`,
+  `kerno query`) works; `kerno query` without `--write` runs only what Kerno reads as one read and says that
+  nothing on the server enforces it; `kerno mcp` gives an agent the schema only.
+
+**Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu is absent),
+copying tables to or from another connection, the schema and data compares, the server's `PRINT` messages,
+importing SQL Server connections from DBeaver, and Windows authentication.
 
 ## SSH
 

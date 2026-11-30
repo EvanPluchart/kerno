@@ -4466,6 +4466,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "kerno-core",
+ "kerno-mssql",
  "kerno-mysql",
  "kerno-postgres",
  "kerno-sqlite",

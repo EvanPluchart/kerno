@@ -456,10 +456,13 @@ pub async fn import_csv(
                     Err(failure) => return Ok(Some(failure)),
                 }
             }
-            run(&session, &format!("SAVEPOINT {SAVEPOINT}")).await?;
+            // The dialect's words: T-SQL's `SAVE TRANSACTION`, no release.
+            run(&session, &dialect.savepoint_sql(SAVEPOINT)).await?;
             match run(&session, &format!("{head}{}", rows.join(", "))).await {
                 Ok(()) => {
-                    run(&session, &format!("RELEASE SAVEPOINT {SAVEPOINT}")).await?;
+                    if let Some(release) = dialect.release_savepoint_sql(SAVEPOINT) {
+                        run(&session, &release).await?;
+                    }
                     inserted += batch.len() as u64;
                     progress(inserted);
                 }
@@ -468,7 +471,7 @@ pub async fn import_csv(
                 Err(_) if cancel.load(Ordering::Acquire) => return Err(Error::Cancelled),
                 Err(error) if error.db().is_some() => {
                     // Find the record the server refuses.
-                    run(&session, &format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}")).await?;
+                    run(&session, &dialect.rollback_to_savepoint_sql(SAVEPOINT)).await?;
                     for (record, row) in batch.iter().zip(&rows) {
                         match run(&session, &format!("{head}{row}")).await {
                             Ok(()) => {}
