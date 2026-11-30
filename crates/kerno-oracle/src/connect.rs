@@ -124,6 +124,8 @@ pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Li
     {
         return Err(Error::PasswordRequired);
     }
+    // TLS files the driver could not take are refused before anything.
+    wallet(params)?;
     let (relay, host, port) = if tcps(params) {
         if params.tunnel.is_some() {
             return Err(Error::Tls(
@@ -185,21 +187,145 @@ pub(crate) fn open_direct(
         .map_err(|error| Error::Config(error.to_string()))?
         .set_transport_connect_timeout(Some(options.timeout))
         .set_driver_name("kerno");
-    if tcps(params)
-        && let Some(ca) = &params.tls.ca_file
-    {
-        // A wallet: the folder holding `ewallet.pem` (its certificates the
-        // authorities to trust), or that file.
-        let folder = match ca.is_dir() {
-            true => ca.clone(),
-            false => ca
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default(),
-        };
-        config = config.set_wallet_location(folder.display().to_string());
+    // The wallet folder lives while the driver connects: it reads it then.
+    let folder = match wallet(params)? {
+        Some(pem) => Some(PrivateFolder::holding(&pem)?),
+        None => None,
+    };
+    if let Some(folder) = &folder {
+        config = config.set_wallet_location(folder.path.display().to_string());
     }
-    oracledb::connect(config).map_err(|error| connect_error(error, params, &options))
+    let connected = oracledb::connect(config);
+    drop(folder);
+    connected.map_err(|error| connect_error(error, params, &options))
+}
+
+/// The marker of a PEM certificate, and of an unencrypted PKCS #8 key, the
+/// one private key form the driver reads without a wallet password
+/// (`transport.rs`: `-----BEGIN PRIVATE KEY-----`).
+const PEM_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_KEY: &str = "-----BEGIN PRIVATE KEY-----";
+
+/// What the driver's wallet must hold for the TLS settings, or `None` for no
+/// wallet (the web's authorities). oracledb reads one file,
+/// `<wallet>/ewallet.pem`: its certificates are trusted beside the web's
+/// authorities (webpki-roots) when it holds no private key, or are the
+/// client's certificate chain when it holds one (`transport.rs`
+/// `CustomClientCertResolver::populate`). So: a CA file (PEM) becomes that
+/// file, a client certificate and its key (PEM, the key unencrypted PKCS #8)
+/// that file too; both at once cannot be, and are refused; so is any file the
+/// driver cannot take, and any file at all on a level that is plain TCP:
+/// nothing configured is ever dropped silently (D-155).
+pub(crate) fn wallet(params: &ConnectParams) -> Result<Option<String>> {
+    let tls = &params.tls;
+    let files = [&tls.ca_file, &tls.cert_file, &tls.key_file];
+    if !tcps(params) {
+        if files.iter().any(|file| file.is_some()) {
+            return Err(Error::Tls(
+                "Oracle uses the CA and client certificate files only over TCPS (require, \
+                 verify-ca or verify-full); with disable or prefer it connects in plain TCP, so \
+                 the files would not be used"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let read = |path: &std::path::PathBuf, what: &str| -> Result<String> {
+        std::fs::read_to_string(path).map_err(|error| {
+            Error::Tls(format!(
+                "could not read the {what} {}: {error} (Oracle's driver takes PEM text)",
+                path.display()
+            ))
+        })
+    };
+    match (&tls.ca_file, &tls.cert_file, &tls.key_file) {
+        (None, None, None) => Ok(None),
+        (_, Some(_), None) | (_, None, Some(_)) => Err(Error::Config(
+            "a client certificate needs both the certificate file and the key file".into(),
+        )),
+        (Some(_), Some(_), Some(_)) => Err(Error::Tls(
+            "Oracle's driver takes a CA certificate or a client certificate, not both: it reads \
+             the certificates of a wallet that holds a key as the client's own"
+                .into(),
+        )),
+        (Some(ca), None, None) => {
+            let text = read(ca, "CA certificate")?;
+            if !text.contains(PEM_CERTIFICATE) || text.contains("PRIVATE KEY") {
+                return Err(Error::Tls(format!(
+                    "{} is not a PEM CA certificate (-----BEGIN CERTIFICATE----- and no key): \
+                     Oracle's driver cannot use it",
+                    ca.display()
+                )));
+            }
+            Ok(Some(text))
+        }
+        (None, Some(cert), Some(key)) => {
+            let cert_text = read(cert, "client certificate")?;
+            let key_text = read(key, "client key")?;
+            if !cert_text.contains(PEM_CERTIFICATE) {
+                return Err(Error::Tls(format!(
+                    "{} is not a PEM certificate: Oracle's driver cannot use it",
+                    cert.display()
+                )));
+            }
+            if !key_text.contains(PEM_KEY) {
+                return Err(Error::Tls(format!(
+                    "{} is not an unencrypted PKCS #8 key (-----BEGIN PRIVATE KEY-----), the \
+                     one form Oracle's driver reads without a wallet password: convert it with \
+                     `openssl pkcs8 -topk8 -nocrypt`",
+                    key.display()
+                )));
+            }
+            Ok(Some(format!("{cert_text}\n{key_text}")))
+        }
+    }
+}
+
+/// A folder of this user's only (0700, its file 0600 on Unix), holding
+/// `ewallet.pem`; removed when dropped.
+pub(crate) struct PrivateFolder {
+    pub path: std::path::PathBuf,
+}
+
+impl PrivateFolder {
+    pub(crate) fn holding(pem: &str) -> Result<PrivateFolder> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = format!(
+            "kerno-oracle-wallet-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        let failed = |error: std::io::Error| {
+            Error::Tls(format!(
+                "could not prepare the TLS files for Oracle's driver: {error}"
+            ))
+        };
+        let mut folder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(&path).map_err(failed)?;
+        let folder = PrivateFolder { path };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(folder.path.join("ewallet.pem"))
+            .map_err(failed)?;
+        file.write_all(pem.as_bytes()).map_err(failed)?;
+        Ok(folder)
+    }
+}
+
+impl Drop for PrivateFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// A failure while connecting, in words `error::explain` reads.
@@ -344,6 +470,110 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// What each TLS level does with the files it is given (review of K89):
+    /// a CA file is the wallet's whole content, a client certificate and key
+    /// too; anything the driver cannot take, or a file on a plain-TCP level,
+    /// is refused, never dropped. Never run against a TCPS listener.
+    #[test]
+    fn tls_files_become_the_wallet_or_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            Some(path)
+        };
+        let ca = file(
+            "ca.pem",
+            "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
+        );
+        let der = file("ca.der", "\u{30}\u{82}binary");
+        let cert = file(
+            "c.pem",
+            "-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----\n",
+        );
+        let key = file(
+            "k.pem",
+            "-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----\n",
+        );
+        let rsa = file("rsa.pem", "-----BEGIN RSA PRIVATE KEY-----\nK\n");
+        let encrypted = file("e.pem", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nK\n");
+        let with = |mode: TlsMode,
+                    ca: &Option<std::path::PathBuf>,
+                    cert: &Option<std::path::PathBuf>,
+                    key: &Option<std::path::PathBuf>| {
+            let mut params = params();
+            params.tls.mode = mode;
+            params.tls.ca_file = ca.clone();
+            params.tls.cert_file = cert.clone();
+            params.tls.key_file = key.clone();
+            wallet(&params)
+        };
+        for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            assert_eq!(with(mode, &None, &None, &None).unwrap(), None, "{mode:?}");
+            let only_ca = with(mode, &ca, &None, &None).unwrap().unwrap();
+            assert!(
+                only_ca.contains("CA") && !only_ca.contains("PRIVATE"),
+                "{mode:?}"
+            );
+            let client = with(mode, &None, &cert, &key).unwrap().unwrap();
+            assert!(client.contains(PEM_CERTIFICATE) && client.contains(PEM_KEY));
+            for (ca, cert, key) in [
+                (&der, &None, &None),
+                (&ca, &cert, &key),
+                (&None, &cert, &None),
+                (&None, &None, &key),
+                (&None, &cert, &rsa),
+                (&None, &cert, &encrypted),
+                (&key, &None, &None),
+            ] {
+                assert!(
+                    with(mode, ca, cert, key).is_err(),
+                    "{mode:?} {ca:?} {cert:?} {key:?}"
+                );
+            }
+            let missing = Some(dir.join("missing.pem"));
+            assert!(matches!(
+                with(mode, &missing, &None, &None),
+                Err(Error::Tls(_))
+            ));
+        }
+        for mode in [TlsMode::Disable, TlsMode::Prefer] {
+            assert_eq!(with(mode, &None, &None, &None).unwrap(), None);
+            assert!(
+                matches!(with(mode, &ca, &None, &None), Err(Error::Tls(_))),
+                "{mode:?}"
+            );
+            assert!(
+                matches!(with(mode, &None, &cert, &key), Err(Error::Tls(_))),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// The wallet folder is the user's alone and goes with its value.
+    #[test]
+    fn the_wallet_folder_is_private_and_removed() {
+        let folder = PrivateFolder::holding("-----BEGIN CERTIFICATE-----\n").unwrap();
+        let file = folder.path.join("ewallet.pem");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "-----BEGIN CERTIFICATE-----\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+            };
+            assert_eq!(mode(&folder.path), 0o700);
+            assert_eq!(mode(&file), 0o600);
+        }
+        let path = folder.path.clone();
+        drop(folder);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -335,35 +335,14 @@ const MSSQL_SIDE_EFFECTS: &[&str] = &["OPENQUERY", "OPENROWSET", "OPENDATASOURCE
 /// Oracle's are packages rather than functions ([`oracle_side_effect`]).
 const ORACLE_SIDE_EFFECTS: &[&str] = &[];
 
-/// Oracle: the first package of Oracle's that acts (`DBMS_*`, `UTL_*`, but
-/// the reading ones of `classify`'s list), a sequence moved, or a database
-/// link (`t@link`, another server runs it), named.
+/// Oracle: what `classify` finds a statement reaches beyond its rows (a
+/// package of Oracle's that acts, a sequence moved, a database link, a quoted
+/// name called as a function), named (K89, D-155).
 fn oracle_side_effect(words: &[Word]) -> Option<String> {
-    use crate::sql::classify::{ORACLE_PACKAGE_WRITES, ORACLE_READ_PACKAGES};
-    words.iter().enumerate().find_map(|(at, word)| {
-        let package = word.kind == TokenKind::Word
-            && (word.text.starts_with("DBMS_") || word.text.starts_with("UTL_"))
-            && word.text.len() > 5;
-        let reading = ORACLE_READ_PACKAGES.contains(&word.text.as_str())
-            && !(words.get(at + 1).is_some_and(|dot| dot.text == ".")
-                && words
-                    .get(at + 2)
-                    .is_some_and(|name| ORACLE_PACKAGE_WRITES.contains(&name.text.as_str())));
-        let link = word.kind == TokenKind::Punct
-            && word.text == "@"
-            && at.checked_sub(1).is_some_and(|before| {
-                matches!(words[before].kind, TokenKind::Word | TokenKind::QuotedIdent)
-            });
-        if package && !reading {
-            Some(word.text.to_lowercase())
-        } else if word.is("NEXTVAL") {
-            Some("nextval".into())
-        } else if link {
-            Some("a database link".into())
-        } else {
-            None
-        }
-    })
+    let named: Vec<(TokenKind, &str)> = (words.iter())
+        .map(|word| (word.kind, word.text.as_str()))
+        .collect();
+    crate::sql::classify::oracle_acts(&named)
 }
 
 /// The first function of the engine's list that `words` call, by name:
@@ -1147,6 +1126,28 @@ mod tests {
             ("alter session set read_only = false", No(NotUnderstood)),
             ("explain plan for select 1 from dual", No(NotUnderstood)),
             ("lock table t in share mode", No(NotUnderstood)),
+            // Quoted and mixed names are the same objects (review of K89).
+            (
+                "select \"SYS\".\"DBMS_XMLGEN\".getxml('x') from dual",
+                No(SideEffect("dbms_xmlgen".into())),
+            ),
+            (
+                "select sys.\"DBMS_LOCK\".x from dual",
+                No(SideEffect("dbms_lock".into())),
+            ),
+            (
+                "select s.\"NEXTVAL\" from dual",
+                No(SideEffect("nextval".into())),
+            ),
+            (
+                "select \"F\"(1) from dual",
+                No(SideEffect("a quoted function name".into())),
+            ),
+            (
+                "select f@\"L\"(1) from dual",
+                No(SideEffect("a database link".into())),
+            ),
+            ("select \"A\" from \"T\"", Read),
             ("delete from t where 1 ＝ 1", No(EveryRow)),
             ("update t set a = 1 where id = 1", Write),
         ] {

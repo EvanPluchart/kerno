@@ -4669,7 +4669,9 @@ the scans of this part (kept in the report, not in the repository).
   nothing) for every code point of every plane: Oracle skips NUL, tab to carriage return, space and U+3000, no
   other (`ORACLE_SPACES`); a `--` comment ends at a line feed only, not at a carriage return, U+2028 or U+0085
   (`ORACLE_LINE_ENDS`; the plan's `return_ends_comments` guess was wrong); block comments do not nest. Twenty
-  statements per code point found the characters Oracle's SQL reads as ASCII signs: the fullwidth `（ ） ， ； ＋ ＝
+  statements per code point (the Basic Multilingual Plane, then planes 1 to 16 in a second run: none of theirs is a
+  sign, only digits of other scripts that names may hold) found the characters Oracle's SQL reads as ASCII signs: the
+  fullwidth `（ ） ， ； ＋ ＝
   ＜ ＞ ！ ＆ ＊ － ． ／ ： ＠ ［ ］ ＾ ｛ ｜ ｝` (`ORACLE_PUNCTUATION`: `UPDATE t SET a = （SELECT … WHERE …）`
   is an `UPDATE` of every row, and `；` ends a statement); `／*` and `－-` open comments where `/＊`, `－－` and
   `＊/` do nothing; `’` (U+2019) opens a string only `'` closes and `”` (U+201D) a name only `"` closes (`’x’'` is
@@ -4706,6 +4708,15 @@ the scans of this part (kept in the report, not in the repository).
   runs it, read-only or not, as D-156 decided for `OPENQUERY`), moves a sequence (`s.NEXTVAL`, a pseudo-column, no
   call) or calls a package of Oracle's that acts: every `DBMS_*` and `UTL_*` but `DBMS_LOB`, `DBMS_RANDOM`,
   `DBMS_XPLAN` and `DBMS_METADATA`, and of those the writing functions (`DBMS_LOB.WRITE`…) still count.
+  Names are read quoted as bare (review of K89): Oracle resolves `"SYS"."DBMS_XMLGEN"`, `sys."DBMS_XMLGEN"`,
+  `”DBMS_XMLGEN"` and `seq."NEXTVAL"` as the bare names (each asked of the server's parser), so their inner text
+  counts the same; a quoted name is case-sensitive (`"dbms_xmlgen"` is ORA-00904 unless an object has that
+  name) but is counted in upper case all the same, the careful side; and a quoted name called as a function
+  (`"F"(1)`, `"UPPER"('a')` too) writes, since Kerno cannot tell it from a package that acts. Links are any name
+  then `@` (`f@link(…)`, `seq.NEXTVAL@link`, `"T"@"L"`: ORA-02019 or ORA-04054, the server reads a link). Inside
+  `TABLE(…)`, `XMLTABLE`, `JSON_TABLE` the same tokens are read at any depth. A bare function or synonym Kerno does
+  not know is the user's, as on the other engines: the read-only session keeps it from writing, nothing keeps it
+  from calling a package of its own inside (as a PostgreSQL function can call `dblink`).
   Optimizer hints (`/*+ … */`) are comments to Kerno: none writes. A function of the database's own with an
   autonomous transaction cannot be seen: the read-only session stops it (verified, ORA-28193). The command line's
   guard refuses the same words in a read, those packages, `NEXTVAL` and links with `--write` too, and a counted
@@ -4726,8 +4737,12 @@ the scans of this part (kept in the report, not in the repository).
   refused, verified as a user with `CREATE SESSION` only), so it asks the server by doing: a local function with
   `PRAGMA AUTONOMOUS_TRANSACTION` runs `SAVEPOINT` then `ROLLBACK` (a `SAVEPOINT` in the session's own transaction
   opens one, verified); ORA-28193 means still read-only. A function called from a query that runs `ALTER SESSION
-  SET READ_ONLY = FALSE` is caught so, the session made read-only again and the statement failed in words
-  (`left_read_only`); if it cannot be (a transaction open: ORA-02097), the session is closed. Found on the way: in
+  SET READ_ONLY = FALSE` is caught so. The check comes first, before Kerno's auto-commit (review of K89: it came
+  after, and a block that turned it off and wrote had its row committed): what the statement wrote is rolled
+  back, the session made read-only again and the statement failed in words (`left_read_only`); if that cannot be
+  done, the connection is dropped, which rolls back too. Kerno never commits on a read-only session (the server
+  refuses `COMMIT` there anyway, ORA-28193). Tested: such a block leaves no row, seen from the session and from
+  another. Found on the way: in
   a read-only session `SET TRANSACTION READ WRITE` succeeds and opens a transaction that neither `COMMIT` nor
   `ROLLBACK` can end (both ORA-28193): a read-only session never sends `SET TRANSACTION` (it completes, nothing
   runs; nothing can be written to need it), and the classifier counts `READ WRITE` as leaving read-only.
@@ -4761,8 +4776,10 @@ the scans of this part (kept in the report, not in the repository).
 - **Connect errors in words** (`error::explain`): ORA-01017 the login refused, ORA-28000 a locked account,
   ORA-28001 an expired password, ORA-28009 SYS without SYSDBA, the listener's "not registered" for a service or a
   SID, a refused port, a host not found and a timeout as the system says them (the relay connects first, so they
-  are the system's words for the server's address), TCPS on a plain port as TLS. Tested on the server, the
-  password in no error and in no `Debug` of the parameters.
+  are the system's words for the server's address), TCPS on a plain port as TLS. Tested on the server: the login
+  refused, the locked and the expired account, the listener's two answers, the refused port, the host not found,
+  TCPS on a plain port, the password in no error and in no `Debug` of the parameters. ORA-28009 and the timeout
+  are mapped from their texts only, never run here.
 - **oracledb's panics.** `todo!()`s in its reading of some answers (an empty statement, batch errors, a server
   asking for native network encryption) panic, and poison its lock. The owner thread catches a panic, drops the
   connection and says it closed; an empty statement never reaches the driver.
@@ -4803,8 +4820,16 @@ the scans of this part (kept in the report, not in the repository).
   `aws-lc-rs` 1.19.0, `aws-lc-sys` 0.47.0 and the build dependencies `cmake` 0.1.58 and `fs_extra` 1.3.0;
   `cargo deny check` passes. TCPS: `require`, `verify-ca`, `verify-full` are TCPS (all three check the
   certificate and the name: the driver always does), `disable` and `prefer` plain TCP (TCPS has a port of its
-  own: nothing to fall back from); a CA file names the wallet folder (`ewallet.pem`); TCPS through an SSH tunnel is
-  refused in words. Unit-tested; **never run against a TCPS listener** (the image has none).
+  own: nothing to fall back from). The driver reads one file, `<wallet>/ewallet.pem` (`transport.rs`): its
+  certificates are trusted beside the web's authorities (webpki-roots) when it holds no key, and are the client's
+  chain when it holds one (unencrypted PKCS #8 only, without a wallet password). So (review of K89, which found
+  the CA file's folder taken as the wallet, the file itself possibly ignored, and the client files dropped): a
+  CA file in PEM becomes that file, a client certificate and key in PEM that file too, each in a private folder
+  (0700, its file 0600) made for the connect and removed after; both at once, a file that is not PEM, an RSA or
+  an encrypted key, one of the two client files alone, and any file on `disable` or `prefer` are refused in
+  words before anything connects, never dropped. The CA is added to the web's authorities, not in their place
+  (the driver's choice: Kerno cannot narrow it). TCPS through an SSH tunnel is refused in words. Unit-tested on
+  every level; **never run against a TCPS listener** (the image has none).
 - **CI** (unverified until a push): the Linux test job starts `kerno-oracle` (`up --legacy --mssql --oracle`) and
   names it in `KERNO_REQUIRE_SERVERS`; a plain `KERNO_REQUIRE_CONTAINERS` does not require it (2 GiB, never
   started by a plain `up`), as SQL Server; macOS and Windows do not start it. `aws-lc-sys` is now compiled by every

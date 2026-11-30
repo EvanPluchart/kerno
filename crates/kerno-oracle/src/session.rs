@@ -778,6 +778,36 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     for notice in compiled {
         let _ = run.block(sink.notice(notice));
     }
+    // A read-only session that stopped being one (a function or a block that
+    // ran `ALTER SESSION SET READ_ONLY = FALSE`) is checked first, before
+    // anything could commit: what it wrote is rolled back, the session made
+    // read-only again and the statement failed in words; if that cannot be
+    // done, the connection is dropped, which rolls back too (K86's check,
+    // D-152, D-155). Kerno never commits on a read-only session.
+    if run.read_only && after.read_only_check != -28193 {
+        let repaired = guarded(slot, |link| {
+            link.conn
+                .rollback()
+                .map_err(|error| statement_error(error, "ROLLBACK"))?;
+            link.conn
+                .execute(READ_ONLY_SESSION, &[])
+                .map_err(|error| statement_error(error, READ_ONLY_SESSION))
+                .map(drop)
+        });
+        lock(&shared.state).tx = TxState::Idle;
+        if let Err(error) = repaired {
+            if let Some(link) = slot.take()
+                && let Some(relay) = &link.relay
+            {
+                relay.close();
+            }
+            return Err(Error::Closed(format!(
+                "Kerno could not make sure the read-only session stays read-only ({error}), and \
+                 closed it: what the statement wrote was not committed"
+            )));
+        }
+        return Err(kerno_core::error::left_read_only(false));
+    }
     let mut state = shared.state();
     state.schema = after.schema;
     let began = outcome.is_ok() && begins(sql);
@@ -787,8 +817,9 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     } else {
         TxState::Idle
     };
-    // Kerno's auto-commit: what the statement left open is committed.
-    if after.tx && !state.explicit {
+    // Kerno's auto-commit: what the statement left open is committed, never
+    // on a read-only session (which could not either: ORA-28193).
+    if after.tx && !state.explicit && !run.read_only {
         let committed = guarded(slot, |link| {
             link.conn
                 .commit()
@@ -801,24 +832,6 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         state.tx = TxState::Idle;
     }
     *lock(&shared.state) = state;
-    // A read-only session that stopped being one (a function that ran
-    // `ALTER SESSION SET READ_ONLY = FALSE`) is made read-only again; if it
-    // cannot be, it is closed (K86's check, D-155).
-    if run.read_only && after.read_only_check != -28193 {
-        let repaired = guarded(slot, |link| {
-            link.conn
-                .execute(READ_ONLY_SESSION, &[])
-                .map_err(|error| statement_error(error, READ_ONLY_SESSION))
-        });
-        if let Err(error) = repaired {
-            *slot = None;
-            return Err(Error::Closed(format!(
-                "Kerno could not make sure the read-only session stays read-only ({error}), and \
-                 closed it"
-            )));
-        }
-        return Err(kerno_core::error::left_read_only(false));
-    }
     outcome
 }
 

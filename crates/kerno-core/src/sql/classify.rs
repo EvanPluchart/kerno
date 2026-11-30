@@ -531,33 +531,75 @@ fn oracle(tokens: &[Tok], rules: LexRules) -> StatementClass {
         classify_parts(tokens, rules)
     };
     // What a query or a write reaches beyond its rows, at any depth.
-    let acts = tokens.iter().enumerate().any(|(at, token)| {
-        let next = tokens.get(at + 1);
-        let previous = at.checked_sub(1).map(|before| &tokens[before]);
-        let package = token.kind == TokenKind::Word
-            && ["DBMS_", "UTL_"].iter().any(|prefix| {
-                token.text.len() > prefix.len()
-                    && token.text[..prefix.len()].eq_ignore_ascii_case(prefix)
-            });
-        let reads_only = ORACLE_READ_PACKAGES
-            .iter()
-            .any(|name| token.text.eq_ignore_ascii_case(name))
-            && !(next.is_some_and(|dot| is_punct(dot, "."))
-                && tokens
-                    .get(at + 2)
-                    .is_some_and(|name| name.is_any(ORACLE_PACKAGE_WRITES)));
-        (package && !reads_only)
-            || token.is("NEXTVAL")
-            || (token.is("FOR") && next.is_some_and(|word| word.is("UPDATE")))
-            || (token.is("WITH")
-                && next.is_some_and(|word| word.is_any(&["FUNCTION", "PROCEDURE"])))
-            || (is_punct(token, "@")
-                && previous.is_some_and(|name| {
-                    matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdent)
-                }))
-    });
+    let named: Vec<(TokenKind, &str)> = (tokens.iter())
+        .map(|token| (token.kind, token.text))
+        .collect();
+    let acts = oracle_acts(&named).is_some()
+        || tokens.windows(2).any(|pair| {
+            (pair[0].is("FOR") && pair[1].is("UPDATE"))
+                || (pair[0].is("WITH") && pair[1].is_any(&["FUNCTION", "PROCEDURE"]))
+        });
     class.writes |= acts || first.is("LOCK");
     class
+}
+
+/// The name a token stands for to Oracle, in upper case: a bare word's, or
+/// a quoted name's inner text (`"DBMS_LOCK"`, `”x"`). Quoted names are
+/// case-sensitive to Oracle, so `"dbms_lock"` is not the package unless an
+/// object of that name exists: read in upper case, it counts as one, on the
+/// careful side.
+fn oracle_name(kind: TokenKind, text: &str) -> Option<String> {
+    match kind {
+        TokenKind::Word => Some(text.to_uppercase()),
+        TokenKind::QuotedIdent => {
+            let inner = text.trim_start_matches(['"', '\u{201d}']);
+            Some(inner.strip_suffix('"').unwrap_or(inner).to_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Why an Oracle statement acts beyond the rows it reads or writes, named,
+/// or `None` (K89, D-155): a package of Oracle's that acts (every `DBMS_*`
+/// and `UTL_*` but the reading functions of [`ORACLE_READ_PACKAGES`]), a
+/// sequence moved (`NEXTVAL`), a database link (`t@link`, `f@link(…)`), or a
+/// quoted name called as a function, which Kerno cannot tell from a package
+/// of Oracle's or a function that writes. Names are read bare and quoted
+/// alike (`"SYS"."DBMS_XMLGEN"`, `seq."NEXTVAL"`: review of K89). `tokens`
+/// are the meaningful tokens, fullwidth signs read as ASCII ones.
+pub(crate) fn oracle_acts(tokens: &[(TokenKind, &str)]) -> Option<String> {
+    let punct = |at: usize, sign: &str| {
+        tokens
+            .get(at)
+            .is_some_and(|(kind, text)| *kind == TokenKind::Punct && *text == sign)
+    };
+    let name = |at: usize| {
+        tokens
+            .get(at)
+            .and_then(|(kind, text)| oracle_name(*kind, text))
+    };
+    (0..tokens.len()).find_map(|at| {
+        let (kind, _) = tokens[at];
+        let Some(this) = name(at) else {
+            return (punct(at, "@") && at > 0 && name(at - 1).is_some())
+                .then(|| "a database link".to_string());
+        };
+        let package = ["DBMS_", "UTL_"]
+            .iter()
+            .any(|prefix| this.len() > prefix.len() && this.starts_with(prefix));
+        let writing = |function: String| ORACLE_PACKAGE_WRITES.contains(&function.as_str());
+        let reading = ORACLE_READ_PACKAGES.contains(&this.as_str())
+            && !(punct(at + 1, ".") && name(at + 2).is_some_and(writing));
+        if package && !reading {
+            Some(this.to_lowercase())
+        } else if this == "NEXTVAL" {
+            Some("nextval".into())
+        } else if kind == TokenKind::QuotedIdent && punct(at + 1, "(") {
+            Some("a quoted function name".into())
+        } else {
+            None
+        }
+    })
 }
 
 /// Whether a PL/SQL block loses data at once, read on the careful side
@@ -1985,6 +2027,28 @@ mod tests {
             T,
         ),
         ("SELECT dbms_lock.sleep(1) FROM dual", Select, T, F, T),
+        // Quoted, mixed and fullwidth-quoted names are the same (review of
+        // K89); a quoted call is not one Kerno can name.
+        (
+            "SELECT \"DBMS_LOCK\".\"SLEEP\"(1) FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT sys.\"DBMS_SQL\".x FROM dual", Select, T, F, T),
+        (
+            "SELECT \u{201d}UTL_HTTP\".request('x') FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT s.\"NEXTVAL\" FROM dual", Select, T, F, T),
+        ("SELECT \"F\"(1) FROM dual", Select, T, F, T),
+        ("SELECT * FROM TABLE(\"F\"(1))", Select, T, F, T),
+        ("SELECT f@\"L\"(1) FROM dual", Select, T, F, T),
+        ("SELECT \"A\" FROM \"T\" WHERE \"B\" = 1", Select, F, F, T),
         ("SELECT utl_http.request('x') FROM dual", Select, T, F, T),
         (
             "SELECT dbms_lob.write(c, 1, 1, 'x') FROM t",

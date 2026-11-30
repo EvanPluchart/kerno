@@ -407,6 +407,12 @@ async fn a_result_is_streamed_as_fast_as_it_is_asked_for() {
         }
     }
     assert_eq!(total, 1_000_000);
+    // What came before the pause was the first batches, not the result.
+    let end = sent();
+    assert!(
+        before * 10 < end,
+        "{before} bytes of {end} before the pause"
+    );
     eprintln!("first rows after {first:?}, all in {:?}", started.elapsed());
     // A result left half read leaves the session usable.
     let mut half = exec::run(
@@ -649,6 +655,34 @@ async fn a_read_only_session_stays_read_only() {
         seen("SELECT COUNT(*) FROM kerno_test.kerno_test_ro").as_deref(),
         Some("0")
     );
+    // One statement that turns it off and writes: nothing is committed (the
+    // check comes before Kerno's commit, and rolls back), seen from another
+    // session (review of K89).
+    let error = failure(
+        &session,
+        "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET READ_ONLY = FALSE'; \
+         INSERT INTO kerno_test.kerno_test_ro VALUES (5); END;",
+    )
+    .await;
+    assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+    assert_eq!(session.tx_state(), TxState::Idle);
+    // Rolled back, not left open: the session itself no longer sees the row
+    // (a read-only session refuses COMMIT itself: ORA-28193).
+    assert_eq!(
+        one(&session, "SELECT COUNT(*) FROM kerno_test.kerno_test_ro")
+            .await
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        code(&failure(&session, "COMMIT").await).as_deref(),
+        Some("ORA-28193")
+    );
+    assert_eq!(
+        seen("SELECT COUNT(*) FROM kerno_test.kerno_test_ro").as_deref(),
+        Some("0")
+    );
+    refused(failure(&session, "INSERT INTO kerno_test.kerno_test_ro VALUES (6)").await);
     assert_eq!(
         one(&session, "SELECT 'reads' FROM dual").await.as_deref(),
         Some("reads")
@@ -729,7 +763,8 @@ async fn the_server_reads_one_statement_and_runs_none() {
 }
 
 /// TCPS: the test server has no TCPS listener; a TCPS level reaching the
-/// plain port fails as TLS, and over an SSH tunnel it is refused first.
+/// plain port fails as TLS (over an SSH tunnel it is refused before any
+/// connect: `connect.rs`, not run here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcps_on_the_plain_port_is_a_tls_failure() {
     if !ready() {
@@ -981,4 +1016,79 @@ async fn kerno_ends_tokens_where_the_server_does() {
     assert_eq!(parses("SELECT 1 a$b, 1 a#b FROM dual"), 0);
     assert_eq!(parses("SELECT * FROM dual @ nolink"), 2019);
     session.close().await;
+}
+
+/// Review of K89: Oracle resolves a quoted name as it does a bare one, so a
+/// package, a sequence or a link written quoted, or mixed, acts the same.
+/// Each shape is asked of the server's parser (0: it reads it as written;
+/// 904: no such name, quoted names being case-sensitive; 2019 and 4054: a
+/// link), and
+/// Kerno counts every one as acting, `"dbms_xmlgen"` too (careful side).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quoted_and_mixed_names_act_as_the_server_resolves_them() {
+    use kerno_core::sql::LexRules;
+    if !ready() {
+        return;
+    }
+    let get = "('SELECT 1 FROM dual')";
+    for (sql, server) in [
+        (
+            format!("SELECT \"SYS\".\"DBMS_XMLGEN\".\"GETXML\"{get} FROM dual"),
+            0,
+        ),
+        (
+            format!("SELECT sys.\"DBMS_XMLGEN\".getxml{get} FROM dual"),
+            0,
+        ),
+        (format!("SELECT \"DBMS_XMLGEN\".getxml{get} FROM dual"), 0),
+        (
+            format!("SELECT \u{201d}DBMS_XMLGEN\".getxml{get} FROM dual"),
+            0,
+        ),
+        (format!("SELECT \"dbms_xmlgen\".getxml{get} FROM dual"), 904),
+        (
+            "SELECT shop.invoice_number_seq.\"NEXTVAL\" FROM dual".into(),
+            0,
+        ),
+        (
+            "SELECT \"SHOP\".\"INVOICE_NUMBER_SEQ\".\"NEXTVAL\" FROM dual".into(),
+            0,
+        ),
+        (
+            "SELECT shop.invoice_number_seq.NEXTVAL@nolink FROM dual".into(),
+            2019,
+        ),
+        ("SELECT f@nolink(1) FROM dual".into(), 4054),
+        ("SELECT 1 FROM \"DUAL\"@\"NOLINK\"".into(), 2019),
+        (
+            format!(
+                "SELECT * FROM XMLTABLE('/ROWSET/ROW' PASSING \
+                 XMLTYPE(\"DBMS_XMLGEN\".getxml{get}) COLUMNS x NUMBER PATH '1')"
+            ),
+            0,
+        ),
+        (
+            format!(
+                "SELECT * FROM JSON_TABLE(sys.\"DBMS_XMLGEN\".getxml{get}, '$' \
+                 COLUMNS (x PATH '$'))"
+            ),
+            0,
+        ),
+        (
+            format!("SELECT * FROM TABLE(\"SYS\".\"DBMS_XMLGEN\".getxml{get})"),
+            -1,
+        ),
+        ("SELECT \"UPPER\"('a') FROM dual".into(), 0),
+    ] {
+        if server >= 0 {
+            assert_eq!(parses(&sql), server, "{sql}");
+        }
+        assert!(
+            kerno_core::sql::classify(&sql, LexRules::ORACLE).writes,
+            "{sql}"
+        );
+    }
+    // A bare name Kerno knows nothing of is the user's: the read-only
+    // session is what keeps it from writing (D-155).
+    assert!(!kerno_core::sql::classify("SELECT upper('a') FROM dual", LexRules::ORACLE).writes);
 }

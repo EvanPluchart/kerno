@@ -114,7 +114,27 @@ async fn the_marker_stops_a_large_fetch() {
             .as_deref(),
         Some("after the fetch")
     );
-    // A consumer that stops asking, then cancels: no fetch is under way.
+    // A fetch the server is working on (each row counts 200,000 others):
+    // only the marker stops it there, in the same session (without it the
+    // grace would close the connection and a new session would answer).
+    let slow = "SELECT a.id, (SELECT COUNT(*) FROM analytics.big_table b \
+                WHERE b.id <= 200000 AND b.id + a.id > a.id) AS n \
+                FROM analytics.big_table a ORDER BY a.id";
+    let mut execution = exec::run(session.clone(), slow.into(), RowLimit::All);
+    while !matches!(execution.next().await, Some(ExecEvent::Rows(_))) {}
+    running(&before).await;
+    let asked = Instant::now();
+    session.cancel().await.unwrap();
+    let (result, _) = ended(&mut execution).await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(sid(&session).await, before);
+    // A consumer that stops asking, then cancels: no fetch is under way, and
+    // the session's own wait for rows stops (the marker is taken after).
     let mut execution = exec::run(
         session.clone(),
         "SELECT * FROM analytics.big_table ORDER BY id".into(),
@@ -131,9 +151,12 @@ async fn the_marker_stops_a_large_fetch() {
     session.close().await;
 }
 
-/// A statement of several megabytes is sent in many packets: a Stop while
-/// it is under way is written at a packet's end, never inside one; the
-/// session answers the next statement whatever the server made of it.
+/// A statement of several megabytes is sent in many packets: after a Stop
+/// while it is under way the session answers the next statement, whatever
+/// the server made of it. That the marker waits for a packet's end is the
+/// relay's unit test (`a_marker_waits_for_the_packet_the_client_is_sending`):
+/// this one does not tell the two apart (a marker written inside a packet
+/// still passed it once, D-155).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_while_a_large_statement_is_sent_leaves_the_session_usable() {
     if !ready() {

@@ -2469,3 +2469,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Tests: 19 integration tests of the driver (8 of Stop, one of the tokens against every code point), 14 unit tests in the
   driver, 11 new unit tests in the core; the suites of every crate touched pass.
 
+- Security review of the first commit, three fixes: quoted and mixed names (`"SYS"."DBMS_XMLGEN"`, `seq."NEXTVAL"`,
+  a quoted name called as a function) count as the bare ones, asked of the server; on a read-only session the
+  check comes before Kerno's commit and rolls back (a block that turned it off and wrote left a committed row);
+  TLS files become the driver's `ewallet.pem` in a private folder, or are refused in words, never dropped. Now 20
+  integration and 16 unit tests in the driver; each new test seen failing under a named mutation.
