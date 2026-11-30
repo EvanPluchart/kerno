@@ -641,13 +641,13 @@ async fn hostile_names_stay_names_in_the_editor_s_statements() {
         let hostile = |base: &str| format!("{base} ']x[ .;--/* \nGO\n DROP TABLE dbo.sentinel --");
         let schema = hostile("s");
         run(&session, &d.create_schema_sql(&schema).unwrap()).await;
-        let mut parent = TableDraft::new(TableRef::new(&schema, &hostile("p")));
+        let mut parent = TableDraft::new(TableRef::new(&schema, hostile("p")));
         parent
             .columns
             .push(draft_column(&hostile("code"), "int", false));
         parent.primary_key = vec![hostile("code")];
         apply_ddl(&session, &d.create_table_sql(&parent).unwrap()).await;
-        let table = TableRef::new(&schema, &hostile("t"));
+        let table = TableRef::new(&schema, hostile("t"));
         let column = hostile("c");
         let mut draft = TableDraft::new(table.clone());
         draft.comment = Some(hostile("it's ours"));
