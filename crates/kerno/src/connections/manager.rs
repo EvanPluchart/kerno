@@ -160,6 +160,27 @@ pub struct TestReport {
     pub password: Option<String>,
 }
 
+/// Reads the rights query's answer into what is said (D-160): `None` when
+/// the login holds no right Kerno knows to write; an error, no row (outer
+/// `None`), a NULL (inner `None`) or a text that is not a right prove
+/// nothing, and are said as not checked, never as "cannot write".
+fn rights_found(found: &kerno_core::Result<Option<Option<String>>>) -> Option<LoginRights> {
+    let text = match found {
+        Ok(Some(Some(text))) => text.trim(),
+        _ => return Some(LoginRights::Unknown),
+    };
+    if text == kerno_core::dialect::NO_WRITE_RIGHTS {
+        return None;
+    }
+    let right = ["is ", "has ", "may "]
+        .iter()
+        .any(|start| text.starts_with(start));
+    Some(match right {
+        true => LoginRights::Writes(text.to_string()),
+        false => LoginRights::Unknown,
+    })
+}
+
 /// The live half of a connection.
 #[derive(Default)]
 struct Runtime {
@@ -1089,7 +1110,12 @@ impl Connections {
     /// `session` on a server without read-only sessions, off the UI thread,
     /// once a run per database, and warns when it can write there (D-158,
     /// D-160). A check that fails warns too: nothing was proved.
-    fn check_rights(&mut self, id: &str, session: Arc<dyn Session>, cx: &mut Context<Self>) {
+    pub(crate) fn check_rights(
+        &mut self,
+        id: &str,
+        session: Arc<dyn Session>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(config) = self.get(id).map(|saved| saved.config.clone()) else {
             return;
         };
@@ -1109,40 +1135,34 @@ impl Connections {
         let reading = bridge::spawn(cx, async move {
             let collected = kerno_core::exec::collect(session, sql).await?;
             Ok::<_, Error>(
-                collected
-                    .results
-                    .last()
-                    .and_then(|result| result.rows().first()?.first().cloned())
-                    .flatten(),
+                (collected.results.last())
+                    .and_then(|result| result.rows().first()?.first().cloned()),
             )
         });
         cx.spawn(async move |this, cx| {
             let found = reading.await;
-            let rights = match &found {
-                Ok(None) => return,
-                Ok(Some(right)) => LoginRights::Writes(right.clone()),
-                Err(_) => LoginRights::Unknown,
+            let Some(rights) = rights_found(&found) else {
+                return;
             };
-            let at = database.clone();
+            let (at, kept) = (database.clone(), rights.clone());
             let _ = this.update(cx, |this, _| {
-                this.runtime
-                    .entry(id)
-                    .or_default()
-                    .rights
-                    .insert(at, rights);
+                this.runtime.entry(id).or_default().rights.insert(at, kept);
             });
-            let message = match found {
-                Ok(None) => return,
-                Ok(Some(right)) => format!(
+            let message = match rights {
+                LoginRights::Writes(right) => format!(
                     "{name}: in database “{database}”, this {engine} login can write (it \
                      {right}). {engine} has no read-only session: Kerno refuses what it reads \
                      as a write, but a function or procedure of the database can still write. \
                      Connect with a login that may only read."
                 ),
-                Err(error) => format!(
+                LoginRights::Unknown => format!(
                     "{name}: Kerno could not check what this {engine} login may write in \
-                     database “{database}” ({error}). {engine} has no read-only session: the \
-                     login's rights are the real limit."
+                     database “{database}”{}. {engine} has no read-only session: the login's \
+                     rights are the real limit.",
+                    match &found {
+                        Err(error) => format!(" ({error})"),
+                        Ok(_) => " (the server's answer was not one Kerno knows)".into(),
+                    }
                 ),
             };
             let _ = this.update(cx, |_, cx| cx.emit(ConnectionsEvent::Warned { message }));
@@ -1598,5 +1618,37 @@ fn persist(
             secrets::delete_secrets(store.as_ref(), &id)?;
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-160: only the dialect's "none" says nothing; an error, no row, a
+    /// NULL and a text that is not a right are said as not checked, never
+    /// as "cannot write". Mutation: an error read as `None`.
+    #[test]
+    fn what_proves_nothing_is_said_as_not_checked() {
+        let answer = |text: Option<&str>| Ok(Some(text.map(str::to_string)));
+        assert_eq!(rights_found(&answer(Some("none"))), None);
+        assert_eq!(
+            rights_found(&answer(Some("is a member of db_owner"))),
+            Some(LoginRights::Writes("is a member of db_owner".into()))
+        );
+        for found in [
+            Err(Error::Closed("gone".into())),
+            Ok(None),
+            answer(None),
+            answer(Some("")),
+            answer(Some("<ShowPlanXML/>")),
+            answer(Some("NONE but more")),
+        ] {
+            assert_eq!(
+                rights_found(&found),
+                Some(LoginRights::Unknown),
+                "{found:?}"
+            );
+        }
     }
 }

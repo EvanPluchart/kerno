@@ -3646,6 +3646,12 @@ impl QueryTab {
         {
             moves.push(format!("Now in database {database} (USE)."));
             target.database = Some(database);
+            // What the login may write there is read once, as for a session
+            // opened on it (D-160).
+            let (id, session) = (target.connection.clone(), session.clone());
+            self.connections.update(cx, |connections, cx| {
+                connections.check_rights(&id, session, cx)
+            });
         }
         if let Some(schema) = now.1
             && before.1.as_ref() != Some(&schema)

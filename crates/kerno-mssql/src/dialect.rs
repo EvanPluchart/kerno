@@ -416,7 +416,7 @@ impl Dialect for MssqlDialect {
                  AND (p.grantee_principal_id = SUSER_ID() \
                    OR IS_SRVROLEMEMBER(SUSER_NAME(p.grantee_principal_id)) = 1)) \
                THEN N'may act as another user (IMPERSONATE)' \
-             END",
+             ELSE N'none' END",
         )
     }
 

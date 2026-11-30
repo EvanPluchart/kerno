@@ -40,6 +40,10 @@ impl DatabaseOptions {
         ["owner", "template", "encoding", "collation", "tablespace"];
 }
 
+/// What [`Dialect::write_rights_sql`] answers when the login holds none of
+/// the rights Kerno knows to write.
+pub const NO_WRITE_RIGHTS: &str = "none";
+
 /// The SQL dialect of an engine. Pure functions: no I/O.
 pub trait Dialect: Send + Sync {
     /// Engine this dialect belongs to.
@@ -143,10 +147,12 @@ pub trait Dialect: Send + Sync {
     }
 
     /// For a server without read-only sessions: a query whose one cell is
-    /// NULL when the login holds none of the rights Kerno knows to write,
-    /// and otherwise says which one it holds ("is a member of db_owner").
-    /// A careful connection runs it at connect and warns when the login
-    /// can write (D-158). NULL never proves the login cannot write.
+    /// [`NO_WRITE_RIGHTS`] when the login holds none of the rights Kerno
+    /// knows to write, and otherwise says which one it holds ("is a member
+    /// of db_owner", "has …", "may …"). A careful connection runs it on each
+    /// session's database and warns when the login can write (D-158, D-160).
+    /// Anything else (no row, NULL, another text, an error) proves nothing.
+    /// "None" never proves the login cannot write either.
     fn write_rights_sql(&self) -> Option<&'static str> {
         None
     }

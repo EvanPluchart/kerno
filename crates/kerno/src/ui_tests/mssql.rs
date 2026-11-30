@@ -734,6 +734,83 @@ fn the_login_s_rights_are_read_in_each_database(cx: &mut TestAppContext) {
     );
 }
 
+/// D-160: a `USE` typed in a tab moves its session to another database:
+/// the login's rights are read there, once, and the status bar follows.
+/// Mutation: `follow_session` not asking for the rights (no warning).
+#[gpui_kit::test]
+fn a_use_in_a_tab_reads_the_rights_of_its_new_database(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_d160_use";
+    let _scratch = scratch_database(
+        database,
+        &[
+            &format!("CREATE USER {READER} FOR LOGIN {READER}"),
+            &format!("ALTER ROLE db_datawriter ADD MEMBER {READER}"),
+        ],
+    );
+    let app = connected_as(
+        cx,
+        ConnectionConfig {
+            user: READER.into(),
+            read_only: true,
+            ..testing::config(Engine::SqlServer)
+        },
+    );
+    app.run_in_new_tab(cx, "SELECT 1 AS one", "secondary-enter");
+    app.wait_until(cx, "the first run", |app, cx| {
+        app.outcomes(cx) == ["1 rows"]
+    });
+    cx.run_until_parked();
+    assert_eq!(notification_count(&app, cx), 0, "kerno is read only");
+    assert!(
+        app.status_bar(cx).contains(&"read-only".to_string()),
+        "{:?}",
+        app.status_bar(cx)
+    );
+    app.press(cx, &["secondary-a"]);
+    app.type_text(cx, &format!("USE {database}"));
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the warning about the new database", |app, cx| {
+        notification_count(app, cx) == 1
+    });
+    app.wait_until(cx, "the status bar", |app, cx| {
+        app.status_says(cx, "read-only, but the login can write")
+    });
+}
+
+/// The review's part 2 (D-160): the server ends the tab's session (`KILL`
+/// from a second one); the next run says the connection was lost, and the
+/// one after works on a new session.
+#[gpui_kit::test]
+fn a_session_the_server_killed_is_said_and_replaced(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let app = connected(cx, Engine::SqlServer);
+    app.run_in_new_tab(cx, "SELECT @@SPID AS spid", "secondary-enter");
+    app.wait_until(cx, "the session's id", |app, cx| {
+        app.outcomes(cx) == ["1 rows"]
+    });
+    let spid = app.result(cx, 0, 1).1[0][0].clone().unwrap();
+    on_server(Engine::SqlServer, &format!("KILL {spid}"));
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the run on the killed session", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    let tab = app.tab(cx);
+    let failures = cx.update(|cx| tab.read(cx).failures());
+    assert!(
+        failures.len() == 1 && failures[0].starts_with("The connection closed"),
+        "{failures:?}"
+    );
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the run on a new session", |app, cx| {
+        !app.running(cx) && app.outcomes(cx) == ["1 rows"]
+    });
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
