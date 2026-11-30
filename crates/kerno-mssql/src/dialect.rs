@@ -491,6 +491,20 @@ impl Dialect for MssqlDialect {
         ))
     }
 
+    /// A `sql_variant` keeps the base type each value was stored with; a
+    /// literal is `nvarchar`, which a filter compares in another family
+    /// (`N'42'` finds no `int` 42) and an edit stores as such (D-160, D-170).
+    fn opaque_values(&self, type_name: &str) -> Option<&'static str> {
+        type_name
+            .trim()
+            .eq_ignore_ascii_case("sql_variant")
+            .then_some(
+                "A sql_variant value keeps its own type (int, datetime2, varbinary…), which Kerno \
+             would change to nvarchar by writing it as text: write it in a query with CAST, such \
+             as CAST(42 AS int). Set NULL works: NULL has no type.",
+            )
+    }
+
     /// `money` as `decimal(19, 4)`, which the driver reads exactly
     /// (tiberius gives money as a float).
     fn select_column(&self, column: &ColumnInfo) -> Option<String> {
@@ -1280,6 +1294,95 @@ mod tests {
                 .is_some()
         );
         assert_eq!(d.select_column(&text), None);
+    }
+
+    /// D-170: a `sql_variant` value keeps its own type, which a literal
+    /// would make `nvarchar`: no edit, key, filter on a value or generated
+    /// `IN` writes one; NULL, the default and an SQL expression go through.
+    #[test]
+    fn a_sql_variant_value_is_never_written_or_compared_as_text() {
+        use kerno_core::browse::{Condition, Filter, Operator};
+        use kerno_core::sql::edits::{RowChange, edit_statements, kept_type};
+        let d = MssqlDialect;
+        assert!(d.opaque_values("sql_variant").is_some());
+        assert!(d.opaque_values(" SQL_VARIANT ").is_some());
+        for other in ["nvarchar(max)", "varbinary(16)", "int", "xml", "money"] {
+            assert_eq!(d.opaque_values(other), None, "{other}");
+        }
+        let variant = ColumnInfo {
+            name: "v".into(),
+            ..column("sql_variant", TypeKind::Other)
+        };
+        let id = ColumnInfo {
+            name: "id".into(),
+            ..column("int", TypeKind::Integer)
+        };
+        let columns = [id.clone(), variant.clone()];
+        let table = TableRef::new("dbo", "t");
+        let why = kept_type(&d, &CellValue::Text("42".into()), &variant)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("Column “v”.") && why.contains("nvarchar") && why.contains("CAST"),
+            "{why}"
+        );
+        assert!(kept_type(&d, &CellValue::Bytes(vec![1]), &variant).is_err());
+        for fine in [
+            CellValue::Null,
+            CellValue::Default,
+            CellValue::Expression("CAST(42 AS int)".into()),
+        ] {
+            kept_type(&d, &fine, &variant).unwrap();
+        }
+        kept_type(&d, &CellValue::Text("42".into()), &id).unwrap();
+        let key = |value: CellValue| {
+            vec![
+                ("id".into(), CellValue::Text("1".into())),
+                ("v".into(), value),
+            ]
+        };
+        let refused = [
+            RowChange::Insert {
+                values: vec![("v".into(), CellValue::Text("42".into()))],
+            },
+            RowChange::Update {
+                key: key(CellValue::Null),
+                set: vec![("v".into(), CellValue::Text("42".into()))],
+            },
+            // The value a row is found by, as a key or a keyless row's.
+            RowChange::Delete {
+                key: key(CellValue::Text("42".into())),
+            },
+        ];
+        for change in refused {
+            let error = edit_statements(&d, &table, &columns, &[change.clone()]).unwrap_err();
+            assert!(error.to_string().contains("sql_variant"), "{change:?}");
+        }
+        assert_eq!(
+            edit_statements(
+                &d,
+                &table,
+                &columns,
+                &[RowChange::Update {
+                    key: key(CellValue::Null),
+                    set: vec![("v".into(), CellValue::Null)],
+                }]
+            )
+            .unwrap(),
+            ["UPDATE [dbo].[t] SET [v] = NULL WHERE [id] = 1 AND [v] IS NULL"]
+        );
+        let filter = |operator| Filter {
+            conditions: vec![Condition {
+                column: "v".into(),
+                operator,
+                value: "42".into(),
+            }],
+            raw: String::new(),
+        };
+        for operator in Operator::ALL {
+            let sql = filter(operator).where_sql(&d, &columns);
+            assert_eq!(sql.is_err(), operator.takes_value(), "{operator:?}");
+        }
     }
 
     /// What the dialect writes is read back by T-SQL's lexer as one token

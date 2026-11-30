@@ -126,6 +126,7 @@ pub(super) fn where_clause(
                 )));
             }
             value => {
+                kept_type(dialect, value, info)?;
                 if let Some(why) = dialect.unwritable(value, info) {
                     return Err(Error::Config(why));
                 }
@@ -134,6 +135,19 @@ pub(super) fn where_clause(
         });
     }
     Ok(conditions.join(" AND "))
+}
+
+/// Refuses a value of a column whose values keep their own type
+/// ([`Dialect::opaque_values`], SQL Server's `sql_variant`, D-170): a text
+/// or bytes would be written or compared as `nvarchar`. NULL, the default
+/// and the user's own SQL expression are not such values.
+pub fn kept_type(dialect: &dyn Dialect, value: &CellValue, column: &ColumnInfo) -> Result<()> {
+    match (value, dialect.opaque_values(&column.data_type)) {
+        (CellValue::Text(_) | CellValue::Bytes(_), Some(why)) => {
+            Err(Error::Config(format!("Column “{}”. {why}", column.name)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The literal of `value` for `column`; an empty SQL expression is no
@@ -151,6 +165,7 @@ fn value_sql(
             "the SQL expression for column \"{name}\" is empty"
         )));
     }
+    kept_type(dialect, value, info)?;
     if let Some(why) = dialect.unwritable(value, info) {
         return Err(Error::Config(why));
     }

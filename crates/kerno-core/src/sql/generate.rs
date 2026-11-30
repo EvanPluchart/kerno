@@ -5,7 +5,9 @@
 //! which Kerno prompts for before the statement runs. Renaming, dropping
 //! and creating objects is on [`Dialect`], because engines disagree on it.
 
-use super::edits::{CellValue, RowChange, edit_statements, where_clause as key_condition};
+use super::edits::{
+    CellValue, RowChange, edit_statements, kept_type, where_clause as key_condition,
+};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::pending::fetched;
@@ -319,7 +321,10 @@ pub fn rows_sql(
             let literal = |(name, value): &(String, CellValue)| {
                 let info = columns.iter().find(|column| &column.name == name);
                 match info {
-                    Some(info) => Ok(dialect.literal(value, info)),
+                    Some(info) => {
+                        kept_type(dialect, value, info)?;
+                        Ok(dialect.literal(value, info))
+                    }
                     None => Err(Error::Config(format!(
                         "{} has no column \"{name}\"",
                         table.name

@@ -607,6 +607,8 @@ fn every_entry() -> Vec<Found> {
             export: None,
             keyless: false,
             record: false,
+            own_type: false,
+            own_type_selected: false,
             stats: false,
         };
         walk_grid("grid cell", cell_menu(&cell), &mut found);

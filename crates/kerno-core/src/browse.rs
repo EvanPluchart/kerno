@@ -214,6 +214,10 @@ fn condition_sql(
         .iter()
         .find(|column| column.name == condition.column)
         .ok_or_else(|| Error::Config(format!("no column \"{}\" to filter on", condition.column)))?;
+    // A value that keeps its own type is compared as no text (D-170).
+    if condition.operator.takes_value() {
+        crate::sql::edits::kept_type(dialect, &CellValue::Text(String::new()), column)?;
+    }
     let ident = dialect.quote_ident(&column.name);
     let literal = |text: &str| dialect.literal(&CellValue::Text(text.to_string()), column);
     // Patterns match the column's text, whatever its type.

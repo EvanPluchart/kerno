@@ -273,6 +273,18 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// Why no value of a column of type `type_name` can be written back or
+    /// compared as text, in words; `None` when they can (the default). SQL
+    /// Server's `sql_variant` keeps each value's own base type, which a
+    /// literal would change to `nvarchar` (D-170): edits, pastes, filters on
+    /// a value, CSV imports and generated statements refuse such a value
+    /// ([`crate::sql::edits::kept_type`]). NULL has no base type: it is
+    /// written as usual.
+    fn opaque_values(&self, type_name: &str) -> Option<&'static str> {
+        let _ = type_name;
+        None
+    }
+
     /// The expression the table view selects `column` with, `AS` its own
     /// name, when the driver would not read the column exactly as it is
     /// (SQL Server's `money`, which tiberius gives as a float); `None` for
