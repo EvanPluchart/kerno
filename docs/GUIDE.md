@@ -206,7 +206,8 @@ logo only with its written authorisation.
 
 **Connecting.** Host, port (1521), user, password, and a **Service name** (a pluggable database's, such as
 `FREEPDB1` or `ORCLPDB1`) or a **SID** (the choice above the field). **Role** connects `AS SYSDBA` or `AS
-SYSOPER`. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
+SYSOPER`, and is set in the dialog only: a pasted URL's `role` shows there for you to see, a URL opened from the
+shell never sets it, and the command line and `kerno mcp` refuse a connection that has a role. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
 `jdbc:oracle:thin:@host:1521:SID`) and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`)
 fill the dialog and open from the shell. Kerno always connects to one address itself (through its own relay,
 for Stop, or an SSH tunnel), so a descriptor with several addresses, a failover list or a key Kerno does not read,
@@ -226,10 +227,15 @@ sequences still move and the network can still be reached (`UTL_HTTP`, `HTTPURIT
 read-only session at all. **The guarantee is a read-only user** (`ALTER USER … READ ONLY` on 23ai) or one
 without write privileges. On a read-only connection, or one whose environment asks before writes (production),
 Kerno reads at connect what the user may write and, where it can, says so once in a notice and in the status bar
-("read-only, but the user can write"); a check that fails says it could not check. A user's rights are the
+("read-only, but the user can write"); a check that fails says it could not check. The check counts what the
+user could do in one more step: run another user's procedure that writes ("may run …"), turn on a granted role
+that is not on at login ("may turn on the role …"). A user's rights are the
 same in every schema: `ALTER SESSION SET CURRENT_SCHEMA` does not read them again. Kerno's own guard (the
 command line, `kerno mcp`) refuses in a read what the read-only session lets through: `NEXTVAL`, `EXPLAIN PLAN`,
-Oracle's network and file packages, database links.
+Oracle's network and file packages, database links, and a table read from a server file in the statement
+itself (`FROM EXTERNAL (…)`, `… EXTERNAL MODIFY (…)`: the server writes a log file, and could run a program). A
+plain `SELECT` on an external table that already exists still makes the server write its log file: Kerno cannot
+tell such a table from the statement's text.
 
 **Stop.** A user with `ALTER SYSTEM` is stopped by `ALTER SYSTEM CANCEL SQL`, waits included. Without it, on
 plain TCP and through SSH, Kerno writes Oracle's interrupt into the connection: it stops running SQL and a
@@ -266,6 +272,9 @@ the server and offers the same disconnect.
   16 MiB. Objects and collections show as their constructors and take an SQL expression to change.
 - Table data: a table without a key is edited through its `ROWID` and the values its rows were read with, said
   in the tab; a move or a rebuild of the table changes the `ROWID`. Identity and virtual columns take no value.
+  A view is read without a `ROWID` (Oracle has none for a grouped or joined view). The raw filter refuses, on
+  every connection, what acts beyond the table's rows: a network or file package, a database link, a table read
+  from a server file.
 - Structure: the form changes columns, defaults, keys, indexes, foreign keys and comments; Oracle's DDL commits
   before and after each statement, so the confirmation says a change cannot be undone. A new table starts with
   `ID NUMBER(19)`. Not possible, and said: moving a column, making an existing column an identity.

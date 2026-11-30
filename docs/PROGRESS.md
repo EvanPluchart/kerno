@@ -2631,3 +2631,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - The guide's "Tasks as a file", its examples in `tests/fixtures/tasks/`, imported and built by tests.
 - Tests: kerno-core 961 (all), `tests/cli.rs` 32, `tests/mcp.rs` 18, UI 65 in the touched modules;
   the new ones each seen failing under a named mutation (M12, K91).
+
+## 2026-11-30 — K89: the review of Oracle in the app (D-166)
+
+- Broke, fixed, each with a test seen failing: a SYSDBA connection reached the command line, `kerno mcp` and
+  `kerno <url>`; a URL to another SID or role opened the saved connection; the rights check answered "none" for a
+  user who could run another user's writing procedure or turn on a granted role; the data tab's raw filter never
+  met the classifier (network packages, a database link, an inline external table); inline external tables and
+  `EXTERNAL MODIFY` were plain reads; a grouped or joined view's data tab failed on its `ROWID`.
+- Held: Disconnect this tab on PostgreSQL, MySQL and MariaDB; 23ai's read-only session for SYS; the guard's
+  `NEXTVAL` and package refusals; q-quotes and PL/SQL in a filter.
+- Open, for the owner (D-166): where a SYSDBA connection shows outside the dialog; a plain `SELECT` on an existing
+  external table writes the server's log file; the raw filter's refusal on every connection or only careful ones.
+- Not tried: values type by type (part 3), the AI context, multi-run, reconnect after a killed session, the
+  create-schema form, SQLite and SQL Server for Disconnect (SQL Server's test server was down).
+- After the merge on main (with K91): `kerno-core` 877 unit tests, `tests/cli.rs` 33, `tests/mcp.rs` 19. The
+  reviewer's runs: Oracle driver suite twice (35 + 1 + 43), the app's 285 non-UI and 824 UI tests.
+
