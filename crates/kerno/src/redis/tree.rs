@@ -85,6 +85,9 @@ pub struct Scan {
     pub done: bool,
     /// Every key seen, by name.
     keys: HashMap<Vec<u8>, Key>,
+    /// Keys the scan listed whose type this user may not read (`NOPERM`):
+    /// counted where the scan's progress is said, never shown as keys.
+    refused: HashSet<Vec<u8>>,
     root: Group,
     /// A "Load more" in flight: its pages until it found enough.
     pub running: Option<Running>,
@@ -364,6 +367,19 @@ impl RedisTree {
         more
     }
 
+    /// Keys of a page of `db`'s scan `generation` that this user may not
+    /// read: before [`RedisTree::page`] of the same page.
+    pub fn refused(&mut self, db: u32, generation: u64, names: Vec<KeyName>) {
+        if let Some(database) = self.database_mut(db)
+            && database.scan.generation == generation
+        {
+            database
+                .scan
+                .refused
+                .extend(names.into_iter().map(|name| name.0));
+        }
+    }
+
     /// A page of `db`'s scan `generation` failed.
     pub fn failed(&mut self, db: u32, generation: u64, why: String) {
         if let Some(database) = self.database_mut(db)
@@ -454,6 +470,13 @@ impl RedisTree {
             (None, true, _) => format!("Scan complete: {} keys seen", thousands(seen as u64)),
             (None, false, 0) if scan.pages == 0 && scan.error.is_none() => "Reading keys…".into(),
             (None, false, _) => format!("{} keys seen so far", thousands(seen as u64)),
+        };
+        let said = match scan.refused.len() {
+            0 => said,
+            refused => format!(
+                "{said}; {} more that this user may not read (NOPERM), not listed",
+                thousands(refused as u64)
+            ),
         };
         rows.push(line(&id, "seen", &said));
         if let Some(error) = &scan.error {
@@ -878,6 +901,37 @@ mod tests {
             pattern: true,
         };
         assert_eq!(glob.pattern(), b"cache:*".to_vec());
+    }
+
+    /// Keys the user may not read (`NOPERM` on `TYPE`) are counted once
+    /// each where the scan's progress is said, never shown as keys; a new
+    /// scan forgets them (K90 review).
+    #[test]
+    fn keys_the_user_may_not_read_are_said() {
+        let mut tree = tree();
+        let generation = tree.restart(0);
+        tree.begin(0);
+        let refused = || vec![KeyName(b"secret:1".to_vec()), KeyName(b"secret:2".to_vec())];
+        tree.refused(0, generation, refused());
+        assert!(tree.page(0, generation, 7, vec![key(b"app:1", KeyKind::String)], 1000));
+        tree.refused(0, generation, refused());
+        tree.page(0, generation, 0, Vec::new(), 1000);
+        let rows = outline(&tree.items());
+        assert!(
+            rows.contains(
+                &"  Scan complete: 1 keys seen; 2 more that this user may not read (NOPERM), \
+                  not listed"
+                    .to_string()
+            ),
+            "{rows:#?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("secret")), "{rows:#?}");
+        tree.restart(0);
+        assert!(
+            !outline(&tree.items())
+                .iter()
+                .any(|row| row.contains("NOPERM"))
+        );
     }
 
     #[test]

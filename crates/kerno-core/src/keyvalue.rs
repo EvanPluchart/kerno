@@ -92,6 +92,9 @@ pub struct ScanPage {
     pub cursor: u64,
     /// The keys of this page that still existed when their type was read.
     pub keys: Vec<KeyInfo>,
+    /// The keys `SCAN` listed whose type this user may not read (`NOPERM`:
+    /// an ACL limited to a key pattern still scans every key).
+    pub refused: Vec<KeyName>,
 }
 
 /// A reply, every RESP3 kind kept as the server sent it.

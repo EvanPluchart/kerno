@@ -370,10 +370,17 @@ impl KeyValue for RedisSession {
             })
             .collect();
         let answers = self.run_many(db, &questions, false).await?;
+        let mut refused = Vec::new();
         let keys = names
             .into_iter()
             .zip(answers.chunks(2))
             .filter_map(|(name, answer)| {
+                if let Some(RespValue::Error { code, .. }) = answer.first()
+                    && code.as_deref() == Some("NOPERM")
+                {
+                    refused.push(KeyName(name));
+                    return None;
+                }
                 let kind = answer.first()?.text()?;
                 // Gone between the scan and its type.
                 if kind == "none" {
@@ -391,7 +398,11 @@ impl KeyValue for RedisSession {
                 })
             })
             .collect();
-        Ok(ScanPage { cursor: next, keys })
+        Ok(ScanPage {
+            cursor: next,
+            keys,
+            refused,
+        })
     }
 
     /// Fixed command words: never a user's argument in command position.
