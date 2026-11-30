@@ -1,0 +1,248 @@
+//! A console: its own connection to one database, which a blocking
+//! command, a script or `MULTI` may hold without stopping the rest of
+//! Kerno, and a Stop sent from a side connection (database 0, so that it
+//! needs no `SELECT`, which Redis 8 refuses while a script is busy).
+
+use std::sync::{Arc, Mutex, Weak};
+
+use async_trait::async_trait;
+use kerno_core::keyvalue::{CommandClass, CommandTable, Console, RespValue, StopOutcome};
+use kerno_core::{Error, Result};
+
+use crate::connect::{self, Link, Setup, Target};
+use crate::session::{gate, send};
+
+/// What the console's connection is running, for Stop.
+#[derive(Clone)]
+struct Running {
+    kind: Kind,
+    /// The server's id of the connection it runs on.
+    id: Option<i64>,
+    /// That connection, not kept alive by this: a Stop that closes it
+    /// must close it for good.
+    link: Weak<Link>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Flagged `blocking` (`BLPOP`, `XREAD`, `WAIT`): `CLIENT UNBLOCK`.
+    Blocking,
+    /// `EVAL`, `EVALSHA` and their `_RO`: `SCRIPT KILL`.
+    Script,
+    /// `FCALL`, `FCALL_RO`: `FUNCTION KILL`.
+    Function,
+    /// Anything else: one command, which Redis cannot stop.
+    Other,
+}
+
+/// Kerno's console on a Redis or Valkey server.
+pub struct RedisConsole {
+    target: Arc<Target>,
+    table: Arc<CommandTable>,
+    read_only: bool,
+    db: u32,
+    /// `None` once a Stop closed it: the next command opens a new one.
+    link: Mutex<Option<Arc<Link>>>,
+    /// Database 0 of the same user, for Stop; opened with the console.
+    side: tokio::sync::Mutex<Option<Link>>,
+    running: Mutex<Option<Running>>,
+    /// One command at a time.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl RedisConsole {
+    pub(crate) async fn open(
+        target: Arc<Target>,
+        table: Arc<CommandTable>,
+        read_only: bool,
+        db: u32,
+    ) -> Result<Self> {
+        let link = Self::connect(&target, read_only, db).await?;
+        // A side connection that cannot be opened now is tried again at Stop.
+        let side = connect::open(&target, 0, side_setup())
+            .await
+            .ok()
+            .map(|(link, _)| link);
+        Ok(Self {
+            target,
+            table,
+            read_only,
+            db,
+            link: Mutex::new(Some(Arc::new(link))),
+            side: tokio::sync::Mutex::new(side),
+            running: Mutex::new(None),
+            turn: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn connect(target: &Target, read_only: bool, db: u32) -> Result<Link> {
+        let setup = Setup {
+            hello: false,
+            no_touch: read_only,
+        };
+        Ok(connect::open(target, db, setup).await?.0)
+    }
+
+    fn kind(&self, args: &[Vec<u8>]) -> Kind {
+        let Some(info) = self.table.lookup(args) else {
+            return Kind::Other;
+        };
+        match info.name.as_str() {
+            "eval" | "evalsha" | "eval_ro" | "evalsha_ro" => Kind::Script,
+            "fcall" | "fcall_ro" => Kind::Function,
+            _ if info.flags.iter().any(|flag| flag == "blocking") => Kind::Blocking,
+            _ => Kind::Other,
+        }
+    }
+
+    /// Sends `words` on the side connection, opening it again once if it
+    /// is missing or gone.
+    async fn side(&self, words: &[&str]) -> Result<RespValue> {
+        let args: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let mut side = self.side.lock().await;
+        if side.as_ref().is_none_or(Link::is_gone) {
+            *side = Some(connect::open(&self.target, 0, side_setup()).await?.0);
+        }
+        let link = side.as_mut().expect("opened above");
+        send(&mut link.con.clone(), &args).await
+    }
+
+    /// Closes the console's connection, so that the server frees what it
+    /// ran (verified: within 22 to 24 ms for a blocked client).
+    fn disconnect(&self, running: &Running) {
+        let mut link = self.link.lock().expect("console lock");
+        if link
+            .as_ref()
+            .is_some_and(|current| Weak::ptr_eq(&Arc::downgrade(current), &running.link))
+        {
+            *link = None;
+        }
+    }
+}
+
+fn side_setup() -> Setup {
+    Setup {
+        hello: false,
+        no_touch: false,
+    }
+}
+
+#[async_trait]
+impl Console for RedisConsole {
+    fn database(&self) -> u32 {
+        self.db
+    }
+
+    fn classify(&self, args: &[Vec<u8>]) -> CommandClass {
+        self.table.classify(args, self.read_only)
+    }
+
+    async fn run(&self, args: &[Vec<u8>], confirmed: bool) -> Result<RespValue> {
+        gate(&self.table, args, self.read_only, confirmed)?;
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::Unsupported(
+                "the console runs one command at a time: stop the one running first".into(),
+            ));
+        };
+        let current = self.link.lock().expect("console lock").clone();
+        let link = match current {
+            Some(link) if !link.is_gone() => link,
+            _ => {
+                let link = Arc::new(Self::connect(&self.target, self.read_only, self.db).await?);
+                *self.link.lock().expect("console lock") = Some(link.clone());
+                link
+            }
+        };
+        let running = Running {
+            kind: self.kind(args),
+            id: link.id,
+            link: Arc::downgrade(&link),
+        };
+        *self.running.lock().expect("console lock") = Some(running);
+        let mut con = link.con.clone();
+        // The link itself is dropped here, so that a Stop that closes the
+        // connection closes it for good.
+        drop(link);
+        let reply = send(&mut con, args).await;
+        let stopped = self.link.lock().expect("console lock").is_none();
+        *self.running.lock().expect("console lock") = None;
+        match reply {
+            // `CLIENT UNBLOCK … ERROR`: released by Stop. What a command took
+            // before it was released comes back as its reply instead.
+            Err(Error::Db(error)) if error.code.as_deref() == Some("UNBLOCKED") => {
+                Err(Error::Cancelled)
+            }
+            Err(_) if stopped => Err(Error::Cancelled),
+            reply => reply,
+        }
+    }
+
+    async fn stop(&self) -> StopOutcome {
+        let Some(running) = self.running.lock().expect("console lock").clone() else {
+            return StopOutcome::NothingRunning;
+        };
+        let refused = |error: &Error, words: &str| match error.db() {
+            Some(db) if db.code.as_deref() == Some("NOPERM") => format!("{words} ({})", db.message),
+            _ => format!("{words} ({error})"),
+        };
+        match running.kind {
+            Kind::Blocking => {
+                let Some(id) = running.id else {
+                    self.disconnect(&running);
+                    return StopOutcome::Disconnected(
+                        "Kerno does not know this connection's id on the server.".into(),
+                    );
+                };
+                match self
+                    .side(&["CLIENT", "UNBLOCK", &id.to_string(), "ERROR"])
+                    .await
+                {
+                    Ok(RespValue::Int(1)) => StopOutcome::Unblocked,
+                    // It had ended: its reply shows how.
+                    Ok(_) => StopOutcome::NothingRunning,
+                    Err(error) => {
+                        self.disconnect(&running);
+                        StopOutcome::Disconnected(refused(
+                            &error,
+                            "The server did not release the blocked command.",
+                        ))
+                    }
+                }
+            }
+            Kind::Script | Kind::Function => {
+                let words = match running.kind {
+                    Kind::Script => ["SCRIPT", "KILL"],
+                    _ => ["FUNCTION", "KILL"],
+                };
+                match self.side(&words).await {
+                    Ok(_) => StopOutcome::ScriptKilled,
+                    Err(Error::Db(error)) if error.code.as_deref() == Some("NOTBUSY") => {
+                        StopOutcome::NothingRunning
+                    }
+                    Err(Error::Db(error)) if error.code.as_deref() == Some("UNKILLABLE") => {
+                        StopOutcome::CannotStop(
+                            "The script has already written, so the server will not stop it: it \
+                             runs to its end (only SHUTDOWN NOSAVE, which stops the server, ends \
+                             it sooner)."
+                                .into(),
+                        )
+                    }
+                    Err(error) => StopOutcome::CannotStop(refused(
+                        &error,
+                        "The script could not be stopped: it runs to its end.",
+                    )),
+                }
+            }
+            Kind::Other => StopOutcome::CannotStop(
+                "Redis runs one command at a time: this one cannot be stopped, and ends on its \
+                 own."
+                    .into(),
+            ),
+        }
+    }
+
+    async fn close(&self) {
+        *self.link.lock().expect("console lock") = None;
+        *self.side.lock().await = None;
+    }
+}

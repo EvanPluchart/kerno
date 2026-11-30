@@ -906,6 +906,55 @@ mod tests {
         }
     }
 
+    /// An entry as RESP3 sends it: name, arity, flags, key positions,
+    /// categories, tips, key specs, subcommands.
+    fn entry(name: &str, flags: &[&str], categories: &[&str], key_flags: &[&str]) -> RespValue {
+        let words = |words: &[&str]| {
+            RespValue::Set(
+                words
+                    .iter()
+                    .map(|w| RespValue::Simple(w.to_string()))
+                    .collect(),
+            )
+        };
+        let spec = RespValue::Map(vec![(RespValue::Bulk(b"flags".to_vec()), words(key_flags))]);
+        RespValue::Array(vec![
+            RespValue::Bulk(name.as_bytes().to_vec()),
+            RespValue::Int(2),
+            words(flags),
+            RespValue::Int(1),
+            RespValue::Int(1),
+            RespValue::Int(1),
+            words(categories),
+            words(&[]),
+            RespValue::Set(vec![spec]),
+            RespValue::Array(vec![]),
+        ])
+    }
+
+    /// The parts of the read rule no command of today's two tables needs
+    /// alone (a later release's could): `@admin`, and a key flag Kerno does
+    /// not know, each refuse a read on a read-only connection.
+    #[test]
+    fn a_read_needs_every_part_of_the_rule() {
+        let table = |entry| CommandTable::from_reply(&RespValue::Array(vec![entry]), 1);
+        let read = table(entry("r", &["readonly"], &["@read"], &["RO", "access"]));
+        assert_eq!(read.classify(&args(&["R", "k"]), true), CommandClass::Read);
+        for refused in [
+            entry("r", &["readonly"], &["@read", "@admin"], &["RO", "access"]),
+            entry("r", &["readonly"], &["@read"], &["RO", "a_flag_of_later"]),
+            entry("r", &["readonly"], &["@read"], &["RO", "variable_flags"]),
+            entry("r", &["readonly"], &["@keyspace"], &["RO"]),
+            entry("r", &["readonly", "write"], &["@read"], &["RO"]),
+        ] {
+            let class = table(refused.clone()).classify(&args(&["R", "k"]), true);
+            assert!(
+                matches!(class, CommandClass::Refused(_)),
+                "{refused:?}: {class:?}"
+            );
+        }
+    }
+
     #[test]
     fn kerno_s_admin_reads_send_fixed_words() {
         assert_eq!(

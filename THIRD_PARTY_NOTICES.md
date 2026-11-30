@@ -73,6 +73,14 @@ Trademark notices:
 - GPUI, by Zed Industries (Apache-2.0), consumed as the `gpui-pre` snapshot crates.
 - GPUI Kit / gpui-component, by Longbridge (Apache-2.0).
 
+## Redis client
+
+- `redis` 1.8.3 (https://github.com/redis-rs/redis-rs), Copyright (c) 2022 by redis-rs contributors,
+  BSD-3-Clause: the Redis and Valkey driver's protocol client (K90).
+- `xxhash-rust` 0.8.21 (https://github.com/DoumanAsh/xxhash-rust), by Douman, Boost Software License 1.0
+  (BSL-1.0): an unconditional dependency of `redis`. The BSL asks that its notice travel with the source,
+  not with a binary.
+
 ## Recto and Vigie
 
 The update check and install (`crates/kerno-core/src/update.rs`, `crates/kerno/src/update.rs`,

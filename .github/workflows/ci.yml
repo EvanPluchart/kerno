@@ -90,14 +90,17 @@ jobs:
         # accepts its Developer edition EULA (the owner, 2026-11-29).
         # --oracle: Oracle AI Database Free (K89), under the Oracle Free Use
         # Terms and Conditions (the owner, 2026-11-29); about 2 GiB of memory.
-        run: scripts/test-env.sh up --legacy --mssql --oracle
+        # --redis: Valkey 9.2.1 and Redis 8.12.0 (K90; both images the owner's
+        # yes of 2026-11-29), about 100 MiB each.
+        run: scripts/test-env.sh up --legacy --mssql --oracle --redis
       - name: Test
         run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=3
         env:
           KERNO_REQUIRE_CONTAINERS: "1"
-          # SQL Server and Oracle are required here only (K88, D-154; K89,
-          # D-155): neither is started by a plain `up`.
-          KERNO_REQUIRE_SERVERS: kerno-mssql,kerno-oracle
+          # SQL Server, Oracle and the two Redis servers are required here
+          # only (K88, D-154; K89, D-155; K90, D-162): none is started by a
+          # plain `up`.
+          KERNO_REQUIRE_SERVERS: kerno-mssql,kerno-oracle,kerno-redis,kerno-redis8
       - name: Stop the test containers
         if: always()
         run: scripts/test-env.sh down

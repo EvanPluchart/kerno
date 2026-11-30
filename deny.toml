@@ -44,6 +44,9 @@ allow = [
     "MPL-2.0",
     # Mozilla's root certificates as data (webpki-roots, through mysql_async).
     "CDLA-Permissive-2.0",
+    # Boost Software License (OSI-approved, permissive): xxhash-rust, an
+    # unconditional dependency of `redis` (K90; the owner's yes of 2026-11-29).
+    "BSL-1.0",
 ]
 
 [bans]

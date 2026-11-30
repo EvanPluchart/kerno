@@ -1,0 +1,3 @@
+# The servers' COMMAND replies, byte for byte as they sent them (CRLF):
+# never converted on checkout.
+*.resp3 -text
