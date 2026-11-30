@@ -4748,7 +4748,14 @@ the scans of this part (kept in the report, not in the repository).
   `PRAGMA AUTONOMOUS_TRANSACTION` that runs `ALTER SESSION SET READ_ONLY = FALSE`, writes, commits and sets it
   back to `TRUE` before it returns, called from a plain `SELECT`, leaves its row committed and nothing a session
   can ask sees it. A read-only session is no guarantee against code already in the database; the server's
-  read-only user is (23ai `ALTER USER … READ ONLY`: the same function fails with ORA-28194, tested). The
+  read-only user is (23ai `ALTER USER … READ ONLY`: the same function fails with ORA-28194, tested).
+  **Decided** (coordinator, under the owner's delegation, 2026-11-30; the rule of the SQL Server preview): a
+  read-only Oracle connection is Kerno's refusal plus the 23ai read-only session; a function that already exists
+  in the database and that turns `READ_ONLY` off and on inside an autonomous transaction can still write, and no
+  check of a session sees it; the guarantee is a read-only user (`ALTER USER … READ ONLY` on 23ai, or an account
+  without write privileges). Kerno does not count unknown calls as writes (no list could be complete: a
+  function without arguments is called without parentheses). Proof: `a_read_only_session_stays_read_only`
+  asserts the row stays committed, and that the read-only user stops it. O4 warns at connect (`M13.md`). The
   check takes ORA-28194 as "still read-only" too (a read-only user's every statement was taken for one that
   left read-only before). Found on the way: in
   a read-only session `SET TRANSACTION READ WRITE` succeeds and opens a transaction that neither `COMMIT` nor
