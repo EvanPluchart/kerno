@@ -677,7 +677,19 @@ pub fn create_template(
     let block = |head: String, body: &str| {
         format!("DELIMITER //\n{head}\nBEGIN\n    {body}\nEND//\nDELIMITER ;\n")
     };
+    // An engine's own (SQL Server's T-SQL, D-158).
+    let own = match action {
+        Action::CreateFunction => {
+            dialect.create_template_sql("function", &name("new_function"), &on)
+        }
+        Action::CreateProcedure => {
+            dialect.create_template_sql("procedure", &name("new_procedure"), &on)
+        }
+        Action::CreateTrigger => dialect.create_template_sql("trigger", &name("new_trigger"), &on),
+        _ => None,
+    };
     let sql = match action {
+        _ if own.is_some() => own.unwrap_or_default(),
         Action::CreateFunction if mysql => block(
             format!(
                 "CREATE FUNCTION {}(value INT)\nRETURNS INT\nDETERMINISTIC",

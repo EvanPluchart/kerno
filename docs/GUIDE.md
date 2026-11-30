@@ -158,9 +158,10 @@ once in a notice and in the status bar ("read-only, but the login can write"). S
   T-SQL variable, never a parameter Kerno asks for (it lives as long as its batch: write `DECLARE @n int = 4`
   and the `SELECT` that uses it without a `;` between them). `:name` and `?` are Kerno's parameters, as on the
   other engines. Manual commit, savepoints (`SAVE TRANSACTION`) and the transaction state (`@@TRANCOUNT`) work.
-- The messages panel: SQL Server's `PRINT` messages (and `RAISERROR` below severity 11) are not shown yet; the
-  panel says so. A cancelled statement ends the connection under it (Kerno's driver cannot reuse it): Kerno opens
-  another in the same database and says what went with the first (temporary tables, session settings, an open
+- Messages: SQL Server's `PRINT` messages (and `RAISERROR` below severity 11) are not shown yet; a run that
+  holds one says so in its messages. The tab's schema picker orders completion only: an unqualified name is the
+  login's default schema (often `dbo`). A cancelled statement ends the connection under it (Kerno's driver
+  cannot reuse it): Kerno opens another in the same database and says what went with the first (temporary tables, session settings, an open
   transaction, which was rolled back).
 - Plans: Explain shows the estimated plan (it runs nothing, also on a read-only or production connection);
   Explain Analyze runs the statement and is treated as the statement is (refused on a read-only connection when

@@ -429,6 +429,10 @@ impl Connections {
                     // What was typed is what the next connect uses.
                     let runtime = this.runtime.entry(id.clone()).or_default();
                     runtime.secrets = Some(secrets);
+                    // Another login, or another way of logging in: its
+                    // rights are read again at the next connect (D-158).
+                    runtime.rights_said = false;
+                    runtime.writes_because = None;
                     if trusted_fingerprint.is_some() {
                         runtime.trusted_fingerprint = trusted_fingerprint;
                     }

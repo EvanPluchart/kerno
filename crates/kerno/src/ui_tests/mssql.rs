@@ -121,7 +121,8 @@ fn writes_because(app: &Fixture, cx: &mut TestAppContext) -> Option<String> {
 /// about once, the login that may only read is not; a connection that is
 /// not careful reads nothing. Mutations: `check_rights` not called (no
 /// warning for `kerno`), the query's `db_owner` line removed (no warning),
-/// `rights_said` not set (a second warning after a reconnect).
+/// `rights_said` not set (a second warning after a reconnect), the rights
+/// kept when the connection is saved again (the reader still warned about).
 #[gpui_kit::test]
 fn a_careful_connection_says_when_its_login_can_write(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) {
@@ -164,6 +165,33 @@ fn a_careful_connection_says_when_its_login_can_write(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(notification_count(&app, cx) <= before);
 
+    // The connection edited to the login that may only read: read again,
+    // nothing kept from the other login.
+    app.step(cx, |_, cx| {
+        app.connections
+            .update(cx, |connections, cx| connections.disconnect(&id, cx))
+    });
+    let edited = ConnectionConfig {
+        user: READER.into(),
+        ..careful.clone()
+    };
+    app.step(cx, |_, cx| {
+        app.connections.update(cx, |connections, cx| {
+            connections.save(Some(id.clone()), edited, testing::secrets(), None, true, cx)
+        })
+    });
+    app.wait_until(cx, "the reader's connection", |app, cx| {
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    cx.run_until_parked();
+    assert_eq!(writes_because(&app, cx), None);
+    assert!(
+        app.status_bar(cx).contains(&"read-only".to_string()),
+        "{:?}",
+        app.status_bar(cx)
+    );
+
     // The login that may only read: nothing to say.
     let reader = connected_as(
         cx,
@@ -203,9 +231,10 @@ fn a_careful_connection_says_when_its_login_can_write(cx: &mut TestAppContext) {
 
 /// The plan's acceptance 3: a running `WAITFOR` is cancelled within
 /// seconds, the tab says so, the messages say what went with the old
-/// connection (D-154: tiberius-ng cannot reuse it), say once that `PRINT`
-/// is not shown, and the session runs the next statement. Mutation:
-/// `unshown_messages` answering `None` (no note).
+/// connection (D-154: tiberius-ng cannot reuse it), and the session runs
+/// the next statement. A run with `PRINT` gets one message saying that
+/// `PRINT` is not shown yet. Mutations: `unshown_messages` answering `None`
+/// (no message), the note pushed for every statement (two).
 #[gpui_kit::test]
 fn a_running_query_is_cancelled(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) {
@@ -233,12 +262,26 @@ fn a_running_query_is_cancelled(cx: &mut TestAppContext) {
             .any(|message| message.contains("new connection")),
         "{messages:?}"
     );
-    cx.update(|cx| tab.update(cx, |tab, cx| tab.show_messages(cx)));
-    assert!(app.has(cx, "messages-unshown"));
     app.run_in_new_tab(cx, "SELECT 7 AS seven", "secondary-enter");
     app.wait_until(cx, "the next statement", |app, cx| {
         app.outcomes(cx) == ["1 rows"]
     });
+    let tab = app.tab(cx);
+    assert!(
+        cx.update(|cx| tab.read(cx).messages()).is_empty(),
+        "no PRINT, no note"
+    );
+
+    // A `PRINT` shows nothing: its run's messages say why, once.
+    app.run_in_new_tab(cx, "PRINT 'hello';\nPRINT 'again'", "secondary-shift-enter");
+    app.wait_until(cx, "the print", |app, cx| {
+        !app.running(cx) && app.outcomes(cx).len() == 2
+    });
+    let tab = app.tab(cx);
+    let messages = cx.update(|cx| tab.read(cx).messages());
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("PRINT messages"), "{messages:?}");
+    assert!(app.status_says(cx, "1 message"), "{:?}", app.status_bar(cx));
 }
 
 /// D-158, on every engine: a Stop pressed as soon as a statement was asked
@@ -471,7 +514,9 @@ fn the_query_tab_speaks_t_sql(cx: &mut TestAppContext) {
 /// menu's entries that do not apply are refused in words, and a query
 /// returns rows. Mutations: `hidden_folders` hiding nothing (a
 /// "Materialized views" folder), the synonyms group not built (no
-/// "Synonyms"), `drops_with_cascade` true (Drop with cascade offered).
+/// "Synonyms"), `drops_with_cascade` true (Drop with cascade offered),
+/// the tab's `search_path` sent although T-SQL has none (the run in a
+/// schema fails).
 #[gpui_kit::test]
 fn the_fixture_is_browsed_queried_and_edited(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) {
@@ -549,6 +594,29 @@ fn the_fixture_is_browsed_queried_and_edited(cx: &mut TestAppContext) {
         "secondary-enter",
     );
     app.wait_until(cx, "the rows", |app, cx| app.outcomes(cx) == ["3 rows"]);
+
+    // A tab given a schema still runs: T-SQL has no session schema, the
+    // tab's orders completion only (no `search_path` sent).
+    assert_eq!(
+        app.why_not(cx, Action::SetDefault, &["kerno", "shop"]),
+        None
+    );
+    app.act(cx, Action::SetDefault, &["kerno", "shop"]);
+    let tab = app.tab(cx);
+    let schema = cx.update(|cx| {
+        tab.read(cx)
+            .target()
+            .and_then(|target| target.schema.clone())
+    });
+    assert_eq!(schema.as_deref(), Some("shop"));
+    app.click(cx, "query-editor");
+    app.press(cx, &["secondary-a"]);
+    app.type_text(cx, "SELECT 1 AS one");
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the run in the schema", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert_eq!(app.outcomes(cx), ["1 rows"]);
 }
 
 /// The plan's acceptance 2, second half (D-158), in a database of the
@@ -899,4 +967,117 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
         app.why_not(cx, Action::ViewDiagram, &[database, "dbo"]),
         None
     );
+}
+
+/// D-158: what the tree's statements to complete open on SQL Server is
+/// T-SQL the server compiles (`one_statement` reads it without running
+/// it): the generated SELECT, INSERT, UPDATE and DELETE of a table, the call
+/// of a procedure, and the CREATE templates of the folders. Mutations: the
+/// dialect's routine call as `CALL`, the T-SQL templates not used (PL/pgSQL);
+/// the server refuses both.
+#[gpui_kit::test]
+fn the_tree_s_statements_are_t_sql_the_server_reads(cx: &mut TestAppContext) {
+    use kerno_core::Driver as _;
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let app = connected(cx, Engine::SqlServer);
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "shop")
+    });
+    app.toggle(cx, &["kerno", "shop"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Procedures"))
+    });
+    app.toggle(cx, &["kerno", "shop", "Tables"]);
+    app.toggle(cx, &["kerno", "shop", "Procedures"]);
+    let procedure = app
+        .tree(cx)
+        .iter()
+        .skip_while(|row| row.trim() != "Procedures 1" && !row.trim().starts_with("Procedures"))
+        .nth(1)
+        .map(|row| row.trim().to_string())
+        .unwrap();
+    let customers = ["kerno", "shop", "Tables", "customers"];
+    let mut opened = Vec::new();
+    let mut open = |app: &Fixture, cx: &mut TestAppContext, action: Action, path: &[&str]| {
+        let before = app.titles(cx).len();
+        app.act(cx, action, path);
+        app.wait_until(cx, "the statement's tab", |app, cx| {
+            app.titles(cx).len() == before + 1
+        });
+        // Kerno's own `:name` parameters, which it asks for before a run,
+        // are given a value here.
+        let mut sql = app.active_query(cx).1;
+        let mut occurrences: Vec<_> =
+            kerno_core::sql::params::find_params(&sql, kerno_core::sql::LexRules::MSSQL)
+                .into_iter()
+                .flat_map(|param| param.occurrences)
+                .collect();
+        occurrences.sort_by_key(|range| std::cmp::Reverse(range.start));
+        for range in occurrences {
+            sql.replace_range(range, "NULL");
+        }
+        opened.push((format!("{action:?}"), sql));
+    };
+    for template in [
+        Template::Select,
+        Template::Insert,
+        Template::Update,
+        Template::Delete,
+    ] {
+        open(&app, cx, Action::Generate(template), &customers);
+    }
+    open(
+        &app,
+        cx,
+        Action::GenerateCall,
+        &["kerno", "shop", "Procedures", &procedure],
+    );
+    for (action, folder) in [
+        (Action::CreateView, "Views"),
+        (Action::CreateFunction, "Functions"),
+        (Action::CreateProcedure, "Procedures"),
+        (Action::CreateSequence, "Sequences"),
+    ] {
+        open(&app, cx, action, &["kerno", "shop", folder]);
+    }
+    // A trigger on a table of its own.
+    app.toggle(cx, &customers);
+    app.wait_until(cx, "the table's folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Indexes"))
+    });
+    open(
+        &app,
+        cx,
+        Action::CreateTrigger,
+        &[&customers[..], &["Triggers"]].concat(),
+    );
+    let checked = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let session = kerno_mssql::MssqlDriver
+                    .connect(&testing::params(Engine::SqlServer))
+                    .await
+                    .unwrap();
+                let mut refused = Vec::new();
+                for (action, sql) in opened {
+                    if let Err(error) = session.one_statement(&sql).await {
+                        refused.push(format!("{action}: {error}\n{sql}"));
+                    }
+                }
+                session.close().await;
+                refused
+            })
+    })
+    .join()
+    .unwrap();
+    assert!(checked.is_empty(), "{}", checked.join("\n\n"));
 }

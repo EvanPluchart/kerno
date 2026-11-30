@@ -507,6 +507,18 @@ enum Checked {
     Failed(Error),
 }
 
+/// Whether `sql` holds a statement whose output goes to the messages
+/// (`PRINT`, `RAISERROR`), read as words of the text, not in its strings or
+/// comments.
+fn prints(sql: &str, rules: LexRules) -> bool {
+    kerno_core::sql::lex::lex(sql, rules).iter().any(|token| {
+        token.kind == kerno_core::sql::lex::TokenKind::Word
+            && ["PRINT", "RAISERROR"]
+                .iter()
+                .any(|word| sql[token.range.clone()].eq_ignore_ascii_case(word))
+    })
+}
+
 /// The class of a statement run as `explain` asks: as it is without a plan
 /// or for the actual plan, which runs it; for the estimated plan, which
 /// runs nothing, a read (D-158).
@@ -1773,7 +1785,11 @@ impl QueryTab {
             };
             let isolation = reading.await.ok().flatten();
             if session.dialect().has_schemas() {
-                if let Some(schema) = &target.schema {
+                // T-SQL has no session schema (D-158): the tab's orders
+                // completion only.
+                if let Some(schema) = (target.schema.as_ref())
+                    .filter(|schema| session.dialect().schema_path_sql(schema).is_some())
+                {
                     let sql = format!(
                         "SET search_path TO {}, public",
                         session.dialect().quote_ident(schema)
@@ -3168,6 +3184,23 @@ impl QueryTab {
                     Some(analyze) => session.dialect().explain(&statement.sql, analyze),
                     None => statement.sql.clone(),
                 };
+                // Where its output would be, say once a run that the driver
+                // drops it (SQL Server's `PRINT`, D-158).
+                if let Some(note) = session.dialect().unshown_messages()
+                    && prints(&statement.sql, rules)
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.notices.iter().any(|notice| notice.message == note) {
+                            this.notices.push(Notice {
+                                severity: "Note".into(),
+                                message: note.into(),
+                                code: None,
+                                detail: None,
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
                 // On a read-only or careful connection the server reads the
                 // statement first (K86): it runs only when the server takes
                 // it as one statement, or cannot read this kind before it
@@ -6089,9 +6122,11 @@ impl QueryTab {
                 .open_session(&target.connection, target.database.clone(), cx);
         cx.spawn(async move |cx| {
             let session = opening.await?;
-            // As the tab's own session (`session`): its schema first.
+            // As the tab's own session (`session`): its schema first, where
+            // the session has one (not T-SQL, D-158).
             if session.dialect().has_schemas()
                 && let Some(schema) = &target.schema
+                && session.dialect().schema_path_sql(schema).is_some()
             {
                 let sql = format!(
                     "SET search_path TO {}, public",
@@ -7191,10 +7226,6 @@ impl QueryTab {
     /// What the server said on the side during the last run.
     fn render_messages(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        // Where a user looks for them: what the driver does not pass on.
-        let unshown = (self.target.as_ref())
-            .and_then(|target| self.connections.read(cx).meta_session(&target.connection))
-            .and_then(|meta| meta.dialect().unshown_messages());
         v_flex()
             .id("result-messages")
             .test_support()
@@ -7203,14 +7234,6 @@ impl QueryTab {
             .p_3()
             .gap_2()
             .text_sm()
-            .children(unshown.map(|text| {
-                div()
-                    .id("messages-unshown")
-                    .test_support()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(text)
-            }))
             .children(self.notices.iter().map(|notice| {
                 let warning = notice.severity.to_uppercase().contains("WARN");
                 v_flex()

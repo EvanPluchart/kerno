@@ -151,6 +151,28 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// The call of the procedure `routine` with `values` (already written:
+    /// `:a, NULL`), as [`crate::sql::generate::call_routine`] writes it.
+    fn procedure_call_sql(&self, routine: &str, values: &str) -> String {
+        format!("CALL {routine}({values});\n")
+    }
+
+    /// The call of the function `routine`: as a table where functions may
+    /// return rows (PostgreSQL), as a value otherwise. MySQL's (no schemas)
+    /// is written by [`crate::sql::generate::call_routine`] itself.
+    fn function_call_sql(&self, routine: &str, values: &str) -> String {
+        format!("SELECT * FROM {routine}({values});\n")
+    }
+
+    /// The statement a "Create …" entry of the tree opens for this engine,
+    /// when it has its own: `what` is `function`, `procedure` or `trigger`,
+    /// `name` the new object's (with its schema), `on` the trigger's table.
+    /// `None`: the app's PostgreSQL or MySQL template.
+    fn create_template_sql(&self, what: &str, name: &str, on: &str) -> Option<String> {
+        let _ = (what, name, on);
+        None
+    }
+
     /// The statement that makes `schema` the session's own, for an engine
     /// with schemas: PostgreSQL's `search_path`. `None` where the session
     /// has no such setting (T-SQL: the default schema is the user's).

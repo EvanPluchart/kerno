@@ -345,7 +345,8 @@ async fn the_diagram_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
 }
 
 /// K88 S4 (D-158): SQL Server's schema diagram, from the tree, drawn from
-/// its catalog: the fixture's seven foreign keys as edges.
+/// its catalog: the fixture's seven foreign keys as edges. No mutation was
+/// run for it: it checks the catalog queries `kerno-mssql`'s own tests cover.
 #[gpui_kit::test]
 fn a_sql_server_schema_diagram_has_the_fixture_s_keys(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) {

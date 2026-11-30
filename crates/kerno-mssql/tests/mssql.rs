@@ -1121,3 +1121,65 @@ async fn a_stop_asked_before_the_statement_starts_sends_nothing() {
     session.close().await;
     watcher.close().await;
 }
+
+/// D-158: test data inserted into a SQL Server table: T-SQL's savepoint
+/// (`SAVE TRANSACTION`, no release), the literals of its types (bit,
+/// `datetimeoffset`, `uniqueidentifier`, `tinyint` from 0, money) and a
+/// foreign key to a parent table. In a database of the test's own, dropped at
+/// the end (and first, after a run that died). Mutation: the insertion's
+/// savepoint written as `SAVEPOINT` again (the server refuses it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_is_inserted_with_t_sql_s_savepoints_and_literals() {
+    use kerno_core::schema::TableRef;
+    use kerno_core::test_data::{self, Plan, Settings};
+    if !testing::available(MS) {
+        return;
+    }
+    let database = "kerno_test_s4_testdata";
+    let drop = format!(
+        "IF DB_ID(N'{database}') IS NOT NULL BEGIN \
+         ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         DROP DATABASE [{database}]; END"
+    );
+    let admin = open().await;
+    exec::collect(admin.clone(), drop.clone()).await.unwrap();
+    exec::collect(admin.clone(), format!("CREATE DATABASE [{database}]"))
+        .await
+        .unwrap();
+    let mut params = testing::params(MS);
+    params.database = Some(database.into());
+    let session = connect(&params).await.unwrap();
+    for sql in [
+        "CREATE TABLE dbo.parent (id int PRIMARY KEY, code nvarchar(10) NOT NULL UNIQUE)",
+        "INSERT INTO dbo.parent VALUES (1, N'a'), (2, N'b'), (3, N'c')",
+        "CREATE TABLE dbo.child (id int IDENTITY PRIMARY KEY, email nvarchar(120) NOT NULL \
+         UNIQUE, flag bit NOT NULL, small tinyint NOT NULL, at datetimeoffset(3), \
+         u uniqueidentifier NOT NULL, price money, born date, \
+         parent_id int NOT NULL REFERENCES dbo.parent (id), rv rowversion)",
+    ] {
+        exec::collect(session.clone(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let outcome = async {
+        let facts = test_data::read(session.clone(), &TableRef::new("dbo", "child")).await?;
+        let settings = Settings {
+            rows: 150,
+            seed: 158,
+            columns: test_data::guess(&facts),
+        };
+        let plan = Plan::new(&facts, &settings).map_err(kerno_core::Error::Config)?;
+        test_data::insert(session.clone(), plan, |_| {}, Arc::default()).await
+    }
+    .await;
+    let counted = one(&session, "SELECT COUNT(DISTINCT email) FROM dbo.child").await;
+    let small = one(&session, "SELECT MIN(small) FROM dbo.child").await;
+    session.close().await;
+    exec::collect(admin.clone(), drop).await.unwrap();
+    admin.close().await;
+    let report = outcome.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(report.failed, None);
+    assert_eq!(report.inserted, 150);
+    assert_eq!(counted.as_deref(), Some("150"));
+    assert!(small.is_some_and(|small| small.parse::<i32>().unwrap() >= 0));
+}

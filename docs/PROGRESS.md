@@ -2461,7 +2461,8 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   Kerno's prefix), a Stop that comes before the statement starts on every engine (`exec::StopFlag`), the `PRINT`
   note, `GO`, `@variables`, savepoints. The tree with Synonyms and without Materialized views or Extensions;
   edits checked by the row version; the form's DDL in one transaction; the admin tab without Cancel query. CSV
-  import and test data through the dialect's savepoints; the schema document without `search_path`.
-- Tests: 13 UI tests against `kerno-mssql` (eleven in `ui_tests/mssql.rs`, one of them on four engines, one each
+  import and test data through the dialect's savepoints; the schema document and a tab given a schema without
+  `search_path`; a procedure's call as `EXEC` and T-SQL CREATE templates; `PRINT` said in the run's messages.
+- Tests: 14 UI tests against `kerno-mssql` (twelve in `ui_tests/mssql.rs`, one of them on four engines, one each
   in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, a driver test and unit tests; 31 mutations,
   each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).

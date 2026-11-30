@@ -4509,7 +4509,8 @@ sessions. The client tools (S5) and the copy to another connection are not here.
   `public`'s grants on system objects are reads). A login that can is warned about once a run (a notice, and the
   status bar's "read-only, but the login can write"); one that cannot gets nothing, which proves nothing (not
   seen: rights through a certificate or impersonation, what another owner's procedure does). The check that fails
-  warns too. The test server gains `kerno_reader`, which may only read (`01_setup.sql`, run twice as sa).
+  warns too. A connection saved again (another login) is read again at its next connect, nothing kept from the
+  other login. The test server gains `kerno_reader`, which may only read (`01_setup.sql`, run twice as sa).
 - **Plans on a careful connection.** The statement is classed and counted alone, never with Kerno's plan prefix:
   the estimated plan runs nothing, so it is a read for the classifier and has nothing to confirm (production's
   "confirm every statement" included); the actual plan runs the statement and takes its class (a write refused on
@@ -4525,8 +4526,12 @@ sessions. The client tools (S5) and the copy to another connection are not here.
 - **The query tab.** `GO` batches, a failure marked on its line, `@n` a variable never asked for (T-SQL's batch
   is one statement for Kerno: `DECLARE @n …; SELECT @n` split on `;` loses the variable, written without `;` it
   holds), manual commit with `@@TRANCOUNT` and `SAVE TRANSACTION`, completion from the catalog, formatting that
-  keeps `GO` lines, brackets and `N'…'`. The messages panel says that `PRINT` (and `RAISERROR` below 11) are not
-  shown yet (`Dialect::unshown_messages`). A cancel shows what went with the replaced connection (D-154).
+  keeps `GO` lines, brackets and `N'…'`. A run whose text holds `PRINT` or `RAISERROR` (as words, not in a string
+  or a comment) gets one message saying they are not shown yet (`Dialect::unshown_messages`): the messages tab
+  exists only when there are messages, so a note drawn in the panel alone was never seen where it mattered. A
+  cancel shows what went with the replaced connection (D-154). A tab given a schema (the toolbar's picker, "Set as
+  default") orders completion only: T-SQL has no session schema, and PostgreSQL's `search_path` was sent to SQL
+  Server, failing the tab's session (`Dialect::schema_path_sql` now decides, in the tab and the export too).
 - **The tree.** Databases (the login's first), schemas (system ones apart), Tables, Views, Functions,
   Procedures, Sequences, Synonyms, Types, Triggers: Kerno's order for every engine, not DBeaver's (procedures
   before functions there). No Materialized views folder (`Dialect::has_materialized_views`: an indexed view is a
@@ -4534,7 +4539,12 @@ sessions. The client tools (S5) and the copy to another connection are not here.
   the dialect has them (`has_synonyms`). A synonym opens the data or the structure of
   the table or view of its schema it stands for; one of another schema, database or server says so. Refused in
   SQL Server's words: renaming a view, routine or trigger (the old name stays in its source) or a schema; Drop
-  with cascade (`drops_with_cascade`); enums. Compare and data compare say SQL Server is not supported yet. The
+  with cascade (`drops_with_cascade`); enums. What the tree opens to complete is T-SQL the server compiles (tested
+  with `one_statement`): Generate SELECT, INSERT, UPDATE and DELETE, a procedure's call as `EXEC p :a`
+  (`Dialect::procedure_call_sql`, it was PostgreSQL's `CALL p(…)`), a function's as `SELECT f(:a)`
+  (`function_call_sql`; a table-valued one is read with `SELECT * FROM`, written by the user), and the new
+  function, procedure and trigger in T-SQL (`create_template_sql`; they were PL/pgSQL). Compare and data compare
+  say SQL Server is not supported yet. The
   Tools submenu is absent (no client tools until S5), and with it backup, restore, execute script and the copy to
   another connection.
 - **Data.** Edits are keyed by `edit_key()`: the row version is in every update's and delete's `WHERE`, so a row
@@ -4554,7 +4564,9 @@ sessions. The client tools (S5) and the copy to another connection are not here.
   not `'user'@'host'`.
 - **Elsewhere.** CSV import uses the dialect's savepoints (it wrote `SAVEPOINT`, which T-SQL lacks) and creates a
   new table inside the rows' transaction where DDL is transactional (its explanation says so); test data uses
-  them too and knows `tinyint` is 0 to 255; the ER diagram and the schema document read SQL Server's catalog (the
+  them too and knows `tinyint` is 0 to 255 (150 rows of bit, `datetimeoffset`, `uniqueidentifier`, money and a
+  foreign key inserted on the server, tested; a `datetimeoffset` written `+00`, PostgreSQL's way and test data's,
+  failed to convert: style 121 reads `+hh:mm` only, so the literal completes the offset); the ER diagram and the schema document read SQL Server's catalog (the
   document sent PostgreSQL's `SET search_path` to any engine with schemas: `Dialect::schema_path_sql`, `None`
   for T-SQL); the export writes its rows. `CREATE DATABASE` runs on the navigator's session outside any transaction; typed in a
   manual-commit tab it is the server's refusal (226). The command line reads (and says only Kerno's checks keep a

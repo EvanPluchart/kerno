@@ -620,7 +620,11 @@ async fn run(
             }
             Source::Query { sql } => {
                 // The statement ran in the tab's schema; so does its export.
-                if let Some(schema) = schema.filter(|_| session.dialect().has_schemas()) {
+                // T-SQL has none (D-158).
+                if let Some(schema) = schema.filter(|schema| {
+                    session.dialect().has_schemas()
+                        && session.dialect().schema_path_sql(schema).is_some()
+                }) {
                     let entering = format!(
                         "SET search_path TO {}, public",
                         session.dialect().quote_ident(&schema)
