@@ -2303,3 +2303,90 @@ fn a_faster_mysql_backup_and_restore_run_as_tasks() {
         );
     }
 }
+
+/// The guide's task files (`tests/fixtures/tasks/`), pointed at the test
+/// servers: each imports, and each task a dry run can build prints its
+/// command without running it (a dry run reads the server: its version
+/// picks the client). The MySQL folder restore needs a real folder: the
+/// tests above run it.
+#[test]
+fn the_guide_s_task_files_import_and_build_their_commands() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tasks");
+    for (file, engine) in [
+        ("postgres.json", Engine::Postgres),
+        ("mysql.json", Engine::MySql),
+    ] {
+        if !servers().contains(&engine) {
+            continue;
+        }
+        let home = Home::new();
+        home.server(engine, "Store");
+        // The files a project names, here under the test's home.
+        let home_dir = home.dir.path().join("home");
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let text = text
+            .replace("/var/backups/", &format!("{}/backups/", home_dir.display()))
+            .replace("/srv/", &format!("{}/srv/", home_dir.display()));
+        let mut json: Value = serde_json::from_str(&text).unwrap();
+        let config = testing::config(engine);
+        let connection = &mut json["connections"][0];
+        connection["host"] = config.host.clone().into();
+        connection["port"] = config.port.into();
+        connection["user"] = config.user.clone().into();
+        connection["database"] = "kerno".into();
+        connection["tls"] = serde_json::json!({"mode": "disable"});
+        let id = connection["id"].as_str().unwrap().to_string();
+        for task in json["tasks"].as_array_mut().unwrap() {
+            if task["settings"]["settings"].get("database").is_some() {
+                task["settings"]["settings"]["database"] = "kerno".into();
+            }
+        }
+        let path = home.dir.path().join(file);
+        std::fs::write(&path, json.to_string()).unwrap();
+        let imported = home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+        assert!(imported.stdout.contains("added connection"), "{imported:?}");
+        save_secrets(
+            &FileSecretStore::new(&home.paths().data_dir),
+            &id,
+            &Secrets {
+                password: Some(Secret::new(DB_PASSWORD)),
+                ..Secrets::default()
+            },
+        )
+        .unwrap();
+        // The files the restores and scripts read.
+        for folder in ["backups/app", "backups/shop", "srv/app", "srv/shop"] {
+            std::fs::create_dir_all(home_dir.join(folder)).unwrap();
+        }
+        for script in [
+            "srv/app/seed.sql",
+            "srv/shop/seed.sql",
+            "backups/shop/shop.sql",
+        ] {
+            std::fs::write(home_dir.join(script), "select 1;\n").unwrap();
+        }
+        for dump in ["app.dump", "production.dump"] {
+            std::fs::write(
+                home_dir.join("backups/app").join(dump),
+                b"PGDMP\x01\x0e\x00",
+            )
+            .unwrap();
+        }
+        for task in json["tasks"].as_array().unwrap() {
+            let name = task["name"].as_str().unwrap();
+            if name == "Restore shop, faster" {
+                continue;
+            }
+            let run = home.run(&["task", "run", name, "--write", "--dry-run"]);
+            if no_client(&run) {
+                break;
+            }
+            let run = run.ok();
+            assert!(run.stdout.starts_with("$ "), "{name}: {run:?}");
+            assert!(
+                run.stderr.contains("dry run: nothing was run"),
+                "{name}: {run:?}"
+            );
+        }
+    }
+}

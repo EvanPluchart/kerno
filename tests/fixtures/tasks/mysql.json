@@ -1,0 +1,86 @@
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "name": "Local MySQL",
+      "engine": "mysql",
+      "host": "localhost",
+      "port": 3306,
+      "user": "app",
+      "database": "shop"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Back up shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "shop",
+          "format": "sql",
+          "output_folder": "/var/backups/shop",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "mysql" }
+        }
+      }
+    },
+    {
+      "name": "Back up shop, faster",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "shop",
+          "format": "directory",
+          "output_folder": "/var/backups/shop",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "mysql", "jobs": 4 }
+        }
+      }
+    },
+    {
+      "name": "Restore shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "shop",
+          "input": "/var/backups/shop/shop.sql",
+          "format": "sql"
+        }
+      }
+    },
+    {
+      "name": "Restore shop, faster",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "shop",
+          "input": "/var/backups/shop/shop-folder",
+          "format": "directory",
+          "jobs": 4
+        }
+      }
+    },
+    {
+      "name": "Seed shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "shop",
+          "input": "/srv/shop/seed.sql",
+          "disable_foreign_keys": true
+        }
+      }
+    }
+  ]
+}

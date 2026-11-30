@@ -2827,6 +2827,46 @@ mod tests {
 
     const ID: &str = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
 
+    /// K91: the guide's "Tasks as a file" shows `tests/fixtures/tasks/*.json`
+    /// whole, byte for byte; each imports, and reads the same through the
+    /// plain reader of the app people have today (their engine-dependent
+    /// fields are written out) and through the engine-aware one. MariaDB is
+    /// the MySQL file with its engine changed.
+    #[test]
+    fn the_guide_s_task_files_import_today_and_now() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let guide = std::fs::read_to_string(root.join("docs/GUIDE.md")).unwrap();
+        for name in ["postgres.json", "mysql.json"] {
+            let text =
+                std::fs::read_to_string(root.join("tests/fixtures/tasks").join(name)).unwrap();
+            let marker = format!("<!-- tests/fixtures/tasks/{name} -->\n```json\n");
+            let at = guide
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{name} is not in the guide"));
+            let block = &guide[at + marker.len()..];
+            let block = &block[..block.find("```").unwrap()];
+            assert_eq!(block, text, "the guide's {name} differs from the file");
+            let mut files = vec![text.clone()];
+            if name == "mysql.json" {
+                let mut mariadb: serde_json::Value = serde_json::from_str(&text).unwrap();
+                mariadb["connections"][0]["engine"] = "mariadb".into();
+                for task in mariadb["tasks"].as_array_mut().unwrap() {
+                    task["engine"] = "mariadb".into();
+                }
+                files.push(mariadb.to_string());
+            }
+            for text in files {
+                let plain: ConnectionsFile = serde_json::from_str(&text).unwrap();
+                let read = import_connections_file(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+                check_task_connections(&read, &[]).unwrap();
+                assert_eq!(plain.tasks, read.tasks, "{name}");
+                for task in &read.tasks {
+                    task.settings.check(task.engine).unwrap();
+                }
+            }
+        }
+    }
+
     /// K91: a task written by hand leaves fields out; each takes the value
     /// of the engine the task runs on, never the other engine's (the report
     /// of 2026-11-30: a PostgreSQL script task got MySQL's beep and could
