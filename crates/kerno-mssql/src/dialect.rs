@@ -381,8 +381,11 @@ impl Dialect for MssqlDialect {
     /// or database role that writes, a database permission that writes or
     /// runs code, or a grant on one of its objects to the user or one of its
     /// roles (`major_id > 0`: the `public` role's grants on system objects
-    /// are reads). Not seen: a right through a certificate or an
-    /// impersonation, and what a procedure owned by another user does.
+    /// are reads), or the right to act as another user or login (`EXECUTE
+    /// AS` then writes with that one's rights: seen on the test server,
+    /// D-160). Not seen: a right through a certificate, what a procedure
+    /// owned by another user does, and other databases (read in the
+    /// session's only).
     fn write_rights_sql(&self) -> Option<&'static str> {
         Some(
             "SELECT CASE \
@@ -403,6 +406,16 @@ impl Dialect for MssqlDialect {
                    N'ALTER', N'CONTROL', N'TAKE OWNERSHIP') \
                  AND IS_MEMBER(USER_NAME(p.grantee_principal_id)) = 1) \
                THEN N'may write to some of its objects' \
+             WHEN EXISTS (SELECT 1 FROM sys.database_permissions p \
+               WHERE p.state IN ('G', 'W') AND p.permission_name = N'IMPERSONATE' \
+                 AND IS_MEMBER(USER_NAME(p.grantee_principal_id)) = 1) \
+             OR EXISTS (SELECT 1 FROM sys.fn_my_permissions(NULL, N'SERVER') \
+               WHERE permission_name = N'IMPERSONATE ANY LOGIN') \
+             OR EXISTS (SELECT 1 FROM sys.server_permissions p \
+               WHERE p.state IN ('G', 'W') AND p.permission_name = N'IMPERSONATE' \
+                 AND (p.grantee_principal_id = SUSER_ID() \
+                   OR IS_SRVROLEMEMBER(SUSER_NAME(p.grantee_principal_id)) = 1)) \
+               THEN N'may act as another user (IMPERSONATE)' \
              END",
         )
     }

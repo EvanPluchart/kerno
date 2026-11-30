@@ -623,6 +623,42 @@ fn a_table_of_a_system_schema_is_revealed_through_its_folder(cx: &mut TestAppCon
     }
 }
 
+/// D-160: a login that may impersonate a user who can write can write
+/// (`EXECUTE AS USER` then an `INSERT` landed on the test server), and the
+/// check said nothing of it. Mutation: the IMPERSONATE line of
+/// `write_rights_sql` removed (no warning).
+#[gpui_kit::test]
+fn a_login_that_may_impersonate_a_writer_is_said_to_write(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_d160_rights";
+    let _scratch = scratch_database(
+        database,
+        &[
+            &format!("CREATE USER {READER} FOR LOGIN {READER}"),
+            "CREATE USER kerno_test_owner WITHOUT LOGIN",
+            "ALTER ROLE db_owner ADD MEMBER kerno_test_owner",
+            &format!("GRANT IMPERSONATE ON USER::kerno_test_owner TO {READER}"),
+        ],
+    );
+    let app = connected_as(
+        cx,
+        ConnectionConfig {
+            user: READER.into(),
+            read_only: true,
+            ..on_scratch(database)
+        },
+    );
+    app.wait_until(cx, "the warning", |app, cx| {
+        notification_count(app, cx) == 1
+    });
+    assert_eq!(
+        writes_because(&app, cx).as_deref(),
+        Some("may act as another user (IMPERSONATE)")
+    );
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
