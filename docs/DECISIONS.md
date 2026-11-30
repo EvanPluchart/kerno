@@ -4517,11 +4517,16 @@ administration (R5) are later parts. Every fact below was asked of `kerno-redis`
   scripts, Tools, the MCP block; no doubled separator), the toolbar (New SQL editor, Commit, Rollback, mode, log,
   the database/schema picker, dashboard, Tools, Open table), the palette (its Navigator entries but Refresh, Copy
   name and Collapse, its Server entries but the Tasks view, Open table, New SQL editor, a connection's scripts,
-  the AI's table entries) while the commands act on a Redis connection, the status bar's Administration. Still
+  the AI's table entries) while the commands act on a Redis connection, the status bar's Administration, and the
+  connection pickers of the schema and data compares, the copy of tables and a script run on several
+  connections. The macOS menu bar is unchanged: its entries that act on a connection say why. Still
   reachable and saying why: Cmd+T and New SQL editor ("A Redis connection has no SQL editor…"), Open table, the
   administration. A query tab never takes a Redis connection (its picker leaves Redis out, `push_query_tab` drops
   such a target). The status bar of a key tab: the connection, `db0`, "Valkey 9.2.1" / "Redis 8.12.0" from
   `HELLO`, "read-only preview".
+- **What the recorder sees.** It records at `Reader`, not on the wire: the driver's own setup at connect
+  (`HELLO`, `COMMAND`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT NO-TOUCH on`) and the connection's keep-alive
+  `PING` are outside it (connection-local, D-162), and `execute` refusing is what keeps SQL off the server.
 - **Held, for the SQL engines.** The shared paths changed (navigator, workspace, toolbar, palette, status bar,
   connector, CLI) keep their behaviour: `sql_surfaces_are_hidden_for_a_redis_connection` checks PostgreSQL's menu,
   toolbar and Cmd+T are as before, and the UI suites of the shared surfaces pass (counts in PROGRESS).

@@ -2592,11 +2592,12 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Reads only, by construction: every session read-only, one reader that sends only what the server's table calls a
   read, `CONFIG GET databases` the one named exception; the SQL surfaces hidden for a Redis connection; no
   bootstrap statement runs on one.
-- Tests: 16 UI tests on both servers, 9 unit tests (tree, reader, key tab), the core's URL, CLI and `redis-cli`
+- Tests: 18 UI tests (16 on both servers, a URL and a running instance on both, the SQL pickers), 9 unit tests (tree, reader, key tab), the core's URL, CLI and `redis-cli`
   quoting tests, one CLI and one MCP binary test; each seen failing as its doc comment says. Captures
   `docs/screenshots/final/m13-redis-*` (dialog, tree with a hash, stream, list, the odd key, a long string and its
   value viewer), light and dark.
 - Checks before the docs commit: fmt, clippy `-D warnings` and `cargo deny check` clean; `kerno-core` 866 unit
   tests and its integration binaries, `kerno-redis` 8 unit, 12 integration and the read sweep; the app's 1,091
-  tests (its UI suites included) in four bounded runs; `tests/cli.rs` 27 and `tests/mcp.rs` 18. Every Redis test
+  tests (its UI suites included) in four bounded runs, then the two tests and the pickers' filter added after
+  (57 tests of the Redis, compare, data compare, multi-run and transfer suites); `tests/cli.rs` 27 and `tests/mcp.rs` 18. Every Redis test
   ran on both servers; no `kerno_test:*` key left in database 3 of either.

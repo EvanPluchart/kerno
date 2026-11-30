@@ -266,10 +266,10 @@ fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
 
 /// The plan's R2 list: database 0's keys grouped by prefix (`cache:`,
 /// `user:`, `app:`, `queue:`, `kerno:`, `big:`), read by `SCAN` pages of
-/// 1,000 found keys with "Load more", until every key is seen once: as
-/// many as `DBSIZE` says. Seen failing: each page read at the same cursor
-/// (the scan never ends). Not caught: "Load more" stopping after 10 keys
-/// found (each page of COUNT 1000 finds more).
+/// 1,000 found keys with "Load more", until every key is seen once: as many
+/// as `DBSIZE` says. Seen failing: each page read at the same cursor (the
+/// scan never ends); "Load more" stopping after one page (a pattern few
+/// keys match: 1 seen, not done).
 #[gpui_kit::test]
 fn keys_are_grouped_by_prefix_and_loaded_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -420,9 +420,8 @@ fn the_filter_finds_a_key_with_glob_characters(cx: &mut TestAppContext) {
 /// The plan's R2 list: the seed's key whose name holds spaces, a line feed
 /// and two bytes that are not UTF-8 is shown escaped, opened by its exact
 /// bytes, and its value shows; "Copy name for redis-cli" is read back by
-/// `redis-cli`'s splitting as the same bytes. Seen failing: with the scan's
-/// cursor mutation (the key never found); the lossy-title mutation was
-/// masked by it and was not run alone.
+/// `redis-cli`'s splitting as the same bytes. Seen failing: the key's name
+/// shown lossily (a replacement character in the title).
 #[gpui_kit::test]
 fn the_odd_key_opens_and_its_value_shows(cx: &mut TestAppContext) {
     let odd: &[u8] = b"kerno:odd name with spaces\nand a newline \xff\xfe";
@@ -489,8 +488,8 @@ impl Fixture {
 use kerno_core::keyvalue::KeyName;
 
 /// A string of 1 MiB read 64 KiB at a time: its first and its last page,
-/// never the whole value. Seen failing: with a `TOUCH` added to the key tab
-/// (refused); no mutation of its own.
+/// never the whole value. Seen failing: `STRING_PAGE` doubled (a first page
+/// of 131,072 bytes).
 #[gpui_kit::test]
 fn a_long_string_is_read_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -529,9 +528,8 @@ fn a_long_string_is_read_by_pages(cx: &mut TestAppContext) {
 }
 
 /// A hash by `HSCAN` pages of about 1,000 fields: the first page, then
-/// every page to the end, a million fields in all, never held at once.
-/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
-/// of its own.
+/// every page to the end, a million fields in all, never held at once. Seen
+/// failing: Next read at the page's own cursor (the same page again).
 #[gpui_kit::test]
 fn a_large_hash_is_read_by_cursor_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -567,8 +565,8 @@ fn a_large_hash_is_read_by_cursor_pages(cx: &mut TestAppContext) {
 
 /// The plan's R2 list: `big:list` by index pages of 1,000 (sketch C): its
 /// first page from `item-1`, its last ending with element 1,000,000 =
-/// `item-1000000`. Seen failing: with a `TOUCH` added to the key tab
-/// (refused); no mutation of its own.
+/// `item-1000000`. Seen failing: Last read from the length itself (an empty
+/// page).
 #[gpui_kit::test]
 fn a_large_list_is_read_by_index_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -594,10 +592,11 @@ fn a_large_list_is_read_by_index_pages(cx: &mut TestAppContext) {
     }
 }
 
-/// A set by `SSCAN` pages, a member seen on an earlier page shown once;
-/// a sorted set by rank with its scores (`inf` as the server writes it).
-/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
-/// of its own.
+/// A set by `SSCAN` pages, a member seen on an earlier page shown once; a
+/// sorted set by rank with its scores (`inf` as the server writes it). Seen
+/// failing (hanging, ended by the run's bound): Next read at the page's own
+/// cursor; the sorted set's Last from the length was in the same run and
+/// not seen alone.
 #[gpui_kit::test]
 fn sets_and_sorted_sets_are_read_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -677,11 +676,11 @@ fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
     }
 }
 
-/// Redis 8's module types shown as the server's `TYPE` says, each read
-/// when its read is one by the server's table (JSON, Bloom, TimeSeries),
-/// the vector set not (its reads update it); a HyperLogLog's count is not
-/// read (`PFCOUNT` writes). Seen failing: with a `TOUCH` added to the key
-/// tab (refused); no mutation of its own.
+/// Redis 8's module types shown as the server's `TYPE` says, each read when
+/// its read is one by the server's table (JSON, Bloom, TimeSeries), the
+/// vector set not (its reads update it); a HyperLogLog's count is not read
+/// (`PFCOUNT` writes). Seen failing: the module reads not checked against
+/// the table first (VCARD refused by the reader: the tab fails).
 #[gpui_kit::test]
 fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -756,11 +755,11 @@ fn a_key_that_expires_says_it_is_gone(cx: &mut TestAppContext) {
     }
 }
 
-/// Copy as text, JSON, and the redis-cli commands that recreate a key
-/// (only when the whole key is on its page): a small hash with an odd
-/// field is read back by redis-cli's splitting as `HSET` and its fields.
-/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
-/// of its own.
+/// Copy as text, JSON, and the redis-cli commands that recreate a key (only
+/// when the whole key is on its page): a small hash with an odd field is
+/// read back by redis-cli's splitting as `HSET` and its fields. Seen
+/// failing: the commands built from the shown text (the odd field's bytes
+/// lost).
 #[gpui_kit::test]
 fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -1154,7 +1153,7 @@ fn a_closed_connection_is_said_with_the_way_back(cx: &mut TestAppContext) {
 /// certificate; a `redis://` URL handed to a running instance through its
 /// socket opens there, connects with the password alone, and its database
 /// is browsed. Unix only: on Windows the password does not cross the pipe.
-/// Seen failing: `Engine::ALL` without Redis (the URL refused).
+/// Seen failing: `rediss://` and `valkeys://` asking for no TLS.
 #[gpui_kit::test]
 fn a_redis_url_opens_in_kerno_and_in_a_running_instance(cx: &mut TestAppContext) {
     if cfg!(windows) {
@@ -1220,8 +1219,8 @@ fn a_redis_url_opens_in_kerno_and_in_a_running_instance(cx: &mut TestAppContext)
     }
 }
 
-/// The pickers of a SQL connection (a schema or data compare's two sides,
-/// a script run on several connections) never offer a Redis one, and still
+/// The pickers of a SQL connection (a schema or data compare's two sides, a
+/// script run on several connections) never offer a Redis one, and still
 /// offer a SQL one: no server needed, they list what is saved. Seen
 /// failing: the compare's list without its `is_sql` filter.
 #[gpui_kit::test]
