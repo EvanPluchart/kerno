@@ -565,6 +565,11 @@ async fn the_rights_check_answers_none_only_when_nothing_writes() {
         &[
             "DROP USER kerno_test_plain CASCADE",
             "DROP USER kerno_test_ro CASCADE",
+            "DROP USER kerno_test_runs CASCADE",
+            "DROP USER kerno_test_roles CASCADE",
+            "DROP ROLE kerno_test_writers",
+            "DROP PROCEDURE kerno_test.kerno_test_writes",
+            "DROP TABLE kerno_test.kerno_test_rights PURGE",
         ],
         &[
             "CREATE USER kerno_test_plain IDENTIFIED BY \"kerno_test_pw\"",
@@ -572,12 +577,33 @@ async fn the_rights_check_answers_none_only_when_nothing_writes() {
             "CREATE USER kerno_test_ro IDENTIFIED BY \"kerno_test_pw\"",
             "GRANT CREATE SESSION, CREATE TABLE TO kerno_test_ro",
             "ALTER USER kerno_test_ro READ ONLY",
+            // A definer's-rights procedure writes with its owner's rights.
+            "CREATE TABLE kerno_test.kerno_test_rights (a NUMBER)",
+            "CREATE PROCEDURE kerno_test.kerno_test_writes AS BEGIN \
+             INSERT INTO kerno_test.kerno_test_rights VALUES (1); END;",
+            "CREATE USER kerno_test_runs IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION TO kerno_test_runs",
+            "GRANT EXECUTE ON kerno_test.kerno_test_writes TO kerno_test_runs",
+            // A role that is not on at login: `SET ROLE` turns it on.
+            "CREATE ROLE kerno_test_writers",
+            "GRANT INSERT ON kerno_test.kerno_test_rights TO kerno_test_writers",
+            "CREATE USER kerno_test_roles IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION TO kerno_test_roles",
+            "GRANT kerno_test_writers TO kerno_test_roles",
+            "ALTER USER kerno_test_roles DEFAULT ROLE NONE",
         ],
     );
+    // Review of K89 O4 (D-166): the last two answered `none`. Mutation: the
+    // two subqueries removed.
     for (user, expected) in [
         ("kerno_test_plain", "none"),
         ("kerno_test_ro", "none"),
         ("kerno", "has the privilege "),
+        ("kerno_test_runs", "may run KERNO_TEST.KERNO_TEST_WRITES"),
+        (
+            "kerno_test_roles",
+            "may turn on the role KERNO_TEST_WRITERS",
+        ),
     ] {
         let session = open_as(user).await;
         let sql = session.dialect().write_rights_sql().unwrap();

@@ -1265,7 +1265,11 @@ macro_rules! writing_privileges {
 
 /// Grants on other users' tables, to the user, `PUBLIC` or a role of the
 /// session's (not `PUBLIC`'s on Oracle's own, such as `SYS.PLAN_TABLE$`, a
-/// temporary table of each session's); then tables of its own.
+/// temporary table of each session's); then tables of its own; then what
+/// writes without a grant on a table (review of K89 O4, D-166, both seen on
+/// the server): `EXECUTE` on another user's routine, which runs with its
+/// owner's rights, and a granted role the session has not turned on, which
+/// `SET ROLE` turns on in the tab.
 macro_rules! writing_grants {
     () => {
         "(SELECT MIN('may ' || t.privilege || ' rows of ' || t.table_schema || '.' || t.table_name) \
@@ -1275,7 +1279,16 @@ macro_rules! writing_grants {
            AND t.table_schema NOT IN (SELECT u.username FROM SYS.ALL_USERS u \
              WHERE u.oracle_maintained = 'Y')), \
          (SELECT 'has tables of its own' FROM SYS.ALL_TABLES a \
-          WHERE a.owner = SYS_CONTEXT('USERENV', 'SESSION_USER') AND ROWNUM = 1)"
+          WHERE a.owner = SYS_CONTEXT('USERENV', 'SESSION_USER') AND ROWNUM = 1), \
+         (SELECT MIN('may run ' || t.table_schema || '.' || t.table_name) \
+          FROM SYS.ALL_TAB_PRIVS t WHERE t.privilege = 'EXECUTE' \
+            AND t.type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'TYPE') \
+            AND (t.grantee IN ('PUBLIC', SYS_CONTEXT('USERENV', 'SESSION_USER')) \
+              OR t.grantee IN (SELECT r.role FROM SYS.SESSION_ROLES r)) \
+            AND t.table_schema NOT IN (SELECT u.username FROM SYS.ALL_USERS u \
+              WHERE u.oracle_maintained = 'Y')), \
+         (SELECT MIN('may turn on the role ' || r.granted_role) FROM SYS.USER_ROLE_PRIVS r \
+          WHERE r.granted_role NOT IN (SELECT s.role FROM SYS.SESSION_ROLES s))"
     };
 }
 
