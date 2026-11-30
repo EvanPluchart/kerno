@@ -455,6 +455,10 @@ fn tsql_where(tokens: &[Tok], index: usize) -> bool {
 /// waits, `UTL_HTTP` reaches another server).
 pub(crate) const ORACLE_READ_PACKAGES: &[&str] =
     &["DBMS_LOB", "DBMS_RANDOM", "DBMS_XPLAN", "DBMS_METADATA"];
+/// Oracle's types that fetch a URL from the server (`HTTPURITYPE('http://…')
+/// .GETCLOB()`, and `URIFACTORY.GETURI`, which makes one).
+const ORACLE_NETWORK_TYPES: &[&str] = &["HTTPURITYPE", "URIFACTORY"];
+
 /// Of those, the functions that write: a LOB written, a seed set.
 pub(crate) const ORACLE_PACKAGE_WRITES: &[&str] = &[
     "WRITE",
@@ -591,6 +595,11 @@ pub(crate) fn oracle_acts(tokens: &[(TokenKind, &str)]) -> Option<String> {
         let reading = ORACLE_READ_PACKAGES.contains(&this.as_str())
             && !(punct(at + 1, ".") && name(at + 2).is_some_and(writing));
         if package && !reading {
+            Some(this.to_lowercase())
+        } else if ORACLE_NETWORK_TYPES.contains(&this.as_str()) {
+            // `UTL_HTTP` under another name: the server fetches a URL, and
+            // a read-only session lets it (review of K89, asked of the
+            // server: only the network's access list stopped it).
             Some(this.to_lowercase())
         } else if this == "NEXTVAL" {
             Some("nextval".into())
@@ -2050,6 +2059,35 @@ mod tests {
         ("SELECT f@\"L\"(1) FROM dual", Select, T, F, T),
         ("SELECT \"A\" FROM \"T\" WHERE \"B\" = 1", Select, F, F, T),
         ("SELECT utl_http.request('x') FROM dual", Select, T, F, T),
+        // The same request under the names of Oracle's URI types.
+        (
+            "SELECT HTTPURITYPE('http://h/').GETCLOB() FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT sys.\"HTTPURITYPE\".createuri('http://h/').getclob() FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT urifactory.geturi('http://h/').getclob() FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT dburitype('/SHOP/T').getclob() FROM dual",
+            Select,
+            F,
+            F,
+            T,
+        ),
         (
             "SELECT dbms_lob.write(c, 1, 1, 'x') FROM t",
             Select,

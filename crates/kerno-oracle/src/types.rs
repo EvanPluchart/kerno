@@ -55,6 +55,37 @@ pub(crate) fn kind(column: &Metadata) -> TypeKind {
     }
 }
 
+/// Why a column's values cannot be shown, in words, or `None`: a nested
+/// `CURSOR(…)`, a `BFILE` (the driver reads neither as text), and an opaque
+/// object type such as `SYS.ANYDATA`, which has no attributes to show (review
+/// of K89: it was shown as `SYS.ANYDATA()`, its value gone). The query fails
+/// rather than show a value that is not the stored one.
+pub(crate) fn unreadable(column: &Metadata) -> Option<String> {
+    let name = column.name();
+    match column.db_type().name() {
+        "DB_TYPE_CURSOR" => Some(format!(
+            "column {name} is a cursor (CURSOR(…)), which Kerno cannot show yet: run its query \
+             on its own"
+        )),
+        "DB_TYPE_BFILE" => Some(format!(
+            "column {name} is a BFILE, which Oracle's driver cannot read yet: \
+             DBMS_LOB.GETLENGTH({name}) or TO_BLOB({name}) shows what it points to"
+        )),
+        "DB_TYPE_OBJECT" => {
+            let object = column.object_type().ok().flatten()?;
+            (!object.is_collection() && object.attributes().is_empty()).then(|| {
+                format!(
+                    "column {name} is a {}, whose value Oracle's driver cannot read: convert it in \
+                     the statement (for SYS.ANYDATA, its ACCESSNUMBER, ACCESSVARCHAR2 or \
+                     GETTYPENAME)",
+                    object.fqn()
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The type's name as Oracle writes it (`NUMBER(14,2)`, `TIMESTAMP(6)
 /// WITH TIME ZONE`).
 pub(crate) fn type_name(column: &Metadata) -> String {
@@ -143,9 +174,14 @@ fn float(value: f64, shortest: String) -> String {
 /// (`ora_type/timestamp.rs` keeps none): it is said so, ` UTC`, never passed
 /// off as the stored text (K89, D-155).
 pub(crate) fn timestamp(t: &OracleTimestamp, zoned: bool) -> String {
+    // A year before 1 as Oracle's `SYYYY` writes it (`-0001`, `-4712`), its
+    // four digits after the sign (review of K89: `-001`).
+    let year = match t.year() {
+        year if year < 0 => format!("-{:04}", year.unsigned_abs()),
+        year => format!("{year:04}"),
+    };
     let mut text = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year(),
+        "{year}-{:02}-{:02} {:02}:{:02}:{:02}",
         t.month(),
         t.day(),
         t.hour(),
@@ -215,6 +251,10 @@ pub(crate) fn json(value: &JsonValue) -> String {
         JsonValue::Null => "null".into(),
         JsonValue::Boolean(b) => b.to_string(),
         JsonValue::Number(n) => n.to_string(),
+        // As the server writes them (`JSON_SERIALIZE`: `"Inf"`, `"-Inf"`,
+        // `"Nan"`), never Rust's bare `inf`, which is no JSON (review of K89).
+        JsonValue::BinaryDouble(f) if !f.is_finite() => quoted(&float(*f, String::new())),
+        JsonValue::BinaryFloat(f) if !f.is_finite() => quoted(&float(f64::from(*f), String::new())),
         JsonValue::BinaryDouble(f) => f.to_string(),
         JsonValue::BinaryFloat(f) => f.to_string(),
         JsonValue::String(s) => quoted(s),
@@ -349,6 +389,9 @@ mod tests {
         assert_eq!(timestamp(&t, true), "2024-02-29 13:37:42.5 UTC");
         let d = OracleTimestamp::new_date(-4712, 1, 1);
         assert_eq!(timestamp(&d, false), "-4712-01-01 00:00:00");
+        // 1 BC, as `TO_CHAR(…, 'SYYYY')` writes it (review of K89).
+        let bc = OracleTimestamp::new_date(-1, 12, 31);
+        assert_eq!(timestamp(&bc, false), "-0001-12-31 00:00:00");
         assert_eq!(interval_ym(&OracleIntervalYM::new(1, 2)), "+01-02");
         assert_eq!(interval_ym(&OracleIntervalYM::new(-1, -2)), "-01-02");
         assert_eq!(
@@ -368,5 +411,14 @@ mod tests {
         let object = JsonValue::JsonObject(fields);
         assert_eq!(json(&object), r#"{"a":"1","b":"2","c":"3"}"#);
         assert_eq!(json(&JsonValue::String("a\"b\n".into())), r#""a\"b\n""#);
+        // Infinities and NaN as the server's JSON_SERIALIZE writes them
+        // (asked of the server, review of K89).
+        let specials = JsonValue::JsonArray(vec![
+            JsonValue::BinaryDouble(f64::INFINITY),
+            JsonValue::BinaryDouble(f64::NEG_INFINITY),
+            JsonValue::BinaryFloat(f32::NAN),
+            JsonValue::BinaryDouble(1.5),
+        ]);
+        assert_eq!(json(&specials), r#"["Inf","-Inf","Nan",1.5]"#);
     }
 }

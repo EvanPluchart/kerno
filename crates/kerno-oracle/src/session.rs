@@ -55,6 +55,12 @@ pub const WAIT_GRACE: Duration = Duration::from_secs(3);
 const FIRST_FETCH: u32 = 64;
 const FETCH: u32 = 500;
 
+/// The longest a `CANCEL SQL` may wait for the server (the driver's call
+/// timeout on the side connection): it holds the lock that the statement's
+/// end waits for, so a server that stopped answering would hold the
+/// session's thread for ever (review of K89).
+const SIDE_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long Kerno waits for a `CANCEL SQL` that came too late for its
 /// statement to reach the session: the server answers it before it delivers
 /// it, and it then fails whatever call comes next once (review of K89).
@@ -98,6 +104,9 @@ struct Shared {
     break_sent: AtomicBool,
     /// What a replaced connection lost, when nobody was left to hear it.
     unheard: StdMutex<Option<Notice>>,
+    /// [`Session::close`] was called: a connection it closed under a
+    /// running statement is not replaced.
+    closed: AtomicBool,
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -191,6 +200,14 @@ pub(crate) fn statement_error(error: oracledb::Error, sql: &str) -> Error {
             chain(&error)
         ))
         .into(),
+        // `XMLTYPE` (review of K89: "unsupported database type
+        // DB_TYPE_XMLTYPE", the driver's words alone).
+        ErrorKind::UnsupportedDbType(db_type) => DbError::message(format!(
+            "Oracle's driver cannot read {} values yet: convert the column in the statement \
+             (XMLSERIALIZE(CONTENT column) for XMLTYPE, TO_CHAR for the others)",
+            db_type.name().trim_start_matches("DB_TYPE_")
+        ))
+        .into(),
         _ => DbError::message(chain(&error)).into(),
     }
 }
@@ -276,6 +293,31 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
     })
 }
 
+/// Opens and sets up a connection, a panic of the driver's turned into
+/// words (`todo!()`s in its reading of the server's answer to a connect: a
+/// server that requires Oracle's native network encryption is the one known
+/// to reach them). Used at connect and when a Stop replaces the connection,
+/// which a panic used to end the session's thread in (review of K89).
+fn open_link(
+    params: &ConnectParams,
+    shared: &Shared,
+    way_in: (String, u16),
+) -> Result<(Link, Facts)> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let link = connect::open(params, way_in)?;
+        let facts = set_up(&link, params, shared)?;
+        Ok((link, facts))
+    }))
+    .unwrap_or_else(|_| {
+        Err(Error::Connect(
+            "Oracle's driver failed on the server's answer while connecting. A server that \
+             requires Oracle's native network encryption is the one case known: connect over \
+             TCPS (verify-full and the server's TLS port) instead"
+                .into(),
+        ))
+    })
+}
+
 /// Where the server is reached: the host, or a new entrance of the SSH
 /// tunnel (each forward serves one connection).
 async fn entrance(params: &ConnectParams) -> Result<(String, u16)> {
@@ -319,17 +361,11 @@ impl OracleSession {
             .name("kerno-oracle".into())
             .spawn(move || {
                 let mut slot = None;
-                let facts = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let link = connect::open(&thread_params, way_in)?;
-                    let facts = set_up(&link, &thread_params, &thread_shared)?;
-                    slot = Some(link);
-                    Ok(facts)
-                }))
-                .unwrap_or_else(|_| {
-                    Err(Error::Connect(
-                        "Oracle's driver failed while connecting".into(),
-                    ))
-                });
+                let facts =
+                    open_link(&thread_params, &thread_shared, way_in).map(|(link, facts)| {
+                        slot = Some(link);
+                        facts
+                    });
                 let failed = facts.is_err();
                 if ready.send(facts).is_err() || failed {
                     return;
@@ -479,6 +515,9 @@ fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Re
     }
     let cursor = prepared.query(&[]).map_err(error)?;
     let columns: Vec<Metadata> = cursor.columns().to_vec();
+    if let Some(why) = columns.iter().find_map(types::unreadable) {
+        return Err(DbError::message(why).into());
+    }
     let described = columns
         .iter()
         .map(|column| Column::new(column.name(), types::type_name(column), types::kind(column)))
@@ -760,7 +799,10 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     if let Err(Error::Closed(_)) = &outcome {
         let was = shared.state();
         *slot = None;
-        if !asked {
+        // Closed by the user: nothing is reopened (review of K89: a closed
+        // session opened a new server session, and waited on a server that
+        // had stopped answering).
+        if !asked || shared.closed.load(Ordering::Acquire) {
             return outcome;
         }
         let lost = reopen(run, slot, was.tx != TxState::Idle);
@@ -916,11 +958,10 @@ fn reopen(run: &Run, slot: &mut Option<Link>, open_transaction: bool) -> Notice 
         code: None,
         detail: None,
     };
-    let opened = run.block(entrance(&run.params)).and_then(|way_in| {
-        let link = connect::open(&run.params, way_in)?;
-        set_up(&link, &run.params, &run.shared)?;
-        Ok(link)
-    });
+    let opened = run
+        .block(entrance(&run.params))
+        .and_then(|way_in| open_link(&run.params, &run.shared, way_in))
+        .map(|(link, _)| link);
     match opened {
         Ok(link) => {
             *slot = Some(link);
@@ -1148,12 +1189,15 @@ impl Session for OracleSession {
     }
 
     async fn close(&self) {
+        self.shared.closed.store(true, Ordering::Release);
         let jobs = lock(&self.jobs).take();
         if let Some(relay) = lock(&self.shared.relay).take() {
             relay.close();
         }
-        if let Some(side) = lock(&self.side).take() {
-            drop(side);
+        // Never waits: a `CANCEL SQL` under way holds it (review of K89);
+        // it goes with the session then.
+        if let Ok(mut side) = self.side.try_lock() {
+            side.take();
         }
         drop(jobs);
     }
@@ -1241,7 +1285,11 @@ fn cancel_sql(
         let mut direct = params.clone();
         direct.read_only = false;
         match connect::open_direct(&direct, way_in) {
-            Ok(conn) => *guard = Some(conn),
+            Ok(conn) => {
+                // Bounded: it holds the lock the statement's end waits for.
+                let _ = conn.set_call_timeout(Some(SIDE_CALL_TIMEOUT));
+                *guard = Some(conn);
+            }
             Err(error) => {
                 tracing::warn!(%error, "the side connection for CANCEL SQL did not open");
                 return;
@@ -1253,13 +1301,24 @@ fn cancel_sql(
     };
     // From the check to the server's answer the statement cannot end
     // unseen: its end waits, then takes the break if it came too late.
-    shared.while_running(generation, || {
+    let refused = shared.while_running(generation, || {
         let sql = format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'");
         match conn.execute(&sql, &[]) {
-            Ok(_) => shared.break_sent.store(true, Ordering::Release),
-            Err(error) => tracing::warn!(error = %chain(&error), "CANCEL SQL refused"),
+            Ok(_) => {
+                shared.break_sent.store(true, Ordering::Release);
+                false
+            }
+            Err(error) => {
+                tracing::warn!(error = %chain(&error), "CANCEL SQL refused");
+                true
+            }
         }
     });
+    // A side connection that failed (a timeout: the server stopped
+    // answering) is opened again at the next Stop.
+    if refused == Some(true) {
+        *guard = None;
+    }
 }
 
 #[cfg(test)]

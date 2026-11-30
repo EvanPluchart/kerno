@@ -314,6 +314,122 @@ async fn every_sample_type_reads_as_text() {
     session.close().await;
 }
 
+/// What the driver cannot read fails the query in words, never as text
+/// that is not the stored value; edge values are written as the server
+/// writes them (review of K89: `SYS.ANYDATA()` for an `ANYDATA` holding 5,
+/// `inf` in JSON, `-001` for 1 BC, the driver's own words for the rest).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_driver_cannot_read_fails_in_words() {
+    if !ready() {
+        return;
+    }
+    let session = open().await;
+    for (sql, words) in [
+        (
+            "SELECT SYS.ANYDATA.CONVERTNUMBER(5) FROM dual",
+            "SYS.ANYDATA",
+        ),
+        ("SELECT CURSOR(SELECT 1 FROM dual) FROM dual", "cursor"),
+        ("SELECT BFILENAME('NOSUCHDIR', 'x.txt') FROM dual", "BFILE"),
+        ("SELECT XMLTYPE('<a>x</a>') FROM dual", "XMLTYPE"),
+    ] {
+        let error = failure(&session, sql).await;
+        let text = error.to_string();
+        assert!(
+            text.contains(words) && text.contains("cannot"),
+            "{sql}: {text}"
+        );
+    }
+    assert_eq!(
+        one(
+            &session,
+            "SELECT JSON('{\"n\": 1e400, \"m\": -1e400}') FROM dual"
+        )
+        .await
+        .as_deref(),
+        Some(r#"{"m":"-Inf","n":"Inf"}"#)
+    );
+    assert_eq!(
+        one(
+            &session,
+            "SELECT TO_DATE('0001-01-01', 'YYYY-MM-DD') - 1 FROM dual"
+        )
+        .await
+        .as_deref(),
+        Some("-0001-12-31 00:00:00")
+    );
+    assert_eq!(
+        one(&session, "SELECT 'usable' FROM dual").await.as_deref(),
+        Some("usable")
+    );
+    session.close().await;
+}
+
+/// A listener that accepts one connection and answers its `CONNECT` with an
+/// `ACCEPT` asking for Oracle's native network encryption, which oracledb
+/// 26.0.0-beta.6 meets with a `todo!()` (`messages/connect.rs`).
+fn listener_asking_for_native_encryption() -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else {
+            return;
+        };
+        let mut header = [0u8; 8];
+        if client.read_exact(&mut header).is_err() {
+            return;
+        }
+        let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+        let mut rest = vec![0u8; length.saturating_sub(8)];
+        let _ = client.read_exact(&mut rest);
+        // Version 319, then the fields the driver skips, then flags with
+        // NSI_NA_REQUIRED (0x10).
+        let mut payload = 319u16.to_be_bytes().to_vec();
+        payload.extend([0u8; 12]);
+        payload.push(0x10);
+        payload.extend([0u8; 20]);
+        let mut accept = ((8 + payload.len()) as u16).to_be_bytes().to_vec();
+        accept.extend([0, 0, 2, 0, 0, 0]);
+        accept.extend(payload);
+        let _ = client.write_all(&accept);
+        let _ = client.read(&mut [0u8; 1]);
+    });
+    port
+}
+
+/// A panic of the driver's while connecting (a `todo!()` it reaches on a
+/// server that requires native network encryption) is an error in words,
+/// at once, and the process goes on: the next connect works (review of
+/// K89; the words said only that the driver failed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_of_the_driver_while_connecting_is_said_and_harms_nothing() {
+    for _ in 0..2 {
+        let params = ConnectParams {
+            port: listener_asking_for_native_encryption(),
+            ..testing::params(ORA)
+        };
+        let started = Instant::now();
+        let error = match connect(&params).await {
+            Err(error) => error,
+            Ok(_) => panic!("connected to a listener that only accepts"),
+        };
+        assert!(
+            matches!(&error, Error::Connect(text) if text.contains("native network encryption")),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    if ready() {
+        assert_eq!(
+            one(&open().await, "SELECT 'after' FROM dual")
+                .await
+                .as_deref(),
+            Some("after")
+        );
+    }
+}
+
 /// A LOB longer than a cell holds is cut and said so; the rest of the
 /// result reads on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

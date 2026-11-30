@@ -4645,6 +4645,49 @@ driver's tests for the proof).
   with it. The notice now says "had not stopped 3 s after Stop: it waits on the server (a lock, a sleep) … or it
   is still undoing a large change" rather than blaming a wait. **For the owner**: keep 3 s; a longer grace; or,
   past the grace, say "still stopping" and let the user disconnect (O4's "Disconnect this tab").
+- **A server that stops answering held threads.** As a user with `ALTER SYSTEM`, a Stop sends `CANCEL SQL` on the
+  side connection, which had no call timeout: against a server that no longer answers it waited for ever, holding
+  the lock the statement's end waits for, and `close` waited on the side connection's lock; a session closed
+  under a running statement then opened a new server session, and waited on that server too.
+  `a_server_that_stops_answering_holds_no_thread` (the tee stops forwarding, its connections open): `close`
+  returns within 3 s and the run ends within 12 s. Each part killed alone: the side call bounded to 3 s
+  (`SIDE_CALL_TIMEOUT`, the connection dropped after it fails), `close` never waits for it, nothing reopened once
+  closed.
+- **A driver's panic while connecting.** A server that requires Oracle's native network encryption meets a
+  `todo!()` in the driver's reading of its `ACCEPT` (`messages/connect.rs`): `a_panic_of_the_driver_while_connecting…`
+  answers a connect with such an `ACCEPT` (no server needed) and gets an error in words that name it, at once,
+  twice in a row, and a real session works after. The connection a Stop opens in place of one it closed was
+  outside any catch: a panic there ended the session's thread ("the session was closed"); both go through one
+  `open_link` now. The other `todo!()`s (an empty statement, batch errors, DML row counts) Kerno never reaches:
+  an empty text is not sent, and Kerno runs no batch.
+- **Values that were not the stored ones** (asked of the server). `SYS.ANYDATA.CONVERTNUMBER(5)` showed as
+  `SYS.ANYDATA()`: an object type with no attributes is opaque to the driver, and the query now fails in words, as
+  a `CURSOR(…)` column and a `BFILE` do (they failed with "unsupported conversion from cursor to String"), and
+  `XMLTYPE` ("unsupported database type", now said with what to write instead)
+  (`what_the_driver_cannot_read_fails_in_words`, killed by letting an opaque object through). JSON infinities and
+  NaN were Rust's bare `inf`, which is no JSON: now `"Inf"`, `"-Inf"`, `"Nan"`, as `JSON_SERIALIZE` writes them; 1
+  BC was `-001`, now `-0001` as `SYYYY` writes it (both in the unit tests). Read and held: `NUMBER` at its limits
+  written out exactly, intervals at nine digits both ways, `DATE '9999-12-31'`, `RAW(2000)`, `NCLOB` and `NCHAR`
+  with characters past the Basic Multilingual Plane, sparse and dense vectors, `ROWID` and `UROWID`, empty LOBs,
+  collections with quotes and NULLs. `SDO_GEOMETRY` is not in the image (not tried).
+- **A read-only session is less than it says, and two reads reach the network.** Asked of a 23ai read-only
+  session: `s.NEXTVAL` moves the sequence, and so does a function that calls it (no autonomous transaction
+  needed); `EXPLAIN PLAN` succeeds; `HTTPURITYPE('http://…').GETCLOB()` and `UTL_INADDR` reach the network (only
+  the access list stopped them); `SELECT … FOR UPDATE` and a temporary table's `INSERT` are refused. Kerno's
+  classifier counted `UTL_HTTP` as acting but not `HTTPURITYPE` nor `URIFACTORY`, its other names: now it does
+  (cases in `oracle_statements_are_read_as_the_server_runs_them`). D-155's sentence on database functions is
+  corrected. Not changed, said: an inline external table (`SELECT … FROM EXTERNAL (… LOCATION …)`) writes its log
+  file into the directory unless `NOLOGFILE` (a read to Kerno; it needs a directory the user may write);
+  `BFILENAME` reads a server file (a read).
+- **Not changed, for the owner.** The relay's listener takes the first connection made to it on 127.0.0.1, as
+  the SSH tunnel's own one-shot port does, without the tunnel's "contested" check (a second connection queued
+  refuses both); another local user who wins that race gets a raw pipe to the database listener (credentials
+  still needed) and the driver's connect fails. Options: the same contested check, or nothing (the driver has no
+  stream of Kerno's to hand). A Stop asked in the instant the forwarding thread lets go of the stream after its
+  last check is not written (the race is nanoseconds wide); the grace then closes the connection: a bounded spin
+  on the lock would close it. The app's manager says "this build has no driver for Oracle" for a stored Oracle
+  connection edited by hand, where the rest says "not available in Kerno yet" (one line in `manager.rs`, left to
+  the agent on the app). `isolation_sql` answers `READ COMMITTED` whatever `set_isolation_sql` set (O3's).
 - **The six tests no mutation was seen to kill.** `a_plsql_create_names_what_it_made`: killed by dropping
   `BODY` from a package body's type. `times_and_intervals…`: killed by keeping the trailing zeros of a fraction.
   `oracle_is_refused_both_ways…`: killed by another message (any narrower match arm does not compile: the
@@ -4913,8 +4956,9 @@ the scans of this part (kept in the report, not in the repository).
   not know is the user's, as on the other engines; Kerno cannot list them by their look anyway (Oracle calls a
   function without arguments with no parentheses: `SELECT f FROM dual` may be a column or a call).
   Optimizer hints (`/*+ … */`) are comments to Kerno: none writes. A function of the database's own with an
-  autonomous transaction cannot be seen: the read-only session stops its writes (verified, ORA-28193), unless it
-  turns read-only off itself (the limit, under Read-only below). The command line's
+  autonomous transaction cannot be seen: the read-only session stops its row writes and DDL (verified,
+  ORA-28193), unless it turns read-only off itself (the limit, under Read-only below); it does not stop a sequence
+  (a function that moves one moves it in a read-only session too, nor `EXPLAIN PLAN`: review of K89, D-159). The command line's
   guard refuses the same words in a read, those packages, `NEXTVAL` and links with `--write` too, and a counted
   `CREATE TABLE … AS SELECT`, which Oracle commits at once as MySQL does (`CommitsAtOnce`).
 - **`Session::one_statement`**: Oracle runs one SQL statement per call (a second is ORA-03048 or ORA-03405 with or

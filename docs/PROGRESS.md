@@ -2509,5 +2509,10 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   packets, and that a CLOB written during a Stop is absent or whole.
 - Kerno's own statements name Oracle's packages under `SYS`: another schema's `DBMS_OUTPUT` no longer runs
   after every statement once `CURRENT_SCHEMA` names it.
-- Tests: 19 unit tests in the driver (3 new, 1 removed), 23 integration tests (3 new, 2 rewritten), 1 new core
+- A server that stops answering no longer holds a thread: the side connection's `CANCEL SQL` is bounded,
+  `close` never waits for it, and a closed session reopens nothing. A driver panic while connecting is said in
+  words, also for a connection a Stop replaces.
+- Values: an opaque object (`SYS.ANYDATA`), a cursor, a `BFILE` and `XMLTYPE` fail in words rather than show
+  wrong text; JSON infinities as the server writes them; 1 BC as `-0001`. `HTTPURITYPE` counts as acting.
+- Tests: 19 unit tests in the driver (3 new, 1 removed), 26 integration tests (6 new, 2 rewritten), 1 new core
   unit test; each seen failing under its mutation.

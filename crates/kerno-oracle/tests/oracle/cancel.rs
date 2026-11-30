@@ -168,6 +168,9 @@ type TeeLog = Arc<std::sync::Mutex<Vec<(Way, Vec<u8>)>>>;
 struct Tee {
     port: u16,
     log: TeeLog,
+    /// While set, nothing is forwarded either way: a server that stopped
+    /// answering, its connections still open.
+    stalled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tee {
@@ -175,39 +178,56 @@ impl Tee {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = TeeLog::default();
-        let shared = log.clone();
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared, stall) = (log.clone(), stalled.clone());
         std::thread::spawn(move || {
-            // The session's one connection (no reopen in these tests).
-            let Ok((client, _)) = listener.accept() else {
-                return;
-            };
-            let server = std::net::TcpStream::connect(("127.0.0.1", testing::port(ORA))).unwrap();
-            let pump = |mut from: std::net::TcpStream, mut to: std::net::TcpStream, way: Way| {
-                let log = shared.clone();
-                std::thread::spawn(move || {
-                    use std::io::{Read as _, Write as _};
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    loop {
-                        let read = match from.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(read) => read,
-                        };
-                        log.lock().unwrap().push((way, buffer[..read].to_vec()));
-                        if to.write_all(&buffer[..read]).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = to.shutdown(std::net::Shutdown::Write);
-                })
-            };
-            pump(
-                client.try_clone().unwrap(),
-                server.try_clone().unwrap(),
-                Way::ToServer,
-            );
-            pump(server, client, Way::ToClient);
+            // Every connection is forwarded; only the first one, the
+            // session's, is kept in the log.
+            for (at, client) in listener.incoming().enumerate() {
+                let Ok(client) = client else {
+                    return;
+                };
+                let server =
+                    std::net::TcpStream::connect(("127.0.0.1", testing::port(ORA))).unwrap();
+                let pump =
+                    |mut from: std::net::TcpStream, mut to: std::net::TcpStream, way: Way| {
+                        let (log, stall) = (shared.clone(), stall.clone());
+                        std::thread::spawn(move || {
+                            use std::io::{Read as _, Write as _};
+                            let mut buffer = vec![0u8; 64 * 1024];
+                            loop {
+                                let read = match from.read(&mut buffer) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(read) => read,
+                                };
+                                while stall.load(std::sync::atomic::Ordering::Acquire) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                if at == 0 {
+                                    log.lock().unwrap().push((way, buffer[..read].to_vec()));
+                                }
+                                if to.write_all(&buffer[..read]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = to.shutdown(std::net::Shutdown::Write);
+                        })
+                    };
+                pump(
+                    client.try_clone().unwrap(),
+                    server.try_clone().unwrap(),
+                    Way::ToServer,
+                );
+                pump(server, client, Way::ToClient);
+            }
         });
-        Tee { port, log }
+        Tee { port, log, stalled }
+    }
+
+    /// Stops forwarding (`true`), or forwards again.
+    fn stall(&self, stalled: bool) {
+        self.stalled
+            .store(stalled, std::sync::atomic::Ordering::Release);
     }
 
     /// The packets the relay sent the server, read with a framer of the
@@ -417,6 +437,55 @@ async fn a_stop_racing_the_natural_end_fails_nothing_after() {
     }
     eprintln!("{cancelled} of 30 cancelled");
     session.close().await;
+}
+
+/// A server that stops answering (the tee forwards nothing more, its
+/// connections open) while a user who may run `ALTER SYSTEM` stops a
+/// statement and then disconnects: `close` returns at once and the run
+/// ends, no thread left waiting (review of K89: the `CANCEL SQL` of the
+/// side connection waited for ever, holding the lock that the statement's
+/// end waits for, and `close` waited on the side connection's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stops_answering_holds_no_thread() {
+    if !ready() {
+        return;
+    }
+    let _objects = Scratch::new(
+        &["DROP USER IF EXISTS kerno_test_staller CASCADE"],
+        &[
+            "CREATE USER kerno_test_staller IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION, ALTER SYSTEM TO kerno_test_staller",
+        ],
+    );
+    let tee = Tee::start();
+    let params = ConnectParams {
+        port: tee.port,
+        user: "kerno_test_staller".into(),
+        ..testing::params(ORA)
+    };
+    let session = connect(&params).await.expect("connect through the tee");
+    // A first Stop opens the side connection, through the tee too.
+    let (result, _, _) = cancelled(&session, "BEGIN DBMS_SESSION.SLEEP(30); END;").await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    tee.stall(true);
+    let mut execution = exec::run(session.clone(), "SELECT 1 FROM dual".into(), RowLimit::All);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.cancel().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // `close` from a thread of its own, so that a close that waits shows.
+    let (closed, done) = std::sync::mpsc::channel();
+    let (closing, runtime) = (session.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        runtime.block_on(closing.close());
+        let _ = closed.send(());
+    });
+    let waited = done.recv_timeout(Duration::from_secs(3));
+    // The server still says nothing: the run ends all the same, the side
+    // connection's call bounded, nothing reopened for a closed session.
+    let ended = tokio::time::timeout(Duration::from_secs(12), ended(&mut execution)).await;
+    tee.stall(false);
+    assert!(waited.is_ok(), "close waited on the stopped server");
+    assert!(ended.is_ok(), "the run did not end");
 }
 
 /// A Stop racing the natural end of a write, for each way of stopping (the
