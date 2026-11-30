@@ -1815,6 +1815,18 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
             }
         }
     }
+    // `rediss://` and `valkeys://` say TLS in the part a user reads: a
+    // parameter further on never turns it into plain text (K90 review).
+    if scheme_tls(url.scheme()).is_some()
+        && matches!(tls_mode, Some(TlsMode::Disable | TlsMode::Prefer))
+    {
+        return Err(bad(&format!(
+            "{}:// asks for TLS, but its sslmode parameter would send everything in plain text: \
+             use {}:// for a connection without TLS",
+            url.scheme(),
+            url.scheme().trim_end_matches('s')
+        )));
+    }
 
     Ok(ParsedUrl {
         engine,
@@ -2193,6 +2205,17 @@ mod tests {
             assert_eq!(parsed.database.as_deref(), Some("2"), "{scheme}");
             assert_eq!(parsed.tls_mode, tls, "{scheme}");
         }
+        // A TLS scheme is never turned into plain text by a parameter a
+        // long pasted URL hides; a stronger one is kept.
+        for url in [
+            "rediss://cache.example:6380/0?sslmode=disable",
+            "valkeys://cache.example/0?a=b&SSLMODE=prefer",
+        ] {
+            let error = parse_connection_url(url).unwrap_err().to_string();
+            assert!(error.contains("plain text"), "{url}: {error}");
+        }
+        let parsed = parse_connection_url("rediss://cache.example/0?sslmode=require").unwrap();
+        assert_eq!(parsed.tls_mode, Some(TlsMode::Require));
         // A password alone: the `default` user.
         let parsed = parse_connection_url("redis://:secret@cache.example").unwrap();
         assert_eq!((parsed.user, parsed.port), (None, None));
