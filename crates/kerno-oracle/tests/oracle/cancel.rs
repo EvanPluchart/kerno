@@ -171,6 +171,10 @@ struct Tee {
     /// While set, nothing is forwarded either way: a server that stopped
     /// answering, its connections still open.
     stalled: Arc<std::sync::atomic::AtomicBool>,
+    /// Once set, an interrupt marker goes to the server before the next
+    /// bytes of the session's: a break left over from an earlier Stop, which
+    /// lands on the next statement (review of K89).
+    inject: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tee {
@@ -179,7 +183,8 @@ impl Tee {
         let port = listener.local_addr().unwrap().port();
         let log = TeeLog::default();
         let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (shared, stall) = (log.clone(), stalled.clone());
+        let inject = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared, stall, injecting) = (log.clone(), stalled.clone(), inject.clone());
         std::thread::spawn(move || {
             // Every connection is forwarded; only the first one, the
             // session's, is kept in the log.
@@ -192,6 +197,7 @@ impl Tee {
                 let pump =
                     |mut from: std::net::TcpStream, mut to: std::net::TcpStream, way: Way| {
                         let (log, stall) = (shared.clone(), stall.clone());
+                        let injecting = injecting.clone();
                         std::thread::spawn(move || {
                             use std::io::{Read as _, Write as _};
                             let mut buffer = vec![0u8; 64 * 1024];
@@ -202,6 +208,18 @@ impl Tee {
                                 };
                                 while stall.load(std::sync::atomic::Ordering::Acquire) {
                                     std::thread::sleep(Duration::from_millis(20));
+                                }
+                                // The session was idle: these bytes start a
+                                // packet, and the marker goes before them.
+                                if at == 0
+                                    && way == Way::ToServer
+                                    && injecting.swap(false, std::sync::atomic::Ordering::AcqRel)
+                                {
+                                    let marker = [0, 0, 0, 11, 12, 0, 0, 0, 1, 0, 3];
+                                    log.lock().unwrap().push((way, marker.to_vec()));
+                                    if to.write_all(&marker).is_err() {
+                                        break;
+                                    }
                                 }
                                 if at == 0 {
                                     log.lock().unwrap().push((way, buffer[..read].to_vec()));
@@ -221,7 +239,18 @@ impl Tee {
                 pump(server, client, Way::ToClient);
             }
         });
-        Tee { port, log, stalled }
+        Tee {
+            port,
+            log,
+            stalled,
+            inject,
+        }
+    }
+
+    /// Puts an interrupt marker before the next bytes the session sends.
+    fn inject_marker(&self) {
+        self.inject
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Stops forwarding (`true`), or forwards again.
@@ -762,4 +791,215 @@ async fn the_relay_works_through_an_ssh_tunnel() {
         Some("tunnelled")
     );
     session.close().await;
+}
+
+/// A Stop never throws away an open transaction by itself (D-161): a wait
+/// stopped inside the user's own transaction keeps its connection past the
+/// grace and says once that Oracle has not stopped it yet; Oracle reads the
+/// marker only after the wait, so the block finishes, said too, in the same
+/// session, the transaction and its rows still there; only a close of the
+/// session (the app's "Disconnect") gives it up, and the server rolls it
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_never_throws_away_an_open_transaction() {
+    if !ready() {
+        return;
+    }
+    let _table = Scratch::new(
+        &["DROP TABLE IF EXISTS kerno_test.kerno_test_keep PURGE"],
+        &["CREATE TABLE kerno_test.kerno_test_keep (id NUMBER PRIMARY KEY)"],
+    );
+    let count = || seen("SELECT TO_CHAR(COUNT(*)) FROM kerno_test.kerno_test_keep");
+    let session = open().await;
+    let before = sid(&session).await;
+    collect(&session, session.dialect().begin_sql()).await;
+    collect(
+        &session,
+        "INSERT INTO kerno_test.kerno_test_keep VALUES (1)",
+    )
+    .await;
+    assert_eq!(session.tx_state(), kerno_core::TxState::Open);
+    let mut execution = exec::run(
+        session.clone(),
+        "BEGIN INSERT INTO kerno_test.kerno_test_keep VALUES (3); DBMS_SESSION.SLEEP(7); END;"
+            .into(),
+        RowLimit::All,
+    );
+    running(&before).await;
+    let asked = Instant::now();
+    session.cancel().await.unwrap();
+    // Past the grace: said once, and nothing replaced.
+    let mut said = Vec::new();
+    let result = loop {
+        match tokio::time::timeout(Duration::from_secs(20), execution.next()).await {
+            Ok(Some(ExecEvent::Notice(notice))) => said.push((asked.elapsed(), notice.message)),
+            Ok(Some(ExecEvent::Finished(result))) => break result,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => panic!("the run did not end: {said:?}"),
+        }
+    };
+    let took = asked.elapsed();
+    assert!(result.is_ok(), "{result:?} {said:?}");
+    assert!(
+        said.iter()
+            .any(|(_, m)| m.contains("ran this statement to its end")),
+        "{said:?}"
+    );
+    let stopping: Vec<_> = said
+        .iter()
+        .filter(|(_, message)| message.contains("has not stopped this statement yet"))
+        .collect();
+    assert_eq!(stopping.len(), 1, "{said:?}");
+    assert!(
+        stopping[0].0 >= kerno_oracle::WAIT_GRACE && stopping[0].0 < Duration::from_secs(6),
+        "said at {:?}",
+        stopping[0].0
+    );
+    assert!(
+        !said.iter().any(|(_, m)| m.contains("opened a new one")),
+        "{said:?}"
+    );
+    // The wait ended on its own (7 s); the marker came after, taken by Kerno.
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert_eq!(sid(&session).await, before, "the connection was replaced");
+    assert_eq!(session.tx_state(), kerno_core::TxState::Open);
+    assert_eq!(
+        one(&session, "SELECT COUNT(*) FROM kerno_test.kerno_test_keep")
+            .await
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(count().as_deref(), Some("0"), "uncommitted");
+    // A second Stop, then the user disconnects: the run ends at once, and
+    // the server rolls the open transaction back.
+    collect(
+        &session,
+        "INSERT INTO kerno_test.kerno_test_keep VALUES (2)",
+    )
+    .await;
+    let mut execution = exec::run(
+        session.clone(),
+        "BEGIN DBMS_SESSION.SLEEP(30); END;".into(),
+        RowLimit::All,
+    );
+    running(&before).await;
+    session.cancel().await.unwrap();
+    tokio::time::sleep(kerno_oracle::WAIT_GRACE + Duration::from_millis(500)).await;
+    assert!(activity(&before).starts_with("ACTIVE"), "still waiting");
+    let closing = Instant::now();
+    session.close().await;
+    let (result, _) = ended(&mut execution).await;
+    assert!(
+        closing.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        closing.elapsed()
+    );
+    assert!(result.is_err(), "{result:?}");
+    // The old server session sleeps on, then rolls back and goes: the test
+    // ends it now, as the server does at the end of its wait.
+    if let Some(serial) = seen(&format!(
+        "SELECT TO_CHAR(serial#) FROM v$session WHERE sid = {before}"
+    )) {
+        as_system(&format!(
+            "ALTER SYSTEM KILL SESSION '{before},{serial}' IMMEDIATE"
+        ));
+    }
+    until("the old session gone", Duration::from_secs(20), || {
+        activity(&before) == "GONE"
+    })
+    .await;
+    assert_eq!(count().as_deref(), Some("0"), "rolled back");
+}
+
+/// A break that lands on a write in the user's own transaction (one left
+/// over from an earlier Stop: review of K89) fails it; what the server kept
+/// of it stays in the transaction, and Kerno says what it can know of it
+/// (D-161): exactly when the user may read `V$TRANSACTION` (KERNO, through
+/// `SELECT_CATALOG_ROLE`), "cannot tell" otherwise. The session's own count
+/// is the truth the notice is held to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_write_in_the_users_transaction_says_what_it_left() {
+    if !ready() {
+        return;
+    }
+    let _objects = Scratch::new(
+        &[
+            "DROP USER IF EXISTS kerno_test_writer CASCADE",
+            "DROP TABLE IF EXISTS kerno_test.kerno_test_kept PURGE",
+        ],
+        &[
+            "CREATE USER kerno_test_writer IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION TO kerno_test_writer",
+            "CREATE TABLE kerno_test.kerno_test_kept (who VARCHAR2(30), id NUMBER)",
+            "GRANT SELECT, INSERT ON kerno_test.kerno_test_kept TO kerno_test_writer",
+        ],
+    );
+    let mut outcomes = Vec::new();
+    for user in ["kerno", "kerno_test_writer"] {
+        let tee = Tee::start();
+        let params = ConnectParams {
+            port: tee.port,
+            user: user.into(),
+            ..testing::params(ORA)
+        };
+        let session = connect(&params).await.expect("connect through the tee");
+        let count = |id: u32| {
+            format!(
+                "SELECT COUNT(*) FROM kerno_test.kerno_test_kept WHERE who = '{user}' AND id = {id}"
+            )
+        };
+        collect(&session, session.dialect().begin_sql()).await;
+        collect(
+            &session,
+            &format!("INSERT INTO kerno_test.kerno_test_kept VALUES ('{user}', 1)"),
+        )
+        .await;
+        tee.inject_marker();
+        let mut execution = exec::run(
+            session.clone(),
+            format!("INSERT INTO kerno_test.kerno_test_kept VALUES ('{user}', 2)"),
+            RowLimit::All,
+        );
+        let (result, notices) = ended(&mut execution).await;
+        let error = result.expect_err("the break failed the write");
+        assert_eq!(code(&error).as_deref(), Some("ORA-01013"), "{error:?}");
+        assert_eq!(session.tx_state(), kerno_core::TxState::Open, "{user}");
+        let kept = one(&session, &count(2)).await.as_deref() == Some("1");
+        let says_kept = notices
+            .iter()
+            .any(|n| n.contains("after the server had run it"));
+        let says_unknown = notices.iter().any(|n| n.contains("cannot tell"));
+        if user == "kerno" {
+            assert_eq!(says_kept, kept, "{user}: kept {kept}, {notices:?}");
+            assert!(!says_unknown, "{notices:?}");
+        } else {
+            assert!(says_unknown && !says_kept, "{user}: {notices:?}");
+        }
+        // The first row is still the transaction's.
+        assert_eq!(one(&session, &count(1)).await.as_deref(), Some("1"));
+        if user == "kerno" {
+            // What the notice reads: the undo records grow with a write the
+            // server keeps, and not with one it undoes.
+            let undo = "SELECT t.used_urec FROM v$transaction t, v$session s \
+                        WHERE s.taddr = t.addr AND s.sid = SYS_CONTEXT('USERENV', 'SID')";
+            let number = |text: Option<String>| text.unwrap().parse::<u64>().unwrap();
+            let start = number(one(&session, undo).await);
+            failure(
+                &session,
+                &format!("INSERT INTO kerno_test.kerno_test_kept VALUES ('{user}', 1 / 0)"),
+            )
+            .await;
+            assert_eq!(number(one(&session, undo).await), start, "undone");
+            collect(
+                &session,
+                &format!("INSERT INTO kerno_test.kerno_test_kept VALUES ('{user}', 3)"),
+            )
+            .await;
+            assert!(number(one(&session, undo).await) > start, "kept");
+        }
+        outcomes.push((user, kept));
+        collect(&session, "ROLLBACK").await;
+        session.close().await;
+    }
+    eprintln!("kept by the server: {outcomes:?}");
 }

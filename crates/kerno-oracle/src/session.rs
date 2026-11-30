@@ -28,7 +28,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kerno_core::config::ConnectParams;
 use kerno_core::dialect::Dialect;
-use kerno_core::exec::{self, ExecSink, Notice, RowLimit, Stopped};
+use kerno_core::exec::{self, ExecSink, Notice, Notifier, RowLimit, Stopped};
 use kerno_core::schema::{
     DatabaseInfo, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects, ServerInfo, TableRef,
     TableStructure,
@@ -81,6 +81,18 @@ struct State {
     /// statement until it ends.
     explicit: bool,
     schema: Option<String>,
+    /// The open transaction's undo records (`V$TRANSACTION.USED_UREC`),
+    /// when the user may read them: what tells a cancelled write the server
+    /// kept from one it undid (D-161).
+    undo: Option<i64>,
+}
+
+impl State {
+    /// Whether the user has a transaction of their own open: one they began
+    /// (`SET TRANSACTION`, manual mode), or work Kerno has not committed.
+    fn users_transaction(&self) -> bool {
+        self.explicit || self.tx != TxState::Idle
+    }
 }
 
 /// What [`Session::cancel`] and the owner thread share.
@@ -107,6 +119,11 @@ struct Shared {
     /// [`Session::close`] was called: a connection it closed under a
     /// running statement is not replaced.
     closed: AtomicBool,
+    /// Notices of the running statement, from outside its sink: what a Stop
+    /// says while the statement it could not end yet still runs.
+    notifier: StdMutex<Option<Notifier>>,
+    /// The running statement's Stop said it was still stopping (D-161).
+    stopping: AtomicBool,
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -122,6 +139,7 @@ impl Shared {
 
     fn start(&self) -> u64 {
         self.asked.store(false, Ordering::Release);
+        self.stopping.store(false, Ordering::Release);
         self.running.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -244,15 +262,50 @@ fn scalar(conn: &Connection, sql: &str) -> Result<Option<String>> {
         .map_err(|error| statement_error(error, sql))
 }
 
+/// Kerno's own PL/SQL `inner`, run so that no object of the user's can
+/// stand in for Oracle's (D-161). PL/SQL resolves the first part of a name
+/// in the current schema before it reads it as a schema: with `ALTER
+/// SESSION SET CURRENT_SCHEMA` pointing at another schema, a package, a
+/// synonym or a table named `SYS` there captures `SYS.DBMS_OUTPUT`
+/// (PLS-00302, asked of the server), and a bare `DBMS_OUTPUT` is that
+/// schema's own. So the block that reaches the server holds only
+/// `SYS_CONTEXT`, a `VARCHAR2` and `EXECUTE IMMEDIATE` (built-ins of the
+/// `STANDARD` package, which no schema object shadows: asked, with a
+/// function `SYS_CONTEXT` and a type `CLOB` in the current schema): it
+/// makes `SYS` the current schema, runs `inner` compiled there, where every
+/// name is Oracle's (no user can create objects in `SYS`), and gives the
+/// session its schema back, also when `inner` fails. `using` is the `USING`
+/// clause of `inner`'s binds; `tail` runs after, in the outer block.
+///
+/// SQL is not exposed so: a qualified `SYS.ALL_TABLES` or
+/// `SYS.DBMS_METADATA.GET_DDL(…)` in a query is read schema first, whatever
+/// the current schema holds (asked, with a package and a synonym `SYS`), so
+/// Kerno's queries name every view and package under `SYS`.
+pub(crate) fn under_sys(inner: &str, using: &str, tail: &str) -> String {
+    assert!(!inner.contains("~'"), "Kerno's block holds its own quote");
+    let back = "EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = \"' || kerno_schema || '\"';";
+    format!(
+        "DECLARE kerno_schema VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'); \
+         BEGIN \
+           EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = SYS'; \
+           BEGIN \
+             EXECUTE IMMEDIATE q'~{inner}~' {using}; \
+           EXCEPTION WHEN OTHERS THEN {back} RAISE; \
+           END; \
+           {back} {tail} \
+         END;"
+    )
+}
+
 /// Sets a new connection up: `DBMS_OUTPUT` on, read-only on 23ai when the
 /// session must be, and what Kerno keeps of it.
 fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts> {
     let conn = &link.conn;
     let version = conn.version().map_err(|error| statement_error(error, ""))?;
     let major = u32::try_from(version.0).unwrap_or(0);
-    let enable = "BEGIN SYS.DBMS_OUTPUT.ENABLE(NULL); END;";
-    conn.execute(enable, &[])
-        .map_err(|error| statement_error(error, enable))?;
+    let enable = under_sys("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", "", "");
+    conn.execute(&enable, &[])
+        .map_err(|error| statement_error(error, &enable))?;
     if params.read_only && (OracleDialect { major }).has_read_only_session() {
         conn.execute(READ_ONLY_SESSION, &[]).map_err(|error| {
             Error::Connect(format!(
@@ -284,6 +337,7 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
         tx: TxState::Idle,
         explicit: false,
         schema,
+        undo: None,
     };
     Ok(Facts {
         major,
@@ -541,17 +595,13 @@ fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Re
     Ok(())
 }
 
-/// Kerno's own statements name Oracle's packages and views under `SYS`:
-/// bare, they resolve in the current schema first, which `ALTER SESSION SET
-/// CURRENT_SCHEMA` makes another user's, whose `DBMS_OUTPUT` or `DUAL` would
-/// then run in this session after every statement (asked of the server,
-/// review of K89). A package named `SYS` in that schema still captures them;
-/// it can make the block fail, which Kerno then says.
-///
-/// What the session reads after each statement: `DBMS_OUTPUT`'s lines (in
-/// a temporary CLOB, at most [`OUTPUT_PIECE`] characters at a time: an out
-/// bind of text holds 4,000 bytes), whether more are left, the transaction,
-/// the schema, and the read-only check's code.
+/// What the session reads after each statement, compiled under `SYS`
+/// ([`under_sys`]: no schema of the user's can stand in for Oracle's
+/// packages, review of K89 and D-161): `DBMS_OUTPUT`'s lines (in a
+/// temporary CLOB, at most [`OUTPUT_PIECE`] characters at a time: an out
+/// bind of text holds 4,000 bytes), whether more are left, the transaction
+/// and its undo records (when the user may read `V$TRANSACTION`), the
+/// read-only check's code, and the schema the session is in.
 fn after_block(read_only: bool) -> String {
     // The check runs as an autonomous transaction: in the session's own, a
     // `SAVEPOINT` would open one (verified), and the user's work is left
@@ -565,25 +615,47 @@ fn after_block(read_only: bool) -> String {
         ),
         false => ("", "0"),
     };
-    format!(
-        "DECLARE l VARCHAR2(32767); s INTEGER; r CLOB; m INTEGER := 0; {declare}
+    // The undo records: a statement Oracle undid leaves them as they were
+    // (asked: a failed INSERT gave 4 before and after), one it kept adds
+    // its own. Without the right to read them, NULL. A break that lands
+    // there is let through, as everywhere in this block.
+    let inner = format!(
+        "DECLARE l VARCHAR2(32767); s INTEGER; r CLOB; m INTEGER := 0; t VARCHAR2(200); \
+           u NUMBER; {declare}
          BEGIN
            LOOP
-             SYS.DBMS_OUTPUT.GET_LINE(l, s);
+             DBMS_OUTPUT.GET_LINE(l, s);
              EXIT WHEN s <> 0;
-             IF r IS NULL THEN SYS.DBMS_LOB.CREATETEMPORARY(r, TRUE); END IF;
-             SYS.DBMS_LOB.WRITEAPPEND(r, NVL(LENGTH(l), 0) + 1, l || CHR(10));
-             IF SYS.DBMS_LOB.GETLENGTH(r) > {OUTPUT_PIECE} THEN
+             IF r IS NULL THEN DBMS_LOB.CREATETEMPORARY(r, TRUE); END IF;
+             DBMS_LOB.WRITEAPPEND(r, NVL(LENGTH(l), 0) + 1, l || CHR(10));
+             IF DBMS_LOB.GETLENGTH(r) > {OUTPUT_PIECE} THEN
                m := 1;
                EXIT;
              END IF;
            END LOOP;
+           t := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;
+           IF t IS NOT NULL THEN
+             BEGIN
+               EXECUTE IMMEDIATE 'SELECT t.used_urec FROM sys.v_$transaction t, sys.v_$session s \
+                 WHERE s.taddr = t.addr AND s.sid = SYS_CONTEXT(''USERENV'', ''SID'')' INTO u;
+             EXCEPTION
+               WHEN NO_DATA_FOUND THEN u := 0;
+               WHEN OTHERS THEN
+                 IF SQLCODE = -1013 THEN RAISE; END IF;
+                 u := NULL;
+             END;
+           END IF;
            :lines := r;
            :more := m;
-           :tx := SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;
-           :schema := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
+           :tx := t;
+           :undo := u;
            :ro := {check};
          END;"
+    );
+    under_sys(
+        &inner,
+        "USING OUT :lines, OUT :more, OUT :tx, OUT :undo, OUT :ro",
+        ":schema := kerno_schema;",
     )
 }
 
@@ -592,6 +664,7 @@ fn after_block(read_only: bool) -> String {
 struct After {
     lines: Vec<String>,
     tx: bool,
+    undo: Option<i64>,
     schema: Option<String>,
     /// 0, or the read-only check's error: ORA-28193 (a read-only session)
     /// and ORA-28194 (a read-only user) are "still read-only".
@@ -609,8 +682,9 @@ fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
                     &oracledb::DB_TYPE_CLOB,
                     &oracledb::DB_TYPE_NUMBER,
                     &oracledb::DB_TYPE_VARCHAR,
-                    &oracledb::DB_TYPE_VARCHAR,
                     &oracledb::DB_TYPE_NUMBER,
+                    &oracledb::DB_TYPE_NUMBER,
+                    &oracledb::DB_TYPE_VARCHAR,
                 ],
             )
             .map_err(|error| statement_error(error, &sql))?;
@@ -629,8 +703,9 @@ fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
                 .map_err(|error| statement_error(error, &sql))
         };
         after.tx = get(2)?.is_some();
-        after.schema = get(3)?;
+        after.undo = get(3)?.and_then(|undo| undo.parse().ok());
         after.read_only_check = get(4)?.and_then(|code| code.parse().ok()).unwrap_or(0);
+        after.schema = get(5)?;
         if get(1)?.as_deref() != Some("1") {
             return Ok(after);
         }
@@ -759,6 +834,48 @@ fn begins(sql: &str) -> bool {
     words == ["SET", "TRANSACTION"]
 }
 
+/// Whether `sql` is a query (its first word `SELECT` or `WITH`).
+fn is_query(sql: &str) -> bool {
+    lex(sql, LexRules::ORACLE)
+        .into_iter()
+        .find(|token| !token.kind.is_trivia())
+        .is_some_and(|token| {
+            let word = &sql[token.range];
+            word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH")
+        })
+}
+
+/// What a statement cancelled inside the user's own transaction says of
+/// its changes (D-161): Oracle undoes a statement a break interrupts, but a
+/// break that reaches the server once the statement has done its work fails
+/// the call and keeps the work (review of K89). Kerno does not take a
+/// savepoint before each statement to undo it: the work stays in the
+/// transaction, and this says so. `before` and `after` are the
+/// transaction's undo records (`V$TRANSACTION.USED_UREC`) around the
+/// statement: more after means kept; unknown (no right to read them) is said
+/// as unknown for anything but a query.
+fn kept_notice(before: Option<i64>, after: Option<i64>, query: bool) -> Option<Notice> {
+    let message = match (before, after) {
+        (Some(before), Some(after)) if after > before => {
+            "This statement was cancelled after the server had run it: its changes are in your \
+             open transaction. Roll back or commit."
+        }
+        (Some(_), Some(_)) => return None,
+        _ if query => return None,
+        _ => {
+            "This statement was cancelled. Kerno cannot tell whether Oracle had already run it \
+             (that needs the right to read V$TRANSACTION): if it had, its changes are in your \
+             open transaction. Check before you commit, or roll back."
+        }
+    };
+    Some(Notice {
+        severity: "WARNING".into(),
+        message: message.into(),
+        code: None,
+        detail: None,
+    })
+}
+
 /// Whether `error` is ORA-01013, the server's answer to a cancel, or holds
 /// it: a Stop that lands while the server parses runs into its recursive
 /// SQL, and the error then says that first (`ORA-22303` … `ORA-00604` …
@@ -787,6 +904,7 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         return Ok(());
     }
     let shared = run.shared.clone();
+    let before = shared.state();
     shared.start();
     let outcome = guarded(slot, |link| statement(run, &link.conn, sql, sink));
     let side_break = shared.stop();
@@ -860,6 +978,31 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     for notice in compiled {
         let _ = run.block(sink.notice(notice));
     }
+    let cancelled = outcome
+        .as_ref()
+        .err()
+        .is_some_and(|error| matches!(error, Error::Cancelled) || is_cancel(error));
+    if cancelled && before.users_transaction() && after.tx {
+        let kept = kept_notice(before.undo, after.undo, is_query(sql));
+        if let Some(notice) = kept {
+            let _ = run.block(sink.notice(notice));
+        }
+    }
+    // A Stop that said "not stopped yet" and a statement that then finished
+    // (a sleep ends, and Oracle reads the marker only after: verified).
+    if outcome.is_ok() && shared.stopping.load(Ordering::Acquire) {
+        let _ = run.block(
+            sink.notice(Notice {
+                severity: "WARNING".into(),
+                message:
+                    "Oracle ran this statement to its end before it read the Stop: what it did \
+                      is in your open transaction."
+                        .into(),
+                code: None,
+                detail: None,
+            }),
+        );
+    }
     // A read-only session that stopped being one (a function or a block that
     // ran `ALTER SESSION SET READ_ONLY = FALSE`) is checked first, before
     // anything could commit: what it wrote is rolled back, the session made
@@ -893,6 +1036,7 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     }
     let mut state = shared.state();
     state.schema = after.schema;
+    state.undo = after.undo;
     let began = outcome.is_ok() && begins(sql);
     state.explicit = after.tx && (state.explicit || began);
     state.tx = if after.tx {
@@ -946,6 +1090,24 @@ fn absorb(slot: &mut Option<Link>, until_taken: bool) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a Stop says when its statement has not ended [`WAIT_GRACE`] after
+/// it and the user has a transaction open, which closing the connection
+/// would throw away (D-161).
+fn still_stopping() -> Notice {
+    Notice {
+        severity: "WARNING".into(),
+        message: format!(
+            "Oracle has not stopped this statement yet ({} s after Stop): it waits on the server \
+             (a lock, a sleep), and Oracle reads the Stop only when the wait ends, when the \
+             statement may also finish. Your open transaction is kept. Disconnect to give up \
+             the open transaction.",
+            WAIT_GRACE.as_secs()
+        ),
+        code: None,
+        detail: None,
     }
 }
 
@@ -1031,6 +1193,7 @@ impl Session for OracleSession {
             read_only: self.params.read_only && self.dialect.has_read_only_session(),
         };
         let stop = sink.stop_signal();
+        *lock(&self.shared.notifier) = Some(sink.notifier());
         // The thread takes the sink while it runs the statement; the
         // caller's is given back after.
         let mut owned = std::mem::replace(sink, exec::channel(RowLimit::All).0);
@@ -1040,15 +1203,18 @@ impl Session for OracleSession {
             (owned, outcome)
         });
         tokio::pin!(reply, stop);
-        let (owned, outcome) = tokio::select! {
+        let ended = tokio::select! {
             biased;
-            reply = &mut reply => reply?,
+            reply = &mut reply => reply,
             () = &mut stop => {
                 // The consumer left while the statement runs: it stops.
                 self.cancel().await.ok();
-                reply.await?
+                reply.await
             }
         };
+        // It holds the consumer's channel open: never past the statement.
+        lock(&self.shared.notifier).take();
+        let (owned, outcome) = ended?;
         *sink = owned;
         outcome
     }
@@ -1092,14 +1258,27 @@ impl Session for OracleSession {
                     return Ok(());
                 }
                 // A statement that waits reads the marker only once the
-                // wait ends: past the grace, its connection is closed.
+                // wait ends: past the grace, its connection is closed and a
+                // new one opened, unless the user has a transaction open,
+                // which that would throw away (D-161): the statement is then
+                // left to end when its wait does, said once, and only a
+                // close of the session (the app's "Disconnect") drops it.
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(WAIT_GRACE).await;
-                    if shared.running.load(Ordering::Acquire)
-                        && shared.generation.load(Ordering::Acquire) == generation
+                    if !(shared.running.load(Ordering::Acquire)
+                        && shared.generation.load(Ordering::Acquire) == generation)
                     {
+                        return;
+                    }
+                    if !shared.state().users_transaction() {
                         relay.close();
+                        return;
+                    }
+                    shared.stopping.store(true, Ordering::Release);
+                    let notifier = lock(&shared.notifier).clone();
+                    if let Some(notifier) = notifier {
+                        let _ = notifier.notice(still_stopping()).await;
                     }
                 });
                 Ok(())
@@ -1339,6 +1518,35 @@ mod tests {
         assert_eq!(created_object("begin null; end;"), None);
         assert!(begins("  set transaction read write"));
         assert!(!begins("set role all"));
+    }
+
+    /// What a write cancelled in the user's transaction says (D-161): kept
+    /// when its undo records grew, nothing when they did not, unknown without
+    /// the right to read them (a query says nothing then).
+    #[test]
+    fn a_cancelled_write_says_what_it_left() {
+        let said = |before, after, query| kept_notice(before, after, query).map(|n| n.message);
+        assert!(
+            said(Some(2), Some(4), false)
+                .unwrap()
+                .contains("after the server had run it")
+        );
+        assert!(
+            said(Some(0), Some(2), true)
+                .unwrap()
+                .contains("after the server had run it")
+        );
+        assert_eq!(said(Some(4), Some(4), false), None);
+        assert!(said(None, Some(4), false).unwrap().contains("cannot tell"));
+        assert!(said(None, None, false).unwrap().contains("cannot tell"));
+        assert_eq!(said(None, None, true), None);
+        assert!(is_query(" with x as (select 1 from dual) select * from x"));
+        assert!(!is_query("/* select */ insert into t values (1)"));
+        // Kerno's blocks never hold the quote that wraps them.
+        for read_only in [false, true] {
+            let block = after_block(read_only);
+            assert_eq!(block.matches("~'").count(), 1, "{block}");
+        }
     }
 
     /// A break is sent only while its statement runs, and the statement's

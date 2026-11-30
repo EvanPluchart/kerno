@@ -79,6 +79,21 @@ impl StopFlag {
     }
 }
 
+/// Sends notices of an execution from outside its [`ExecSink`]
+/// ([`ExecSink::notifier`]).
+#[derive(Debug, Clone)]
+pub struct Notifier(mpsc::Sender<ExecEvent>);
+
+impl Notifier {
+    /// Forwards a notice; [`Stopped`] when the consumer is gone.
+    pub async fn notice(&self, notice: Notice) -> Result<(), Stopped> {
+        self.0
+            .send(ExecEvent::Notice(notice))
+            .await
+            .map_err(|_| Stopped)
+    }
+}
+
 /// The driver's end of an execution.
 pub struct ExecSink {
     events: mpsc::Sender<ExecEvent>,
@@ -194,6 +209,14 @@ impl ExecSink {
     pub fn stop_signal(&self) -> impl Future<Output = ()> + Send + 'static {
         let events = self.events.clone();
         async move { events.closed().await }
+    }
+
+    /// A way to send notices while the sink itself is held elsewhere: for a
+    /// driver whose blocking thread holds the sink while the statement runs
+    /// and which must say something before it ends (Oracle's Stop of a
+    /// statement that waits, K89).
+    pub fn notifier(&self) -> Notifier {
+        Notifier(self.events.clone())
     }
 
     async fn send(&mut self, event: ExecEvent) -> Result<(), Stopped> {

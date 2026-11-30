@@ -4772,6 +4772,69 @@ driver's tests for the proof).
   `a_read_only_session_stays_read_only` on the server (a check that always answers "still read-only" lets the block
   that turned it off run, and that test fails).
 
+## D-161 — Oracle, parts O2 and O3, and what the review of K89 left open (K89; 2026-11-30)
+
+The four points D-159 left "for the owner", decided under his delegation, then the plan's O2 and O3 (M13 ▸ Oracle
+▸ Parts) on D-155's driver, proved through the `Session` and `Dialect` traits against `kerno-oracle` (Oracle AI
+Database Free 23.26.4). Oracle stays not offered (O4 opens it). Every test named below was seen failing under the
+mutation named.
+
+### The review's four open points (first commit)
+
+- **A Stop never throws away an open transaction by itself.** Past `WAIT_GRACE` (3 s) a statement that has not
+  answered the marker is a wait (a lock, a sleep): Kerno still closes its connection and opens a new one when the
+  user has nothing open (auto-commit: nothing of theirs is lost, and the notice says what went). When the user has
+  a transaction of their own (begun by `SET TRANSACTION`, manual mode, or uncommitted work Kerno knows of), the
+  connection stays: one notice says Oracle has not stopped the statement yet, that it reads the Stop only when the
+  wait ends ("when the statement may also finish") and how to give the transaction up ("Disconnect"), and
+  `Session::close` (the app's "Disconnect this tab", O4) is what drops it, the server then rolling it back. Found
+  on the way, verified: a `DBMS_SESSION.SLEEP` stopped so runs to its end and succeeds (the marker is read after,
+  taken by Kerno's probe), so a second notice says "Oracle ran this statement to its end before it read the
+  Stop: what it did is in your open transaction". `Session::cancel` still never waits. The notice reaches the
+  consumer while the owner thread holds the sink through a new `ExecSink::notifier()` (core, additive).
+  `a_stop_never_throws_away_an_open_transaction`: a block that inserts and sleeps 7 s in the user's transaction;
+  the notice once, after 3 s; the same session after, its two rows there, uncommitted; a second Stop then a close:
+  `close` returns at once and the rows are gone. Killed by replacing the connection whatever is open.
+- **A cancelled write the server kept stays in the user's transaction, said.** No savepoint per statement. After
+  each statement Kerno's block reads the open transaction's undo records (`V$TRANSACTION.USED_UREC`), which a
+  statement Oracle undid leaves as they were and one it kept raises (verified: a failed `INSERT` left 4, a kept one
+  raised it). A statement that ends cancelled (asked, or a late ORA-01013) inside the user's transaction says
+  "cancelled after the server had run it: its changes are in your open transaction" when they rose, nothing when
+  they did not, and that Kerno cannot tell when the user may not read `V$TRANSACTION` (no `SELECT_CATALOG_ROLE`)
+  and the statement is no query. **Not seen on the server**: a break placed before a write (a tee injects a marker
+  in front of the next request, the case the review saw once) fails it with ORA-01013 and runs nothing, for both
+  users; no way was found to make Oracle keep a write it fails. So
+  `a_cancelled_write_in_the_users_transaction_says_what_it_left` holds the notice to the server's truth for KERNO
+  (said kept exactly when kept), "cannot tell" for a user without the right, and checks the measure itself (a
+  failed `INSERT` leaves `USED_UREC`, a kept one raises it); the "kept" words are a unit test. Killed by never
+  saying "cannot tell".
+- **The relay's listener** takes its one connection as the SSH tunnel's one-shot port does (`Tunnel::forward_once`):
+  when a second connection is already waiting behind the first, both are refused, and the driver's connect says in
+  words that another program connected to Kerno's local port at the same moment (`relay::admit`,
+  `a_second_waiting_connection_refuses_both`, killed by taking the first). What remains is what the tunnel says: a
+  program that connects before the driver takes the slot, the driver's connect then fails (noticed, not silent), and
+  that program holds a raw pipe to the database listener, where it must still log in.
+- **No schema of the user's can stand in for Oracle's names in Kerno's own statements.** Asked of the server, as
+  KERNO with `CURRENT_SCHEMA` set to `KERNO_TEST`: in SQL a qualified `SYS.ALL_TABLES`, `SYS.V_$SESSION` or
+  `SYS.DBMS_METADATA.GET_DDL(…)` is read schema first, whatever that schema holds (a package, a table or a synonym
+  named `SYS` changed nothing); in PL/SQL the first part of a name is looked up in the current schema first, so a
+  package or a synonym `SYS` there captures `SYS.DBMS_OUTPUT` (PLS-00302) and a bare `DBMS_LOB` is that schema's.
+  **One mechanism:** every SQL statement of Kerno's names its views and packages under `SYS`; every PL/SQL block of
+  Kerno's (the block after each statement, `DBMS_OUTPUT.ENABLE`, and O3's `DBMS_METADATA` and `DBMS_XPLAN` calls)
+  goes through `under_sys`: an outer block of `STANDARD` built-ins only (`SYS_CONTEXT`, `VARCHAR2`, `EXECUTE
+  IMMEDIATE`, which no schema object shadows: asked, with a function `SYS_CONTEXT` and a type `CLOB` in the
+  current schema) makes `SYS` the current schema, runs the block compiled there (bare names are Oracle's: no user
+  can create objects in `SYS`), and gives the session its schema back, also when the block fails; one round trip,
+  as before, read-only sessions included (asked). `another_schema_cannot_stand_in_for_oracles_packages` now
+  defines `SYS`, `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_TRANSACTION`, `DUAL`, `ALL_ERRORS`, `USER_USERS`, `SESSION_PRIVS`
+  and `V$SESSION` in that schema: output, the transaction state, compile errors and the connection are Oracle's;
+  killed by compiling the block in the current schema (the package `SYS` fails it and the connection is dropped).
+- **From the review, in reach.** A Stop that meets the forwarding thread's lock tries again for up to 20 ms, a
+  millisecond apart, never waiting on the network: the thread may let go right after its last look at the request,
+  and the client sends nothing more while its call waits (no test reaches a window that narrow; the relay's unit
+  tests pass with it). `isolation_sql`: not changed: Oracle keeps a session's level nowhere a user without
+  `V$TRANSACTION` can read (its `FLAG`, and only inside a transaction); it answers `READ COMMITTED`, said in O3.
+
 ## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
 
 An adversarial review of D-154 on `kerno-mssql`. SQL Server has no read-only session, so Kerno's reading of a

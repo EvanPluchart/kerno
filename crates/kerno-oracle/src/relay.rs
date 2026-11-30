@@ -34,6 +34,10 @@ const MAX_PACKET: usize = 16 * 1024 * 1024;
 /// connection is accepted, 4 after).
 const HEADER: usize = 8;
 
+/// How many times, a millisecond apart, an interrupt that met the
+/// forwarding thread's lock tries again ([`Relay::interrupt`]).
+const INTERRUPT_TRIES: u32 = 20;
+
 /// Reads a stream of TNS packets as it comes, in pieces of any size, and
 /// says where packets end.
 #[derive(Debug, Default)]
@@ -153,6 +157,31 @@ pub(crate) struct Relay {
     /// writes the marker at the next packet's end): asking never waits on
     /// its write.
     asked: Arc<AtomicBool>,
+    /// A second connection was waiting when the first was taken: both were
+    /// refused ([`admit`]).
+    contested: Arc<AtomicBool>,
+}
+
+/// Takes the listener's one connection, or `None` when another was already
+/// waiting behind it: the driver's cannot be told from the other, so both
+/// are refused, as Kerno's SSH tunnel does with its one-shot port
+/// (`Tunnel::forward_once`, D-161). Another local process that connects
+/// before the driver does takes the slot; the driver's connect then fails,
+/// so the theft is noticed, and that process holds a raw pipe to the
+/// database listener, where it must still log in.
+pub(crate) fn admit(listener: &TcpListener) -> io::Result<Option<TcpStream>> {
+    let (client, _) = listener.accept()?;
+    listener.set_nonblocking(true)?;
+    let second = listener.accept();
+    listener.set_nonblocking(false)?;
+    match second {
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            client.set_nonblocking(false)?;
+            Ok(Some(client))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,22 +216,30 @@ impl Relay {
             asked: Arc::new(AtomicBool::new(false)),
             server: server_shutdown,
             taken: Arc::new(AtomicBool::new(false)),
+            contested: Arc::new(AtomicBool::new(false)),
         };
         let (shared, client_slot) = (relay.upstream.clone(), relay.client.clone());
         let (redirected, accepted) = (relay.redirected.clone(), relay.accepted.clone());
         let (closed, taken) = (relay.closed.clone(), relay.taken.clone());
-        let asked = relay.asked.clone();
+        let (asked, contested) = (relay.asked.clone(), relay.contested.clone());
         std::thread::Builder::new()
             .name("kerno-oracle-relay".into())
             .spawn(move || {
                 // One connection, then the listener is gone. A driver that
                 // never comes leaves this thread waiting until the session
                 // drops the relay (`close` connects to wake it).
-                let Ok((client, _)) = listener.accept() else {
-                    return;
-                };
+                let admitted = admit(&listener);
                 taken.store(true, Ordering::Release);
                 drop(listener);
+                let client = match admitted {
+                    Ok(Some(client)) => client,
+                    Ok(None) => {
+                        contested.store(true, Ordering::Release);
+                        let _ = server.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 if closed.load(Ordering::Acquire) {
                     return;
                 }
@@ -263,11 +300,24 @@ impl Relay {
             // the request at its next packet's end.
             Err(std::sync::TryLockError::WouldBlock) => {
                 self.asked.store(true, Ordering::Release);
-                // Once more: the thread may have let go just before the
-                // request was left for it.
-                match self.upstream.try_lock() {
-                    Ok(guard) if self.asked.swap(false, Ordering::AcqRel) => guard,
-                    _ => return Ok(()),
+                // The thread may let go right after its last look at the
+                // request, and the client sends nothing more while its call
+                // waits: the request would then be lost (review of K89). So
+                // it is tried again for a bounded while, never waiting on
+                // the network: a thread stuck in a write keeps the lock, and
+                // the grace closes the connection then.
+                let mut tries = 0;
+                loop {
+                    match self.upstream.try_lock() {
+                        Ok(guard) if self.asked.swap(false, Ordering::AcqRel) => break guard,
+                        // The thread took the request itself.
+                        Ok(_) => return Ok(()),
+                        Err(_) if tries < INTERRUPT_TRIES => {
+                            tries += 1;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return Ok(()),
+                    }
                 }
             }
         };
@@ -303,6 +353,12 @@ impl Relay {
     /// Whether the server redirected the connection away from the relay.
     pub fn redirected(&self) -> bool {
         self.redirected.load(Ordering::Acquire)
+    }
+
+    /// Whether two local connections reached the relay's port and both
+    /// were refused ([`admit`]).
+    pub fn contested(&self) -> bool {
+        self.contested.load(Ordering::Acquire)
     }
 
     /// Closes both sockets: the driver's call returns at once (its
@@ -735,6 +791,38 @@ mod tests {
             assert!(relay.redirected(), "{follow}");
             relay.close();
         }
+    }
+
+    /// The relay's port takes one connection; when a second is already
+    /// waiting behind it, both are refused, as the SSH tunnel's one-shot port
+    /// does (D-161: another local program racing the driver).
+    #[test]
+    fn a_second_waiting_connection_refuses_both() {
+        use std::io::Read as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut first = TcpStream::connect(address).unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        // The kernel queues a connection once the handshake's last packet is
+        // in, a moment after `connect` returns on loopback.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(admit(&listener).unwrap().is_none(), "a contested port");
+        for stream in [&mut first, &mut second] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut byte = [0u8; 1];
+            assert!(
+                matches!(stream.read(&mut byte), Ok(0) | Err(_)),
+                "a refused connection stays open"
+            );
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _alone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(
+            admit(&listener).unwrap().is_some(),
+            "one connection is taken"
+        );
     }
 
     /// The narrow lengths of the connect negotiation, then the wide ones

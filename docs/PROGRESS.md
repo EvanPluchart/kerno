@@ -2537,3 +2537,14 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Open for the owner: a `sql_variant` cell is filtered and written back as a string (its base type changes), and
   `N'é'` in a Japanese-collation `varchar` is stored as `e` by the server, silently (D-160).
 
+## 2026-11-30 — K89: what the review of Oracle's driver left open (D-161)
+
+- A Stop no longer throws away the user's open transaction: past the 3 s grace a waiting statement keeps its
+  connection, Kerno says once that Oracle has not stopped it yet and how to disconnect, and says it again when
+  the statement ran to its end; without a transaction open the connection is replaced as before.
+- A statement cancelled inside the user's transaction says whether its changes stayed there, from the
+  transaction's undo records, or that Kerno cannot tell without the right to read them.
+- The relay's local port refuses both connections when a second one is waiting, as the SSH tunnel's does.
+- Kerno's own PL/SQL runs compiled under `SYS` and its SQL names Oracle's views under `SYS`: a schema holding a
+  `SYS` package, `DBMS_OUTPUT`, `DBMS_LOB`, `DUAL`, `ALL_ERRORS` or `V$SESSION` of its own no longer reaches them.
+- Tests: 2 unit tests and 2 server tests new, 1 server test widened; each seen failing under its mutation.

@@ -172,6 +172,14 @@ pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Li
         Err(_) if relay.as_ref().is_some_and(|relay| relay.redirected()) => {
             return Err(redirect_refused(params));
         }
+        Err(_) if relay.as_ref().is_some_and(|relay| relay.contested()) => {
+            return Err(Error::Connect(
+                "another program on this computer connected to the local port Kerno opened \
+                 for this connection, at the same moment as Oracle's driver: Kerno refused \
+                 both. Connect again"
+                    .into(),
+            ));
+        }
         Err(error) => return Err(error),
     };
     Ok(Link { conn, relay })

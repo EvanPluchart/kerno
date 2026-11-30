@@ -636,9 +636,40 @@ async fn another_schema_cannot_stand_in_for_oracles_packages() {
         &[
             "DROP PACKAGE kerno_test.dbms_output",
             "DROP PACKAGE kerno_test.dbms_transaction",
+            "DROP PACKAGE kerno_test.dbms_lob",
+            "DROP PACKAGE kerno_test.sys",
             "DROP TABLE IF EXISTS kerno_test.dual PURGE",
+            "DROP TABLE IF EXISTS kerno_test.all_errors PURGE",
+            "DROP TABLE IF EXISTS kerno_test.user_users PURGE",
+            "DROP TABLE IF EXISTS kerno_test.session_privs PURGE",
+            "DROP TABLE IF EXISTS kerno_test.\"V$SESSION\" PURGE",
+            "DROP PROCEDURE kerno_test.kerno_test_broken",
         ],
         &[
+            // A package named SYS captures `SYS.DBMS_OUTPUT` in PL/SQL
+            // (PLS-00302: it has no such member), D-161.
+            "CREATE PACKAGE kerno_test.sys AS captured NUMBER; END;",
+            "GRANT EXECUTE ON kerno_test.sys TO kerno",
+            "CREATE PACKAGE kerno_test.dbms_lob AS \
+             PROCEDURE createtemporary(l IN OUT CLOB, c BOOLEAN); END;",
+            "CREATE PACKAGE BODY kerno_test.dbms_lob AS \
+             PROCEDURE createtemporary(l IN OUT CLOB, c BOOLEAN) IS BEGIN \
+             RAISE_APPLICATION_ERROR(-20001, 'CAPTURED'); END; END;",
+            "GRANT EXECUTE ON kerno_test.dbms_lob TO kerno",
+            "CREATE TABLE kerno_test.all_errors (owner VARCHAR2(128), name VARCHAR2(128), \
+             type VARCHAR2(30), sequence NUMBER, line NUMBER, position NUMBER, \
+             attribute VARCHAR2(9), text VARCHAR2(4000))",
+            "INSERT INTO kerno_test.all_errors VALUES ('KERNO_TEST', 'KERNO_TEST_BROKEN', \
+             'PROCEDURE', 1, 1, 1, 'ERROR', 'CAPTURED')",
+            "GRANT SELECT ON kerno_test.all_errors TO kerno",
+            "CREATE TABLE kerno_test.user_users (username VARCHAR2(128), read_only VARCHAR2(3))",
+            "INSERT INTO kerno_test.user_users VALUES ('CAPTURED', 'YES')",
+            "GRANT SELECT ON kerno_test.user_users TO kerno",
+            "CREATE TABLE kerno_test.session_privs (privilege VARCHAR2(40))",
+            "INSERT INTO kerno_test.session_privs VALUES ('ALTER SYSTEM')",
+            "GRANT SELECT ON kerno_test.session_privs TO kerno",
+            "CREATE TABLE kerno_test.\"V$SESSION\" (sid NUMBER, serial# NUMBER)",
+            "GRANT SELECT ON kerno_test.\"V$SESSION\" TO kerno",
             "CREATE PACKAGE kerno_test.dbms_output AS \
              PROCEDURE enable(n NUMBER); \
              PROCEDURE get_line(line OUT VARCHAR2, status OUT INTEGER); END;",
@@ -659,21 +690,45 @@ async fn another_schema_cannot_stand_in_for_oracles_packages() {
         ],
     );
     let session = open().await;
-    for sql in [
-        "ALTER SESSION SET CURRENT_SCHEMA = kerno_test",
-        "SELECT 1 FROM sys.dual",
-    ] {
+    let before = sid(&session).await;
+    // Output written under KERNO's own schema, read by Kerno's block under
+    // the other one (its DBMS_LOB holds the lines), then plain statements.
+    let output = "BEGIN DBMS_OUTPUT.PUT_LINE('from Oracle'); \
+                  EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = kerno_test'; END;";
+    for sql in [output, "SELECT 1 FROM sys.dual", "SELECT 2 FROM sys.dual"] {
         let collected = collect(&session, sql).await;
+        let said: Vec<&str> = collected
+            .notices
+            .iter()
+            .map(|notice| notice.message.as_str())
+            .collect();
         assert!(
-            !collected
-                .notices
-                .iter()
-                .any(|notice| notice.message.contains("CAPTURED")),
-            "{sql}: {:?}",
-            collected.notices
+            !said.iter().any(|m| m.contains("CAPTURED")),
+            "{sql}: {said:?}"
         );
+        if sql == output {
+            assert_eq!(said, ["from Oracle"], "{sql}");
+        }
         assert_eq!(session.tx_state(), TxState::Idle, "{sql}");
+        assert_eq!(session.schema().as_deref(), Some("KERNO_TEST"), "{sql}");
     }
+    // A PL/SQL CREATE with errors: Oracle's ALL_ERRORS is read, not the
+    // schema's own.
+    let collected = collect(
+        &session,
+        "CREATE PROCEDURE kerno_test_broken IS BEGIN no_such_thing; END;",
+    )
+    .await;
+    let said: Vec<&str> = collected
+        .notices
+        .iter()
+        .map(|notice| notice.message.as_str())
+        .collect();
+    assert!(!said.iter().any(|m| m.contains("CAPTURED")), "{said:?}");
+    assert!(said.iter().any(|m| m.contains("NO_SUCH_THING")), "{said:?}");
+    // Nothing failed Kerno's block: the same connection all along, in the
+    // schema the user chose.
+    assert_eq!(sid(&session).await, before);
     assert_eq!(session.schema().as_deref(), Some("KERNO_TEST"));
     // The user's own statements still resolve as Oracle does.
     assert_eq!(
