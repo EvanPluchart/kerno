@@ -151,40 +151,237 @@ async fn the_marker_stops_a_large_fetch() {
     session.close().await;
 }
 
-/// A statement of several megabytes is sent in many packets: after a Stop
-/// while it is under way the session answers the next statement, whatever
-/// the server made of it. That the marker waits for a packet's end is the
-/// relay's unit test (`a_marker_waits_for_the_packet_the_client_is_sending`):
-/// this one does not tell the two apart (a marker written inside a packet
-/// still passed it once, D-155).
+/// Which way bytes went through the [`Tee`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    ToServer,
+    ToClient,
+}
+
+/// What a [`Tee`] read, in the order it read it.
+type TeeLog = Arc<std::sync::Mutex<Vec<(Way, Vec<u8>)>>>;
+
+/// A TCP tee between Kerno's relay and the server: it forwards both ways
+/// as it reads, and keeps what it read, in the order it was read (review of
+/// K89: the server takes a marker written inside a packet as well as one
+/// between two, so only the bytes themselves prove where it was written).
+struct Tee {
+    port: u16,
+    log: TeeLog,
+}
+
+impl Tee {
+    fn start() -> Tee {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = TeeLog::default();
+        let shared = log.clone();
+        std::thread::spawn(move || {
+            // The session's one connection (no reopen in these tests).
+            let Ok((client, _)) = listener.accept() else {
+                return;
+            };
+            let server = std::net::TcpStream::connect(("127.0.0.1", testing::port(ORA))).unwrap();
+            let pump = |mut from: std::net::TcpStream, mut to: std::net::TcpStream, way: Way| {
+                let log = shared.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    loop {
+                        let read = match from.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => read,
+                        };
+                        log.lock().unwrap().push((way, buffer[..read].to_vec()));
+                        if to.write_all(&buffer[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                })
+            };
+            pump(
+                client.try_clone().unwrap(),
+                server.try_clone().unwrap(),
+                Way::ToServer,
+            );
+            pump(server, client, Way::ToClient);
+        });
+        Tee { port, log }
+    }
+
+    /// The packets the relay sent the server, read with a framer of the
+    /// test's own: 2-byte lengths until the server's `ACCEPT` (type 2) went
+    /// the other way, 4-byte after. Panics on a length or a type no TNS
+    /// stream has: a marker written inside a packet shifts every length
+    /// after it.
+    fn packets_to_server(&self) -> Vec<(u8, Vec<u8>)> {
+        let log = self.log.lock().unwrap();
+        let (mut packets, mut pending, mut wide) = (Vec::new(), Vec::<u8>::new(), false);
+        let mut answer = Vec::<u8>::new();
+        for (way, bytes) in log.iter() {
+            if *way == Way::ToClient {
+                // The server's answers before its accept: narrow packets.
+                if !wide {
+                    answer.extend(bytes);
+                    while answer.len() >= 8 {
+                        let length = usize::from(u16::from_be_bytes([answer[0], answer[1]]));
+                        if answer.len() < length {
+                            break;
+                        }
+                        wide |= answer[4] == 2;
+                        answer.drain(..length);
+                    }
+                }
+                continue;
+            }
+            pending.extend(bytes);
+            while pending.len() >= 8 {
+                let length = match wide {
+                    true => u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]])
+                        as usize,
+                    false => usize::from(u16::from_be_bytes([pending[0], pending[1]])),
+                };
+                let kind = pending[4];
+                assert!(
+                    (8..=2 * 1024 * 1024).contains(&length) && [1, 6, 12, 14].contains(&kind),
+                    "packet {} to the server: length {length}, type {kind}: the stream is \
+                     misframed (wide {wide})",
+                    packets.len()
+                );
+                if pending.len() < length {
+                    break;
+                }
+                packets.push((kind, pending[8..length].to_vec()));
+                pending.drain(..length);
+            }
+        }
+        assert!(
+            pending.is_empty(),
+            "{} bytes left after the last packet",
+            pending.len()
+        );
+        packets
+    }
+
+    /// How many bytes went to the server so far.
+    fn sent(&self) -> usize {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .filter(|(way, _)| *way == Way::ToServer)
+            .map(|(_, bytes)| bytes.len())
+            .sum()
+    }
+
+    /// How many interrupt markers (type 12, data `1 0 3`) went to the server.
+    fn interrupts(&self) -> usize {
+        self.packets_to_server()
+            .iter()
+            .filter(|(kind, data)| *kind == 12 && data.as_slice() == [1, 0, 3])
+            .count()
+    }
+}
+
+/// A Stop while a statement of several megabytes is sent, in many packets:
+/// every byte the server got is whole TNS packets, the marker one of them
+/// (the tee's own framer reads the stream); the session is the same one
+/// after, its connection never replaced; and a CLOB the statement writes
+/// is either absent or whole, never torn (review of K89: the test before
+/// passed with a marker written inside a packet, the connection dropped and
+/// a new one opened in its place).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_while_a_large_statement_is_sent_leaves_the_session_usable() {
+async fn a_stop_while_a_large_statement_is_sent_writes_the_marker_between_packets() {
     if !ready() {
         return;
     }
-    let session = open().await;
-    let comment = "x".repeat(32 * 1024 * 1024);
-    let sql = format!("BEGIN NULL; /* {comment} */ END;");
+    let _table = Scratch::new(
+        &["DROP TABLE IF EXISTS kerno_test.kerno_test_lob PURGE"],
+        &["CREATE TABLE kerno_test.kerno_test_lob (round NUMBER PRIMARY KEY, body CLOB)"],
+    );
+    let tee = Tee::start();
+    let params = ConnectParams {
+        port: tee.port,
+        ..testing::params(ORA)
+    };
+    let session = connect(&params).await.expect("connect through the tee");
+    let before = sid(&session).await;
+    // 64 pieces of 32,000 characters, each piece its own: 2 MB of text,
+    // after a comment of 12 MB, so that the Stops land while it is sent.
+    let piece = |n: usize| -> String {
+        let seed = format!("{n:05}abcdefghijklmnopqrstuvwxyz");
+        seed.chars().cycle().take(32_000).collect()
+    };
+    let pieces = 64;
+    let comment = "x".repeat(12 * 1024 * 1024);
+    let expected: String = (0..pieces).map(piece).collect();
+    let block = |round: u64| -> String {
+        let mut sql =
+            format!("DECLARE c CLOB; BEGIN /* {comment} */ DBMS_LOB.CREATETEMPORARY(c, TRUE);\n");
+        for n in 0..pieces {
+            sql.push_str(&format!(
+                "DBMS_LOB.WRITEAPPEND(c, 32000, '{}');\n",
+                piece(n)
+            ));
+        }
+        sql.push_str(&format!(
+            "INSERT INTO kerno_test.kerno_test_lob VALUES ({round}, c); END;"
+        ));
+        sql
+    };
     let mut outcomes = Vec::new();
-    for delay in [1u64, 2, 3, 5, 8, 13] {
-        let mut execution = exec::run(session.clone(), sql.clone(), RowLimit::All);
-        // The run starts on the session's thread; the statement is then
-        // being written to the relay.
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        session.cancel().await.unwrap();
-        let (result, _) = ended(&mut execution).await;
-        outcomes.push(format!("{delay} ms: {result:?}"));
+    // Stops each time the tee has seen another 2 MB of the statement go by
+    // (the relay is then in the middle of sending it), six in a statement,
+    // the first one later in each round.
+    for round in 0..12u64 {
+        let sql = block(round);
+        let base = tee.sent();
+        let mut execution = exec::run(session.clone(), sql, RowLimit::All);
+        let start = Instant::now();
+        let first = (round as usize % 4) * 512 * 1024;
+        for stop in 0..6 {
+            let mark = base + first + stop * 2 * 1024 * 1024;
+            while tee.sent() < mark && start.elapsed() < Duration::from_secs(30) {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            session.cancel().await.unwrap();
+        }
+        let delay = first;
+        let (result, notices) = ended(&mut execution).await;
+        outcomes.push(format!("after {} MB: {result:?}", delay >> 20));
         assert!(
             matches!(result, Ok(()) | Err(Error::Cancelled)),
-            "{outcomes:?}"
+            "{outcomes:?} {notices:?}"
         );
-        assert_eq!(
-            one(&session, "SELECT 'usable' FROM dual").await.as_deref(),
-            Some("usable"),
-            "{outcomes:?}"
+        assert!(
+            !notices.iter().any(|n| n.contains("opened a new one")),
+            "the connection was replaced: {outcomes:?} {notices:?}"
         );
+        assert_eq!(sid(&session).await, before, "{outcomes:?}");
+        // Absent, or whole.
+        let length = seen(&format!(
+            "SELECT MAX(TO_CHAR(DBMS_LOB.GETLENGTH(body))) FROM kerno_test.kerno_test_lob \
+             WHERE round = {round}"
+        ));
+        if let Some(length) = length {
+            assert_eq!(length, expected.len().to_string(), "{outcomes:?}");
+            let stored: String = system()
+                .query_row(
+                    &format!("SELECT body FROM kerno_test.kerno_test_lob WHERE round = {round}"),
+                    &[],
+                )
+                .unwrap()
+                .get::<String>(0)
+                .unwrap();
+            assert!(stored == expected, "round {round}: a torn CLOB");
+        }
     }
     eprintln!("{outcomes:?}");
+    // Every byte the server got is whole packets, the markers among them.
+    let markers = tee.interrupts();
+    assert!(
+        outcomes.iter().any(|o| o.contains("Cancelled")) && markers > 0,
+        "no Stop reached the statement ({markers} markers): {outcomes:?}"
+    );
     session.close().await;
 }
 
@@ -222,6 +419,79 @@ async fn a_stop_racing_the_natural_end_fails_nothing_after() {
     session.close().await;
 }
 
+/// A Stop racing the natural end of a write, for each way of stopping (the
+/// marker for KERNO, `CANCEL SQL` for a user who may): the write is either
+/// committed and said done, or undone and said cancelled; the next
+/// statement runs at once, in the same session, and nothing is left open
+/// (review of K89: a break that came after the end landed on Kerno's own
+/// block, its commit, or the user's next statement).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_racing_a_write_commits_it_or_undoes_it() {
+    if !ready() {
+        return;
+    }
+    let _objects = Scratch::new(
+        &[
+            "DROP USER IF EXISTS kerno_test_racer CASCADE",
+            "DROP TABLE IF EXISTS kerno_test.kerno_test_race PURGE",
+        ],
+        &[
+            "CREATE USER kerno_test_racer IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION, ALTER SYSTEM TO kerno_test_racer",
+            "CREATE TABLE kerno_test.kerno_test_race (id NUMBER PRIMARY KEY, n NUMBER)",
+            "INSERT INTO kerno_test.kerno_test_race VALUES (1, 0)",
+            "GRANT SELECT, UPDATE ON kerno_test.kerno_test_race TO kerno_test_racer",
+            "GRANT SELECT ON analytics.big_table TO kerno_test_racer",
+        ],
+    );
+    let stored = || {
+        seen("SELECT TO_CHAR(n) FROM kerno_test.kerno_test_race WHERE id = 1")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // A write of a tenth of a second or so, so that the Stops below fall
+    // during it, at its end and after.
+    let write = "UPDATE kerno_test.kerno_test_race SET n = n + 1 WHERE id = 1 \
+                 AND (SELECT COUNT(*) FROM analytics.big_table a CROSS JOIN analytics.big_table b \
+                 WHERE a.id <= 200 AND b.id <= 5000 AND a.id + b.id < 0) = 0";
+    for user in ["kerno", "kerno_test_racer"] {
+        let session = open_as(user).await;
+        let before = sid(&session).await;
+        let timed = Instant::now();
+        collect(&session, write).await;
+        let took = timed.elapsed();
+        let mut expected = stored();
+        let mut cancelled = 0;
+        for round in 0..40u32 {
+            let mut execution = exec::run(session.clone(), write.into(), RowLimit::All);
+            // From two thirds of its time to a third past its end.
+            tokio::time::sleep(took * (80 + round) / 120).await;
+            session.cancel().await.unwrap();
+            let (result, notices) = ended(&mut execution).await;
+            match &result {
+                Ok(()) => expected += 1,
+                Err(Error::Cancelled) => cancelled += 1,
+                Err(error) => panic!("{user} round {round}: {error:?} {notices:?}"),
+            }
+            assert_eq!(
+                one(&session, "SELECT 'clean' FROM dual").await.as_deref(),
+                Some("clean"),
+                "{user} round {round}"
+            );
+            assert_eq!(sid(&session).await, before, "{user} round {round}");
+            assert_eq!(
+                session.tx_state(),
+                kerno_core::TxState::Idle,
+                "{user} round {round}"
+            );
+            assert_eq!(stored(), expected, "{user} round {round}: {result:?}");
+        }
+        eprintln!("{user}: {cancelled} of 40 cancelled (the write takes {took:?})");
+        session.close().await;
+    }
+}
+
 /// A statement that waits (`DBMS_SESSION.SLEEP`, a row lock) reads the
 /// marker only when the wait ends: past the grace, Kerno closes the
 /// connection and opens a new one, and says so.
@@ -250,9 +520,7 @@ async fn a_wait_is_cut_and_the_connection_replaced() {
         "{took:?}"
     );
     assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("was waiting on the server")),
+        notices.iter().any(|n| n.contains("had not stopped")),
         "{notices:?}"
     );
     let new = sid(&session).await;
@@ -335,8 +603,74 @@ async fn cancel_sql_stops_waits_for_a_user_who_may() {
     session.close().await;
 }
 
+/// This process's open files and threads.
+#[cfg(unix)]
+fn handles() -> (usize, usize) {
+    let files = std::fs::read_dir("/dev/fd").map_or(0, |dir| dir.count());
+    let threads = match std::fs::read_dir("/proc/self/task") {
+        Ok(dir) => dir.count(),
+        // macOS: one line per thread after the header.
+        Err(_) => std::process::Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .map_or(0, |out| {
+                String::from_utf8_lossy(&out.stdout).lines().count() - 1
+            }),
+    };
+    (files, threads)
+}
+
+/// Two hundred sessions opened, used, stopped and closed, half of them
+/// dropped without `close`: no thread, socket or relay is left behind
+/// (review of K89: three threads and three sockets per session).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hundred_sessions_leave_nothing_behind() {
+    if !ready() {
+        return;
+    }
+    // One session first, so that what stays for the whole run (the
+    // runtime's threads, the driver's statics) is counted before.
+    open().await.close().await;
+    let settle = || async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handles()
+    };
+    let before = settle().await;
+    for round in 0..200 {
+        let session = open().await;
+        assert_eq!(
+            one(&session, "SELECT 'x' FROM dual").await.as_deref(),
+            Some("x")
+        );
+        if round % 3 == 0 {
+            session.cancel().await.unwrap();
+        }
+        if round % 2 == 0 {
+            session.close().await;
+        }
+        drop(session);
+        // Paced: the server's listener counts its processes late, and a
+        // burst of connections gets ORA-12516 (seen beside the other tests).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut after = settle().await;
+    for _ in 0..20 {
+        if after.0 <= before.0 + 4 && after.1 <= before.1 + 2 {
+            break;
+        }
+        after = settle().await;
+    }
+    assert!(
+        after.0 <= before.0 + 4 && after.1 <= before.1 + 2,
+        "files and threads before {before:?}, after {after:?}"
+    );
+}
+
 /// Fifty statements of every kind through the relay give what a direct
-/// connection of oracledb's gives.
+/// connection of oracledb's gives, and so do a hundred thousand rows
+/// fetched in thousands of packets (review of K89: the fifty small results
+/// alone let a relay that changed a byte of a large read pass).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fifty_statements_through_the_relay_match_a_direct_connection() {
     if !ready() {
@@ -355,6 +689,11 @@ async fn fifty_statements_through_the_relay_match_a_direct_connection() {
             3 => format!("SELECT name FROM shop.products WHERE id = {n}"),
             _ => format!("SELECT SUM(quantity) FROM shop.order_items WHERE order_id <= {n}"),
         })
+        .chain([
+            "SELECT id, hash, username, TO_CHAR(amount), TO_CHAR(day, 'YYYY-MM-DD') \
+             FROM analytics.big_table WHERE id <= 100000 ORDER BY id"
+                .to_string(),
+        ])
         .collect();
     for sql in &statements {
         let relayed = rows(&session, sql).await;
@@ -366,7 +705,8 @@ async fn fifty_statements_through_the_relay_match_a_direct_connection() {
                 .collect();
             straight.push(cells);
         }
-        assert_eq!(relayed, straight, "{sql}");
+        assert!(!relayed.is_empty(), "{sql}");
+        assert!(relayed == straight, "{sql}: the relayed rows differ");
     }
     session.close().await;
 }

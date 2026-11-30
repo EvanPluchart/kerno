@@ -148,7 +148,10 @@ pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Li
                     params.host, params.port
                 ))
             })?;
-        let relay = Relay::start(address, options.timeout).map_err(|error| {
+        // Through an SSH tunnel a listener's redirect is refused: the driver
+        // would connect to the address it names itself, outside the tunnel.
+        let follow_redirect = params.tunnel.is_none();
+        let relay = Relay::start(address, options.timeout, follow_redirect).map_err(|error| {
             let error = if error.kind() == std::io::ErrorKind::TimedOut {
                 format!(
                     "no answer from {}:{} after {} s",
@@ -164,8 +167,25 @@ pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Li
         let (ip, port) = (relay.address.ip().to_string(), relay.address.port());
         (Some(Arc::new(relay)), ip, port)
     };
-    let conn = open_direct(params, (host, port))?;
+    let conn = match open_direct(params, (host, port)) {
+        Ok(conn) => conn,
+        Err(_) if relay.as_ref().is_some_and(|relay| relay.redirected()) => {
+            return Err(redirect_refused(params));
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Link { conn, relay })
+}
+
+/// A listener's redirect, refused through an SSH tunnel (review of K89).
+fn redirect_refused(params: &ConnectParams) -> Error {
+    Error::Connect(format!(
+        "the listener at {}:{} sent the connection to another address (a redirect, as a RAC \
+         SCAN listener or a shared server does), which Kerno does not follow through an SSH \
+         tunnel: the driver would connect to it directly, outside the tunnel. Connect \
+         through the tunnel to the database's own listener instead",
+        params.host, params.port
+    ))
 }
 
 /// Connects the driver itself to `host:port` (the relay, or the server

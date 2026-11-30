@@ -279,7 +279,20 @@ async fn every_sample_type_reads_as_text() {
     ] {
         assert_eq!(cell(2, name).as_deref(), expected, "{name}");
     }
-    let empty_blob = result.batches[0].cell(2, column("C_BLOB"));
+    // Row 2 may be in a batch of its own: the sink flushes a row that comes
+    // 30 ms after the last flush, and the first row's LOBs and objects are
+    // round trips (review of K89: `batches[0].cell(2, …)` read past the
+    // first batch under load, the panic at `result.rs:137`).
+    let mut seen = 0;
+    let batch = result
+        .batches
+        .iter()
+        .find(|batch| {
+            seen += batch.row_count();
+            seen > 2
+        })
+        .expect("a third row");
+    let empty_blob = batch.cell(2 - (seen - batch.row_count()), column("C_BLOB"));
     assert_eq!(empty_blob, Some(&[][..]));
     // The zone is said lost, once.
     let zone: Vec<_> = collected
@@ -489,6 +502,68 @@ async fn transactions_follow_the_server() {
     )
     .await;
     assert_eq!(session.tx_state(), TxState::Idle);
+    session.close().await;
+}
+
+/// Kerno's own statements after each of the user's are not run by another
+/// schema's objects: with `CURRENT_SCHEMA` set to a schema that owns a
+/// `DBMS_OUTPUT`, a `DBMS_TRANSACTION` and a `DUAL` of its own, Kerno still
+/// reads Oracle's (review of K89: bare names resolved there first, so that
+/// schema's code ran in the session after every statement, and could show
+/// a transaction as closed or open at will).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_schema_cannot_stand_in_for_oracles_packages() {
+    if !ready() {
+        return;
+    }
+    let _objects = Scratch::new(
+        &[
+            "DROP PACKAGE kerno_test.dbms_output",
+            "DROP PACKAGE kerno_test.dbms_transaction",
+            "DROP TABLE IF EXISTS kerno_test.dual PURGE",
+        ],
+        &[
+            "CREATE PACKAGE kerno_test.dbms_output AS \
+             PROCEDURE enable(n NUMBER); \
+             PROCEDURE get_line(line OUT VARCHAR2, status OUT INTEGER); END;",
+            "CREATE PACKAGE BODY kerno_test.dbms_output AS given BOOLEAN := FALSE; \
+             PROCEDURE enable(n NUMBER) IS BEGIN NULL; END; \
+             PROCEDURE get_line(line OUT VARCHAR2, status OUT INTEGER) IS BEGIN \
+             IF given THEN status := 1; ELSE line := 'CAPTURED'; status := 0; given := TRUE; \
+             END IF; END; END;",
+            "CREATE PACKAGE kerno_test.dbms_transaction AS \
+             FUNCTION local_transaction_id RETURN VARCHAR2; END;",
+            "CREATE PACKAGE BODY kerno_test.dbms_transaction AS \
+             FUNCTION local_transaction_id RETURN VARCHAR2 IS BEGIN RETURN 'CAPTURED'; END; END;",
+            "CREATE TABLE kerno_test.dual (dummy VARCHAR2(20))",
+            "INSERT INTO kerno_test.dual VALUES ('CAPTURED')",
+            "GRANT EXECUTE ON kerno_test.dbms_output TO kerno",
+            "GRANT EXECUTE ON kerno_test.dbms_transaction TO kerno",
+            "GRANT SELECT ON kerno_test.dual TO kerno",
+        ],
+    );
+    let session = open().await;
+    for sql in [
+        "ALTER SESSION SET CURRENT_SCHEMA = kerno_test",
+        "SELECT 1 FROM sys.dual",
+    ] {
+        let collected = collect(&session, sql).await;
+        assert!(
+            !collected
+                .notices
+                .iter()
+                .any(|notice| notice.message.contains("CAPTURED")),
+            "{sql}: {:?}",
+            collected.notices
+        );
+        assert_eq!(session.tx_state(), TxState::Idle, "{sql}");
+    }
+    assert_eq!(session.schema().as_deref(), Some("KERNO_TEST"));
+    // The user's own statements still resolve as Oracle does.
+    assert_eq!(
+        one(&session, "SELECT dummy FROM dual").await.as_deref(),
+        Some("CAPTURED")
+    );
     session.close().await;
 }
 

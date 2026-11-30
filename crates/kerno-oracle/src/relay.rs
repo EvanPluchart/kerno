@@ -143,6 +143,12 @@ pub(crate) struct Relay {
     accepted: Arc<AtomicBool>,
     /// Closed by Kerno: a connection that comes after is not relayed.
     closed: Arc<AtomicBool>,
+    /// The server's socket, shut down by [`Relay::close`] without the lock
+    /// the forwarding thread holds while it writes (it may wait there on a
+    /// server that stopped reading: review of K89).
+    server: TcpStream,
+    /// The listener took its one connection: nothing is left to wake.
+    taken: Arc<AtomicBool>,
     /// An interrupt asked while the forwarding thread held the stream (it
     /// writes the marker at the next packet's end): asking never waits on
     /// its write.
@@ -158,11 +164,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Relay {
     /// Connects to `upstream` (so that a refused port or a timeout is the
     /// system's own error), then listens on 127.0.0.1 for the driver's one
-    /// connection and relays it there.
-    pub fn start(upstream: SocketAddr, timeout: Duration) -> io::Result<Relay> {
+    /// connection and relays it there. `follow_redirect`: whether a
+    /// listener's `REDIRECT` reaches the driver, which then connects to the
+    /// address it names on its own, past the relay; through an SSH tunnel it
+    /// would leave the tunnel, so it is refused there ([`Relay::redirected`]).
+    pub fn start(
+        upstream: SocketAddr,
+        timeout: Duration,
+        follow_redirect: bool,
+    ) -> io::Result<Relay> {
         let server = TcpStream::connect_timeout(&upstream, timeout)?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
+        let server_shutdown = server.try_clone()?;
         let relay = Relay {
             address,
             upstream: Arc::new(Mutex::new(None)),
@@ -171,10 +185,12 @@ impl Relay {
             accepted: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             asked: Arc::new(AtomicBool::new(false)),
+            server: server_shutdown,
+            taken: Arc::new(AtomicBool::new(false)),
         };
         let (shared, client_slot) = (relay.upstream.clone(), relay.client.clone());
         let (redirected, accepted) = (relay.redirected.clone(), relay.accepted.clone());
-        let closed = relay.closed.clone();
+        let (closed, taken) = (relay.closed.clone(), relay.taken.clone());
         let asked = relay.asked.clone();
         std::thread::Builder::new()
             .name("kerno-oracle-relay".into())
@@ -185,6 +201,7 @@ impl Relay {
                 let Ok((client, _)) = listener.accept() else {
                     return;
                 };
+                taken.store(true, Ordering::Release);
                 drop(listener);
                 if closed.load(Ordering::Acquire) {
                     return;
@@ -209,7 +226,13 @@ impl Relay {
                     .spawn(move || {
                         to_server(client_read, &forward_shared, &forward_accepted, &asked)
                     });
-                to_client(server, client_write, &accepted, &redirected);
+                to_client(
+                    server,
+                    client_write,
+                    &accepted,
+                    &redirected,
+                    follow_redirect,
+                );
                 // The server side ended: so does the client's.
                 if let Some(client) = lock(&client_slot).as_ref() {
                     let _ = client.shutdown(Shutdown::Both);
@@ -224,6 +247,14 @@ impl Relay {
     pub fn interrupt(&self) -> Result<(), Unavailable> {
         if self.redirected.load(Ordering::Acquire) {
             return Err(Unavailable::Redirected);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Unavailable::Closed);
+        }
+        if !self.accepted.load(Ordering::Acquire) {
+            // Still connecting: nothing runs yet, and a marker there, in
+            // the wide form, would break the connect (review of K89).
+            return Ok(());
         }
         let mut guard = match self.upstream.try_lock() {
             Ok(guard) => guard,
@@ -243,10 +274,6 @@ impl Relay {
         let Some(upstream) = guard.as_mut() else {
             return Err(Unavailable::Closed);
         };
-        if !self.accepted.load(Ordering::Acquire) {
-            // Still connecting: nothing runs yet.
-            return Ok(());
-        }
         if upstream.framer.at_boundary() {
             upstream
                 .server
@@ -280,16 +307,22 @@ impl Relay {
 
     /// Closes both sockets: the driver's call returns at once (its
     /// connection is then dead), the server ends the statement on its own.
+    /// Never waits: the forwarding thread may hold the stream's lock in a
+    /// write the server does not read (review of K89), so the socket is
+    /// shut down through a clone of its own, and the thread lets go.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(upstream) = lock(&self.upstream).take() {
-            let _ = upstream.server.shutdown(Shutdown::Both);
+        let _ = self.server.shutdown(Shutdown::Both);
+        if let Ok(mut upstream) = self.upstream.try_lock() {
+            upstream.take();
         }
         if let Some(client) = lock(&self.client).as_ref() {
             let _ = client.shutdown(Shutdown::Both);
         }
         // Wake a listener nobody connected to.
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
+        if !self.taken.load(Ordering::Acquire) {
+            let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
+        }
     }
 }
 
@@ -317,7 +350,10 @@ fn to_server(
         let Some(upstream) = guard.as_mut() else {
             break;
         };
-        if accepted.load(Ordering::Acquire) {
+        // Before the server's `ACCEPT` nothing runs and no marker is
+        // written (2-byte lengths: Kerno's 4-byte marker would break them).
+        let accepted = accepted.load(Ordering::Acquire);
+        if accepted {
             upstream.framer.widen();
         }
         let mut at = 0;
@@ -335,7 +371,7 @@ fn to_server(
                 break;
             }
             at += part;
-            if asked.swap(false, Ordering::AcqRel) {
+            if accepted && asked.swap(false, Ordering::AcqRel) {
                 upstream.pending = true;
             }
             if upstream.pending && upstream.framer.at_boundary() {
@@ -365,6 +401,7 @@ fn to_client(
     mut client: TcpStream,
     accepted: &AtomicBool,
     redirected: &AtomicBool,
+    follow_redirect: bool,
 ) {
     let mut framer = Framer::default();
     let mut buffer = vec![0u8; 64 * 1024];
@@ -386,7 +423,16 @@ fn to_client(
                         // From now on both sides use 4-byte lengths; the
                         // client reads this packet before it sends again.
                         Some(ACCEPT) => accepted.store(true, Ordering::Release),
-                        Some(REDIRECT) => redirected.store(true, Ordering::Release),
+                        Some(REDIRECT) => {
+                            redirected.store(true, Ordering::Release);
+                            if !follow_redirect {
+                                // Nothing of it reaches the driver, which
+                                // would connect past the tunnel.
+                                let _ = server.shutdown(Shutdown::Both);
+                                let _ = client.shutdown(Shutdown::Both);
+                                return;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -499,7 +545,8 @@ mod tests {
     fn a_marker_waits_for_the_packet_the_client_is_sending() {
         use std::io::{Read as _, Write as _};
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let relay = Relay::start(server.local_addr().unwrap(), Duration::from_secs(5)).unwrap();
+        let relay =
+            Relay::start(server.local_addr().unwrap(), Duration::from_secs(5), true).unwrap();
         let mut client = TcpStream::connect(relay.address).unwrap();
         let (mut upstream, _) = server.accept().unwrap();
         upstream
@@ -555,6 +602,139 @@ mod tests {
         upstream.read_exact(&mut rest).unwrap();
         assert_eq!(&rest[300..], &INTERRUPT);
         relay.close();
+    }
+
+    /// A relay, its server side and its driver side, connected.
+    fn relayed(follow_redirect: bool) -> (Relay, TcpStream, TcpStream) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let relay = Relay::start(
+            server.local_addr().unwrap(),
+            Duration::from_secs(5),
+            follow_redirect,
+        )
+        .unwrap();
+        let client = TcpStream::connect(relay.address).unwrap();
+        let (upstream, _) = server.accept().unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (relay, upstream, client)
+    }
+
+    /// A Stop asked while the driver is still connecting writes nothing,
+    /// then or later: the connect's packets have 2-byte lengths, and a marker
+    /// there breaks it (review of K89: a Stop asked while the forwarding
+    /// thread held the stream was written after the CONNECT packet).
+    #[test]
+    fn no_marker_before_the_server_accepts() {
+        use std::io::{Read as _, Write as _};
+        let (relay, mut upstream, mut client) = relayed(true);
+        while lock(&relay.upstream).is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let held = relay.upstream.lock().unwrap();
+        relay.interrupt().unwrap();
+        drop(held);
+        let connect = packet(1, 60, false);
+        client.write_all(&connect).unwrap();
+        let mut got = vec![0u8; 60];
+        upstream.read_exact(&mut got).unwrap();
+        assert_eq!(got, connect);
+        let mut more = [0u8; 1];
+        assert!(upstream.read(&mut more).is_err(), "a marker in the connect");
+        // Nor after the accept: the ask was not kept for later.
+        upstream.write_all(&packet(ACCEPT, 8, false)).unwrap();
+        let mut accept = [0u8; 8];
+        client.read_exact(&mut accept).unwrap();
+        let data = packet(6, 100, true);
+        client.write_all(&data).unwrap();
+        let mut got = vec![0u8; 100];
+        upstream.read_exact(&mut got).unwrap();
+        assert!(upstream.read(&mut more).is_err(), "a stale marker");
+        assert!(!relay.take_sent());
+    }
+
+    /// `close` returns at once even while the forwarding thread is stuck in
+    /// a write to a server that stopped reading, holding the stream's lock
+    /// (review of K89: it waited on that lock, a Tokio worker with it, for as
+    /// long as the system kept the dead connection).
+    #[test]
+    fn close_never_waits_on_a_server_that_stopped_reading() {
+        use std::io::{Read as _, Write as _};
+        let (relay, mut upstream, mut client) = relayed(true);
+        upstream.write_all(&packet(ACCEPT, 8, false)).unwrap();
+        let mut accept = [0u8; 8];
+        client.read_exact(&mut accept).unwrap();
+        // The server reads nothing more: the driver's large request fills
+        // every buffer and the forwarding thread waits in its write.
+        let writer = std::thread::spawn(move || {
+            let data = packet(6, 1024 * 1024, true);
+            for _ in 0..64 {
+                if client.write_all(&data).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            relay.upstream.try_lock().is_err(),
+            "the forwarding thread is not waiting in its write"
+        );
+        let relay = Arc::new(relay);
+        let (done, closed) = std::sync::mpsc::channel();
+        let closing = relay.clone();
+        std::thread::spawn(move || {
+            closing.close();
+            let _ = done.send(());
+        });
+        assert!(
+            closed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "close waited"
+        );
+        assert_eq!(relay.interrupt(), Err(Unavailable::Closed));
+        writer.join().unwrap();
+        drop(upstream);
+    }
+
+    /// A listener's `REDIRECT` reaches the driver on plain TCP (it then
+    /// connects to the address named, past the relay), and never through an
+    /// SSH tunnel, where that address would be reached outside the tunnel
+    /// (review of K89): the driver's connection is closed instead.
+    #[test]
+    fn a_redirect_is_refused_through_a_tunnel() {
+        use std::io::{Read as _, Write as _};
+        let address = b"(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.9)(PORT=1521))\0(CONNECT_DATA=)";
+        let mut redirect = packet(REDIRECT, 10, false);
+        redirect[8..10].copy_from_slice(&(address.len() as u16).to_be_bytes());
+        let mut data = (8 + 2 + address.len() as u16).to_be_bytes().to_vec();
+        data.extend([0, 0, 6, 0, 0, 0, 0, 0]);
+        data.extend(address);
+        let mut answer = redirect.clone();
+        answer.extend(&data);
+        for follow in [true, false] {
+            let (relay, mut upstream, mut client) = relayed(follow);
+            client.write_all(&packet(1, 60, false)).unwrap();
+            let mut connect = vec![0u8; 60];
+            upstream.read_exact(&mut connect).unwrap();
+            upstream.write_all(&answer).unwrap();
+            let mut got = vec![0u8; answer.len()];
+            match follow {
+                true => {
+                    client.read_exact(&mut got).unwrap();
+                    assert_eq!(got, answer);
+                }
+                false => assert_eq!(
+                    client.read(&mut got).ok(),
+                    Some(0),
+                    "the redirect reached the driver"
+                ),
+            }
+            assert!(relay.redirected(), "{follow}");
+            relay.close();
+        }
     }
 
     /// The narrow lengths of the connect negotiation, then the wide ones

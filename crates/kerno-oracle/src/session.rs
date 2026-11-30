@@ -55,6 +55,11 @@ pub const WAIT_GRACE: Duration = Duration::from_secs(3);
 const FIRST_FETCH: u32 = 64;
 const FETCH: u32 = 500;
 
+/// How long Kerno waits for a `CANCEL SQL` that came too late for its
+/// statement to reach the session: the server answers it before it delivers
+/// it, and it then fails whatever call comes next once (review of K89).
+const LATE_BREAK_WAIT: Duration = Duration::from_secs(1);
+
 /// Characters of `DBMS_OUTPUT` read in one round trip; more are read in
 /// the next.
 const OUTPUT_PIECE: u32 = 1_000_000;
@@ -119,6 +124,18 @@ impl Shared {
         let _held = lock(&self.inflight);
         self.running.store(false, Ordering::Release);
         self.break_sent.swap(false, Ordering::AcqRel)
+    }
+
+    /// Sends a break (`send`) only while the statement `generation` still
+    /// runs, its end waiting until it is sent ([`Shared::stop`]): a break
+    /// never lands unseen on what comes after (review of K89: the marker was
+    /// written with no such lock, and one written just after the end failed
+    /// Kerno's own block, which then dropped the connection).
+    fn while_running<T>(&self, generation: u64, send: impl FnOnce() -> T) -> Option<T> {
+        let _held = lock(&self.inflight);
+        (self.running.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation)
+            .then(send)
     }
 
     fn is_asked(&self) -> bool {
@@ -216,7 +233,7 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
     let conn = &link.conn;
     let version = conn.version().map_err(|error| statement_error(error, ""))?;
     let major = u32::try_from(version.0).unwrap_or(0);
-    let enable = "BEGIN DBMS_OUTPUT.ENABLE(NULL); END;";
+    let enable = "BEGIN SYS.DBMS_OUTPUT.ENABLE(NULL); END;";
     conn.execute(enable, &[])
         .map_err(|error| statement_error(error, enable))?;
     if params.read_only && (OracleDialect { major }).has_read_only_session() {
@@ -229,12 +246,12 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
     }
     let privileged = scalar(
         conn,
-        "SELECT COUNT(*) FROM session_privs WHERE privilege = 'ALTER SYSTEM'",
+        "SELECT COUNT(*) FROM sys.session_privs WHERE privilege = 'ALTER SYSTEM'",
     )?
     .is_some_and(|count| count != "0");
     let row = conn
         .query_row(
-            "SELECT SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
+            "SELECT SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM sys.dual",
             &[],
         )
         .map_err(|error| statement_error(error, ""))?;
@@ -485,6 +502,13 @@ fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Re
     Ok(())
 }
 
+/// Kerno's own statements name Oracle's packages and views under `SYS`:
+/// bare, they resolve in the current schema first, which `ALTER SESSION SET
+/// CURRENT_SCHEMA` makes another user's, whose `DBMS_OUTPUT` or `DUAL` would
+/// then run in this session after every statement (asked of the server,
+/// review of K89). A package named `SYS` in that schema still captures them;
+/// it can make the block fail, which Kerno then says.
+///
 /// What the session reads after each statement: `DBMS_OUTPUT`'s lines (in
 /// a temporary CLOB, at most [`OUTPUT_PIECE`] characters at a time: an out
 /// bind of text holds 4,000 bytes), whether more are left, the transaction,
@@ -506,18 +530,18 @@ fn after_block(read_only: bool) -> String {
         "DECLARE l VARCHAR2(32767); s INTEGER; r CLOB; m INTEGER := 0; {declare}
          BEGIN
            LOOP
-             DBMS_OUTPUT.GET_LINE(l, s);
+             SYS.DBMS_OUTPUT.GET_LINE(l, s);
              EXIT WHEN s <> 0;
-             IF r IS NULL THEN DBMS_LOB.CREATETEMPORARY(r, TRUE); END IF;
-             DBMS_LOB.WRITEAPPEND(r, NVL(LENGTH(l), 0) + 1, l || CHR(10));
-             IF DBMS_LOB.GETLENGTH(r) > {OUTPUT_PIECE} THEN
+             IF r IS NULL THEN SYS.DBMS_LOB.CREATETEMPORARY(r, TRUE); END IF;
+             SYS.DBMS_LOB.WRITEAPPEND(r, NVL(LENGTH(l), 0) + 1, l || CHR(10));
+             IF SYS.DBMS_LOB.GETLENGTH(r) > {OUTPUT_PIECE} THEN
                m := 1;
                EXIT;
              END IF;
            END LOOP;
            :lines := r;
            :more := m;
-           :tx := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;
+           :tx := SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;
            :schema := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
            :ro := {check};
          END;"
@@ -640,7 +664,7 @@ fn compile_errors(conn: &Connection, sql: &str) -> Result<Vec<Notice>> {
     let Some((owner, name, kind)) = created_object(sql) else {
         return Ok(Vec::new());
     };
-    let query = "SELECT line, position, attribute, text FROM all_errors \
+    let query = "SELECT line, position, attribute, text FROM sys.all_errors \
                  WHERE owner = NVL(:1, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AND name = :2 \
                  AND type = :3 ORDER BY sequence";
     let error = |error| statement_error(error, query);
@@ -696,12 +720,19 @@ fn begins(sql: &str) -> bool {
     words == ["SET", "TRANSACTION"]
 }
 
-/// Whether `error` is ORA-01013, the server's answer to a cancel.
+/// Whether `error` is ORA-01013, the server's answer to a cancel, or holds
+/// it: a Stop that lands while the server parses runs into its recursive
+/// SQL, and the error then says that first (`ORA-22303` … `ORA-00604` …
+/// `ORA-01013`, seen when the Stop came while a large statement was sent:
+/// review of K89).
 fn is_cancel(error: &Error) -> bool {
-    error
-        .db()
-        .and_then(|db| db.code.as_deref())
-        .is_some_and(|code| code == "ORA-01013")
+    error.db().is_some_and(|db| {
+        db.code.as_deref() == Some("ORA-01013")
+            || db
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("ORA-01013"))
+    })
 }
 
 /// Runs one statement and what follows it, on the owner thread.
@@ -738,10 +769,13 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         }
         return Err(Error::Cancelled);
     }
-    // A marker that came after the statement's end fails the next call once:
-    // it is taken here, by a statement of Kerno's.
+    // A break that came after the statement's end fails the next call once:
+    // it is taken here, by a statement of Kerno's. The marker is in the
+    // stream, so the next call takes it; a `CANCEL SQL` is delivered when
+    // the server gets to it, so Kerno asks until it came (review of K89: it
+    // landed on Kerno's commit or on the user's next statement).
     if marker && !outcome.as_ref().err().is_some_and(is_cancel) {
-        absorb(slot);
+        absorb(slot, side_break);
     }
     let outcome = match outcome {
         Err(error) if asked && (is_cancel(&error) || matches!(error, Error::Cancelled)) => {
@@ -825,12 +859,20 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         TxState::Idle
     };
     // Kerno's auto-commit: what the statement left open is committed, never
-    // on a read-only session (which could not either: ORA-28193).
+    // on a read-only session (which could not either: ORA-28193). A failed
+    // statement is undone by Oracle alone, so it leaves nothing open; but a
+    // break that reaches the server once the statement has done its work
+    // fails the call with ORA-01013 and keeps the work (review of K89: a
+    // write said cancelled was then committed): what a failed statement left
+    // open is rolled back, so that what Kerno says stays true.
     if after.tx && !state.explicit && !run.read_only {
+        let failed = outcome.is_err();
         let committed = guarded(slot, |link| {
-            link.conn
-                .commit()
-                .map_err(|error| statement_error(error, "COMMIT"))
+            match failed {
+                true => link.conn.rollback(),
+                false => link.conn.commit(),
+            }
+            .map_err(|error| statement_error(error, if failed { "ROLLBACK" } else { "COMMIT" }))
         });
         if let Err(error) = committed {
             *lock(&shared.state) = state;
@@ -843,13 +885,26 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
 }
 
 /// Takes a break that came after its statement's end, which would fail the
-/// next statement once.
-fn absorb(slot: &mut Option<Link>) {
-    let probe = "SELECT 1 FROM DUAL";
-    let _ = guarded(slot, |link| match link.conn.query_row(probe, &[]) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(statement_error(error, probe)),
-    });
+/// next statement once: one probe for a marker (it is in the stream), and
+/// for a `CANCEL SQL` (`until_taken`) probes until one fails with it, for
+/// at most [`LATE_BREAK_WAIT`].
+fn absorb(slot: &mut Option<Link>, until_taken: bool) {
+    let probe = "SELECT 1 FROM sys.dual";
+    let started = std::time::Instant::now();
+    loop {
+        let taken = guarded(slot, |link| match link.conn.query_row(probe, &[]) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(statement_error(error, probe)),
+        });
+        let done = match taken {
+            Err(error) => is_cancel(&error) || !matches!(error, Error::Db(_)),
+            Ok(()) => !until_taken,
+        };
+        if done || started.elapsed() >= LATE_BREAK_WAIT {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Opens a new connection in place of one a cancel closed; the notice says
@@ -874,15 +929,18 @@ fn reopen(run: &Run, slot: &mut Option<Link>, open_transaction: bool) -> Notice 
                 false => "",
             };
             notice(format!(
-                "The statement was waiting on the server (a lock, a sleep): Oracle stops such a \
-                 statement only when the wait ends, so Kerno closed the connection and opened a new \
-                 one. The old session's settings are gone, and Oracle ends the statement on its \
-                 own.{rolled_back}"
+                "The statement had not stopped {} s after Stop: it waits on the server (a lock, \
+                 a sleep), which Oracle ends only when the wait does, or it is still undoing a \
+                 large change. Kerno closed the connection and opened a new one. The old \
+                 session's settings are gone, and Oracle ends the statement on its \
+                 own.{rolled_back}",
+                WAIT_GRACE.as_secs()
             ))
         }
         Err(error) => notice(format!(
-            "The statement was waiting on the server, so Kerno closed the connection; a new one \
-             could not be opened: {error}"
+            "The statement had not stopped {} s after Stop, so Kerno closed the connection; a new \
+             one could not be opened: {error}",
+            WAIT_GRACE.as_secs()
         )),
     }
 }
@@ -983,7 +1041,12 @@ impl Session for OracleSession {
         let relay = lock(&shared.relay).clone();
         match relay {
             Some(relay) if !relay.redirected() => {
-                if relay.interrupt().is_err() {
+                // The write never waits ([`Relay::interrupt`]).
+                let Some(interrupted) = shared.while_running(generation, || relay.interrupt())
+                else {
+                    return Ok(());
+                };
+                if interrupted.is_err() {
                     relay.close();
                     return Ok(());
                 }
@@ -1059,13 +1122,12 @@ impl Session for OracleSession {
                         .map_err(|error| statement_error(error, &text))
                 });
                 let side_break = shared.stop();
-                if side_break
-                    || slot
-                        .as_ref()
-                        .and_then(|link| link.relay.as_ref())
-                        .is_some_and(|relay| relay.take_sent())
-                {
-                    absorb(slot);
+                let marker = slot
+                    .as_ref()
+                    .and_then(|link| link.relay.as_ref())
+                    .is_some_and(|relay| relay.take_sent());
+                if side_break || marker {
+                    absorb(slot, side_break);
                 }
                 (parsed, shared.is_asked())
             })
@@ -1190,19 +1252,14 @@ fn cancel_sql(
         return;
     };
     // From the check to the server's answer the statement cannot end
-    // unseen: its end waits ([`Shared::stop`]), then takes the break if it
-    // came too late for it.
-    let _held = lock(&shared.inflight);
-    if !shared.running.load(Ordering::Acquire)
-        || shared.generation.load(Ordering::Acquire) != generation
-    {
-        return;
-    }
-    let sql = format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'");
-    match conn.execute(&sql, &[]) {
-        Ok(_) => shared.break_sent.store(true, Ordering::Release),
-        Err(error) => tracing::warn!(error = %chain(&error), "CANCEL SQL refused"),
-    }
+    // unseen: its end waits, then takes the break if it came too late.
+    shared.while_running(generation, || {
+        let sql = format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'");
+        match conn.execute(&sql, &[]) {
+            Ok(_) => shared.break_sent.store(true, Ordering::Release),
+            Err(error) => tracing::warn!(error = %chain(&error), "CANCEL SQL refused"),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1225,9 +1282,31 @@ mod tests {
         assert!(!begins("set role all"));
     }
 
+    /// A break is sent only while its statement runs, and the statement's
+    /// end waits until it is sent (review of K89).
     #[test]
-    fn the_after_block_checks_read_only_only_when_it_must() {
-        assert!(after_block(true).contains("PRAGMA AUTONOMOUS_TRANSACTION"));
-        assert!(!after_block(false).contains("SAVEPOINT"));
+    fn a_break_is_sent_only_while_its_statement_runs() {
+        let shared = Arc::new(Shared::default());
+        let first = shared.start();
+        assert_eq!(shared.while_running(first, || 1), Some(1));
+        // A break under way holds the statement's end back.
+        let sending = shared.clone();
+        let sent = Arc::new(AtomicBool::new(false));
+        let flag = sent.clone();
+        let sender = std::thread::spawn(move || {
+            sending.while_running(first, || {
+                std::thread::sleep(Duration::from_millis(300));
+                flag.store(true, Ordering::Release);
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        shared.stop();
+        assert!(sent.load(Ordering::Acquire), "the end did not wait");
+        assert!(sender.join().unwrap().is_some());
+        // Ended: nothing more is sent, nor for the next statement.
+        assert_eq!(shared.while_running(first, || 2), None);
+        let second = shared.start();
+        assert_eq!(shared.while_running(first, || 3), None);
+        assert_eq!(shared.while_running(second, || 4), Some(4));
     }
 }

@@ -149,7 +149,7 @@ impl Dialect for OracleDialect {
 
     // O3: Oracle keeps no level a statement can read back cheaply.
     fn isolation_sql(&self) -> &'static str {
-        "SELECT 'READ COMMITTED' FROM dual"
+        "SELECT 'READ COMMITTED' FROM sys.dual"
     }
 
     /// Oracle has no `BEGIN` (it opens a PL/SQL block): `SET TRANSACTION`

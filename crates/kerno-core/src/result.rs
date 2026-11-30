@@ -133,6 +133,10 @@ impl RowBatch {
     /// Panics if `row` or `column` is out of range.
     pub fn cell(&self, row: usize, column: usize) -> Option<&[u8]> {
         assert!(column < self.columns, "column {column} out of range");
+        // A row of a later batch asked of this one reads past the NULL bitmap
+        // or, worse, a cell of another column (review of K89): said plainly.
+        let rows = self.row_count();
+        assert!(row < rows, "row {row} out of range ({rows} in this batch)");
         let index = row * self.columns + column;
         if self.nulls[index / 64] & (1 << (index % 64)) != 0 {
             return None;
@@ -469,6 +473,20 @@ mod tests {
         builder.push_text("a");
         store.push(builder.finish());
         store.cell(1, 0);
+    }
+
+    /// A row of a later batch asked of the first one (what the Oracle test
+    /// of K89 did once its first row came alone, after the sink's 30 ms
+    /// flush): said as a row out of range, not as a NULL bitmap read past
+    /// its end (review of K89).
+    #[test]
+    #[should_panic(expected = "row 2 out of range (1 in this batch)")]
+    fn a_batch_says_which_row_is_not_in_it() {
+        let mut builder = BatchBuilder::new(40);
+        for _ in 0..40 {
+            builder.push_text("a");
+        }
+        builder.finish().cell(2, 5);
     }
 
     /// What a batch of `cells` cells and `data` bytes must hold, no more.

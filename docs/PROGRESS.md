@@ -2496,3 +2496,18 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Tests: 14 UI tests against `kerno-mssql` (twelve in `ui_tests/mssql.rs`, one of them on four engines, one each
   in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, two driver tests (a Stop before
   the start, test data inserted) and unit tests; 41 mutations, each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).
+
+## 2026-11-30 — Review of K89: Oracle's relay and Stop attacked on the server (D-159)
+
+- The `result.rs:137` panic was a test reading row 2 of the first batch when the sink had flushed row 0 alone;
+  a batch now says which row is not in it.
+- Stop: both breaks are sent only while their statement runs, a late `CANCEL SQL` is waited for, a write that a
+  late break failed is rolled back rather than committed, and ORA-01013 under ORA-00604 is read as a cancel;
+  proved by a race of 80 Stops across a write's end.
+- The relay: `close` never waits on a server that stopped reading, no marker before the server accepts, a
+  redirect refused through an SSH tunnel; a tee proves against the server that every marker lands between two
+  packets, and that a CLOB written during a Stop is absent or whole.
+- Kerno's own statements name Oracle's packages under `SYS`: another schema's `DBMS_OUTPUT` no longer runs
+  after every statement once `CURRENT_SCHEMA` names it.
+- Tests: 19 unit tests in the driver (3 new, 1 removed), 23 integration tests (3 new, 2 rewritten), 1 new core
+  unit test; each seen failing under its mutation.
