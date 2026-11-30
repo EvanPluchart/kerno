@@ -31,6 +31,10 @@ use crate::navigator::actions::{ToolEntry, ToolGroups};
 use crate::navigator::view::Navigator;
 use crate::state::AppState;
 
+/// The empty sidebar's hint: no list of engines, which named three of seven
+/// (review of K89 O4, D-166).
+pub const EMPTY_HINT: &str = "Add a database server or a SQLite file to browse it and run queries.";
+
 /// What a sidebar menu is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {
@@ -1159,7 +1163,7 @@ impl Render for Sidebar {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Add a PostgreSQL, MySQL or MariaDB server to browse it and run queries."),
+                                .child(EMPTY_HINT),
                         )
                         .child(
                             h_flex().child(
@@ -1167,7 +1171,9 @@ impl Render for Sidebar {
                                     .primary()
                                     .small()
                                     .label("New connection")
-                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewConnection), cx)),
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(NewConnection), cx)
+                                    }),
                             ),
                         ),
                 )

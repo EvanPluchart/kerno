@@ -603,6 +603,15 @@ pub(crate) fn oracle_acts(tokens: &[(TokenKind, &str)]) -> Option<String> {
             Some(this.to_lowercase())
         } else if this == "NEXTVAL" {
             Some("nextval".into())
+        } else if this == "EXTERNAL" && punct(at + 1, "(") {
+            // An inline external table: its log file is written on the
+            // server, its PREPROCESSOR runs a program (review of K89 O4,
+            // D-166).
+            Some("an inline external table".into())
+        } else if this == "EXTERNAL" && name(at + 1).is_some_and(|next| next == "MODIFY") {
+            // An external table's directory and files changed for one
+            // query: the server reads and writes where it names (seen).
+            Some("an external table's MODIFY".into())
         } else if kind == TokenKind::QuotedIdent && punct(at + 1, "(") {
             Some("a quoted function name".into())
         } else {
@@ -2081,6 +2090,43 @@ mod tests {
             F,
             T,
         ),
+        // An inline external table writes its log file on the server (seen
+        // on kerno-oracle) and its PREPROCESSOR runs a program there; only
+        // 23ai's read-only session stops it (review of K89 O4, D-166).
+        (
+            "SELECT * FROM EXTERNAL ((a NUMBER) TYPE oracle_loader \
+             DEFAULT DIRECTORY d LOCATION ('f.csv')) x",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT * FROM t WHERE a IN (SELECT a FROM external\n((a NUMBER) \
+             TYPE oracle_loader DEFAULT DIRECTORY d LOCATION ('f')))",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT external FROM t", Select, F, F, T),
+        // The query-time override moves where it reads and logs (seen).
+        (
+            "SELECT count(*) FROM ext EXTERNAL MODIFY (DEFAULT DIRECTORY d \
+             LOCATION ('f.csv') REJECT LIMIT UNLIMITED)",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT * FROM shop.ext x external /* c */ modify (LOCATION ('g'))",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT external, modify FROM t", Select, F, F, T),
         (
             "SELECT dburitype('/SHOP/T').getclob() FROM dual",
             Select,

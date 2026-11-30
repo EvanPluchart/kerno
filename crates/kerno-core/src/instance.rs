@@ -150,6 +150,13 @@ pub fn unsaved_connection(url: &ParsedUrl) -> (SavedConnection, Secrets) {
     }
     config.database = url.database.clone();
     config.options = url.options.clone();
+    // A URL never opens an administrative connection (Oracle's SYSDBA or
+    // SYSOPER: every right at once) without the user seeing it: `kerno
+    // <url>` connects with no dialog, so the role is left out; the dialog's
+    // paste shows it in its Role menu (review of K89 O4, D-166).
+    if url.engine == Engine::Oracle {
+        config.options.remove("role");
+    }
     if let Some(mode) = url.tls_mode {
         config.tls.mode = mode;
     }
@@ -195,6 +202,18 @@ pub fn same_target(saved: &ConnectionConfig, url: &ConnectionConfig) -> bool {
         && saved.port == url.port
         && saved.user == url.user
         && database(saved) == database(url)
+        // What else names the target or the rights: Oracle's SID and role,
+        // SQL Server's instance (review of K89 O4, D-166).
+        && ["sid", "role", "instance"].iter().all(|key| {
+            let option = |config: &ConnectionConfig| {
+                config
+                    .options
+                    .get(*key)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            };
+            option(saved) == option(url)
+        })
 }
 
 #[cfg(test)]
@@ -319,6 +338,21 @@ mod tests {
         let mut empty = url("postgres://u@h");
         empty.database = Some(String::new());
         assert!(same_target(&empty, &url("postgres://u@h")));
+        // Another SID or instance is another database; a saved
+        // administrative connection is not what a URL without a role opens,
+        // and a URL's role is left out (review of K89 O4, D-166).
+        let sid = url("jdbc:oracle:thin:@h:1521:ONE");
+        assert!(same_target(&sid, &url("jdbc:oracle:thin:@h:1521:one")));
+        assert!(!same_target(&sid, &url("jdbc:oracle:thin:@h:1521:TWO")));
+        assert!(!same_target(
+            &url("sqlserver://u@h/d?instance=A"),
+            &url("sqlserver://u@h/d?instance=B")
+        ));
+        let plain = url("oracle://sys@h:1521/FREEPDB1?role=sysdba");
+        assert!(!plain.options.contains_key("role"));
+        let mut sysdba = plain.clone();
+        sysdba.options.insert("role".into(), "sysdba".into());
+        assert!(!same_target(&sysdba, &plain));
         // Through a tunnel, "localhost" is another machine.
         let mut tunnelled = saved.clone();
         tunnelled.ssh = Some(serde_json::from_str(r#"{"host": "bastion", "user": "u"}"#).unwrap());

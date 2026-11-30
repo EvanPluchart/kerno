@@ -500,6 +500,20 @@ impl Kerno {
         if !target.saved.config.engine.is_sql() {
             return Err(not_sql(target.saved.config.engine));
         }
+        // AS SYSDBA or SYSOPER is every right at once: no read-only session
+        // or guard bounds it (review of K89 O4, D-166).
+        if let Some(role) = (target.saved.config.engine == Engine::Oracle)
+            .then(|| target.saved.config.options.get("role"))
+            .flatten()
+            .filter(|role| !role.trim().is_empty())
+        {
+            return Err(Failure::Failed(format!(
+                "“{}” connects as {}, an administrative connection with every right: the \
+                 command line and kerno mcp do not open it. Use a connection without a Role.",
+                target.saved.config.name,
+                role.trim().to_uppercase()
+            )));
+        }
         let mut config = target.saved.config.clone();
         config.read_only |= !write;
         let driver = drivers
@@ -1731,6 +1745,40 @@ mod tests {
                 .find("oracle://kerno@db.example:1521/FREEPDB1")
                 .is_ok()
         );
+    }
+
+    /// An Oracle connection opened AS SYSDBA or SYSOPER holds every right at
+    /// once, which no read-only session or guard of Kerno's bounds: the
+    /// command line and `kerno mcp` refuse it before anything connects,
+    /// saved or named by a URL (review of K89 O4, D-166).
+    #[tokio::test]
+    async fn an_administrative_oracle_connection_is_refused() {
+        let mut saved = SavedConnection {
+            id: "o".into(),
+            config: ConnectionConfig {
+                name: "Sys".into(),
+                host: "db.example".into(),
+                ..ConnectionConfig::new(Engine::Oracle)
+            },
+        };
+        saved.config.options.insert("role".into(), "SysDba".into());
+        let kerno = kerno(vec![saved]);
+        let target = kerno.find("Sys").unwrap();
+        match kerno
+            .connect(&[], &target, Secrets::default(), false, None)
+            .await
+        {
+            Err(Failure::Failed(text)) => {
+                assert!(text.contains("administrative connection"), "{text}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("opened"),
+        }
+        // A URL's role is left out (`instance::unsaved_connection`).
+        let url = kerno
+            .find("oracle://sys@other.example:1521/FREEPDB1?role=sysoper")
+            .unwrap();
+        assert!(!url.saved.config.options.contains_key("role"));
     }
 
     /// Oracle (K89): the statement Kerno reads is the one the server runs,

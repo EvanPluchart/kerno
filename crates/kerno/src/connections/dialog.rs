@@ -80,6 +80,16 @@ enum DatabaseList {
     Failed(Explained),
 }
 
+/// The CA file's placeholder: Oracle's driver adds the file to the public
+/// authorities it trusts, the others use it alone (D-155; review of K89 O4,
+/// D-166).
+fn ca_placeholder(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Oracle => "Public authorities; a file here is added to them",
+        _ => "System trust store when empty",
+    }
+}
+
 /// The Database field's placeholder: PostgreSQL always opens a database.
 fn database_placeholder(engine: Engine) -> &'static str {
     match engine {
@@ -402,7 +412,7 @@ impl ConnectionDialog {
         let user = text(&form.user, user_placeholder(form.engine));
         let database = text(&form.database, database_placeholder(form.engine));
         let file = text(&form.file, "~/data/shop.db");
-        let ca_file = text(&form.ca_file, "System trust store when empty");
+        let ca_file = text(&form.ca_file, ca_placeholder(form.engine));
         let cert_file = text(&form.cert_file, "Client certificate (optional)");
         let key_file = text(&form.key_file, "Client key (optional)");
         let ssh_host = text(&form.ssh_host, "bastion.example.com");
@@ -717,6 +727,10 @@ impl ConnectionDialog {
         });
         let placeholder = user_placeholder(form.engine);
         i.user.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+        let placeholder = ca_placeholder(form.engine);
+        i.ca_file.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)
         });
         if i.options.read(cx).value().as_ref() != form.options {
@@ -2819,6 +2833,17 @@ fn plain_markdown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of K89 O4 (D-166): Oracle's CA file is added to the public
+    /// authorities, not used alone, and the placeholder says so; the empty
+    /// sidebar names no short list of engines. Mutations: one placeholder
+    /// for every engine, the old three-engine hint.
+    #[test]
+    fn the_ca_placeholder_and_the_empty_hint_say_what_is_true() {
+        assert!(ca_placeholder(Engine::Oracle).contains("added to them"));
+        assert!(ca_placeholder(Engine::Postgres).contains("System trust store"));
+        assert!(!crate::sidebar::EMPTY_HINT.contains("MariaDB"));
+    }
 
     /// K21: the URL example follows the engine, scheme and standard port.
     #[test]

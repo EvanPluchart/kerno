@@ -2952,6 +2952,99 @@ fn a_running_statement_is_cancelled_and_the_window_stays_usable(cx: &mut TestApp
     }
 }
 
+/// "Disconnect this tab" (D-163), given to every engine, on the servers
+/// whose Stop always works, so reached here without the wait: in a manual
+/// transaction, under a running statement, it frees the tab at once,
+/// commits nothing, leaves no statement running on the server and keeps
+/// the other tab's session; the tab runs again after (review of K89 O4,
+/// D-166).
+#[gpui_kit::test]
+fn disconnecting_a_tab_commits_nothing_and_leaves_nothing_running(cx: &mut TestAppContext) {
+    for (engine, slow) in [
+        (
+            Engine::Postgres,
+            "select pg_sleep(60) as kerno_ui_disconnect",
+        ),
+        (Engine::MySql, "select sleep(60) as kerno_ui_disconnect"),
+        (Engine::MariaDb, "select sleep(60) as kerno_ui_disconnect"),
+    ] {
+        if !testing::available(engine) {
+            return;
+        }
+        let (cleanup, setup) = match engine {
+            Engine::Postgres => (
+                "DROP SCHEMA IF EXISTS kerno_ui_cut CASCADE",
+                vec![
+                    "CREATE SCHEMA kerno_ui_cut",
+                    "CREATE TABLE kerno_ui_cut.entries (id int PRIMARY KEY)",
+                ],
+            ),
+            _ => (
+                "DROP DATABASE IF EXISTS kerno_ui_cut",
+                vec![
+                    "CREATE DATABASE kerno_ui_cut",
+                    "CREATE TABLE kerno_ui_cut.entries (id INT PRIMARY KEY)",
+                ],
+            ),
+        };
+        let _scratch = Scratch::new(engine, &[cleanup], &setup);
+        let app = connected_as(
+            cx,
+            ConnectionConfig {
+                auto_commit: Some(false),
+                ..testing::config(engine)
+            },
+        );
+        // Another tab, its own session, its own open transaction.
+        app.run_in_new_tab(
+            cx,
+            "insert into kerno_ui_cut.entries values (2)",
+            "secondary-enter",
+        );
+        app.wait_until(cx, "the other tab's insert", |app, cx| !app.running(cx));
+        app.run_in_new_tab(
+            cx,
+            &format!("insert into kerno_ui_cut.entries values (1);\n{slow};\n"),
+            "secondary-shift-enter",
+        );
+        app.wait_until(cx, "the sleep to start", |app, cx| {
+            app.running(cx) && running_on_server(engine, "kerno_ui_disconnect")
+        });
+        let tab = app.tab(cx);
+        let started = std::time::Instant::now();
+        cx.update(|cx| tab.update(cx, |tab, cx| tab.disconnect_tab(cx)));
+        app.wait_until(cx, "the tab to be free", |app, cx| !app.running(cx));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{engine:?}: {:?}",
+            started.elapsed()
+        );
+        app.wait_until(cx, "the server's statement to end", |_, _| {
+            !running_on_server(engine, "kerno_ui_disconnect")
+        });
+        assert_eq!(
+            on_server(engine, "SELECT count(*) FROM kerno_ui_cut.entries"),
+            "0",
+            "{engine:?}: nothing committed"
+        );
+        // The other tab still holds its transaction, and commits it.
+        app.press(cx, &["ctrl-shift-tab"]);
+        app.click(cx, "tab-commit");
+        app.wait_until(cx, "the other tab's commit", |_, _| {
+            on_server(engine, "SELECT count(*) FROM kerno_ui_cut.entries") == "1"
+        });
+        // The disconnected tab runs again, on a new connection.
+        app.press(cx, &["ctrl-tab"]);
+        assert_eq!(app.tab(cx), tab, "{engine:?}");
+        app.press(cx, &["secondary-a"]);
+        app.type_text(cx, "select 7 as seven");
+        app.press(cx, &["secondary-enter"]);
+        app.wait_until(cx, "the next statement", |app, cx| {
+            app.outcomes(cx) == ["1 rows"] && !app.running(cx)
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn a_tab_without_an_open_connection_says_what_to_do(cx: &mut TestAppContext) {
     let app = open(cx, memory_storage());
