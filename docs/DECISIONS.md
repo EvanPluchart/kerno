@@ -4457,6 +4457,73 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-165 — Saved tasks written as a file by a project, and run from the command line (K91; 2026-11-30)
+
+A user drives Kerno from an AI agent: the project's install writes Kerno's saved tasks as a J15 file and imports
+it. Two failures came back (2026-11-30, second hand, two screens; no name, path or value of his is in the
+repository), and a request for the command line.
+
+- **"A MySQL option is on for PostgreSQL" was found, not guessed.** Three angles were checked. The window: no
+  MySQL-only option is shown or set on PostgreSQL (`ScriptOptions::new` and `RestoreOptions::new` set each field
+  per engine). The command a task builds at the defaults: no MySQL flag on PostgreSQL. The file: every field a
+  file leaves out took `serde`'s one default for every engine, and three of them differ from the dialogs':
+  `ScriptOptions::no_beep` (`default = "yes"`, MySQL's), `BackupOptions::format` (`sql`; the dialog gives
+  PostgreSQL `custom`) and `RestoreOptions::single_transaction` (`false`; the dialog gives PostgreSQL `true`);
+  a backup's `engine` block had to carry its tag. A PostgreSQL "Execute script" task without `no_beep` then got
+  MySQL's beep, and `script_command` refused it: "the log level, the beep and the foreign-key checks are mysql's
+  options".
+- **The cause is fixed where every import goes through** (`tools::settings_from_file`, called by
+  `import_connections_file` for each task with the engine it names): a field left out takes the value the dialogs
+  give it on that engine (the dialog's own constructor serialized, the file's keys over it, the backup's `engine`
+  block merged the same way and its tag filled in); a restore that names `jobs` or `create` defaults to outside
+  one transaction. An option of the other engine's tools set to a value that would change what runs is refused
+  by name ("remove "disable_foreign_keys": it is a MySQL and MariaDB option, and this task runs on PostgreSQL");
+  at the values that do nothing (false, null, empty) it passes. A field Kerno does not know is refused, never
+  dropped (a hand-written `"exit_on_error": true` would otherwise be lost silently). `TaskSettings::fits` checks
+  the same on the typed settings at save, export and run; `check_task_connections` refuses a task whose `engine`
+  is not its connection's (in the file, else saved), in the window's import and the command line's. SQLite, SQL
+  Server, Oracle and Redis have no client tools: a task on one is refused in words.
+- **An option that changes nothing never blocks a run**: MySQL's beep and log level are ignored by psql's
+  command, so a file written by today's app with `"no_beep": true` on PostgreSQL runs. The guide's files write
+  the engine-dependent fields out, and a test reads them through the plain reader of today's app and through the
+  new one to the same settings.
+- **The restore failure box says what happened.** The report's run was `pg_restore … --jobs=4 --exit-on-error`
+  (`--exit-on-error` from the task's extra arguments: nothing in Kerno writes it), and Kerno said "pg_restore went
+  on past it: the rest is restored", assumed from "not in one transaction". "Went on" is now read from the output
+  (`errors_ignored`: pg_restore's last line when it reached the end); told to stop, it says what came before is
+  restored and nothing after, with the way out. The same for the owners' text, the simple view's "Faster" hint
+  (it reads the extra arguments: `tools::stops_at_first_error`) and the command line. Tested with the real
+  pg_restore in both modes against `kerno-postgres`.
+- **"Leave out what this server lacks" is a saved choice**, `RestoreOptions::leave_out_missing` (PostgreSQL
+  archives): before each run the archive's list and the server's `pg_available_extensions` and roles are read
+  (`tools::lacking`, moved out of the dialog), the extensions it lacks are left out with their comments through
+  `--use-list`, and the backup's owners and privileges when it names roles the server lacks; the run says what
+  it left out, and a failure lists what failed. Off by default; the window's preflight asks as before (ticked in
+  a run, the task's answer in a task) and its box sets the field; the wizard has it as a checkbox; a file sets
+  it; the command line has `--leave-out-missing`.
+- **What "the fast restore through Tasks" was.** A saved "Faster" restore (jobs, outside one transaction) ran
+  the fast path already, from the wizard. What a task did not do was the simple dialog's preflight: a task opened
+  from the Tasks view started as soon as its client was found, before the server answered, so the extension was
+  never left out and the owners never ticked. A task now waits for the answer (`preflight_pending`) and applies
+  its saved choice. The simple dialog gets **Save as task…** ("Faster" included). Neither the simple dialog nor
+  a task empties or recreates the database: "replacing what is there" is pg_restore's `clean` and `if_exists`,
+  which the restore of yesterday's archive sets.
+- **The command line** (`kerno tasks`, `kerno tasks import`, `kerno tasks export`, `kerno task run`, D-149's
+  shape and exit codes). The rules, decided for the owner: a backup reads and runs on any connection, production
+  included, and never replaces a file without `--overwrite` (a folder never). A restore, a script, or a MySQL
+  folder backup holding the read lock (the window confirms it as a write) needs `--write`, and is refused on a
+  read-only connection and wherever the environment asks first; no flag lifts that. Standard error says what a
+  write changes and reads before it runs. `--dry-run` prints the command and runs nothing (it connects: the
+  server's version picks the client). The client is picked as the window does (Settings ▸ Local clients, the
+  connection's client), the older-client refusal, the script scan, the folder backup and restore of K63/K78 (a
+  folder restored into another database leaves out the statements naming the source, as the window does unless
+  asked) are the same code. A password is never printed or stored, and is hidden in the tool's output.
+- **D-149 amended: the command line writes Kerno's data in two places**, `kerno tasks import` (the tasks and the
+  new connections) and the record of a task's run, through `Storage::open_current`: an existing store of this
+  build's schema only, never created, migrated or backed up. An import from the command line does not replace a
+  saved connection with other settings (its saved password could go to another server: the window asks), saves
+  no password, and leaves environments and folder colours to the window. `kerno mcp` gets no task tool.
+
 ## D-162 — Redis and Valkey, part R1: the core's engine, the key-value trait, the classifier, the driver (K90; 2026-11-30)
 
 The owner's yes of 2026-11-29 covers the `redis` crate, `BSL-1.0` in `deny.toml` (for `xxhash-rust`) and both test
