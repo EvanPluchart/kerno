@@ -104,21 +104,22 @@ impl RedisSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed("the session was closed".into()));
         }
-        let mut links = self.links.lock().await;
-        if let Some(link) = links.get(&db) {
+        if let Some(link) = self.links.lock().await.get(&db) {
             if link.is_gone() {
                 return Err(Error::Closed("the server closed the connection".into()));
             }
             return Ok(link.clone());
         }
+        // Opened without the map's lock, so that the other databases and
+        // `gone` never wait for a connect; two callers that open the same
+        // database at once keep the first one in the map.
         let setup = Setup {
             hello: false,
             no_touch: self.read_only,
         };
         let (link, _) = connect::open(&self.target, db, setup).await?;
-        let link = Arc::new(link);
-        links.insert(db, link.clone());
-        Ok(link)
+        let mut links = self.links.lock().await;
+        Ok(links.entry(db).or_insert_with(|| Arc::new(link)).clone())
     }
 
     /// Checks `args` for a shared connection: the classifier, then whether

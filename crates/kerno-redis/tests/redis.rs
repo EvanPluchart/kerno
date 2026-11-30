@@ -574,6 +574,42 @@ async fn a_blocked_command_is_released_at_once_and_its_console_goes_on() {
     }
 }
 
+/// One Stop, pressed the moment the command starts, before it may have
+/// reached the server: Stop itself asks again until the server sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_stop_at_the_start_still_releases_the_command() {
+    let _server = shared().await;
+    for target in targets() {
+        let key = format!("kerno_test:early_stop:{}", target.name).into_bytes();
+        let _scratch = Scratch::new(&target, &[&key]);
+        let session = connect(&target.params).await;
+        let console = kv(&session).console(3).await.unwrap();
+        for round in 0..20 {
+            let running = {
+                let console = console.clone();
+                let command = vec![b"BLPOP".to_vec(), key.clone(), b"0".to_vec()];
+                tokio::spawn(async move { console.run(&command, false).await })
+            };
+            while !console.is_running() {
+                tokio::task::yield_now().await;
+            }
+            let outcome = console.stop().await;
+            assert_eq!(
+                outcome,
+                StopOutcome::Unblocked,
+                "{}, round {round}",
+                target.name
+            );
+            let reply = tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("released, the command ends")
+                .unwrap();
+            assert!(matches!(reply, Err(Error::Cancelled)), "{reply:?}");
+        }
+        console.close().await;
+    }
+}
+
 /// `kerno_readonly` may not run `CLIENT UNBLOCK`: Stop closes the console's
 /// connection, the server frees the client, and the next command reconnects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

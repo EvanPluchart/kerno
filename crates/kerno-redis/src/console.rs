@@ -3,7 +3,9 @@
 //! Kerno, and a Stop sent from a side connection (database 0, so that it
 //! needs no `SELECT`, which Redis 8 refuses while a script is busy).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kerno_core::keyvalue::{CommandClass, CommandTable, Console, RespValue, StopOutcome};
@@ -15,6 +17,8 @@ use crate::session::{gate, send};
 /// What the console's connection is running, for Stop.
 #[derive(Clone)]
 struct Running {
+    /// Which run of the console it is.
+    seq: u64,
     kind: Kind,
     /// The server's id of the connection it runs on.
     id: Option<i64>,
@@ -48,6 +52,7 @@ pub struct RedisConsole {
     running: Mutex<Option<Running>>,
     /// One command at a time.
     turn: tokio::sync::Mutex<()>,
+    runs: AtomicU64,
 }
 
 impl RedisConsole {
@@ -72,6 +77,7 @@ impl RedisConsole {
             side: tokio::sync::Mutex::new(side),
             running: Mutex::new(None),
             turn: tokio::sync::Mutex::new(()),
+            runs: AtomicU64::new(0),
         })
     }
 
@@ -154,6 +160,7 @@ impl Console for RedisConsole {
             }
         };
         let running = Running {
+            seq: self.runs.fetch_add(1, Ordering::SeqCst),
             kind: self.kind(args),
             id: link.id,
             link: Arc::downgrade(&link),
@@ -177,31 +184,85 @@ impl Console for RedisConsole {
         }
     }
 
+    fn is_running(&self) -> bool {
+        self.running.lock().expect("console lock").is_some()
+    }
+
     async fn stop(&self) -> StopOutcome {
         let Some(running) = self.running.lock().expect("console lock").clone() else {
             return StopOutcome::NothingRunning;
         };
+        // A Stop that reaches the server before the command does finds
+        // nothing there to stop: asked again while this same command is
+        // still in flight, for a bounded time (as Oracle's late break, D-159).
+        let deadline = Instant::now() + LATE_START_WAIT;
+        loop {
+            if let Some(outcome) = self.stop_once(&running).await {
+                return outcome;
+            }
+            if !self.still_running(running.seq) {
+                return StopOutcome::NothingRunning;
+            }
+            if Instant::now() >= deadline {
+                return match running.kind {
+                    Kind::Blocking => {
+                        self.disconnect(&running);
+                        StopOutcome::Disconnected(
+                            "The server did not report the command as blocked.".into(),
+                        )
+                    }
+                    _ => StopOutcome::CannotStop(
+                        "The server runs no script for this console yet (another client's may \
+                         hold it): press Stop again once it starts."
+                            .into(),
+                    ),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    async fn close(&self) {
+        *self.link.lock().expect("console lock") = None;
+        *self.side.lock().await = None;
+    }
+}
+
+/// How long Stop asks again while the server has not seen the command yet.
+const LATE_START_WAIT: Duration = Duration::from_secs(1);
+
+impl RedisConsole {
+    fn still_running(&self, seq: u64) -> bool {
+        self.running
+            .lock()
+            .expect("console lock")
+            .as_ref()
+            .is_some_and(|running| running.seq == seq)
+    }
+
+    /// One attempt; `None` when the server found nothing to stop.
+    async fn stop_once(&self, running: &Running) -> Option<StopOutcome> {
         let refused = |error: &Error, words: &str| match error.db() {
             Some(db) if db.code.as_deref() == Some("NOPERM") => format!("{words} ({})", db.message),
             _ => format!("{words} ({error})"),
         };
-        match running.kind {
+        Some(match running.kind {
             Kind::Blocking => {
                 let Some(id) = running.id else {
-                    self.disconnect(&running);
-                    return StopOutcome::Disconnected(
+                    self.disconnect(running);
+                    return Some(StopOutcome::Disconnected(
                         "Kerno does not know this connection's id on the server.".into(),
-                    );
+                    ));
                 };
                 match self
                     .side(&["CLIENT", "UNBLOCK", &id.to_string(), "ERROR"])
                     .await
                 {
                     Ok(RespValue::Int(1)) => StopOutcome::Unblocked,
-                    // It had ended: its reply shows how.
-                    Ok(_) => StopOutcome::NothingRunning,
+                    // Not blocked: not there yet, or ended (its reply says how).
+                    Ok(_) => return None,
                     Err(error) => {
-                        self.disconnect(&running);
+                        self.disconnect(running);
                         StopOutcome::Disconnected(refused(
                             &error,
                             "The server did not release the blocked command.",
@@ -217,7 +278,7 @@ impl Console for RedisConsole {
                 match self.side(&words).await {
                     Ok(_) => StopOutcome::ScriptKilled,
                     Err(Error::Db(error)) if error.code.as_deref() == Some("NOTBUSY") => {
-                        StopOutcome::NothingRunning
+                        return None;
                     }
                     Err(Error::Db(error)) if error.code.as_deref() == Some("UNKILLABLE") => {
                         StopOutcome::CannotStop(
@@ -238,11 +299,6 @@ impl Console for RedisConsole {
                  own."
                     .into(),
             ),
-        }
-    }
-
-    async fn close(&self) {
-        *self.link.lock().expect("console lock") = None;
-        *self.side.lock().await = None;
+        })
     }
 }

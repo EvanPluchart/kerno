@@ -4530,7 +4530,8 @@ of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by a test of `
   plain TCP, `require` and up TLS (TLS has a port of its own, as Oracle's TCPS). Setup in one round trip: `CLIENT
   ID`, `CLIENT SETNAME kerno`, `CLIENT NO-TOUCH on` when read-only, then on the first connection `HELLO` (kind
   and version: "Valkey 9.2.1", "Redis 8.12.0"; `mode` `cluster` or `sentinel` refused in words), `COMMAND COUNT`
-  and `COMMAND`. One connection per database in use (opened on first use), one per console plus its side
+  and `COMMAND`. One connection per database in use (opened on first use, outside the pool's lock; a connection
+  the server closed is not reopened: the session reconnects whole), one per console plus its side
   connection on database 0 (no `SELECT`, which Redis 8 refuses while a script is busy), opened with the console.
   A command whose flags or categories hold its connection (`blocking`, `pubsub`, `@scripting`, `@transaction`,
   `CLIENT TRACKING|CACHING|NO-EVICT|NO-TOUCH|SETNAME`) is refused on a shared connection: a console runs it.
@@ -4538,7 +4539,10 @@ of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by a test of `
   nothing (the shared connections run nothing it could stop); `database()` is `db N`.
 - **Stop** (`Console::stop`, from the side connection). A blocking command: `CLIENT UNBLOCK <id> ERROR`, verified
   under 100 ms on both servers for `BLPOP` and `XREAD BLOCK 0`, the console usable after; a value the command took
-  first comes back as its reply. Refused (`kerno_readonly` has no `client|unblock`): the console's connection is
+  first comes back as its reply. A Stop that reaches the server before the command does (`CLIENT UNBLOCK`
+  answers 0, `SCRIPT KILL` `NOTBUSY`) is asked again every 15 ms while that same run is in flight, for up to 1 s
+  (as Oracle's late break, D-159), then said in words; `Console::is_running` tells a Stop button when to show.
+  Verified: one Stop the moment the run starts releases it, 20 rounds on each server. Refused (`kerno_readonly` has no `client|unblock`): the console's connection is
   closed, the server frees the client (verified within 2 s), the next command opens a new one, and the outcome
   says the server may still finish the command. A script: `SCRIPT KILL` / `FUNCTION KILL`, answered at the busy
   threshold (verified: killed before 7 s); one that wrote first: "cannot be stopped", it runs to its end
@@ -4548,11 +4552,16 @@ of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by a test of `
   server does not say which), `NOAUTH` and a missing password as `PasswordRequired`, `NOPERM` naming the user
   and the command, `BUSY`, `LOADING`, a database out of range, not a Redis server, the TLS port spoken in plain
   (the server closes at once), Cluster and Sentinel, and the system's words for a host not found, a refused port
-  and Kerno's timeout. Verified on both servers but `LOADING` and `NOPERM` at connect (unit-tested texts). The
+  and Kerno's timeout. Verified on both servers but `BUSY`, `LOADING` and `NOPERM` at connect (their texts
+  unit-tested only: no test connects while a script is busy). The
   password is in no error and no `Debug` (the crate redacts its own).
 - **Dependencies**: `redis =1.8.3` (`aio`, `tokio-comp`, nothing else); `cargo` added exactly `redis`, `arcstr`,
-  `combine` and `xxhash-rust`; `cargo tree -i aws-lc-rs` still has `oracledb` as its only root; `deny.toml` allows
-  `BSL-1.0`. CI's Linux job starts `--redis` and requires both servers (unverified until a push).
+  `combine` and `xxhash-rust`. aws-lc: `cargo tree -e features -i aws-lc-rs`, de-duplicated, differs from the
+  base's by three lines, all `kerno-redis` itself (as a user of rustls); the features kerno-redis asks of rustls are
+  `ring`, `std`, `tls12`, `logging` (and of tokio-rustls `ring`, `tls12`): none is `default` or `aws_lc_rs`, which
+  `oracledb` and `tokio-postgres-rustls` turned on before K90. The move of the TLS configuration also dropped
+  `rustls-pki-types` and `rustls-native-certs` from `kerno-postgres`'s dependencies (now unused there; still in
+  the tree through kerno-core). `deny.toml` allows `BSL-1.0`. CI's Linux job starts `--redis` and requires both servers (unverified until a push).
 
 ## D-160 — Review of K88 S2 to S4: SQL Server in the app, attacked on `kerno-mssql` (2026-11-30)
 

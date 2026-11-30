@@ -723,9 +723,15 @@ pub trait Console: Send + Sync {
     /// sent it; an error answering the command is `Error::Db`.
     async fn run(&self, args: &[Vec<u8>], confirmed: bool) -> Result<RespValue>;
 
+    /// Whether [`Console::run`] has a command in flight (from before it is
+    /// sent until its reply came): what a Stop button follows.
+    fn is_running(&self) -> bool;
+
     /// Stops what [`Console::run`] is running, from a side connection, and
-    /// says how; never through the console's own. A script's stop waits for
-    /// the server's answer, which comes at its busy threshold.
+    /// says how; never through the console's own. A Stop that reaches the
+    /// server before the command does is asked again for up to a second. A
+    /// script's stop waits for the server's answer, which comes at its busy
+    /// threshold.
     async fn stop(&self) -> StopOutcome;
 
     /// Closes its connections.
@@ -879,7 +885,7 @@ mod tests {
             for read_only in [true, false] {
                 let get = table.classify(&args(&["GET", "k"]), read_only);
                 assert!(
-                    matches!(&get, CommandClass::Refused(why) if why.contains("command table")),
+                    matches!(&get, CommandClass::Refused(why) if why.contains("could not read")),
                     "{get:?}"
                 );
                 for local in [

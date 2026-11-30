@@ -2577,7 +2577,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - `crates/kerno-redis` on `redis =1.8.3`: Kerno's own stream and TLS (PostgreSQL's rustls configuration moved to
   `kerno_core::tls` unchanged), no response timeout, one connection per database and per console, the server
   from `HELLO`, Stop by `CLIENT UNBLOCK`, `SCRIPT KILL` or closing the connection, errors in words.
-- Tests: on both servers, 11 integration tests and the sweep of every read (85 of Valkey's 95, 135 of Redis 8's
+- Tests: on both servers, 12 integration tests and the sweep of every read (85 of Valkey's 95, 135 of Redis 8's
   161 really ran, nothing changed); 8 unit tests in the driver (4 of the classifier on both saved tables), 8 in
   the core and one of the shared TLS against Valkey's TLS port; each seen failing under a named mutation.
 
