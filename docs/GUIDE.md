@@ -310,7 +310,10 @@ Redis connection. Redis Cluster and Sentinel are refused in words: connect to on
 **Read-only, whatever the switch says.** Every session of a Redis connection is opened read-only: Kerno sends a
 command only when the server's own command table (`COMMAND`) counts it as a read (flagged `readonly`, in `@read`,
 in neither `@admin` nor `@dangerous`, and every key it names only read), or when it is about the connection
-(`PING`, `INFO`, `DBSIZE`). It also keeps `CLIENT NO-TOUCH` on, so that reading a key leaves its last-access time
+(`PING`, `INFO`, `DBSIZE`). The server's table is not the only judge: Kerno keeps its own list of about 300
+commands that change keys, the server, other clients, scripts, users or replication (`SET`, `DEL`, `FLUSHALL`,
+`CONFIG SET`, `TOUCH`, `PFCOUNT`, …), and a read-only connection never sends one of them, even when a server's
+table calls it a read. It also keeps `CLIENT NO-TOUCH` on, so that reading a key leaves its last-access time
 alone. For the server to refuse writes too, connect as a user without write permission (an ACL user with
 `+@read -@write`): Kerno's refusal is then not the only guard.
 

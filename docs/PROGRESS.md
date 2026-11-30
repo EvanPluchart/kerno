@@ -2648,3 +2648,19 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - After the merge on main (with K91): `kerno-core` 877 unit tests, `tests/cli.rs` 33, `tests/mcp.rs` 19. The
   reviewer's runs: Oracle driver suite twice (35 + 1 + 43), the app's 285 non-UI and 824 UI tests.
 
+## 2026-11-30 — K90: a fixed list of known Redis and Valkey writers behind the server's table (D-169)
+
+- The owner's answer to D-167's first question: a read-only connection refuses the 313 commands and
+  subcommands of Kerno's own list (everything Valkey 9.2.1 and Redis 8.12.0 flag `write` or `@write`, the
+  `@admin` and `@dangerous` ones that change something, scripts, `PUBLISH`, and the exceptions found before:
+  `TOUCH`, `PFCOUNT`, the vector-set reads, `FT.CURSOR DEL|GC`) before the server's table is read, whatever it
+  says. Matched on the arguments alone; `CONFIG SET` is listed, `CONFIG GET` is not; read-write unchanged.
+- A table that lies: a RESP listener of the test's own flags `SET`, `DEL`, `FLUSHALL` and `CONFIG SET` as reads;
+  the session and the console refuse each and the listener receives none, while a `GET` reaches it.
+- The list cannot rot: a test reads both servers' `COMMAND` and names any flagged writer the list lacks; the
+  preview's test checks that every command its views send is still sent and not listed.
+- `read_sweep` unchanged: Valkey 95 reads, 85 ran; Redis 8 159 reads, 135 ran, before and after.
+- Checks: fmt, clippy `-D warnings` on the workspace (all targets) and `cargo deny check` clean; `kerno-core`
+  880 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `redis` 14, `read_sweep` twice; the app's Redis UI and
+  unit tests 29/29 twice; `tests/cli.rs` 33, `tests/mcp.rs` 19. No `kerno_test:*` key left in database 3.
+
