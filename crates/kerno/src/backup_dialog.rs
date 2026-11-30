@@ -238,6 +238,10 @@ struct RoleFailure {
     script: bool,
     /// The failed run was all or nothing: nothing of it was kept.
     single_transaction: bool,
+    /// pg_restore went on past the failures to the end of the archive, as
+    /// its output says (K91): never assumed from the options, since an
+    /// extra argument (`--exit-on-error`) makes it stop at the first one.
+    went_on: bool,
     /// The same restore can run again without the backup's owners and
     /// privileges: an archive, restored in one transaction (else pg_restore
     /// went on and the objects are there), which kept them.
@@ -253,13 +257,7 @@ struct RoleFailure {
 
 /// What a PostgreSQL archive needs that the server does not have, found
 /// before the run (K39, D-112).
-#[derive(Debug, Clone, Default)]
-struct Preflight {
-    /// Extensions the archive creates that the server does not offer.
-    extensions: Vec<String>,
-    /// Roles owning the archive's objects that the server does not have.
-    owners: Vec<String>,
-}
+type Preflight = tools::Lacking;
 
 impl RoleFailure {
     /// A failure of a restore with `options`, its roles still to be read.
@@ -269,6 +267,7 @@ impl RoleFailure {
             missing: None,
             script,
             single_transaction: options.single_transaction,
+            went_on: false,
             retry: !script
                 && options.single_transaction
                 && !(options.no_owner && options.no_privileges),
@@ -400,6 +399,9 @@ pub struct BackupDialog {
     roles: Option<RoleFailure>,
     /// What the archive to restore needs that the server lacks (K39).
     preflight: Option<Preflight>,
+    /// The server is being asked what the archive needs (K39): a task does
+    /// not start before the answer (K91).
+    preflight_pending: bool,
     /// The archive's extensions the restore leaves out (`--use-list`).
     leave_out: Vec<String>,
     /// The preflight ticked "Leave out the backup's owners and privileges":
@@ -717,6 +719,7 @@ impl BackupDialog {
             step: Step::Preparing,
             roles: None,
             preflight: None,
+            preflight_pending: false,
             leave_out: Vec::new(),
             owners_ticked: false,
             agreed_replace: None,
@@ -963,6 +966,7 @@ impl BackupDialog {
         self.tool_state = ToolState::Probing;
         self.input = None;
         self.preflight = None;
+        self.preflight_pending = false;
         // Asked again for each file (K78).
         self.restore.load_as_written = false;
         self.leave_out.clear();
@@ -1464,6 +1468,7 @@ impl BackupDialog {
         let typed = !self.auth || !self.auth_password.read(cx).value().is_empty();
         let listed = self.mode != Mode::Backup || matches!(self.objects, Loaded::Ready(_));
         matches!(self.step, Step::Options)
+            && !self.preflight_pending
             && matches!(self.tool_state, ToolState::Ready { .. })
             && (!self.mode.writes() || matches!(self.input, Some(Ok(_))))
             && listed
@@ -2683,7 +2688,8 @@ impl BackupDialog {
             && !self.restore.single_transaction)
             .then(|| {
                 let lines: Vec<&str> = self.log.iter().map(AsRef::as_ref).collect();
-                errors_ignored(&lines).map(|errors| (errors, ignored_commands(&lines)))
+                tools::errors_ignored(&lines)
+                    .map(|errors| (errors, tools::ignored_commands(&lines)))
             })
             .flatten();
         self.step = match ended.outcome {
@@ -2838,7 +2844,9 @@ impl BackupDialog {
             .auth_user_value(cx)
             .or_else(|| self.params.as_ref().map(|params| params.user.clone()))
             .unwrap_or_default();
-        let failure = RoleFailure::new(script, &self.restore, user);
+        let mut failure = RoleFailure::new(script, &self.restore, user);
+        // What happened, read from the output (K91).
+        failure.went_on = !failure.single_transaction && tools::errors_ignored(&log).is_some();
         let meta = self.connections.read(cx).meta_session(&self.connection);
         let reading = bridge::spawn_blocking(cx, move || {
             let line = |number| script.then(|| script_line(&path, number)).flatten();
@@ -2856,11 +2864,11 @@ impl BackupDialog {
             let asking = cx.update(|cx| {
                 bridge::spawn(cx, async move {
                     let meta = meta?;
-                    let roles = absent(&meta, ROLES, &names).await;
+                    let roles = tools::absent(&meta, tools::ROLES, &names).await;
                     // An extension is said only when the server says it does
                     // not offer it: a refusal for another reason (rights)
                     // names it too.
-                    let extensions = absent(&meta, EXTENSIONS, &extensions)
+                    let extensions = tools::absent(&meta, tools::EXTENSIONS, &extensions)
                         .await
                         .unwrap_or_default();
                     Some((roles, extensions))
@@ -2894,44 +2902,43 @@ impl BackupDialog {
     /// privileges". Nothing is shown when the server cannot be asked.
     fn check_archive(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(Input {
-            list: Some(list),
-            extensions,
-            ..
+            list: Some(list), ..
         })) = &self.input
         else {
             return;
         };
-        let (list, extensions) = (list.clone(), extensions.clone());
+        let list = list.clone();
         let Some(meta) = self.connections.read(cx).meta_session(&self.connection) else {
             return;
         };
         let generation = self.generation;
-        let asking = bridge::spawn(cx, async move {
-            let lacking = absent(&meta, EXTENSIONS, &extensions).await?;
-            let roles = names_of(&meta, "SELECT rolname FROM pg_catalog.pg_roles".into()).await?;
-            Some(Preflight {
-                extensions: lacking,
-                owners: tools::missing_owners(&list, &roles),
-            })
-        });
+        self.preflight_pending = true;
+        let asking = bridge::spawn(cx, async move { tools::lacking(&meta, &list).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let Some(found) = asking.await else {
-                return;
-            };
-            if found.extensions.is_empty() && found.owners.is_empty() {
-                return;
-            }
+            let found = asking.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.leave_out = found.extensions.clone();
-                if !found.owners.is_empty() && !this.without_owners() {
-                    (this.restore.no_owner, this.restore.no_privileges) = (true, true);
-                    this.owners_ticked = true;
+                this.preflight_pending = false;
+                cx.notify();
+                let Some(found) = found.filter(|found| !found.is_empty()) else {
+                    return;
+                };
+                // A run asks, ticked; a saved task keeps its answer (K91).
+                let leave = match &this.purpose {
+                    Purpose::Task(_) => this.restore.leave_out_missing,
+                    Purpose::Run | Purpose::NewTask => true,
+                };
+                this.restore.leave_out_missing = leave;
+                if leave {
+                    this.leave_out = found.extensions.clone();
+                    if !found.owners.is_empty() && !this.without_owners() {
+                        (this.restore.no_owner, this.restore.no_privileges) = (true, true);
+                        this.owners_ticked = true;
+                    }
                 }
                 this.preflight = Some(found);
-                cx.notify();
             });
         }));
     }
@@ -3157,6 +3164,18 @@ impl BackupDialog {
         match &self.input {
             Some(Ok(input)) => input.list.as_deref().map(str::to_string),
             _ => None,
+        }
+    }
+
+    /// "Leave out what this server lacks" (K91): kept with a task, and what
+    /// the preflight found is left out now, or put back.
+    fn set_leave_out_missing(&mut self, on: bool) {
+        self.restore.leave_out_missing = on;
+        let found = self.preflight.clone().unwrap_or_default();
+        self.leave_out = if on { found.extensions } else { Vec::new() };
+        if !found.owners.is_empty() && (on || self.owners_ticked) {
+            (self.restore.no_owner, self.restore.no_privileges) = (on, on);
+            self.owners_ticked = on;
         }
     }
 
@@ -3750,7 +3769,7 @@ fn examine(job: Job) -> Examined {
                 }
             }
         } else {
-            if let Some(list) = archive_list(path, &file) {
+            if let Some(list) = tools::archive_list(path, &file) {
                 input.archive_database = tools::list_database(&list);
                 input.extensions = tools::list_extensions(&list);
                 input.list = Some(list.into());
@@ -3810,71 +3829,6 @@ impl DumpHead {
     }
 }
 
-/// A PostgreSQL archive's list, as `pg_restore --list` prints it with the
-/// archive's own pg_restore; `None` when it could not be read. Blocking.
-fn archive_list(pg_restore: &Path, archive: &Path) -> Option<String> {
-    let mut command = std::process::Command::new(pg_restore);
-    command
-        .arg("--list")
-        .arg(tools::plain_path(archive))
-        .stdin(std::process::Stdio::null());
-    tools::no_console(&mut command);
-    let output = command.output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// How many errors pg_restore went past: its last line when it reached the
-/// end outside one transaction ends with their number ("warning: errors
-/// ignored on restore: 3"), in whatever language it speaks. `None` when it
-/// stopped instead.
-fn errors_ignored<S: AsRef<str>>(log: &[S]) -> Option<u64> {
-    let last = log
-        .iter()
-        .rev()
-        .map(AsRef::as_ref)
-        .find(|line| !line.trim().is_empty())?;
-    let (_, number) = last
-        .strip_prefix("pg_restore:")?
-        .trim_end()
-        .rsplit_once(':')?;
-    number.trim().parse().ok().filter(|errors| *errors > 0)
-}
-
-/// The statements pg_restore reports as failed: the lines it prints after
-/// a translated label ("Command was: CREATE SCHEMA a;"), which are the only
-/// ones that do not start with its name and hold SQL after a colon.
-fn ignored_commands<S: AsRef<str>>(log: &[S]) -> Vec<String> {
-    const STARTS: [&str; 12] = [
-        "CREATE ",
-        "ALTER ",
-        "COPY ",
-        "GRANT ",
-        "REVOKE ",
-        "COMMENT ",
-        "SET ",
-        "SELECT ",
-        "INSERT ",
-        "DROP ",
-        "REFRESH ",
-        "SECURITY ",
-    ];
-    log.iter()
-        .map(AsRef::as_ref)
-        .filter(|line| !line.starts_with("pg_restore:"))
-        .filter_map(|line| {
-            let (_, sql) = line.split_once(':')?;
-            let sql = sql.trim();
-            STARTS
-                .iter()
-                .any(|start| sql.starts_with(start))
-                .then(|| sql.to_string())
-        })
-        .collect()
-}
-
 /// The size of a backup written: a file's, or the sum of a directory
 /// archive's files (pg_dump writes them side by side, no subfolder).
 /// Blocking.
@@ -3907,47 +3861,6 @@ fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
         .write_all(text.as_bytes())
 }
 
-/// The server's roles, by name.
-const ROLES: &str = "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname IN";
-/// The extensions the server offers (their files are installed), by name.
-const EXTENSIONS: &str = "SELECT name FROM pg_catalog.pg_available_extensions WHERE name IN";
-
-/// The first column of what `sql` returns on `meta`; `None` when it could
-/// not be asked. Runs on the Tokio side.
-async fn names_of(meta: &Arc<dyn Session>, sql: String) -> Option<Vec<String>> {
-    let collected = exec::collect(meta.clone(), sql).await.ok()?;
-    Some(
-        collected
-            .results
-            .first()
-            .map(|result| result.rows())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| row.into_iter().next().flatten())
-            .collect(),
-    )
-}
-
-/// Which of `names` the catalog `select` (ending in `… IN`) does not
-/// return: the roles or extensions the server lacks.
-async fn absent(meta: &Arc<dyn Session>, select: &str, names: &[String]) -> Option<Vec<String>> {
-    if names.is_empty() {
-        return Some(Vec::new());
-    }
-    let quoted: Vec<String> = names
-        .iter()
-        .map(|name| meta.dialect().quote_string(name))
-        .collect();
-    let present = names_of(meta, format!("{select} ({})", quoted.join(", "))).await?;
-    Some(
-        names
-            .iter()
-            .filter(|name| !present.contains(name))
-            .cloned()
-            .collect(),
-    )
-}
-
 /// Line `number` (from 1) of the script at `path`, as psql counted it.
 /// Blocking.
 fn script_line(path: &Path, number: u64) -> Option<String> {
@@ -3973,6 +3886,10 @@ fn roles_text(failure: &RoleFailure) -> String {
     }
     parts.join(" ")
 }
+
+/// The choice that leaves out what the server lacks, as the restore's
+/// settings name it (K91).
+const LEAVE_OUT: &str = "Leave out what this server lacks";
 
 /// What the failure view says about extensions the server does not offer.
 fn extensions_text(failure: &RoleFailure) -> String {
@@ -4003,8 +3920,15 @@ fn extensions_text(failure: &RoleFailure) -> String {
             " Restore again without {it}: what in the backup uses {it} may then fail, and is \
              said here. Or install {it} on that machine, then restore again."
         )
-    } else if !failure.single_transaction {
+    } else if failure.went_on {
         format!(" pg_restore went on past {it}: the rest is restored, except what uses {it}.")
+    } else if !failure.single_transaction {
+        format!(
+            " pg_restore stopped there (it was told to stop at the first error): what came \
+             before {it} in the archive is restored, nothing after {it}. Leave {it} out \
+             (“{LEAVE_OUT}”) and restore again into an emptied database, or with “clean”; or \
+             install {it} on that machine."
+        )
     } else {
         format!(" Install {it} on that machine, then restore again.")
     });
@@ -4076,6 +4000,15 @@ fn owners_text(failure: &RoleFailure) -> String {
             " Restore again without the backup's owners and privileges: what it restores then \
              belongs to “{user}”, and the backup's grants are left out. Or {other_way}, then \
              restore again."
+        ));
+    } else if !failure.single_transaction && !failure.went_on {
+        // It stopped at the first error (K91): the objects after it are
+        // not there.
+        text.push_str(&format!(
+            " pg_restore stopped there (it was told to stop at the first error): what came \
+             before is restored, nothing after. Leave out the backup's owners and privileges \
+             (“{LEAVE_OUT}”) and restore again into an emptied database, or with “clean”; or \
+             {other_way}, then restore again."
         ));
     } else if !failure.single_transaction {
         // pg_restore went on: the objects are there, a second run would
@@ -5413,6 +5346,7 @@ impl BackupDialog {
                         })
                         .checked(leaving)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.restore.leave_out_missing = *checked;
                             this.leave_out = if *checked {
                                 this.preflight
                                     .as_ref()
@@ -5566,6 +5500,16 @@ impl BackupDialog {
                 Self::field(
                     "Jobs",
                     Self::small_input("restore-jobs", &self.jobs, 60.),
+                    cx,
+                ),
+                // Kept with a task, and applied before each run from what
+                // the server answers then (K91).
+                Self::check(
+                    "restore-leave-out-missing",
+                    "Leave out what this server lacks: extensions it does not offer, owners it \
+                     does not have",
+                    r.leave_out_missing,
+                    |t, on| t.set_leave_out_missing(on),
                     cx,
                 ),
             ],
@@ -6483,32 +6427,35 @@ mod tests {
             "pg_restore: finished main parallel loop",
             "pg_restore: warning: errors ignored on restore: 1",
         ];
-        assert_eq!(errors_ignored(&english), Some(1));
-        assert_eq!(ignored_commands(&english), ["CREATE SCHEMA archive;"]);
+        assert_eq!(tools::errors_ignored(&english), Some(1));
+        assert_eq!(
+            tools::ignored_commands(&english),
+            ["CREATE SCHEMA archive;"]
+        );
         let french = [
             "pg_restore: erreur : could not execute query: ERROR:  schema \"archive\" already exists",
             "La commande était : CREATE SCHEMA archive;",
             "pg_restore: attention : erreurs ignorées lors de la restauration : 12",
             "",
         ];
-        assert_eq!(errors_ignored(&french), Some(12));
-        assert_eq!(ignored_commands(&french), ["CREATE SCHEMA archive;"]);
+        assert_eq!(tools::errors_ignored(&french), Some(12));
+        assert_eq!(tools::ignored_commands(&french), ["CREATE SCHEMA archive;"]);
         // A run that stopped: its last line is the error, with no count.
         let stopped = [
             "pg_restore: error: could not execute query: ERROR:  role \"app_owner\" does not exist",
             "Command was: ALTER SCHEMA archive OWNER TO app_owner;",
         ];
-        assert_eq!(errors_ignored(&stopped), None);
+        assert_eq!(tools::errors_ignored(&stopped), None);
         let refused = [
             "pg_restore: error: connection to server at \"localhost\" (::1), port 5432 failed: FATAL:  database \"x\" does not exist",
         ];
-        assert_eq!(errors_ignored(&refused), None);
+        assert_eq!(tools::errors_ignored(&refused), None);
         // Lines of parallel workers that ran into each other are not SQL.
         let garbled = [
             "launching item 4891 FK CONSTRAINT t fk_a",
             " creating INDEX \"public.i\"",
         ];
-        assert!(ignored_commands(&garbled).is_empty());
+        assert!(tools::ignored_commands(&garbled).is_empty());
     }
 
     #[test]
@@ -6552,7 +6499,8 @@ mod tests {
              allowed to use them, then restore again."
         );
         // pg_restore went on: no retry into what is now there.
-        let went_on = failure(false, &options(false, false), &[("reader", false)]);
+        let mut went_on = failure(false, &options(false, false), &[("reader", false)]);
+        went_on.went_on = true;
         assert!(!went_on.retry);
         assert_eq!(
             roles_text(&went_on),
@@ -6560,6 +6508,14 @@ mod tests {
              let “kerno”, the user the restore connects as, use it. pg_restore went on past it: \
              the rest is restored, without the rights the backup grants it."
         );
+        // Told to stop at the first error, it did not go on (K91).
+        let stopped = failure(false, &options(false, false), &[("reader", false)]);
+        assert!(roles_text(&stopped).ends_with(
+            "pg_restore stopped there (it was told to stop at the first error): what came before \
+             is restored, nothing after. Leave out the backup's owners and privileges (“Leave out \
+             what this server lacks”) and restore again into an emptied database, or with \
+             “clean”; or restore as a user allowed to use it, then restore again."
+        ));
         // Already without them; a script.
         assert!(!failure(false, &options(true, true), &[("a", true)]).retry);
         let script = failure(true, &options(true, false), &[("a", true)]);
@@ -6594,12 +6550,26 @@ mod tests {
              it on that machine, then restore again; or back up again as a compressed archive, \
              which a restore can run without it."
         ));
-        let went_on = failure(false, false, true);
+        let mut went_on = failure(false, false, true);
+        went_on.went_on = true;
         assert!(!went_on.retry_extensions());
         assert!(
             roles_text(&went_on).ends_with(
                 "pg_restore went on past it: the rest is restored, except what uses it."
             )
+        );
+        // The report of 2026-11-30: outside one transaction, told to stop
+        // at the first error (`--exit-on-error`), pg_restore restored
+        // nothing after the extension; "went on past it" was false (K91).
+        let stopped = failure(false, false, true);
+        assert_eq!(
+            roles_text(&stopped),
+            "The backup needs the extension “pgaudit”, which this server does not have. A \
+             restore cannot install an extension: its files are installed on the machine \
+             PostgreSQL runs on. pg_restore stopped there (it was told to stop at the first \
+             error): what came before it in the archive is restored, nothing after it. Leave it \
+             out (“Leave out what this server lacks”) and restore again into an emptied database, \
+             or with “clean”; or install it on that machine."
         );
         // A list that could not be read cannot leave it out.
         let unread = failure(false, true, false);

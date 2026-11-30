@@ -109,9 +109,10 @@ mod stops;
 mod task_file;
 
 pub use stops::Stop;
-pub use task_file::settings_from_file;
+pub use task_file::{settings_from_file, stops_at_first_error};
 
 pub use archive::{
+    EXTENSIONS, Lacking, ROLES, absent, archive_list, errors_ignored, ignored_commands, lacking,
     list_database, list_extensions, list_without, missing_owners, refused_extensions,
 };
 pub use roles::{RefusedRole, refused_roles};

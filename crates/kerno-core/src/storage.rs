@@ -196,7 +196,7 @@ pub enum HistoryStatus {
 }
 
 impl HistoryStatus {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Error => "error",
@@ -358,6 +358,27 @@ impl Storage {
         Ok(Self {
             connection: Mutex::new(connection),
         })
+    }
+
+    /// Opens an existing store to write it, only when this build's schema
+    /// is its own ([`Self::is_current`]): no file or folder created, no
+    /// migration, no backup. The command line's `kerno tasks import` and
+    /// the record of a `kerno task run` write this way (K91, D-165);
+    /// `None` when the store is of another version.
+    pub fn open_current(path: &Path) -> Result<Option<Self>> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags).map_err(storage_error)?;
+        // The app may be writing at the same moment: wait for it a little.
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(storage_error)?;
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(storage_error)?;
+        let store = Self {
+            connection: Mutex::new(connection),
+        };
+        Ok((store.is_current()? == std::cmp::Ordering::Equal).then_some(store))
     }
 
     /// The store's schema against this build's: `Less` when an older Kerno

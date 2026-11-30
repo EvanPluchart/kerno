@@ -282,6 +282,8 @@ impl BackupDialog {
                 if faster {
                     defaults.single_transaction = false;
                 }
+                // The preflight's box sets it, in the simple view too (K91).
+                defaults.leave_out_missing = self.restore.leave_out_missing;
                 note(self.restore != defaults, "the restore options");
                 note(typed(&self.jobs) && !faster, "the jobs");
                 note(self.allow_commands, "the file's client commands allowed");
@@ -327,6 +329,7 @@ impl BackupDialog {
             }
             Mode::Restore => {
                 let without_owners = self.without_owners();
+                let leave_out_missing = self.restore.leave_out_missing;
                 self.restore = RestoreOptions::new(
                     self.engine,
                     self.restore.database.clone(),
@@ -336,6 +339,7 @@ impl BackupDialog {
                 (self.restore.no_owner, self.restore.no_privileges) =
                     (without_owners, without_owners);
                 self.restore.single_transaction &= !faster;
+                self.restore.leave_out_missing = leave_out_missing;
                 self.allow_commands = false;
             }
             Mode::GlobalBackup | Mode::ExecuteScript => {}
@@ -1219,6 +1223,10 @@ impl BackupDialog {
                 "Several tables load at once, and the parts of a large InnoDB table side by side; \
                  the procedures, triggers and views come last. A failure stops the others and \
                  keeps what was loaded."
+            } else if kerno_core::tools::stops_at_first_error(&self.extra_value(cx)) {
+                // Said as the arguments make it (K91).
+                "Not all or nothing: pg_restore stops at the first step that fails \
+                 (--exit-on-error), and what it restored before stays."
             } else {
                 "Not all or nothing: if a step fails, pg_restore goes on and what it restored \
                  stays."
@@ -1419,6 +1427,20 @@ impl BackupDialog {
                     .label("Cancel")
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             )
+            // What the simple view chose, "Faster" included, as a task
+            // (K91); the wizard's rule: disabled, with why.
+            .child({
+                let button = Button::new("simple-save-as-task")
+                    .outline()
+                    .label("Save as task…")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_task(false, window, cx)));
+                match self.task_settings(cx) {
+                    Ok(_) => button,
+                    Err(why) => button
+                        .disabled(true)
+                        .tooltip(format!("The task cannot be saved: {why}")),
+                }
+            })
             .child(
                 Button::new(id)
                     .primary()

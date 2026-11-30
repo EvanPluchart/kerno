@@ -306,6 +306,31 @@ fn engine_block(
     Ok(Value::Object(merged))
 }
 
+/// Whether pg_restore given the extra arguments `extra` stops at the first
+/// error (`--exit-on-error`, `-e`, an abbreviation, `-e` in a cluster)
+/// instead of going on to the end: what a restore says of a failure is
+/// read from what it was given and printed, never assumed (K91).
+pub fn stops_at_first_error(extra: &str) -> bool {
+    /// pg_restore's short options that take a value: what follows one in
+    /// a cluster is that value.
+    const VALUED: &str = "dfFIjLnNPStTUhp";
+    super::split_words(extra)
+        .unwrap_or_default()
+        .iter()
+        .any(|word| {
+            if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or_default();
+                return name.len() >= 4 && "exit-on-error".starts_with(name);
+            }
+            word.strip_prefix('-').is_some_and(|cluster| {
+                cluster
+                    .chars()
+                    .take_while(|letter| !VALUED.contains(*letter))
+                    .any(|letter| letter == 'e')
+            })
+        })
+}
+
 fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
     serde_json::to_value(value)
         .map_err(|error| format!("Kerno could not read its defaults: {error}"))
@@ -572,6 +597,16 @@ mod tests {
         let restore = json!({"kind": "restore", "settings": {"database": "a", "input": "/r",
             "single_transaction": false, "clean": false, "jobs": null}});
         assert!(read(restore, Engine::MySql).is_ok());
+    }
+
+    #[test]
+    fn a_restore_told_to_stop_at_the_first_error_is_seen() {
+        for stops in ["--exit-on-error", "-e", "--exit", "-ve", "--jobs=4 -e"] {
+            assert!(stops_at_first_error(stops), "{stops}");
+        }
+        for goes_on in ["", "--jobs=4", "-j4", "-d e", "-Fe", "--verbose", "--ex"] {
+            assert!(!stops_at_first_error(goes_on), "{goes_on}");
+        }
     }
 
     /// What a dialog saves reads back the same, on every engine.

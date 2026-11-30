@@ -16,6 +16,7 @@ mod guard;
 pub mod mcp;
 mod print;
 pub mod run;
+mod tasks;
 
 use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::sync::Arc;
@@ -38,6 +39,8 @@ Kerno on the command line: saved connections, their schema, and queries.
 Usage: kerno connections [--json]
        kerno schema <connection> [--database D] [--schema S] [--table T] [--json]
        kerno query <connection> [options] <SQL | --file FILE | ->
+       kerno tasks [--json] | tasks import <file> | tasks export [options]
+       kerno task run <name> [--write] [--dry-run] [--overwrite] […]
        kerno mcp --connection <name> […] (an MCP server for an AI agent)
 
 <connection> is a saved connection's name or id, or a connection URL.
@@ -162,6 +165,61 @@ Examples:
   echo \"update orders set state = 'paid' where id = 42\" | kerno query shop --write -
 ";
 
+/// `kerno tasks --help` and `kerno task run --help` (K91).
+pub const TASKS_HELP: &str = "\
+Usage: kerno tasks [--json]
+       kerno tasks import <file>
+       kerno tasks export [--connection C] [--with-connections]
+       kerno task run <name> [--write] [--dry-run] [--overwrite] [--leave-out-missing]
+                             [--password-stdin]
+
+Kerno's saved tasks (Tools ▸ Tasks): backups, restores, global backups and
+scripts, with their settings. The file is the one of Kerno's \"Export
+connections\" (docs/GUIDE.md, \"Tasks as a file\"): never a password.
+
+  tasks               Lists them: name, kind, connection, database, last run
+                      and how it ended. --json: one JSON array.
+  tasks import FILE   Adds the file's tasks (and its new connections), or
+                      replaces those of the same name, and says what it
+                      added, replaced or refused, and why. A task whose
+                      settings do not fit its engine refuses the file.
+  tasks export        Prints the saved tasks as a file; --connection C only
+                      those of one connection; --with-connections their
+                      connections too.
+  task run NAME       Runs a task, the tool's output as it comes; the exit
+                      status is the run's.
+
+  --write             A task that writes (a restore, a script, a MySQL
+                      folder backup that blocks writes) may run.
+  --dry-run           Prints the command and what it would change, runs
+                      nothing.
+  --overwrite         A backup may replace a file of the same name.
+  --leave-out-missing A PostgreSQL restore leaves out what the server lacks:
+                      extensions it does not offer, owners it does not have
+                      (the task's \"leave_out_missing\", for this run).
+  --password-stdin    The password is the first line of standard input.
+
+Safety:
+  - A backup reads: it runs on any connection, production included, and
+    never replaces a file without --overwrite (a folder never).
+  - A task that writes needs --write, and is refused on a read-only
+    connection and wherever the connection's environment asks first
+    (production does): run it in Kerno, which shows it and asks. No option
+    lifts that.
+  - Before a write runs, standard error says the database it changes and
+    the file it reads.
+  - A password is never printed or stored: it comes from where the
+    connection takes it (the secret store, a password command, ~/.pgpass).
+  - Ctrl-C, SIGTERM and SIGHUP stop the tool.
+
+Exit status: 0 done, 1 a failure or a refusal, 2 a usage error.
+
+Examples:
+  kerno tasks import kerno-tasks.json
+  kerno task run \"Restore yesterday's backup\" --write --dry-run
+  kerno task run \"Restore yesterday's backup\" --write
+";
+
 /// Whether the arguments after the program name are a command of this
 /// module (the app opens its window for the others).
 pub fn is_command(args: &[String]) -> bool {
@@ -227,6 +285,23 @@ fn execute(command: Command, drivers: &[Arc<dyn Driver>]) -> Result<(), Failure>
         )),
         Command::Schema(schema) => run_schema(&kerno, drivers, schema),
         Command::Query(query) => run_query(&kerno, drivers, query),
+        Command::Tasks { json } => {
+            let tasks = kerno.tasks()?;
+            printed(print::tasks(
+                &mut io::stdout().lock(),
+                &tasks::summaries(&kerno, &tasks),
+                json,
+            ))
+        }
+        Command::TasksImport(file) => tasks::import(&kerno, &file),
+        Command::TasksExport {
+            connection,
+            with_connections,
+        } => {
+            let text = tasks::export(&kerno, connection.as_deref(), with_connections)?;
+            printed(writeln!(io::stdout().lock(), "{text}"))
+        }
+        Command::TaskRun(task) => tasks::run(&kerno, drivers, task),
         Command::Help(_) => Ok(()),
     }
 }

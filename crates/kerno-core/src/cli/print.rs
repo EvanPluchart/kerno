@@ -212,6 +212,51 @@ fn connections_into(
     aligned(out, &header, &rows)
 }
 
+/// `kerno tasks` (K91).
+pub fn tasks(
+    out: &mut dyn Write,
+    list: &[super::tasks::TaskSummary],
+    json: bool,
+) -> io::Result<()> {
+    let shown = if json { Shown::Json } else { Shown::Terminal };
+    emit(out, shown, |out| {
+        if json {
+            return writeln!(out, "{}", to_json(&list));
+        }
+        if list.is_empty() {
+            return writeln!(out, "No saved tasks.");
+        }
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|task| {
+                vec![
+                    task.name.clone(),
+                    task.kind.replace('_', " "),
+                    (task.connection.clone())
+                        .unwrap_or_else(|| format!("(gone: {})", task.connection_id)),
+                    task.database.clone().unwrap_or_default(),
+                    if task.writes { "writes" } else { "" }.to_string(),
+                    task.last_run.clone().unwrap_or_default(),
+                    task.last_status.unwrap_or_default().to_string(),
+                ]
+            })
+            .collect();
+        aligned(
+            out,
+            &[
+                "NAME",
+                "KIND",
+                "CONNECTION",
+                "DATABASE",
+                "WRITES",
+                "LAST RUN",
+                "STATUS",
+            ],
+            &rows,
+        )
+    })
+}
+
 fn to_json(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into())
 }
