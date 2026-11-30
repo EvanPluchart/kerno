@@ -4715,10 +4715,11 @@ the scans of this part (kept in the report, not in the repository).
   (`"F"(1)`, `"UPPER"('a')` too) writes, since Kerno cannot tell it from a package that acts. Links are any name
   then `@` (`f@link(…)`, `seq.NEXTVAL@link`, `"T"@"L"`: ORA-02019 or ORA-04054, the server reads a link). Inside
   `TABLE(…)`, `XMLTABLE`, `JSON_TABLE` the same tokens are read at any depth. A bare function or synonym Kerno does
-  not know is the user's, as on the other engines: the read-only session keeps it from writing, nothing keeps it
-  from calling a package of its own inside (as a PostgreSQL function can call `dblink`).
+  not know is the user's, as on the other engines; Kerno cannot list them by their look anyway (Oracle calls a
+  function without arguments with no parentheses: `SELECT f FROM dual` may be a column or a call).
   Optimizer hints (`/*+ … */`) are comments to Kerno: none writes. A function of the database's own with an
-  autonomous transaction cannot be seen: the read-only session stops it (verified, ORA-28193). The command line's
+  autonomous transaction cannot be seen: the read-only session stops its writes (verified, ORA-28193), unless it
+  turns read-only off itself (the limit, under Read-only below). The command line's
   guard refuses the same words in a read, those packages, `NEXTVAL` and links with `--write` too, and a counted
   `CREATE TABLE … AS SELECT`, which Oracle commits at once as MySQL does (`CommitsAtOnce`).
 - **`Session::one_statement`**: Oracle runs one SQL statement per call (a second is ORA-03048 or ORA-03405 with or
@@ -4742,7 +4743,14 @@ the scans of this part (kept in the report, not in the repository).
   back, the session made read-only again and the statement failed in words (`left_read_only`); if that cannot be
   done, the connection is dropped, which rolls back too. Kerno never commits on a read-only session (the server
   refuses `COMMIT` there anyway, ORA-28193). Tested: such a block leaves no row, seen from the session and from
-  another. Found on the way: in
+  another; the check also runs after a statement that failed (`ALTER SESSION` outlives the error, tested).
+  **The limit** (verified, tested, and said to the coordinator): a function of the database's with
+  `PRAGMA AUTONOMOUS_TRANSACTION` that runs `ALTER SESSION SET READ_ONLY = FALSE`, writes, commits and sets it
+  back to `TRUE` before it returns, called from a plain `SELECT`, leaves its row committed and nothing a session
+  can ask sees it. A read-only session is no guarantee against code already in the database; the server's
+  read-only user is (23ai `ALTER USER … READ ONLY`: the same function fails with ORA-28194, tested). The
+  check takes ORA-28194 as "still read-only" too (a read-only user's every statement was taken for one that
+  left read-only before). Found on the way: in
   a read-only session `SET TRANSACTION READ WRITE` succeeds and opens a transaction that neither `COMMIT` nor
   `ROLLBACK` can end (both ORA-28193): a read-only session never sends `SET TRANSACTION` (it completes, nothing
   runs; nothing can be written to need it), and the classifier counts `READ WRITE` as leaving read-only.

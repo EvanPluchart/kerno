@@ -2473,4 +2473,6 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   a quoted name called as a function) count as the bare ones, asked of the server; on a read-only session the
   check comes before Kerno's commit and rolls back (a block that turned it off and wrote left a committed row);
   TLS files become the driver's `ewallet.pem` in a private folder, or are refused in words, never dropped. Now 20
-  integration and 16 unit tests in the driver; each new test seen failing under a named mutation.
+  integration and 16 unit tests in the driver; each test of this fix seen failing under a named mutation. The
+  limit, tested: a function of the database's with an autonomous transaction can turn read-only off, commit and
+  turn it back on unseen; a 23ai read-only user stops it (ORA-28194), and is now read as read-only.

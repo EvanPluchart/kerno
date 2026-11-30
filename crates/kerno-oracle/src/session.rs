@@ -530,7 +530,8 @@ struct After {
     lines: Vec<String>,
     tx: bool,
     schema: Option<String>,
-    /// 0, or the read-only check's error: ORA-28193 is "still read-only".
+    /// 0, or the read-only check's error: ORA-28193 (a read-only session)
+    /// and ORA-28194 (a read-only user) are "still read-only".
     read_only_check: i64,
 }
 
@@ -756,7 +757,12 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         }
         _ => Vec::new(),
     };
-    let after = guarded(slot, |link| read_after(&link.conn, run.read_only));
+    let mut after = guarded(slot, |link| read_after(&link.conn, run.read_only));
+    // `CANCEL SQL` is answered before the server delivers it: a break can
+    // land after the absorb, on this block of Kerno's, which it fails once.
+    if (marker || asked) && after.as_ref().err().is_some_and(is_cancel) {
+        after = guarded(slot, |link| read_after(&link.conn, run.read_only));
+    }
     let after = match after {
         Ok(after) => after,
         Err(error) => {
@@ -784,7 +790,8 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     // read-only again and the statement failed in words; if that cannot be
     // done, the connection is dropped, which rolls back too (K86's check,
     // D-152, D-155). Kerno never commits on a read-only session.
-    if run.read_only && after.read_only_check != -28193 {
+    // ORA-28193: a read-only session; ORA-28194: a read-only user (23ai).
+    if run.read_only && !matches!(after.read_only_check, -28193 | -28194) {
         let repaired = guarded(slot, |link| {
             link.conn
                 .rollback()
@@ -803,7 +810,7 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
             }
             return Err(Error::Closed(format!(
                 "Kerno could not make sure the read-only session stays read-only ({error}), and \
-                 closed it: what the statement wrote was not committed"
+                 closed it: Kerno committed nothing, and the session's open work was undone"
             )));
         }
         return Err(kerno_core::error::left_read_only(false));

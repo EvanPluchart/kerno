@@ -602,7 +602,9 @@ async fn a_read_only_session_stays_read_only() {
             "DROP TABLE IF EXISTS kerno_test.kerno_test_ro PURGE",
             "DROP FUNCTION kerno_test.kerno_test_flip",
             "DROP FUNCTION kerno_test.kerno_test_auto",
+            "DROP FUNCTION kerno_test.kerno_test_escape",
             "DROP USER IF EXISTS kerno_test_ro CASCADE",
+            "DROP USER IF EXISTS kerno_test_rou CASCADE",
         ],
         &[
             "CREATE TABLE kerno_test.kerno_test_ro (n NUMBER)",
@@ -616,6 +618,15 @@ async fn a_read_only_session_stays_read_only() {
             "GRANT SELECT, INSERT ON kerno_test.kerno_test_ro TO kerno_test_ro",
             "GRANT EXECUTE ON kerno_test.kerno_test_flip TO kerno_test_ro",
             "GRANT EXECUTE ON kerno_test.kerno_test_auto TO kerno_test_ro",
+            "CREATE FUNCTION kerno_test.kerno_test_escape RETURN NUMBER IS \
+             PRAGMA AUTONOMOUS_TRANSACTION; BEGIN \
+             EXECUTE IMMEDIATE 'ALTER SESSION SET READ_ONLY = FALSE'; \
+             INSERT INTO kerno_test.kerno_test_ro VALUES (98); COMMIT; \
+             EXECUTE IMMEDIATE 'ALTER SESSION SET READ_ONLY = TRUE'; RETURN 1; END;",
+            "GRANT EXECUTE ON kerno_test.kerno_test_escape TO kerno_test_ro",
+            "CREATE USER kerno_test_rou IDENTIFIED BY \"kerno_test_pw\" READ ONLY",
+            "GRANT CREATE SESSION TO kerno_test_rou",
+            "GRANT EXECUTE ON kerno_test.kerno_test_escape TO kerno_test_rou",
         ],
     );
     // A user with no privilege but its own: the session's own checks need
@@ -683,9 +694,48 @@ async fn a_read_only_session_stays_read_only() {
         Some("0")
     );
     refused(failure(&session, "INSERT INTO kerno_test.kerno_test_ro VALUES (6)").await);
+    // A statement that turns it off and fails: the check runs on failures
+    // too (`ALTER SESSION` outlives the error).
+    let error = failure(
+        &session,
+        "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET READ_ONLY = FALSE'; \
+         RAISE_APPLICATION_ERROR(-20001, 'no'); END;",
+    )
+    .await;
+    assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+    refused(failure(&session, "INSERT INTO kerno_test.kerno_test_ro VALUES (7)").await);
     assert_eq!(
         one(&session, "SELECT 'reads' FROM dual").await.as_deref(),
         Some("reads")
+    );
+    // The limit (D-155): a function of the database's with an autonomous
+    // transaction that turns it off, writes, commits and turns it back on
+    // is seen by nothing a session can ask; its row stays committed.
+    let escape = "SELECT kerno_test.kerno_test_escape() FROM dual";
+    assert_eq!(one(&session, escape).await.as_deref(), Some("1"));
+    assert_eq!(
+        seen("SELECT COUNT(*) FROM kerno_test.kerno_test_ro").as_deref(),
+        Some("1")
+    );
+    session.close().await;
+    // What stops it is the server's read-only user (23ai): ORA-28194, no row.
+    let params = ConnectParams {
+        user: "kerno_test_rou".into(),
+        read_only: true,
+        ..testing::params(ORA)
+    };
+    let session = connect(&params).await.unwrap();
+    assert_eq!(
+        one(&session, "SELECT 'a read-only user reads' FROM dual")
+            .await
+            .as_deref(),
+        Some("a read-only user reads")
+    );
+    let error = failure(&session, escape).await;
+    assert_eq!(code(&error).as_deref(), Some("ORA-28194"), "{error:?}");
+    assert_eq!(
+        seen("SELECT COUNT(*) FROM kerno_test.kerno_test_ro").as_deref(),
+        Some("1")
     );
     session.close().await;
 }
