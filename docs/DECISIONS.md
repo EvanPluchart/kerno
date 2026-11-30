@@ -4675,6 +4675,8 @@ minutes: what was not reached is listed by name at the end.
    says, cheap and never wrong but never complete; (c) for the preview only, a fixed allow-list of the
    commands the views send (the app sends a known, small set), the table still checked. The
    connection-local list and the always-refused list are checked before the table and cannot be widened by it.
+   **The owner's answer (2026-11-30): (b), a fixed list of well-known writers behind the server's table**, "the
+   read-only promise must not rest on the server's table alone": D-169.
 2. *A page's size.* A hostile server may answer one `SCAN` with any number of names; Kerno asks `TYPE` and
    `PTTL` for each in one pipeline. Options: refuse a page far above its `COUNT` (10×), or accept it (the
    redis crate buffers any whole reply anyway, so no cap is complete).
@@ -4709,6 +4711,60 @@ words; `ScanPage::refused` said in the tree; a console's `classify` the same tab
 line; paste `rediss://…?sslmode=disable` (refused in words); check the log after `kerno 'redis://h/0?token=x'`
 (`token=***`); open a large JSON string and a key whose name holds a newline or `\xff`; press Stop during a
 filter that matches nothing in database 0.
+
+## D-169 — Redis and Valkey: a fixed list of known writers behind the server's table (K90; 2026-11-30)
+
+The owner's answer to D-167's first question: the read-only promise must not rest on the server's `COMMAND`
+table alone, which was wrong twice (`_FT.DEBUG`'s subcommands, `FT.CURSOR DEL|GC`) and could lie.
+
+- **The list** (`keyvalue::KNOWN_WRITERS`, 313 names, upper case, sorted, a subcommand as `A|B`): every command
+  and subcommand of Valkey 9.2.1 and Redis 8.12.0 (core, JSON, search, time series, Bloom, Cuckoo, Top-K,
+  Count-Min, t-digest, vector sets) that the server flags `write` or puts in `@write`; what `@admin` or `@dangerous` holds that changes something, each read in the
+  servers' `COMMAND DOCS` (ACL `SETUSER DELUSER SETROLE DELROLE LOAD SAVE LOG`, the last for its `RESET`
+  argument; `BACKUP START SEAL ABORT CLEANUP`; `BGSAVE BGREWRITEAOF SAVE SHUTDOWN FAILOVER`; `CLIENT KILL PAUSE
+  UNPAUSE UNBLOCK NO-EVICT`; the cluster's slot, node and epoch changes; `COMMANDLOG|RESET`, `CONFIG|SET
+  RESETSTAT REWRITE`, `HOTKEYS START STOP RESET`, `LATENCY|RESET`, `SLOWLOG|RESET`, `MODULE LOAD LOADEX UNLOAD`,
+  `REPLICAOF SLAVEOF PSYNC SYNC REPLCONF`; `DEBUG` and `_FT.DEBUG` whole); what no flag marks yet changes the
+  server or other clients (`EVAL EVALSHA FCALL`, `SCRIPT LOAD FLUSH KILL DEBUG`, `FUNCTION|KILL`,
+  `MEMORY|PURGE`, `PUBLISH SPUBLISH`, the modules' internal cluster commands); and the exceptions found before,
+  moved in instead of their own `if`s (`TOUCH`, `PFCOUNT`, `CF.COMPACT`, the ten vector-set reads whose key
+  specs say `RW update`, `FT.CURSOR DEL|GC`), each with its reason as a comment. Left out as pure reads after
+  reading the docs: `CONFIG|GET` and `CONFIG|INFO`, `CLIENT|LIST`, `SLOWLOG|GET`, `KEYS`, `SORT_RO`, `INFO`,
+  `ROLE`, `LASTSAVE`, `PFSELFTEST`, `BF.SCANDUMP`, `CF.SCANDUMP`, `FT.GET`, `FT.SUGGET`, `FT.SUGLEN` (the table's
+  key-spec rule still refuses the last five), `HIMPORT PREPARE|DISCARD|DISCARDALL` (the connection's own
+  fieldsets), and the connection-local `CLIENT SETNAME|SETINFO|TRACKING|CACHING|NO-TOUCH`.
+- **The rule** (`CommandTable::classify`): on a read-only connection a command on the list is refused before the
+  table is read, after the always-refused and connection-local lists and the `CLIENT NO-TOUCH` rule, whatever
+  the table says, with the same `ReadOnly` refusal ("… can change keys, the server or other clients, so this
+  read-only connection does not send it (Kerno's own list …)"). It is matched on the arguments alone
+  (`is_known_writer`: the first word, or the first two as `A|B`, ASCII case folded), never through the table,
+  which could make `CONFIG` a plain command or `SET` a container. So a container is never listed whole unless
+  everything under it writes: `CONFIG|SET`, `CONFIG|RESETSTAT` and `CONFIG|REWRITE` are on the list, `CONFIG|GET`
+  is not, and Kerno's own fixed reads (`INFO keyspace`, `CONFIG GET databases`) go through `KeyValue::admin`,
+  which no classifier reads. On a read-write connection nothing changes (R4 will ask there).
+- **It cannot rot in silence.** `tests/redis.rs::every_writer_the_server_flags_is_on_kerno_s_list` reads each
+  server's `COMMAND` and fails naming every command or subcommand flagged `write` or `@write` that the list
+  lacks (seen failing with `SET` taken out). `ui_tests/redis.rs::the_preview_sends_nothing_but_reads` now checks
+  that every command the views send (`SCAN TYPE PTTL GETRANGE HSCAN LRANGE SSCAN ZRANGE XREVRANGE`, `XINFO
+  GROUPS`, `MEMORY USAGE`, `OBJECT ENCODING`; on Redis 8 `JSON.GET TS.RANGE BF.INFO`) was sent and is not on
+  the list (seen failing with `HSCAN` added). `VCARD` was never sent before (the reader asked first and was
+  refused by the key specs) and still is not: the vector set's tab says why.
+- **A table that lies** (`tests/lying_table.rs`, no test server): a RESP listener of the test's own on
+  127.0.0.1 port 0 flags `SET`, `DEL`, `FLUSHALL` and `CONFIG|SET` `readonly @read` with read-only key specs;
+  through a read-only session and its console each is refused, confirmed or not, and the listener receives
+  none of them, while a `GET` flagged the same way reaches it twice (the control). Seen failing with the list's
+  condition made false (`SET` sent, answered `OK`). Unit test `a_table_that_lies_cannot_pass_a_known_writer`
+  covers `SET` made a container and `CONFIG` a plain command.
+- **`read_sweep` unchanged**: Valkey 95 reads, 85 ran; Redis 8 159 reads, 135 ran, before and after: the list
+  refuses no read the tables let through.
+- **Choices the owner could undo**: `PUBLISH` and `SPUBLISH` are on the list (they reach other clients, though
+  no flag calls them writes); `EVAL`, `EVALSHA` and `FCALL` too, so that a table calling them reads cannot let a
+  confirmed script through (their `_RO` forms are not: the server refuses writes inside them); the vector-set
+  reads are listed on their key specs' word, not measured; the list holds what changes the cluster, replication
+  and the modules' internal state, which a preview connection never reaches anyway.
+- **Checks run**: fmt, clippy `-D warnings` on the workspace (all targets), `cargo deny check` clean;
+  `kerno-core` 880 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `redis` 14, `read_sweep` twice; the app's
+  Redis UI and unit tests 29/29 twice; `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.
 
 ## D-162 — Redis and Valkey, part R1: the core's engine, the key-value trait, the classifier, the driver (K90; 2026-11-30)
 

@@ -209,7 +209,8 @@ fn refusals_say_why_and_shared_connections_stay_free() {
             CommandClass::Refused(why) | CommandClass::Dangerous(why) => why,
             other => panic!("{server}: {words:?} is {other:?}"),
         };
-        assert!(why(&["PFCOUNT", "k"], true).contains("updates the key even when it reads"));
+        assert!(why(&["PFCOUNT", "k"], true).contains("Kerno's own list"));
+        assert!(why(&["TOUCH", "k"], true).contains("Kerno's own list"));
         assert!(why(&["SET", "k", "v"], true).contains("read-only"));
         assert!(why(&["NOSUCH"], false).contains("not in this server's command table"));
         assert!(why(&["CLIENT", "NOSUCH"], false).contains("CLIENT has no subcommand"));

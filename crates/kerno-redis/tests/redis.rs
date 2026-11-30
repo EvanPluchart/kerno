@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use common::{Scratch, args, connect, kv, raw, targets};
 use kerno_core::config::{ConnectParams, ConnectionConfig, Secret, TlsConfig, TlsMode};
 use kerno_core::error::{FailureKind, explain};
-use kerno_core::keyvalue::{Console, KeyKind, KeyName, RespValue, ServerKind, StopOutcome};
+use kerno_core::keyvalue::{
+    Console, KeyKind, KeyName, RespValue, ServerKind, StopOutcome, is_known_writer,
+};
 use kerno_core::ssh::{Tunnel, TunnelRequest};
 use kerno_core::testing::{self, RedisTarget};
 use kerno_core::{Driver, Error};
@@ -357,6 +359,50 @@ async fn a_read_only_connection_sends_no_write_the_server_would_take() {
         console.close().await;
         session.close().await;
         println!("{}: no write sent", target.name);
+    }
+}
+
+/// Kerno's list of known writers cannot rot in silence (D-169): every
+/// command and subcommand each server's own `COMMAND` flags `write` or
+/// puts in `@write` is on it, read by the matcher the classifier uses
+/// (a container's own entry apart: its subcommands are checked). Seen
+/// failing: `SET` taken out of the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_writer_the_server_flags_is_on_kerno_s_list() {
+    let _server = shared().await;
+    for target in targets() {
+        let session = connect(&target.params).await;
+        let table = kv(&session).commands().clone();
+        session.close().await;
+        let names: Vec<&str> = table.commands().map(|info| info.name.as_str()).collect();
+        let mut missing: Vec<String> = table
+            .commands()
+            .filter(|info| {
+                let container = names
+                    .iter()
+                    .any(|name| name.starts_with(&format!("{}|", info.name)));
+                let writes = info.flags.iter().any(|flag| flag == "write")
+                    || info.categories.iter().any(|category| category == "@write");
+                writes && !container
+            })
+            .filter(|info| {
+                let line: Vec<Vec<u8>> = info
+                    .name
+                    .split('|')
+                    .map(|w| w.as_bytes().to_vec())
+                    .collect();
+                !is_known_writer(&line)
+            })
+            .map(|info| info.name.to_ascii_uppercase())
+            .collect();
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "{}: flagged as writers by the server, missing from KNOWN_WRITERS: {}",
+            target.name,
+            missing.join(" ")
+        );
+        println!("{}: every flagged writer is on the list", target.name);
     }
 }
 

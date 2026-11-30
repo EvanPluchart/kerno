@@ -678,8 +678,9 @@ fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
 
 /// Redis 8's module types shown as the server's `TYPE` says, each read when
 /// its read is one by the server's table (JSON, Bloom, TimeSeries), the
-/// vector set not (its reads update it); a HyperLogLog's count is not read
-/// (`PFCOUNT` writes). Seen failing: the module reads not checked against
+/// vector set not (its reads update it: on Kerno's list, D-169); a
+/// HyperLogLog's count is not read (`PFCOUNT` writes). Seen failing: the
+/// module reads not checked against
 /// the table first (VCARD refused by the reader: the tab fails).
 #[gpui_kit::test]
 fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
@@ -705,7 +706,7 @@ fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
         );
         let vset = open_key(&app, cx, 0, b"kerno:vset:items");
         match body(cx, &vset) {
-            Body::Other(Err(why)) => assert!(why.contains("updates the key"), "{why}"),
+            Body::Other(Err(why)) => assert!(why.contains("read-only connection"), "{why}"),
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -874,6 +875,44 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
         };
         let sent = record::all();
         assert!(sent.len() > 50, "{name}: {} sent", sent.len());
+        // Kerno's list of known writers never blocks a view (D-169): each
+        // command the views send is still sent, and none is on the list.
+        let mut views = vec![
+            &["SCAN"][..],
+            &["TYPE"],
+            &["PTTL"],
+            &["GETRANGE"],
+            &["HSCAN"],
+            &["LRANGE"],
+            &["SSCAN"],
+            &["ZRANGE"],
+            &["XREVRANGE"],
+            &["XINFO", "GROUPS"],
+            &["MEMORY", "USAGE"],
+            &["OBJECT", "ENCODING"],
+        ];
+        if name == "kerno-redis8" {
+            views.extend([&["JSON.GET"][..], &["TS.RANGE"], &["BF.INFO"]]);
+        }
+        for view in views {
+            let line: Vec<Vec<u8>> = view.iter().map(|w| w.as_bytes().to_vec()).collect();
+            assert!(
+                !kerno_core::keyvalue::is_known_writer(&line),
+                "{name}: {view:?} is on Kerno's list of writers"
+            );
+            let reached = sent.iter().any(|sent| match sent {
+                Sent::Command(to, args) => {
+                    to == server
+                        && args.len() >= line.len()
+                        && args
+                            .iter()
+                            .zip(&line)
+                            .all(|(a, w)| a.eq_ignore_ascii_case(w))
+                }
+                Sent::Admin(..) => false,
+            });
+            assert!(reached, "{name}: no {view:?} was sent");
+        }
         for sent in sent {
             match sent {
                 Sent::Command(to, _) | Sent::Admin(to, _) if to != server => {}
