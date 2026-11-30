@@ -678,7 +678,7 @@ fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
 
 /// Redis 8's module types shown as the server's `TYPE` says, each read when
 /// its read is one by the server's table (JSON, Bloom, TimeSeries), the
-/// vector set not (its reads update it); a HyperLogLog's count is not read
+/// vector set not (its reads update it: on Kerno's list, D-169); a HyperLogLog's count is not read
 /// (`PFCOUNT` writes). Seen failing: the module reads not checked against
 /// the table first (VCARD refused by the reader: the tab fails).
 #[gpui_kit::test]
@@ -705,7 +705,7 @@ fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
         );
         let vset = open_key(&app, cx, 0, b"kerno:vset:items");
         match body(cx, &vset) {
-            Body::Other(Err(why)) => assert!(why.contains("updates the key"), "{why}"),
+            Body::Other(Err(why)) => assert!(why.contains("read-only connection"), "{why}"),
             other => panic!("{name}: {other:?}"),
         }
     }

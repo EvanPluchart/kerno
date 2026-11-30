@@ -295,6 +295,379 @@ fn always_refused(name: &str, args: &[Vec<u8>]) -> Option<String> {
 /// later release) counts as a write.
 const READING_KEY_FLAGS: [&str; 4] = ["RO", "access", "not_key", "incomplete"];
 
+/// Kerno's own list of the commands that write (D-169): every command and
+/// subcommand of Redis 8.12 (with the modules it ships) and Valkey 9.2 that
+/// changes the keyspace, a key's metadata (time to live, idle time, LFU),
+/// the server's configuration or state, another client, scripts and
+/// functions, ACLs, replication or persistence. A read-only connection
+/// never sends one, whatever the server's command table says: a table can
+/// be wrong (Redis 8's was, twice) or lie. Built from both servers'
+/// `COMMAND` (everything flagged `write` or in `@write`, and what `@admin`
+/// or `@dangerous` holds that is not a pure read) checked against their
+/// `COMMAND DOCS`; a test fails when a server flags a writer this list
+/// lacks. Upper case, sorted (binary search), a subcommand as `A|B`; a
+/// command listed whole covers its subcommands, so no reading container
+/// (`CONFIG`, `CLIENT`, `OBJECT`) is listed whole: `CONFIG|SET`,
+/// `CONFIG|RESETSTAT` and `CONFIG|REWRITE` are, `CONFIG|GET` is not.
+const KNOWN_WRITERS: &[&str] = &[
+    "ACL|DELROLE",
+    "ACL|DELUSER",
+    "ACL|LOAD",
+    // ACL LOG RESET clears the log: an argument, not a subcommand.
+    "ACL|LOG",
+    "ACL|SAVE",
+    "ACL|SETROLE",
+    "ACL|SETUSER",
+    "APPEND",
+    "ARDEL",
+    "ARDELRANGE",
+    "ARINSERT",
+    "ARMSET",
+    "ARRING",
+    "ARSEEK",
+    "ARSET",
+    "BACKUP|ABORT",
+    "BACKUP|CLEANUP",
+    "BACKUP|SEAL",
+    "BACKUP|START",
+    "BF.ADD",
+    "BF.INSERT",
+    "BF.LOADCHUNK",
+    "BF.MADD",
+    "BF.RESERVE",
+    "BGREWRITEAOF",
+    "BGSAVE",
+    "BITFIELD",
+    "BITOP",
+    "BLESS|CLEAR",
+    "BLESS|SET",
+    "BLMOVE",
+    "BLMOVEM",
+    "BLMPOP",
+    "BLPOP",
+    "BRPOP",
+    "BRPOPLPUSH",
+    "BZMOVE",
+    "BZMPOP",
+    "BZPOPMAX",
+    "BZPOPMIN",
+    "CF.ADD",
+    "CF.ADDNX",
+    // Flagged `readonly`, yet it compacts the filter.
+    "CF.COMPACT",
+    "CF.DEL",
+    "CF.INSERT",
+    "CF.INSERTNX",
+    "CF.LOADCHUNK",
+    "CF.RESERVE",
+    "CLIENT|KILL",
+    "CLIENT|NO-EVICT",
+    "CLIENT|PAUSE",
+    "CLIENT|UNBLOCK",
+    "CLIENT|UNPAUSE",
+    "CLUSTER|ADDSLOTS",
+    "CLUSTER|ADDSLOTSRANGE",
+    "CLUSTER|BUMPEPOCH",
+    "CLUSTER|CANCELSLOTMIGRATIONS",
+    "CLUSTER|DELSLOTS",
+    "CLUSTER|DELSLOTSRANGE",
+    "CLUSTER|FAILOVER",
+    "CLUSTER|FLUSHSLOT",
+    "CLUSTER|FLUSHSLOTS",
+    "CLUSTER|FORGET",
+    "CLUSTER|MEET",
+    "CLUSTER|MIGRATESLOTS",
+    // Starts and cancels slot migrations, besides reporting them.
+    "CLUSTER|MIGRATION",
+    "CLUSTER|REPLICATE",
+    "CLUSTER|RESET",
+    "CLUSTER|SAVECONFIG",
+    "CLUSTER|SET-CONFIG-EPOCH",
+    "CLUSTER|SETSLOT",
+    "CLUSTER|SYNCSLOTS",
+    "CMS.INCRBY",
+    "CMS.INITBYDIM",
+    "CMS.INITBYPROB",
+    "CMS.MERGE",
+    "COMMANDLOG|RESET",
+    "CONFIG|RESETSTAT",
+    "CONFIG|REWRITE",
+    "CONFIG|SET",
+    "COPY",
+    // Listed whole: every subcommand (RELOAD, SET-ACTIVE-EXPIRE, SLEEP, ...).
+    "DEBUG",
+    "DECR",
+    "DECRBY",
+    "DEL",
+    "DELEX",
+    "DELIFEQ",
+    // A script may write anything, and the server cannot tell what before it runs
+    // (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO` are not listed: the server refuses their writes).
+    "EVAL",
+    "EVALSHA",
+    "EXPIRE",
+    "EXPIREAT",
+    "FAILOVER",
+    // A function, as `EVAL`.
+    "FCALL",
+    "FLUSHALL",
+    "FLUSHDB",
+    "FT.ADD",
+    "FT.ALIASADD",
+    "FT.ALIASDEL",
+    "FT.ALIASUPDATE",
+    "FT.ALTER",
+    "FT.CONFIG|SET",
+    "FT.CREATE",
+    // Flagged `readonly @read` by Redis 8's search module, yet they delete search
+    // cursors, another client's too (D-167).
+    "FT.CURSOR|DEL",
+    "FT.CURSOR|GC",
+    "FT.DEL",
+    "FT.DICTADD",
+    "FT.DICTDEL",
+    "FT.DROP",
+    "FT.DROPINDEX",
+    "FT.SAFEADD",
+    "FT.SUGADD",
+    "FT.SUGDEL",
+    "FT.SYNADD",
+    "FT.SYNUPDATE",
+    "FT._ALIASADDIFNX",
+    "FT._ALIASDELIFX",
+    "FT._ALTERIFNX",
+    "FT._CREATEIFNX",
+    "FT._DROPIFX",
+    "FT._DROPINDEXIFX",
+    "FUNCTION|DELETE",
+    "FUNCTION|FLUSH",
+    // Stops another client's function.
+    "FUNCTION|KILL",
+    "FUNCTION|LOAD",
+    "FUNCTION|RESTORE",
+    "GEOADD",
+    "GEORADIUS",
+    "GEORADIUSBYMEMBER",
+    "GEOSEARCHSTORE",
+    "GETDEL",
+    "GETEX",
+    "GETSET",
+    "HDEL",
+    "HEXPIRE",
+    "HEXPIREAT",
+    "HGETDEL",
+    "HGETEX",
+    "HIMPORT|SET",
+    "HINCRBY",
+    "HINCRBYFLOAT",
+    "HMSET",
+    "HOTKEYS|RESET",
+    "HOTKEYS|START",
+    "HOTKEYS|STOP",
+    "HPERSIST",
+    "HPEXPIRE",
+    "HPEXPIREAT",
+    "HSET",
+    "HSETEX",
+    "HSETNX",
+    "INCR",
+    "INCRBY",
+    "INCRBYFLOAT",
+    "INCREX",
+    "JSON.ARRAPPEND",
+    "JSON.ARRINSERT",
+    "JSON.ARRPOP",
+    "JSON.ARRTRIM",
+    "JSON.CLEAR",
+    "JSON.DEL",
+    "JSON.FORGET",
+    "JSON.MERGE",
+    "JSON.MSET",
+    "JSON.NUMINCRBY",
+    "JSON.NUMMULTBY",
+    "JSON.NUMPOWBY",
+    "JSON.SET",
+    "JSON.STRAPPEND",
+    "JSON.TOGGLE",
+    "LATENCY|RESET",
+    "LINSERT",
+    "LMOVE",
+    "LMOVEM",
+    "LMPOP",
+    "LPOP",
+    "LPUSH",
+    "LPUSHX",
+    "LREM",
+    "LSET",
+    "LTRIM",
+    // Asks the allocator to release memory: the server's state.
+    "MEMORY|PURGE",
+    "MIGRATE",
+    "MODULE|LOAD",
+    "MODULE|LOADEX",
+    "MODULE|UNLOAD",
+    "MOVE",
+    "MSET",
+    "MSETEX",
+    "MSETNX",
+    "PERSIST",
+    "PEXPIRE",
+    "PEXPIREAT",
+    "PFADD",
+    // Flagged `readonly`, yet it caches the count in the key (its key spec is `RW`:
+    // the HyperLogLog's `DUMP` changes, D-162).
+    "PFCOUNT",
+    "PFDEBUG",
+    "PFMERGE",
+    "PHDEL",
+    "PHMSET",
+    "PHPATHDEL",
+    "PHSET",
+    "PSETEX",
+    // `PSYNC`, `REPLCONF` and `SYNC` are refused on every connection before this list.
+    "PSYNC",
+    // Delivers a message to every subscribed client.
+    "PUBLISH",
+    "RENAME",
+    "RENAMENX",
+    "REPLCONF",
+    "REPLICAOF",
+    "RESTORE",
+    "RESTORE-ASKING",
+    "RPOP",
+    "RPOPLPUSH",
+    "RPUSH",
+    "RPUSHX",
+    "SADD",
+    "SADDEX",
+    "SAVE",
+    // Starts a debugging session that can hold the server.
+    "SCRIPT|DEBUG",
+    "SCRIPT|FLUSH",
+    // Stops another client's script.
+    "SCRIPT|KILL",
+    "SCRIPT|LOAD",
+    "SDIFFSTORE",
+    // The modules' internal cluster commands, flagged `readonly`: they change the
+    // module's view of the cluster.
+    "SEARCH.CLUSTERREFRESH",
+    "SET",
+    "SETBIT",
+    "SETEX",
+    "SETNX",
+    "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
+    "SHUTDOWN",
+    "SINTERSTORE",
+    "SLAVEOF",
+    "SLOWLOG|RESET",
+    "SMOVE",
+    "SORT",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
+    "SPOP",
+    // Delivers a message to every subscribed client.
+    "SPUBLISH",
+    "SREM",
+    "SUNIONSTORE",
+    "SWAPDB",
+    "SYNC",
+    "TDIGEST.ADD",
+    "TDIGEST.CREATE",
+    "TDIGEST.MERGE",
+    "TDIGEST.RESET",
+    "TIMESERIES.CLUSTERSET",
+    "TIMESERIES.REFRESHCLUSTER",
+    "TOPK.ADD",
+    "TOPK.INCRBY",
+    "TOPK.RESERVE",
+    // Its only effect is the keys' last-access times, which `CLIENT NO-TOUCH` does
+    // not keep.
+    "TOUCH",
+    "TRIMSLOTS",
+    "TS.ADD",
+    "TS.ALTER",
+    "TS.CREATE",
+    "TS.CREATERULE",
+    "TS.DECRBY",
+    "TS.DEL",
+    "TS.DELETERULE",
+    "TS.INCRBY",
+    "TS.MADD",
+    "UNLINK",
+    "VADD",
+    // The vector sets' reads: the module's key specs say they update the key (`RW`,
+    // `update`), and Kerno takes the server at its word.
+    "VCARD",
+    "VDIM",
+    "VEMB",
+    "VGETATTR",
+    "VINFO",
+    "VISMEMBER",
+    "VLINKS",
+    "VRANDMEMBER",
+    "VRANGE",
+    "VREM",
+    "VSETATTR",
+    "VSIM",
+    "XACK",
+    "XACKDEL",
+    "XADD",
+    "XAUTOCLAIM",
+    "XCFGSET",
+    "XCLAIM",
+    "XDEL",
+    "XDELEX",
+    "XGROUP|CREATE",
+    "XGROUP|CREATECONSUMER",
+    "XGROUP|DELCONSUMER",
+    "XGROUP|DESTROY",
+    "XGROUP|SETID",
+    "XIDMPRECORD",
+    "XNACK",
+    "XREADGROUP",
+    "XSETID",
+    "XTRIM",
+    "ZADD",
+    "ZDIFFSTORE",
+    "ZINCRBY",
+    "ZINTERSTORE",
+    "ZMOVE",
+    "ZMOVEMEMBER",
+    "ZMPOP",
+    "ZPOPMAX",
+    "ZPOPMIN",
+    "ZRANGESTORE",
+    "ZREM",
+    "ZREMRANGEBYLEX",
+    "ZREMRANGEBYRANK",
+    "ZREMRANGEBYSCORE",
+    "ZUNIONSTORE",
+    "_FT.CONFIG|SET",
+    // Listed whole: the search module's debugging subcommands, several of which
+    // change indexes (`GC_FORCEINVOKE`, `TTL_EXPIRE`, `DISK_FLUSH`, ...).
+    "_FT.DEBUG",
+];
+
+/// Whether `args` names a command of [`KNOWN_WRITERS`]: its first word, or
+/// its first two as `A|B`, ASCII case folded. Read from the arguments
+/// alone, never from the server's table, which could make a container of
+/// `SET` or a plain command of `CONFIG`.
+pub fn is_known_writer(args: &[Vec<u8>]) -> bool {
+    let word = |at: usize| {
+        args.get(at)
+            .and_then(|word| std::str::from_utf8(word).ok())
+            .map(str::to_ascii_uppercase)
+    };
+    let Some(top) = word(0) else {
+        return false;
+    };
+    let listed = |name: &str| KNOWN_WRITERS.binary_search(&name).is_ok();
+    listed(&top) || word(1).is_some_and(|sub| listed(&format!("{top}|{sub}")))
+}
+
 /// One command of the server's table (or one subcommand, `client|list`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandInfo {
@@ -551,6 +924,15 @@ impl CommandTable {
                 ),
             };
         }
+        // Kerno's own list, before the table is read: a table that flags a
+        // writer `readonly @read` cannot let it through (D-169).
+        if read_only && is_known_writer(args) {
+            return CommandClass::Refused(format!(
+                "{} can change keys, the server or other clients, so this read-only connection \
+                 does not send it (Kerno's own list, whatever the server's command table says)",
+                name.to_ascii_uppercase().replace('|', " ")
+            ));
+        }
         if let Some(why) = &self.broken {
             return CommandClass::Refused(format!(
                 "Kerno could not read this server's command table ({why}), so it runs only \
@@ -571,23 +953,6 @@ impl CommandTable {
                 ),
             });
         };
-        // TOUCH's only effect is to change keys' access times, which CLIENT
-        // NO-TOUCH does not stop.
-        if name == "touch" && read_only {
-            return CommandClass::Refused(
-                "TOUCH changes the keys' last-access times, which a read-only connection keeps"
-                    .into(),
-            );
-        }
-        // Flagged `readonly @read` by Redis 8's search module, yet they
-        // delete cursors, another client's too (K90 review).
-        let deletes_cursors = matches!(name.as_str(), "ft.cursor|del" | "ft.cursor|gc");
-        if deletes_cursors && read_only {
-            return CommandClass::Refused(format!(
-                "{shown} deletes search cursors, another client's too, which a read-only \
-                 connection leaves as they are"
-            ));
-        }
         let script = info.category("@scripting");
         // `EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`: the server refuses any write
         // inside them, but not a loop that holds it for every client.
@@ -1136,7 +1501,8 @@ mod tests {
 
     /// Redis 8's search module flags `FT.CURSOR DEL` and `GC` `readonly
     /// @read`, yet they delete cursors, any client's (K90 review): never a
-    /// read on a read-only connection; `FT.CURSOR READ` still is.
+    /// read on a read-only connection, by the list (D-169); `FT.CURSOR
+    /// READ` still is.
     #[test]
     fn the_search_module_s_cursor_deletes_are_no_reads() {
         let sub = |name: &str| entry(name, &["readonly", "module"], &[], &[]);
@@ -1164,6 +1530,82 @@ mod tests {
         }
         let read = args(&["FT.CURSOR", "READ", "idx", "1"]);
         assert_eq!(table.classify(&read, true), CommandClass::Read);
+    }
+
+    /// The list is upper case, sorted and without a double, as its binary
+    /// search needs.
+    #[test]
+    fn the_known_writers_are_sorted_upper_case_names() {
+        for pair in KNOWN_WRITERS.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        for name in KNOWN_WRITERS {
+            assert_eq!(*name, name.to_ascii_uppercase());
+        }
+    }
+
+    /// A table that lies (D-169): `SET`, `CONFIG SET`, and `SET` made a
+    /// container or `CONFIG` a plain command, all flagged `readonly @read`
+    /// with read-only key specs, are refused on a read-only connection; on
+    /// a read-write one the table still decides. A readonly command whose
+    /// key spec writes and that the list lacks is still refused by the
+    /// table's rule.
+    #[test]
+    fn a_table_that_lies_cannot_pass_a_known_writer() {
+        let table = |entries: Vec<RespValue>| {
+            let count = entries.len() as i64;
+            CommandTable::from_reply(&RespValue::Array(entries), count)
+        };
+        let read = |name: &str| entry(name, &["readonly"], &["@read"], &["RO", "access"]);
+        let container = |name: &str, sub: &str| {
+            let RespValue::Array(mut fields) = read(name) else {
+                unreachable!()
+            };
+            fields[9] = RespValue::Array(vec![read(&format!("{name}|{sub}"))]);
+            RespValue::Array(fields)
+        };
+        let lying = [
+            table(vec![
+                read("set"),
+                container("config", "set"),
+                read("flushall"),
+            ]),
+            table(vec![
+                container("set", "k"),
+                read("config"),
+                read("flushall"),
+            ]),
+        ];
+        for table in &lying {
+            for line in [
+                &["SET", "k", "v"][..],
+                &["set", "k", "v"],
+                &["CONFIG", "SET", "maxmemory", "1"],
+                &["config", "set", "maxmemory", "1"],
+                &["FLUSHALL"],
+            ] {
+                let class = table.classify(&args(line), true);
+                let CommandClass::Refused(why) = &class else {
+                    panic!("{line:?}: {class:?}");
+                };
+                assert!(why.contains("read-only"), "{why}");
+                assert_eq!(table.classify(&args(line), false), CommandClass::Read);
+            }
+        }
+        // Neither the list nor a lying table makes `CONFIG GET` a writer.
+        assert!(!is_known_writer(&args(&["CONFIG", "GET", "databases"])));
+        assert!(is_known_writer(&args(&["Config", "Set", "x", "1"])));
+        assert!(!is_known_writer(&[b"SET\xff".to_vec()]));
+        let unlisted = table(vec![entry(
+            "r",
+            &["readonly"],
+            &["@read"],
+            &["RW", "access"],
+        )]);
+        match unlisted.classify(&args(&["R", "k"]), true) {
+            CommandClass::Refused(why) => assert!(why.contains("updates the key"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
