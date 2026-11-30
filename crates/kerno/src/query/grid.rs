@@ -408,6 +408,11 @@ pub struct CellFacts {
     pub keyless: bool,
     /// The record view shows.
     pub record: bool,
+    /// The cell's column keeps each value's own type: no value of it is
+    /// written or compared as text (`sql_variant`, D-170).
+    pub own_type: bool,
+    /// A selected column does.
+    pub own_type_selected: bool,
     /// The footer shows the figures of the selection.
     pub stats: bool,
 }
@@ -452,6 +457,10 @@ fn order_menu(column: &HeaderFacts) -> Entry {
     )
 }
 
+/// Why a greyed entry takes no value of a column that keeps each value's
+/// own type ([`kerno_core::Dialect::opaque_values`], D-170).
+const OWN_TYPE: &str = "value keeps its own type";
+
 /// The menu of a cell, in DBeaver's order: copy and paste, filters, order,
 /// foreign keys, the value and its edits, the row, the column, export. The
 /// row's and the column's entries sit in submenus so the menu fits a
@@ -466,17 +475,23 @@ pub fn cell_menu(facts: &CellFacts) -> Vec<Entry> {
     // With several cells selected, the cells that take no value are skipped.
     let this_cell = |reason: Option<&'static str>| if facts.many { None } else { reason };
     let takes_value = read_only.or(this_cell(deleted.or(computed)));
-    let no_filter = binary.or((facts.kind == TypeKind::Json).then_some("JSON value"));
+    let own_type = facts.own_type.then_some(OWN_TYPE);
+    let no_filter = binary
+        .or((facts.kind == TypeKind::Json).then_some("JSON value"))
+        .or(own_type);
     let copy_as = CopyFormat::COPY_AS
         .into_iter()
-        .map(|format| enabled(A::CopyAs(format)))
+        .map(|format| {
+            let own = format == CopyFormat::SqlInsert && facts.own_type_selected;
+            item(A::CopyAs(format), own.then_some(OWN_TYPE))
+        })
         .collect();
     let mut entries = vec![enabled(A::Copy), Entry::Submenu("Copy as", copy_as)];
     let edits = facts.data || facts.editable;
     if edits {
         let paste = read_only
             .or((!facts.clipboard).then_some("clipboard empty"))
-            .or(this_cell(deleted.or(computed).or(binary)));
+            .or(this_cell(deleted.or(computed).or(binary).or(own_type)));
         entries.push(item(A::Paste, paste));
     }
     if facts.data || facts.column.filters {
@@ -530,7 +545,8 @@ pub fn cell_menu(facts: &CellFacts) -> Vec<Entry> {
             Mark::New => Some("new row: delete it"),
             Mark::Edited | Mark::Deleted => None,
         };
-        let typed = read_only.or(deleted).or(computed).or(binary);
+        let typed = read_only.or(deleted).or(computed).or(binary).or(own_type);
+        let copied = takes_value.or(this_cell(own_type));
         entries.extend([
             item(A::EditCell, typed),
             item(A::EditValue, typed),
@@ -546,8 +562,8 @@ pub fn cell_menu(facts: &CellFacts) -> Vec<Entry> {
                     item(A::DuplicateRow, read_only),
                     item(A::DeleteRow, read_only.or(deleted)),
                     item(A::RevertRow, read_only.or(revert)),
-                    item(A::CopyFromRow(true), takes_value),
-                    item(A::CopyFromRow(false), takes_value),
+                    item(A::CopyFromRow(true), copied),
+                    item(A::CopyFromRow(false), copied),
                 ],
             ),
         ]);
@@ -1562,6 +1578,14 @@ impl Grid {
         })
     }
 
+    /// Why no value of a column of the result can be written or compared
+    /// as text (`sql_variant`, D-170), in words.
+    pub fn own_type(&self, source: usize) -> Option<&'static str> {
+        self.session
+            .dialect()
+            .opaque_values(&self.store.columns()[source].type_name)
+    }
+
     /// Whether a column of the result takes NULL.
     pub fn nullable(&self, source: usize) -> bool {
         self.edits.as_ref().is_some_and(|edits| {
@@ -1594,6 +1618,9 @@ impl Grid {
         }
         if self.store.columns()[source].kind == TypeKind::Binary {
             return Err("Binary values are not typed in; they can be set to NULL.");
+        }
+        if let Some(why) = self.own_type(source) {
+            return Err(why);
         }
         Ok(())
     }
@@ -2464,6 +2491,22 @@ impl Grid {
             }));
         }
         let all = self.store.columns();
+        // An INSERT would write a value of its own type as text (D-170).
+        if format == CopyFormat::SqlInsert {
+            for &column in &selected.columns {
+                if let Some(why) = self.own_type(column)
+                    && selected
+                        .rows
+                        .clone()
+                        .any(|row| self.cell(row, column).is_some())
+                {
+                    return Err(kerno_core::Error::Config(format!(
+                        "Column “{}”. {why}",
+                        all[column].name
+                    )));
+                }
+            }
+        }
         let columns: Vec<_> = selected
             .columns
             .iter()
@@ -2571,12 +2614,13 @@ impl Grid {
     }
 
     /// What the menu of a cell of the grid depends on.
-    fn cell_facts(
+    pub(crate) fn cell_facts(
         &self,
         row: usize,
         column: usize,
         many: bool,
         clipboard: bool,
+        selection: TableSelection,
         cx: &App,
     ) -> CellFacts {
         let source = self.source_column(column).unwrap_or_default();
@@ -2617,6 +2661,13 @@ impl Grid {
             keyless: owner.is_some_and(|owner| owner.keyless),
             record: self.record,
             stats: crate::state::AppState::get(cx).settings.selection_stats,
+            own_type: self.own_type(source).is_some(),
+            own_type_selected: self.selected(selection).is_some_and(|selected| {
+                selected
+                    .columns
+                    .iter()
+                    .any(|&column| self.own_type(column).is_some())
+            }),
         }
     }
 
@@ -2661,6 +2712,7 @@ impl Grid {
             .filter(|&(row, source, _)| {
                 self.takes_value(row, source)
                     && self.store.columns()[source].kind != TypeKind::Binary
+                    && self.own_type(source).is_none()
             })
             .filter_map(|(row, source, typed)| {
                 let initial = self.cell(row, source).map_or(String::new(), |bytes| {
@@ -2709,11 +2761,14 @@ impl Grid {
                 .is_some_and(|selected| {
                     selected.rows.start() != selected.rows.end() || selected.columns.len() > 1
                 });
-            cell_menu(
-                &table
-                    .delegate()
-                    .cell_facts(row, column, many, clipboard, cx),
-            )
+            cell_menu(&table.delegate().cell_facts(
+                row,
+                column,
+                many,
+                clipboard,
+                table.selection(),
+                cx,
+            ))
         });
         let entries = crate::ai_view::ask::with_ai(entries, ai_menu(false, cx));
         let pick = Self::pick(table, Some(row), column, cx);
@@ -2742,7 +2797,11 @@ impl Grid {
                 .delegate()
                 .selected(table.selection())
                 .is_some_and(|selected| selected.rows.start() != selected.rows.end());
-            row_menu(&table.delegate().cell_facts(row, 1, many, false, cx))
+            row_menu(
+                &table
+                    .delegate()
+                    .cell_facts(row, 1, many, false, table.selection(), cx),
+            )
         });
         let entries = crate::ai_view::ask::with_ai(entries, ai_menu(false, cx));
         let pick = Self::pick(table, Some(row), 1, cx);
@@ -3921,6 +3980,8 @@ mod tests {
             export: None,
             keyless: false,
             record: false,
+            own_type: false,
+            own_type_selected: false,
             stats: true,
         }
     }
@@ -4122,6 +4183,30 @@ mod tests {
             ..data_cell()
         });
         assert!(json.contains(&"Filter by this value (JSON value)".to_string()));
+
+        // A column that keeps each value's own type (`sql_variant`, D-170):
+        // nothing written or compared as text; NULL and the default are.
+        let own = menu(CellFacts {
+            kind: TypeKind::Other,
+            own_type: true,
+            own_type_selected: true,
+            ..data_cell()
+        });
+        for entry in [
+            "Filter by this value (value keeps its own type)",
+            "Exclude this value (value keeps its own type)",
+            "IN this value… (value keeps its own type)",
+            "Edit cell (value keeps its own type)",
+            "Edit in value panel (value keeps its own type)",
+            "Paste (value keeps its own type)",
+            "Copy from row above (value keeps its own type)",
+            "SQL INSERT (value keeps its own type)",
+            "Set NULL",
+            "Set default",
+            "CSV",
+        ] {
+            assert!(own.contains(&entry.to_string()), "{entry}: {own:?}");
+        }
 
         // A computed NOT NULL column, an empty clipboard, a filter on.
         let computed = menu(CellFacts {
@@ -4427,5 +4512,58 @@ mod tests {
             typed_value("8", "7", TypeKind::Integer),
             Some(CellValue::Text("8".into()))
         );
+    }
+
+    /// D-170 refuses SQL Server's `sql_variant` only: PostgreSQL's `jsonb`,
+    /// MySQL's `json` and Oracle's `NUMBER` still filter on a value and take
+    /// an edit. Mutation: `opaque_values` answering for every type.
+    #[test]
+    fn other_engines_values_still_filter_and_edit() {
+        use kerno_core::browse::{Condition, Filter};
+        let oracle = kerno_oracle::OracleDialect::default();
+        let mysql = kerno_mysql::MysqlDialect::new(kerno_core::Engine::MySql);
+        let postgres = kerno_postgres::PgDialect::new();
+        let cases: [(&dyn Dialect, &str, TypeKind, &str); 3] = [
+            (&postgres, "jsonb", TypeKind::Json, "{\"a\": 1}"),
+            (&mysql, "json", TypeKind::Json, "{\"a\": 1}"),
+            (&oracle, "NUMBER", TypeKind::Decimal, "42"),
+        ];
+        for (dialect, data_type, kind, value) in cases {
+            assert_eq!(dialect.opaque_values(data_type), None, "{data_type}");
+            let column = ColumnInfo {
+                name: "c".into(),
+                data_type: data_type.into(),
+                kind,
+                nullable: true,
+                default: None,
+                generation: None,
+                on_update: None,
+                invisible: false,
+                primary_key_position: None,
+                comment: None,
+                enum_values: Vec::new(),
+                collation: None,
+            };
+            let filter = Filter {
+                conditions: vec![Condition::equals("c", value)],
+                raw: String::new(),
+            };
+            assert!(
+                filter
+                    .where_sql(dialect, std::slice::from_ref(&column))
+                    .unwrap()
+                    .is_some()
+            );
+            let set = RowChange::Insert {
+                values: vec![("c".into(), CellValue::Text(value.into()))],
+            };
+            let table = TableRef::new("s", "t");
+            assert_eq!(
+                edit_statements(dialect, &table, &[column], &[set])
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 }

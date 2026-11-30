@@ -358,6 +358,16 @@ pub async fn import_csv(
         if !seen.insert(*name) {
             return invalid(format!("two columns of the file go into \"{name}\""));
         }
+        // A file's text would land as `nvarchar` in a `sql_variant` (D-170).
+        if let Some(column) = columns.iter().find(|column| column.name == *name)
+            && matches!(target, Target::Existing(_))
+        {
+            crate::sql::edits::kept_type(
+                session.dialect(),
+                &CellValue::Text(String::new()),
+                column,
+            )?;
+        }
     }
 
     // Open the file and check its header before anything runs.

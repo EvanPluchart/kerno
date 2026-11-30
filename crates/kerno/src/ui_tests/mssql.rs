@@ -1611,3 +1611,155 @@ fn the_tree_s_statements_are_t_sql_the_server_reads(cx: &mut TestAppContext) {
     .unwrap();
     assert!(checked.is_empty(), "{}", checked.join("\n\n"));
 }
+
+/// D-170: a `sql_variant` keeps each value's own base type, which a literal
+/// would change to `nvarchar`. In the data tab its cells take no typed or
+/// pasted value, filter on no value, copy as no INSERT, and a row found by
+/// such a value (its key) is never written: each refused before anything
+/// is sent, the base type of every row unchanged. Set NULL goes through
+/// (NULL has no base type). Mutations: `Grid::own_type` always `None` (the
+/// typed value becomes a pending edit), `kept_type` always `Ok` (the filter
+/// and the key's edit are sent).
+#[gpui_kit::test]
+fn a_sql_variant_value_is_never_written_or_filtered_as_text(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_d170_variant";
+    let _scratch = scratch_database(
+        database,
+        &[
+            "CREATE TABLE dbo.vals (id int NOT NULL PRIMARY KEY, v sql_variant NULL)",
+            "INSERT INTO dbo.vals VALUES (1, CAST(CAST(42 AS int) AS sql_variant)), \
+             (2, CAST(CAST('2024-05-06 07:08:09.1234567' AS datetime2) AS sql_variant)), \
+             (3, CAST(CAST(0x0102 AS varbinary(2)) AS sql_variant)), \
+             (4, CAST(CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier) \
+             AS sql_variant))",
+            "CREATE TABLE dbo.keyed (v sql_variant NOT NULL PRIMARY KEY, n int NULL)",
+            "INSERT INTO dbo.keyed VALUES (CAST(7 AS int), 1)",
+        ],
+    );
+    let on = |sql: &str| on_database(Engine::SqlServer, Some(database), sql);
+    let types = || {
+        on(
+            "SELECT STRING_AGG(CONCAT(id, ':', CAST(SQL_VARIANT_PROPERTY(v, 'BaseType') AS \
+             nvarchar(20))), ',') WITHIN GROUP (ORDER BY id) FROM dbo.vals",
+        )
+    };
+    assert_eq!(types(), "1:int,2:datetime2,3:varbinary,4:uniqueidentifier");
+    let app = connected_as(cx, on_scratch(database));
+    app.open_table(cx, "dbo", "vals", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–4 of 4");
+    let tab = app.data(cx);
+    let grid = cx.update(|cx| tab.read(cx).grid()).unwrap();
+
+    // The menu greys what writes or compares a value, and says why.
+    select_cell(&app, cx, &grid, (0, 2));
+    let entries = cx.update(|cx| {
+        let table = grid.read(cx);
+        let facts = table
+            .delegate()
+            .cell_facts(0, 2, false, true, table.selection(), cx);
+        crate::query::grid::cell_menu(&facts)
+    });
+    let flat = format!("{entries:?}");
+    for greyed in [
+        "FilterByValue, Some(\"value keeps its own type\")",
+        "EditCell, Some(\"value keeps its own type\")",
+        "Paste, Some(\"value keeps its own type\")",
+        "CopyAs(SqlInsert), Some(\"value keeps its own type\")",
+        "SetNull, None",
+    ] {
+        assert!(flat.contains(greyed), "{greyed}: {flat}");
+    }
+
+    // Typed, pasted: no pending value; the editor says why.
+    for row in 0..4 {
+        app.type_in_cell(cx, row, 2, "43", "enter");
+        assert_eq!(app.pending(cx), 0, "row {row}");
+    }
+    select_cell(&app, cx, &grid, (0, 2));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("43".into()));
+    app.on_data(cx, |tab, window, cx| tab.paste(window, cx));
+    assert_eq!(app.pending(cx), 0);
+    let why = cx
+        .update(|cx| grid.read(cx).delegate().editable(0, 2))
+        .unwrap_err();
+    assert!(why.contains("CAST(42 AS int)"), "{why}");
+
+    // Copy as INSERT: refused, nothing copied.
+    let copied = cx.update(|cx| {
+        let table = grid.read(cx);
+        let selected = table.delegate().selected(table.selection()).unwrap();
+        table.delegate().copy_text(
+            &selected,
+            crate::query::grid::CopyFormat::SqlInsert,
+            &kerno_mssql::MssqlDialect,
+            kerno_core::schema::TableRef::new("dbo", "vals"),
+        )
+    });
+    assert!(copied.is_err_and(|error| error.to_string().contains("sql_variant")));
+
+    // Filter by this value: refused in the tab, the page not read.
+    app.on_data(cx, |tab, window, cx| {
+        tab.perform(
+            crate::query::grid::GridAction::FilterByValue,
+            0,
+            2,
+            window,
+            cx,
+        )
+    });
+    app.wait_until(cx, "the refused filter", |app, cx| {
+        app.data_state(cx).contains("sql_variant")
+    });
+
+    // Set NULL: written as NULL, which has no base type.
+    app.on_data(cx, |tab, window, cx| {
+        tab.set_filter(Default::default(), window, cx)
+    });
+    app.wait_for_rows(cx, "Rows 1–4 of 4");
+    let grid = cx.update(|cx| tab.read(cx).grid()).unwrap();
+    select_cell(&app, cx, &grid, (2, 2));
+    app.on_data(cx, |tab, window, cx| {
+        tab.perform(crate::query::grid::GridAction::SetNull, 2, 2, window, cx)
+    });
+    assert_eq!(app.pending(cx), 1);
+    let (_, statements) = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap();
+    assert_eq!(
+        statements,
+        ["UPDATE [dbo].[vals] SET [v] = NULL WHERE [id] = 3"]
+    );
+    app.click(cx, "data-apply");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the applied NULL", |app, cx| app.pending(cx) == 0);
+    assert_eq!(types(), "1:int,2:datetime2,3:,4:uniqueidentifier");
+
+    // A row found by its sql_variant key: no statement is written.
+    app.open_table(cx, "dbo", "keyed", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–1 of 1");
+    app.type_in_cell(cx, 0, 2, "2", "enter");
+    assert_eq!(app.pending(cx), 1);
+    let tab = app.data(cx);
+    let error = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap_err();
+    assert!(error.to_string().contains("Column “v”."), "{error}");
+    let grid = cx.update(|cx| tab.read(cx).grid()).unwrap();
+    let select_in = cx.update(|cx| {
+        grid.read(cx)
+            .delegate()
+            .rows_sql(kerno_core::sql::generate::RowSql::SelectIn, &[0])
+    });
+    assert!(select_in.is_err_and(|error| error.to_string().contains("sql_variant")));
+    app.click(cx, "data-apply");
+    assert!(
+        !app.has(cx, "sql-confirm"),
+        "nothing to confirm: nothing written"
+    );
+    assert_eq!(
+        on(
+            "SELECT CONCAT(n, ':', CAST(SQL_VARIANT_PROPERTY(v, 'BaseType') AS nvarchar(20))) \
+            FROM dbo.keyed"
+        ),
+        "1:int"
+    );
+}

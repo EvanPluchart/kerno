@@ -2678,3 +2678,11 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   880 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `redis` 14, `read_sweep` twice; the app's Redis UI and
   unit tests 29/29 twice; `tests/cli.rs` 33, `tests/mcp.rs` 19. No `kerno_test:*` key left in database 3.
 
+
+## 2026-11-30 — K88: `sql_variant` refused, the code page said (D-170)
+
+- `Dialect::opaque_values` (SQL Server's `sql_variant`) and `edits::kept_type`: edits, keys, filters on a
+  value, SELECT … IN, CSV import and Copy as INSERT refuse a text value there before anything is sent; the
+  grid greys the entries with "(value keeps its own type)"; Set NULL goes through. The guide says the code-page
+  fact of `varchar`. Tests: one UI test on `kerno-mssql`, one driver unit test, one app unit test (`jsonb`,
+  `json`, Oracle `NUMBER` unchanged).
