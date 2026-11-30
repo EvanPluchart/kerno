@@ -150,6 +150,10 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
         (Engine::Oracle, _) | (_, Engine::Oracle) => Err(Unmapped(
             "copying tables to or from Oracle is still to come in Kerno".into(),
         )),
+        // A key-value server has no tables: nothing to map (K90).
+        (Engine::Redis, _) | (_, Engine::Redis) => Err(Unmapped(
+            "Redis has no tables: nothing can be copied to or from it as a table".into(),
+        )),
         _ if from == to => match column.kind {
             TypeKind::Enum if to == Engine::Postgres => noted(
                 column.data_type.clone(),

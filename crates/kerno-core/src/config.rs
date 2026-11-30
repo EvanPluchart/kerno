@@ -30,6 +30,10 @@ pub enum Engine {
     /// Oracle Database, 12c and later. Not offered yet: it is not in
     /// [`Engine::ALL`] until the app shows it (K89, D-155).
     Oracle,
+    /// Redis, and Valkey (its fork, the same protocol): a key-value server,
+    /// not SQL ([`Engine::is_sql`]). Not offered yet: it is not in
+    /// [`Engine::ALL`] until the app has its surface (K90, D-162).
+    Redis,
 }
 
 impl Engine {
@@ -53,11 +57,27 @@ impl Engine {
             Self::Sqlite => "SQLite",
             Self::SqlServer => "SQL Server",
             Self::Oracle => "Oracle",
+            Self::Redis => "Redis",
+        }
+    }
+
+    /// Whether the engine speaks SQL: every one but Redis, whose keys and
+    /// commands go through [`crate::keyvalue::KeyValue`]. Every SQL surface
+    /// (the editor, the grid's edits, structure, the tools) reads it (K90).
+    pub fn is_sql(self) -> bool {
+        match self {
+            Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::Sqlite
+            | Self::SqlServer
+            | Self::Oracle => true,
+            Self::Redis => false,
         }
     }
 
     /// Whether the user can make a connection of this engine: it is in
-    /// [`Engine::ALL`]. Oracle is not yet (K89, D-155).
+    /// [`Engine::ALL`]. Oracle and Redis are not yet (K89, D-155; K90, D-162).
     pub fn is_offered(self) -> bool {
         Self::ALL.contains(&self)
     }
@@ -66,16 +86,22 @@ impl Engine {
     /// than a server: no host, port, user, password, TLS or SSH tunnel.
     pub fn is_file(self) -> bool {
         match self {
-            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer | Self::Oracle => false,
+            Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::SqlServer
+            | Self::Oracle
+            | Self::Redis => false,
             Self::Sqlite => true,
         }
     }
 
-    /// Whether tables and columns can carry a comment. SQLite has none.
+    /// Whether tables and columns can carry a comment. SQLite has none;
+    /// Redis has neither tables nor columns.
     pub fn has_comments(self) -> bool {
         match self {
             Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer | Self::Oracle => true,
-            Self::Sqlite => false,
+            Self::Sqlite | Self::Redis => false,
         }
     }
 
@@ -86,6 +112,7 @@ impl Engine {
             Self::MySql | Self::MariaDb => 3306,
             Self::SqlServer => 1433,
             Self::Oracle => 1521,
+            Self::Redis => 6379,
             Self::Sqlite => 0,
         }
     }
@@ -98,7 +125,8 @@ impl Engine {
             Self::MySql | Self::MariaDb => "root",
             Self::SqlServer => "sa",
             // Oracle's tools name no default user: each database has its own.
-            Self::Oracle | Self::Sqlite => "",
+            // Redis logs an empty user in as its `default` user.
+            Self::Oracle | Self::Redis | Self::Sqlite => "",
         }
     }
 
@@ -111,6 +139,8 @@ impl Engine {
             // Kerno's own form (`oracle://user@host:1521/service`): Oracle
             // has no standard URL (K89).
             "oracle" => Some(Self::Oracle),
+            // The `redis` crate's schemes; those ending in `s` ask for TLS.
+            "redis" | "valkey" | "rediss" | "valkeys" => Some(Self::Redis),
             _ => None,
         }
     }
@@ -644,7 +674,8 @@ impl ConnectionConfig {
         if self.port == 0 {
             return missing("a port between 1 and 65535");
         }
-        if self.user.trim().is_empty() {
+        // Redis logs an empty user in as its `default` user (K90).
+        if self.user.trim().is_empty() && self.engine != Engine::Redis {
             return missing("the user");
         }
         if self.tls.cert_file.is_some() != self.tls.key_file.is_some() {
@@ -1562,6 +1593,12 @@ pub fn connection_url(config: &ConnectionConfig) -> String {
         Engine::MariaDb => "mariadb",
         Engine::SqlServer => "sqlserver",
         Engine::Oracle => "oracle",
+        Engine::Redis
+            if config.tls.mode.verifies_certificate() || config.tls.mode == TlsMode::Require =>
+        {
+            "rediss"
+        }
+        Engine::Redis => "redis",
         // A database file has no server URL: its path names it.
         Engine::Sqlite => {
             return config
@@ -1610,6 +1647,13 @@ pub struct ParsedUrl {
     pub options: BTreeMap<String, String>,
 }
 
+/// The TLS a URL's scheme asks for by itself: `rediss://` and `valkeys://`
+/// (Redis's TLS schemes) a checked certificate, as `redis-cli --tls` does;
+/// an `sslmode` parameter still overrides it (K90).
+fn scheme_tls(scheme: &str) -> Option<TlsMode> {
+    matches!(scheme, "rediss" | "valkeys").then_some(TlsMode::VerifyFull)
+}
+
 /// Parses `postgres://`, `postgresql://`, `mysql://`, `mariadb://`,
 /// `sqlserver://` and `mssql://` URLs.
 pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
@@ -1646,7 +1690,7 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
 
     let mut user = user;
     let mut password = password;
-    let mut tls_mode = None;
+    let mut tls_mode = scheme_tls(url.scheme());
     let mut options = BTreeMap::new();
     for (key, value) in url.query_pairs() {
         match key.to_ascii_lowercase().as_str() {
@@ -1720,6 +1764,53 @@ mod tests {
         };
         let file = export_connections(&[offered]).unwrap();
         let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"oracle\"");
+        let refused = import_connections(&file).unwrap_err();
+        assert!(refused.to_string().contains("not available"), "{refused}");
+    }
+
+    /// Redis and Valkey (K90, D-162): one engine, known to the core and its
+    /// driver, not SQL, offered by no door: the picker, a URL of any of its
+    /// four schemes, a connection's check (form, export, import). The
+    /// command line and MCP refuse a saved one (`cli::run`'s test).
+    #[test]
+    fn redis_is_known_but_not_offered_yet() {
+        let redis = Engine::Redis;
+        assert_eq!(serde_json::to_string(&redis).unwrap(), "\"redis\"");
+        assert_eq!(serde_json::from_str::<Engine>("\"redis\"").unwrap(), redis);
+        assert_eq!(redis.label(), "Redis");
+        assert_eq!((redis.default_port(), redis.default_user()), (6379, ""));
+        assert!(!redis.is_file() && !redis.has_comments() && !redis.is_sql());
+        assert!(Engine::ALL.iter().all(|engine| engine.is_sql()));
+        assert!(Engine::Oracle.is_sql());
+        assert!(!Engine::ALL.contains(&redis) && !redis.is_offered());
+        for scheme in ["redis", "valkey", "rediss", "valkeys"] {
+            assert_eq!(Engine::from_url_scheme(scheme), Some(redis), "{scheme}");
+            let url = format!("{scheme}://kerno:secret@cache.example:6379/2");
+            let refused = parse_connection_url(&url).unwrap_err().to_string();
+            assert!(
+                refused.contains("Redis connections are not available"),
+                "{refused}"
+            );
+            assert!(!refused.contains("secret"), "{refused}");
+        }
+        // The TLS a scheme asks for by itself, once Redis is offered.
+        assert_eq!(scheme_tls("rediss"), Some(TlsMode::VerifyFull));
+        assert_eq!(scheme_tls("valkeys"), Some(TlsMode::VerifyFull));
+        assert_eq!(scheme_tls("redis"), None);
+        assert_eq!(scheme_tls("postgres"), None);
+        let config = ConnectionConfig {
+            host: "cache.example".into(),
+            user: "kerno".into(),
+            ..ConnectionConfig::new(redis)
+        };
+        assert!(config.validate().is_err());
+        assert!(export_connections(std::slice::from_ref(&config)).is_err());
+        let offered = ConnectionConfig {
+            engine: Engine::Postgres,
+            ..config
+        };
+        let file = export_connections(&[offered]).unwrap();
+        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"redis\"");
         let refused = import_connections(&file).unwrap_err();
         assert!(refused.to_string().contains("not available"), "{refused}");
     }

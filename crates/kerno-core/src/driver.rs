@@ -154,6 +154,14 @@ pub trait Session: Send + Sync + 'static {
     /// Closes the connection. The session is unusable afterwards.
     async fn close(&self);
 
+    /// The key-value side of a session that is not SQL (Redis and Valkey:
+    /// [`Engine::is_sql`] is false), where its keys, its console and its
+    /// administration are; `None` for a SQL engine. Such a session's
+    /// [`Session::execute`] and introspection refuse in words (K90).
+    fn key_value(&self) -> Option<&dyn crate::keyvalue::KeyValue> {
+        None
+    }
+
     // Introspection -------------------------------------------------------
 
     /// Databases on the server.

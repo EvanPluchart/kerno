@@ -78,6 +78,10 @@ pub enum Error {
     /// The connection is flagged read-only and the statement would write.
     #[error("this connection is read-only: {0}")]
     ReadOnly(String),
+    /// The command asks the user first, and was sent without their yes
+    /// (a Redis command of `@dangerous`, a script: K90).
+    #[error("this command asks first: {0}")]
+    Asks(String),
     /// Local I/O failed (reading a certificate or key file, for example).
     #[error("{context}: {source}")]
     Io {
@@ -359,6 +363,21 @@ const CANNOT_OPEN_DATABASE: &str = "[4060]";
 /// privilege; SQL Server's "not able to access the database" (916).
 const NOT_ALLOWED: [&str; 2] = ["[42501]", "[916]"];
 
+/// Redis's and Valkey's error codes at connect (K90): a wrong password, an
+/// unknown or disabled user (`WRONGPASS`, the server says not which).
+const REDIS_WRONGPASS: &str = "[WRONGPASS]";
+
+/// Part of the Redis driver's message when what answers is not a Redis or
+/// Valkey server (its first reply is no RESP); read by [`explain`].
+pub const NOT_A_REDIS_SERVER: &str = "is not a Redis or Valkey server";
+
+/// Part of the Redis driver's message when the server closed the connection
+/// before it answered the login: a TLS port spoken in plain, most often.
+pub const REDIS_CLOSED_AT_LOGIN: &str = "closed the connection before it answered the login";
+
+/// Part of the Redis driver's message for a Cluster node or a Sentinel.
+pub const REDIS_NOT_STANDALONE: &str = "Kerno opens one standalone Redis server at a time";
+
 /// Part of oracledb's message when the listener has no such service or
 /// SID (its own "Similar to ORA-12514 / ORA-12505"); read by [`explain`].
 pub const ORACLE_NOT_REGISTERED: &str = "is not registered with the listener";
@@ -572,6 +591,8 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
              container's instance a SID."
                 .to_string(),
         )
+    } else if let Some(words) = redis_words(raw, config) {
+        words
     } else if any(raw, &AUTHENTICATION) {
         use crate::config::PasswordSource;
         let next = match &config.password_source {
@@ -711,6 +732,96 @@ fn password_words(raw: &str) -> Option<(FailureKind, String, String)> {
         format!("The server asks for a password, and {file} was ignored."),
         format!("{next} Or save the password with the connection."),
     ))
+}
+
+/// A Redis or Valkey connection's failures, in plain words (K90): its
+/// server's codes (`WRONGPASS`, `NOAUTH`, `NOPERM`, `BUSY`, `LOADING`) and the
+/// Redis driver's own sentences. `None` for any other engine or text.
+fn redis_words(
+    raw: &str,
+    config: &crate::config::ConnectionConfig,
+) -> Option<(FailureKind, String, String)> {
+    if config.engine != crate::config::Engine::Redis {
+        return None;
+    }
+    let (host, port) = (&config.host, config.port);
+    // An empty user is Redis's `default` user.
+    let user = match config.user.as_str() {
+        "" => "default",
+        user => user,
+    };
+    let words = |kind, headline: String, next: &str| Some((kind, headline, next.to_string()));
+    if raw.contains(REDIS_WRONGPASS) {
+        return words(
+            FailureKind::Authentication,
+            format!("The server refused the login of user “{user}”."),
+            "Check the user name and the password: the server does not say which is wrong, or \
+             whether the user is disabled. An empty user name is Redis's “default” user.",
+        );
+    }
+    if raw.contains("the server asks for a password and none was given") || raw.contains("[NOAUTH]")
+    {
+        return words(
+            FailureKind::Authentication,
+            format!("The server needs a password for user “{user}”."),
+            "Enter the password (with an empty user name, the one of Redis's “default” user).",
+        );
+    }
+    if raw.contains("[NOPERM]") {
+        let command = between(raw, "run the '", "' command").unwrap_or("a command");
+        return words(
+            FailureKind::NotAllowed,
+            format!("User “{user}” may not run {command} on this server."),
+            "Kerno sends HELLO, CLIENT ID, CLIENT SETNAME and COMMAND when it connects: ask the \
+             server's administrator to allow them (the @connection category).",
+        );
+    }
+    if raw.contains("[BUSY]") || raw.contains("is busy running a script") {
+        return words(
+            FailureKind::Other,
+            "The server is busy running a script and answers no one else.".into(),
+            "Wait for the script to end, or stop it (SCRIPT KILL, FUNCTION KILL) from a client \
+             already connected, then connect again.",
+        );
+    }
+    if raw.contains("[LOADING]") {
+        return words(
+            FailureKind::Other,
+            "The server is still loading its data into memory.".into(),
+            "Connect again in a moment.",
+        );
+    }
+    if raw.contains("DB index is out of range") {
+        let database = config.database.as_deref().unwrap_or_default();
+        return words(
+            FailureKind::NoDatabase,
+            format!("Database {database} does not exist on this server."),
+            "The server has fewer databases (its “databases” setting, 16 by default, numbered \
+             from 0): choose a lower number.",
+        );
+    }
+    if raw.contains(NOT_A_REDIS_SERVER) {
+        return words(
+            FailureKind::Other,
+            format!("What answers on {host}:{port} is not a Redis or Valkey server."),
+            "Check the port: Redis and Valkey listen on 6379 by default.",
+        );
+    }
+    if raw.contains(REDIS_CLOSED_AT_LOGIN) {
+        return words(
+            FailureKind::Tls,
+            format!("The server on {host}:{port} closed the connection as soon as Kerno spoke."),
+            "If this port accepts TLS only, choose SSL mode “require” or stronger on the SSL tab.",
+        );
+    }
+    if raw.contains(REDIS_NOT_STANDALONE) {
+        return words(
+            FailureKind::Other,
+            "This is a Redis Cluster node or a Sentinel, which Kerno does not open yet.".into(),
+            "Connect to a standalone server; for a Sentinel, to the server it watches.",
+        );
+    }
+    None
 }
 
 /// What an OpenSSH tunnel says when `ssh` neither connected nor gave up.
@@ -1048,6 +1159,120 @@ fn other() -> (FailureKind, String, String) {
 mod tests {
     use super::*;
     use crate::config::{ConnectionConfig, Engine, SshClient, SshConfig};
+
+    /// Redis's and Valkey's failures (K90), the texts as the Redis driver
+    /// gives them (its tests check that on both servers): each in its words,
+    /// an empty user named as Redis's `default`, nothing for another engine.
+    #[test]
+    fn redis_failures_are_said_in_plain_words() {
+        let redis = |user: &str| ConnectionConfig {
+            host: "cache.example".into(),
+            port: 6379,
+            user: user.into(),
+            database: Some("16".into()),
+            ..ConnectionConfig::new(Engine::Redis)
+        };
+        for (user, raw, kind, words) in [
+            (
+                "",
+                "could not connect: invalid username-password pair or user is disabled. [WRONGPASS]",
+                FailureKind::Authentication,
+                "user “default”",
+            ),
+            (
+                "kerno",
+                "could not connect: invalid username-password pair or user is disabled. [WRONGPASS]",
+                FailureKind::Authentication,
+                "user “kerno”",
+            ),
+            (
+                "",
+                "the server asks for a password and none was given",
+                FailureKind::Authentication,
+                "needs a password for user “default”",
+            ),
+            (
+                "ro",
+                "could not connect: User ro has no permissions to run the 'hello' command [NOPERM]",
+                FailureKind::NotAllowed,
+                "may not run hello",
+            ),
+            (
+                "",
+                "could not connect: Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE. [BUSY]",
+                FailureKind::Other,
+                "busy running a script",
+            ),
+            (
+                "",
+                "could not connect: Redis is loading the dataset in memory [LOADING]",
+                FailureKind::Other,
+                "loading its data",
+            ),
+            (
+                "",
+                "could not connect: DB index is out of range [ERR]",
+                FailureKind::NoDatabase,
+                "Database 16 does not exist",
+            ),
+            (
+                "",
+                "could not connect: cache.example:6379 is not a Redis or Valkey server (its first answer is no RESP)",
+                FailureKind::Other,
+                "is not a Redis or Valkey server",
+            ),
+            (
+                "",
+                "could not connect: cache.example:6379 closed the connection before it answered the login",
+                FailureKind::Tls,
+                "closed the connection as soon as",
+            ),
+            (
+                "",
+                "could not connect: this server is a Redis Cluster node: Kerno opens one standalone Redis server at a time",
+                FailureKind::Other,
+                "Cluster node or a Sentinel",
+            ),
+            (
+                "",
+                "could not connect: Connection refused (os error 61)",
+                FailureKind::Refused,
+                "Nothing answers on cache.example:6379",
+            ),
+            (
+                "",
+                "could not connect: failed to lookup address information: nodename nor servname provided, or not known",
+                FailureKind::HostNotFound,
+                "Host “cache.example” was not found",
+            ),
+            (
+                "",
+                "could not connect: no answer from cache.example:6379 after 15 s",
+                FailureKind::TimedOut,
+                "did not answer in time",
+            ),
+            (
+                "",
+                "TLS: invalid peer certificate: UnknownIssuer",
+                FailureKind::Tls,
+                "TLS",
+            ),
+        ] {
+            let explained = explain(raw, &redis(user));
+            assert_eq!(explained.kind, kind, "{raw}");
+            assert!(
+                explained.headline.contains(words),
+                "{raw}: {}",
+                explained.headline
+            );
+            assert!(!explained.next_step.is_empty(), "{raw}");
+        }
+        let postgres = ConnectionConfig::new(Engine::Postgres);
+        assert_eq!(
+            explain("[BUSY] [WRONGPASS]", &postgres).kind,
+            FailureKind::Other
+        );
+    }
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {

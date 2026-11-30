@@ -13,7 +13,10 @@ fn now(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "now()",
         Engine::MySql | Engine::MariaDb => "NOW()",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
+        kerno_core::Engine::Sqlite
+        | kerno_core::Engine::SqlServer
+        | kerno_core::Engine::Oracle
+        | kerno_core::Engine::Redis => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -24,7 +27,10 @@ fn new_uuid(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "gen_random_uuid()",
         Engine::MySql | Engine::MariaDb => "UUID()",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
+        kerno_core::Engine::Sqlite
+        | kerno_core::Engine::SqlServer
+        | kerno_core::Engine::Oracle
+        | kerno_core::Engine::Redis => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -35,7 +41,10 @@ fn uuid_type(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "uuid",
         Engine::MySql | Engine::MariaDb => "CHAR(36)",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
+        kerno_core::Engine::Sqlite
+        | kerno_core::Engine::SqlServer
+        | kerno_core::Engine::Oracle
+        | kerno_core::Engine::Redis => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -169,7 +178,8 @@ fn a_cell_takes_a_sql_expression_and_shows_what_the_server_made_of_it(cx: &mut T
             Engine::MySql | Engine::MariaDb => "DATETIME(6)",
             kerno_core::Engine::Sqlite
             | kerno_core::Engine::SqlServer
-            | kerno_core::Engine::Oracle => {
+            | kerno_core::Engine::Oracle
+            | kerno_core::Engine::Redis => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -226,7 +236,8 @@ fn a_cell_takes_a_sql_expression_and_shows_what_the_server_made_of_it(cx: &mut T
             Engine::MySql | Engine::MariaDb => "stamp > NOW() - INTERVAL 1 MINUTE",
             kerno_core::Engine::Sqlite
             | kerno_core::Engine::SqlServer
-            | kerno_core::Engine::Oracle => {
+            | kerno_core::Engine::Oracle
+            | kerno_core::Engine::Redis => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -288,7 +299,8 @@ fn a_new_row_takes_default_and_a_new_uuid(cx: &mut TestAppContext) {
             Engine::MySql | Engine::MariaDb => "DEFAULT (UUID())",
             kerno_core::Engine::Sqlite
             | kerno_core::Engine::SqlServer
-            | kerno_core::Engine::Oracle => {
+            | kerno_core::Engine::Oracle
+            | kerno_core::Engine::Redis => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };

@@ -486,6 +486,13 @@ impl Kerno {
                 target.saved.config.engine.label()
             )));
         }
+        // The command line and `kerno mcp` read SQL (K90).
+        if !target.saved.config.engine.is_sql() {
+            return Err(Failure::Failed(format!(
+                "The command line and kerno mcp run SQL only: open {} connections in the app.",
+                target.saved.config.engine.label()
+            )));
+        }
         let mut config = target.saved.config.clone();
         config.read_only |= !write;
         let driver = drivers
@@ -1223,7 +1230,9 @@ async fn made_rows(session: &Arc<dyn Session>, counted: &super::guard::Counted) 
 fn begin(engine: Engine) -> &'static str {
     match engine {
         Engine::MySql | Engine::MariaDb => "START TRANSACTION",
-        Engine::Postgres | Engine::Sqlite => "BEGIN",
+        // Redis never gets here (`Kerno::connect` refuses it), and its
+        // session runs no text at all.
+        Engine::Postgres | Engine::Sqlite | Engine::Redis => "BEGIN",
         Engine::SqlServer => "BEGIN TRANSACTION",
         // Oracle has no `BEGIN` (it opens a PL/SQL block): `SET TRANSACTION`
         // opens one, and tells the session not to commit after the write
@@ -1614,38 +1623,52 @@ mod tests {
         );
     }
 
-    /// A saved Oracle connection (Oracle is not offered yet, K89) is refused
-    /// in words by the command line and the MCP server, which both open
-    /// their sessions here; a URL never makes one.
+    /// A saved Oracle or Redis connection (neither is offered yet, K89,
+    /// K90) is refused in words by the command line and the MCP server,
+    /// which both open their sessions here; a URL never makes one. Redis
+    /// reads no SQL: the guard refuses every text for it too.
     #[tokio::test]
     async fn an_engine_not_offered_yet_is_refused_in_words() {
-        let saved = SavedConnection {
-            id: "o".into(),
-            config: ConnectionConfig {
-                name: "Ora".into(),
-                host: "db.example".into(),
-                ..ConnectionConfig::new(Engine::Oracle)
-            },
-        };
-        let kerno = kerno(vec![saved]);
-        let target = kerno.find("Ora").unwrap();
-        match kerno
-            .connect(&[], &target, Secrets::default(), false, None)
-            .await
-        {
-            Err(Failure::Failed(text)) => {
-                assert!(
-                    text.contains("Oracle connections are not available"),
-                    "{text}"
-                );
+        for (engine, url) in [
+            (Engine::Oracle, "oracle://kerno@db.example:1521/FREEPDB1"),
+            (Engine::Redis, "redis://kerno@db.example:6379/0"),
+            (Engine::Redis, "valkeys://kerno@db.example:6380/0"),
+        ] {
+            let saved = SavedConnection {
+                id: "o".into(),
+                config: ConnectionConfig {
+                    name: "Saved".into(),
+                    host: "db.example".into(),
+                    ..ConnectionConfig::new(engine)
+                },
+            };
+            let kerno = kerno(vec![saved]);
+            let target = kerno.find("Saved").unwrap();
+            match kerno
+                .connect(&[], &target, Secrets::default(), false, None)
+                .await
+            {
+                Err(Failure::Failed(text)) => {
+                    let words = format!("{} connections are not available", engine.label());
+                    assert!(text.contains(&words), "{text}");
+                }
+                Err(other) => panic!("{other:?}"),
+                Ok(_) => panic!("opened"),
             }
-            Err(other) => panic!("{other:?}"),
-            Ok(_) => panic!("opened"),
+            assert!(matches!(
+                kerno.find(url),
+                Err(Failure::Usage(text)) if text.contains("not available")
+            ));
         }
-        assert!(matches!(
-            kerno.find("oracle://kerno@db.example:1521/FREEPDB1"),
-            Err(Failure::Usage(text)) if text.contains("not available")
-        ));
+        let rules = LexRules::of(Engine::Redis);
+        for (text, write) in [("select 1", false), ("GET k", false), ("SET k v", true)] {
+            let class = classify(text, rules);
+            assert_eq!(
+                super::super::guard::check(text, &class, Engine::Redis, rules, write),
+                Err(Refused::NotUnderstood),
+                "{text}"
+            );
+        }
     }
 
     /// Oracle (K89): the statement Kerno reads is the one the server runs,

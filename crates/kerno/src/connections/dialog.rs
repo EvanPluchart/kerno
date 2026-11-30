@@ -89,6 +89,8 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::SqlServer => "the login's default (often master)",
         // O4: Oracle's form (K89): a service name; the engine is not offered.
         Engine::Oracle => "Service name",
+        // R2 (K90): a Redis database is a number; the engine is not offered.
+        Engine::Redis => "Database number (0 by default)",
     }
 }
 
@@ -104,6 +106,8 @@ fn url_placeholder(engine: Engine) -> &'static str {
         Engine::SqlServer => "sqlserver://user:password@host:1433/database",
         // O4: no URL opens Oracle yet (K89).
         Engine::Oracle => "",
+        // No URL opens Redis yet (K90).
+        Engine::Redis => "",
     }
 }
 
@@ -1573,6 +1577,8 @@ impl ConnectionDialog {
             Engine::SqlServer => None,
             // Oracle's clients keep their passwords in a wallet (K89).
             Engine::Oracle => None,
+            // Redis has no password file (K90).
+            Engine::Redis => None,
         };
         let fields = match choice {
             PasswordChoice::Keychain => note(
@@ -2171,6 +2177,7 @@ impl ConnectionDialog {
                         Engine::Sqlite => "",
                         Engine::SqlServer => "connect_timeout is the only free option of SQL Server connections: the instance and the way of logging in are set on the General tab.",
                         Engine::Oracle => "connect_timeout and sid (a SID instead of the service name) are the options of Oracle connections.",
+                        Engine::Redis => "connect_timeout is the only option of Redis connections.",
                     }),
             ))
     }
@@ -2419,6 +2426,7 @@ fn engine_key(engine: Engine) -> &'static str {
         Engine::Sqlite => "sqlite",
         Engine::SqlServer => "sqlserver",
         Engine::Oracle => "oracle",
+        Engine::Redis => "redis",
     }
 }
 

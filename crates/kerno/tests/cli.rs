@@ -192,7 +192,9 @@ fn driver(engine: Engine) -> Arc<dyn Driver> {
         Engine::MySql | Engine::MariaDb => Arc::new(kerno_mysql::MysqlDriver),
         Engine::Sqlite => Arc::new(kerno_sqlite::SqliteDriver),
         Engine::SqlServer => Arc::new(kerno_mssql::MssqlDriver),
-        Engine::Oracle => unreachable!("Oracle is not among these tests' servers"),
+        Engine::Oracle | Engine::Redis => {
+            unreachable!("{engine:?} is not among these tests' servers")
+        }
     }
 }
 

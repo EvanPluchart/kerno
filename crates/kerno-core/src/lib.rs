@@ -24,6 +24,7 @@ pub mod format;
 pub mod home;
 pub mod import;
 pub mod instance;
+pub mod keyvalue;
 pub mod links;
 pub mod local_path;
 pub mod local_time;

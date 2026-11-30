@@ -382,6 +382,8 @@ impl TransferDialog {
             // O5: Oracle's tables are not copied yet (K89); a schema is a
             // user, the connected one's by default.
             Engine::Oracle => (database, String::new()),
+            // Redis has no tables to copy (`transfer::map_type` refuses it, K90).
+            Engine::Redis => (database, String::new()),
             // No schemas: the database is where the tables go.
             Engine::MySql | Engine::MariaDb | Engine::Sqlite => (String::new(), database),
         };

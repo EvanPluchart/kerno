@@ -59,6 +59,8 @@ impl Field {
             Engine::SqlServer => &[],
             // O4: a pluggable database is the administrator's (K89).
             Engine::Oracle => &[],
+            // Redis has numbered databases, never created (K90).
+            Engine::Redis => &[],
         }
     }
 

@@ -541,7 +541,9 @@ pub async fn resolve(
         Engine::MySql | Engine::MariaDb => in_home(".my.cnf"),
         // SQL Server's clients keep no password file of the user's; Oracle's
         // keep theirs in a wallet, which is not a password file (K89).
-        Engine::Sqlite | Engine::SqlServer | Engine::Oracle => None,
+        // Redis has no password file (redis-cli reads REDISCLI_AUTH, an
+        // environment variable, not a file: K90).
+        Engine::Sqlite | Engine::SqlServer | Engine::Oracle | Engine::Redis => None,
     };
     let Some(file) = file else {
         return Ok(Resolved::default());
@@ -568,7 +570,7 @@ pub async fn resolve(
             pgpass_password(&text, &config.host, config.port, database, &config.user)
         }
         Engine::MySql | Engine::MariaDb => my_cnf_password(&text),
-        Engine::Sqlite | Engine::SqlServer | Engine::Oracle => None,
+        Engine::Sqlite | Engine::SqlServer | Engine::Oracle | Engine::Redis => None,
     };
     Ok(Resolved {
         origin: password

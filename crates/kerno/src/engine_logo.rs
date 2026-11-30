@@ -150,6 +150,9 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         // O4: Oracle allows none either (Y8); the same glyph. The engine is
         // not offered yet (K89).
         Engine::Oracle => neutral_glyph(size, cx),
+        // R2 (K90): the engine is not offered yet; its logo comes with its
+        // surface.
+        Engine::Redis => neutral_glyph(size, cx),
     }
 }
 

@@ -254,6 +254,8 @@ impl LexRules {
             Engine::Sqlite => Self::SQLITE,
             Engine::SqlServer => Self::MSSQL,
             Engine::Oracle => Self::ORACLE,
+            // Redis reads no SQL: no surface of its lexes a text with these.
+            Engine::Redis => Self::POSTGRES,
         }
     }
 }

@@ -45,13 +45,114 @@ pub const ORACLE_SERVICE: &str = "FREEPDB1";
 /// check it is there before they rely on the fixture (K89).
 pub const ORACLE_SEED_MARKER: &str = "KERNO.KERNO_SEED_DONE";
 
+/// The Redis test servers (`scripts/test-env.sh up --redis`, K90): Valkey
+/// 9.2.1, then Redis 8.12.0, as container name and host port. One engine
+/// serves both, and every Redis test runs on each ([`redis_targets`]).
+pub const REDIS_TARGETS: [(&str, u16); 2] = [("kerno-redis", 56379), ("kerno-redis8", 56381)];
+
+/// Valkey's TLS port (`kerno-redis`; Redis 8's is not published).
+pub const REDIS_TLS_PORT: u16 = 56380;
+
+/// The Redis servers' read-only ACL user: reads data and `INFO`, writes
+/// nothing, no `@admin` or `@dangerous` (`tests/fixtures/redis/server.conf`).
+pub const REDIS_READONLY_USER: &str = "kerno_readonly";
+
+/// The password of [`REDIS_READONLY_USER`].
+pub const REDIS_READONLY_PASSWORD: &str = "kerno_ro_pw";
+
+/// The Redis tests' scratch database: their keys are named `kerno_test:*`
+/// and removed by the test that made them. Database 0 to 2 hold the seed.
+pub const REDIS_SCRATCH_DB: u32 = 3;
+
+/// The key the Redis seed writes last, in database 0: the port answers
+/// before the seed has run.
+pub const REDIS_SEED_MARKER: &str = "kerno:seed_done";
+
+/// One reachable and seeded Redis test server.
+#[derive(Debug, Clone)]
+pub struct RedisTarget {
+    /// Its container's name, which the tests print with what they assert.
+    pub name: &'static str,
+    /// Its parameters as the `kerno` user, in [`REDIS_SCRATCH_DB`], no TLS.
+    pub params: ConnectParams,
+}
+
+/// The Redis test servers that are up and seeded, Valkey first. Prints a
+/// `SKIPPED` line for each one that is not; a server is required only when
+/// `KERNO_REQUIRE_SERVERS` names it (the Linux CI job names both).
+pub fn redis_targets() -> Vec<RedisTarget> {
+    exclusive_run();
+    REDIS_TARGETS
+        .into_iter()
+        .filter(|(name, port)| check(name, *port) && redis_seeded(name, *port))
+        .map(|(name, port)| RedisTarget {
+            name,
+            params: redis_params(port),
+        })
+        .collect()
+}
+
+/// The parameters of the Redis server on `port` as the `kerno` user, in
+/// [`REDIS_SCRATCH_DB`], without TLS.
+pub fn redis_params(port: u16) -> ConnectParams {
+    ConnectParams {
+        engine: Engine::Redis,
+        host: "127.0.0.1".into(),
+        port,
+        tunnel: None,
+        user: "kerno".into(),
+        password: Some(Secret::new(DB_PASSWORD)),
+        database: Some(REDIS_SCRATCH_DB.to_string()),
+        file: None,
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        read_only: false,
+        options: BTreeMap::new(),
+    }
+}
+
+/// What a test asked of [`port`] or [`config`] for Redis: two servers stand
+/// for it.
+const TWO_REDIS: &str = "Redis has two test servers (Valkey and Redis 8): use redis_targets()";
+
+/// Whether the seed's last key is there, asked in RESP by hand (the core
+/// has no Redis client). Prints a `SKIPPED` line when it is not.
+fn redis_seeded(name: &str, port: u16) -> bool {
+    use std::io::{Read as _, Write as _};
+    let ask = || -> std::io::Result<Vec<u8>> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let request = format!("AUTH kerno {DB_PASSWORD}\r\nGET {REDIS_SEED_MARKER}\r\nQUIT\r\n");
+        stream.write_all(request.as_bytes())?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer)?;
+        Ok(answer)
+    };
+    if ask().is_ok_and(|answer| answer.starts_with(b"+OK\r\n$1\r\n1\r\n")) {
+        return true;
+    }
+    let message = format!(
+        "container {name} answers on 127.0.0.1:{port} but its seed has not run (no \
+         {REDIS_SEED_MARKER}); wait for `scripts/test-env.sh up --redis`"
+    );
+    let named = std::env::var("KERNO_REQUIRE_SERVERS").unwrap_or_default();
+    if names(&named, name) {
+        panic!("{message}");
+    }
+    eprintln!("SKIPPED: {message}");
+    false
+}
+
 /// What a SQLite test asked of a container: there is none.
 const NO_CONTAINER: &str = "SQLite has no test container: its tests open files they create";
 
 /// Host port a test container listens on.
 ///
 /// # Panics
-/// For SQLite, which needs no server.
+/// For SQLite, which needs no server, and for Redis, which has two.
 pub fn port(engine: Engine) -> u16 {
     match engine {
         Engine::Postgres => 55432,
@@ -59,6 +160,7 @@ pub fn port(engine: Engine) -> u16 {
         Engine::MariaDb => 53307,
         Engine::SqlServer => 51433,
         Engine::Oracle => 51521,
+        Engine::Redis => panic!("{TWO_REDIS}"),
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -67,7 +169,7 @@ pub fn port(engine: Engine) -> u16 {
 /// resolves it.
 ///
 /// # Panics
-/// For SQLite, which needs no server.
+/// For SQLite, which needs no server, and for Redis, which has two.
 pub fn service_name(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "kerno-postgres",
@@ -75,6 +177,7 @@ pub fn service_name(engine: Engine) -> &'static str {
         Engine::MariaDb => "kerno-mariadb",
         Engine::SqlServer => MSSQL,
         Engine::Oracle => ORACLE,
+        Engine::Redis => panic!("{TWO_REDIS}"),
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -98,6 +201,8 @@ fn check(name: &str, port: u16) -> bool {
         " --mssql"
     } else if name == ORACLE {
         " --oracle"
+    } else if is_redis(name) {
+        " --redis"
     } else {
         ""
     };
@@ -116,10 +221,16 @@ fn check(name: &str, port: u16) -> bool {
 /// Whether a missing container `name` fails the test: every container
 /// with `all` (KERNO_REQUIRE_CONTAINERS) but SQL Server's, whose image is
 /// amd64 only and emulated on Apple Silicon (K88, D-154), and Oracle's,
-/// which takes 2 GiB and is never started by a plain `up` (K89, D-155); any
-/// container `named` (KERNO_REQUIRE_SERVERS: both on the Linux CI job).
+/// which takes 2 GiB and is never started by a plain `up` (K89, D-155), and
+/// the Redis servers, started by `up --redis` only (K90); any container
+/// `named` (KERNO_REQUIRE_SERVERS: all of them on the Linux CI job).
 fn required(name: &str, all: bool, named: &str) -> bool {
-    (all && name != MSSQL && name != ORACLE) || names(named, name)
+    (all && name != MSSQL && name != ORACLE && !is_redis(name)) || names(named, name)
+}
+
+/// Whether `name` is one of the Redis test containers.
+fn is_redis(name: &str) -> bool {
+    REDIS_TARGETS.iter().any(|(redis, _)| *redis == name)
 }
 
 /// Whether the comma-separated `list` names the container `name`.
@@ -307,6 +418,7 @@ pub fn openssh_config(engine: Engine) -> ConnectionConfig {
         Engine::MySql | Engine::MariaDb => 3306,
         Engine::SqlServer => 1433,
         Engine::Oracle => 1521,
+        Engine::Redis => panic!("{TWO_REDIS}"),
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     };
     config.ssh = Some(SshConfig {
@@ -354,6 +466,7 @@ pub fn config(engine: Engine) -> ConnectionConfig {
         user: "kerno".into(),
         database: Some(match engine {
             Engine::Oracle => ORACLE_SERVICE.into(),
+            Engine::Redis => panic!("{TWO_REDIS}"),
             _ => "kerno".into(),
         }),
         tls: TlsConfig {

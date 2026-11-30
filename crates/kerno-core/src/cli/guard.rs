@@ -213,7 +213,10 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
     let (more, hints): (&[&str], &[&str]) = match engine {
         Engine::SqlServer => (&NOT_IN_A_TSQL_READ, &TSQL_LOCKING_HINTS),
         Engine::Oracle => (&NOT_IN_AN_ORACLE_READ, &[]),
-        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => (&[], &[]),
+        // Redis never gets here: `check` refuses it first.
+        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite | Engine::Redis => {
+            (&[], &[])
+        }
     };
     let locks = locks || holds(hints);
     match first.text.as_str() {
@@ -364,6 +367,8 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
         Engine::Sqlite => SQLITE_SIDE_EFFECTS,
         Engine::SqlServer => MSSQL_SIDE_EFFECTS,
         Engine::Oracle => ORACLE_SIDE_EFFECTS,
+        // Redis never gets here: `check` refuses it first.
+        Engine::Redis => &[],
     };
     let listed = |name: &str| {
         list.iter().any(|entry| match entry.strip_suffix('*') {
@@ -378,7 +383,7 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
     });
     let has_next_value = match engine {
         Engine::MySql | Engine::MariaDb | Engine::SqlServer => true,
-        Engine::Postgres | Engine::Sqlite | Engine::Oracle => false,
+        Engine::Postgres | Engine::Sqlite | Engine::Oracle | Engine::Redis => false,
     };
     if next_value && has_next_value {
         return Some("next value for".into());
@@ -453,6 +458,11 @@ pub fn check(
     rules: LexRules,
     write: bool,
 ) -> Result<Access, Refused> {
+    // Redis reads no SQL: nothing is a read or a write the guard knows
+    // (`Kerno::connect` refuses such a connection before this, K90).
+    if !engine.is_sql() {
+        return Err(Refused::NotUnderstood);
+    }
     // Kerno reads such a comment both ways (C21); the command line, which
     // cannot ask, does not run it at all.
     if matches!(engine, Engine::MySql | Engine::MariaDb) && server_comment(statement, rules) {
@@ -511,7 +521,8 @@ pub fn check(
             | Engine::MySql
             | Engine::MariaDb
             | Engine::Sqlite
-            | Engine::Oracle => false,
+            | Engine::Oracle
+            | Engine::Redis => false,
         };
         let after_on = words[at - 1].is("ON") && (!tsql || action());
         // `INSERT … EXEC` is one statement that runs a text or a procedure

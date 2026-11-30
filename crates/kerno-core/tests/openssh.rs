@@ -71,8 +71,8 @@ fn through(engine: Engine, ssh: SshConfig) -> ConnectionConfig {
     config.port = match engine {
         Engine::Postgres => 5432,
         Engine::MySql | Engine::MariaDb => 3306,
-        Engine::SqlServer | Engine::Oracle => {
-            unreachable!("SQL Server and Oracle are not behind the test bastion")
+        Engine::SqlServer | Engine::Oracle | Engine::Redis => {
+            unreachable!("SQL Server, Oracle and Redis are not behind the test bastion")
         }
         Engine::Sqlite => unreachable!("SQLite has no server to tunnel to"),
     };
@@ -129,8 +129,8 @@ async fn probe(tunnel: &Tunnel, config: &ConnectionConfig) {
                 stream.read_exact(&mut answer).await.unwrap();
                 assert_eq!(answer[4], 10, "MySQL's handshake");
             }
-            Engine::SqlServer | Engine::Oracle => {
-                unreachable!("SQL Server and Oracle are not behind the test bastion")
+            Engine::SqlServer | Engine::Oracle | Engine::Redis => {
+                unreachable!("SQL Server, Oracle and Redis are not behind the test bastion")
             }
             Engine::Sqlite => unreachable!("SQLite has no server to tunnel to"),
         }
