@@ -616,6 +616,139 @@ async fn tables_are_created_altered_renamed_and_dropped() {
     .await;
 }
 
+/// The review of K88 (D-160): the structure editor's statements skip the
+/// check of typed text, so a hostile name of the user's must stay a name.
+/// A schema, table, column, index, foreign key and comment named with `'`,
+/// `]`, `[`, a space, `.`, `;`, `--`, `/*` and a `GO` line are created,
+/// altered (a default dropped by its name and added again around a type
+/// change, a rename, a comment set and removed), the catalog shows exactly
+/// that, and a sentinel table is untouched. Mutation: `quote_ident` without
+/// doubling `]` (the statements fail or reach another object).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_names_stay_names_in_the_editor_s_statements() {
+    if !testing::available(MS) {
+        return;
+    }
+    const DB: &str = "kerno_test_d160_names";
+    let home = open_on(None).await;
+    run(&home, &drop_database(DB)).await;
+    run(&home, &format!("CREATE DATABASE [{DB}]")).await;
+    then_clean(drop_database(DB), async move {
+        let session = open_on(Some(DB)).await;
+        let d = session.dialect();
+        run(&session, "CREATE TABLE dbo.sentinel (id int PRIMARY KEY)").await;
+        run(&session, "INSERT INTO dbo.sentinel VALUES (1), (2)").await;
+        let hostile = |base: &str| format!("{base} ']x[ .;--/* \nGO\n DROP TABLE dbo.sentinel --");
+        let schema = hostile("s");
+        run(&session, &d.create_schema_sql(&schema).unwrap()).await;
+        let mut parent = TableDraft::new(TableRef::new(&schema, &hostile("p")));
+        parent
+            .columns
+            .push(draft_column(&hostile("code"), "int", false));
+        parent.primary_key = vec![hostile("code")];
+        apply_ddl(&session, &d.create_table_sql(&parent).unwrap()).await;
+        let table = TableRef::new(&schema, &hostile("t"));
+        let column = hostile("c");
+        let mut draft = TableDraft::new(table.clone());
+        draft.comment = Some(hostile("it's ours"));
+        draft.columns.push(ColumnDraft {
+            default: Some("0".into()),
+            comment: Some(hostile("note")),
+            ..draft_column(&column, "int", false)
+        });
+        draft
+            .columns
+            .push(draft_column(&hostile("ref"), "int", true));
+        draft.indexes.push(IndexDraft {
+            original: None,
+            name: hostile("i"),
+            columns: vec![hostile("ref")],
+            unique: false,
+        });
+        draft.foreign_keys.push(ForeignKeyDraft {
+            original: None,
+            name: hostile("fk"),
+            columns: vec![hostile("ref")],
+            referenced_table: parent.table.clone(),
+            referenced_columns: vec![hostile("code")],
+            on_update: "NO ACTION".into(),
+            on_delete: "NO ACTION".into(),
+        });
+        apply_ddl(&session, &d.create_table_sql(&draft).unwrap()).await;
+        let created = session.table_structure(&table).await.unwrap();
+        let c = (created.columns.iter())
+            .find(|c| c.name == column)
+            .unwrap()
+            .clone();
+        assert_eq!(c.comment.as_deref(), Some(hostile("note").as_str()));
+        assert_eq!(
+            created.comment.as_deref(),
+            Some(hostile("it's ours").as_str())
+        );
+        assert!(created.indexes.iter().any(|i| i.name == hostile("i")));
+        assert!(created.foreign_keys.iter().any(|f| f.name == hostile("fk")));
+        // A type change over the default (dropped by its name, added again),
+        // a comment removed, a rename.
+        let changes = vec![
+            TableChange::AlterColumn {
+                name: column.clone(),
+                from: c.clone(),
+                to: ColumnDraft {
+                    data_type: "bigint".into(),
+                    comment: None,
+                    ..ColumnDraft::from(&c)
+                },
+            },
+            TableChange::RenameColumn {
+                from: column.clone(),
+                to: hostile("renamed"),
+            },
+            TableChange::SetTableComment(None),
+        ];
+        apply_ddl(&session, &d.alter_table_sql(&table, &changes).unwrap()).await;
+        let altered = session.table_structure(&table).await.unwrap();
+        let renamed = (altered.columns.iter())
+            .find(|c| c.name == hostile("renamed"))
+            .unwrap_or_else(|| panic!("{:?}", altered.columns));
+        assert_eq!(
+            (
+                renamed.data_type.as_str(),
+                renamed.default.as_deref(),
+                renamed.comment.as_deref()
+            ),
+            ("bigint", Some("((0))"), None)
+        );
+        assert_eq!(altered.comment, None);
+        // Dropping the default alone: `DECLARE @drop … EXEC (@drop)`.
+        let changes = vec![TableChange::AlterColumn {
+            name: hostile("renamed"),
+            from: renamed.clone(),
+            to: ColumnDraft {
+                default: None,
+                ..ColumnDraft::from(renamed)
+            },
+        }];
+        apply_ddl(&session, &d.alter_table_sql(&table, &changes).unwrap()).await;
+        let dropped = session.table_structure(&table).await.unwrap();
+        assert!(dropped.columns.iter().all(|c| c.default.is_none()));
+        // Nothing else was touched.
+        assert_eq!(
+            one(&session, "SELECT COUNT(*) FROM dbo.sentinel")
+                .await
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            one(&session, "SELECT COUNT(*) FROM sys.tables")
+                .await
+                .as_deref(),
+            Some("3")
+        );
+        session.close().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plans_become_trees_with_the_costliest_node_marked() {
     if !testing::available(MS) {

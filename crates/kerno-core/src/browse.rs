@@ -142,33 +142,40 @@ impl Filter {
             }
             // Nor a `)` that closes Kerno's own parenthesis: T-SQL needs no
             // `;` between statements, so `1=1) INSERT … WHERE (1=1` was three
-            // to the server, the `INSERT` run (review of K88, D-160).
+            // to the server, the `INSERT` run (review of K88, D-160). The
+            // condition as it is sent must end with Kerno's `)`, closed there
+            // and nowhere before, under every reading: an open string or
+            // comment that would swallow it is refused too.
+            let wrapped = format!("(\n{raw}\n)");
             let closes_ours = |rules| {
+                let tokens = lex(&wrapped, rules);
                 let mut depth = 0i64;
-                for token in lex(raw, rules) {
+                for (at, token) in tokens.iter().enumerate() {
                     if token.kind != TokenKind::Punct {
                         continue;
                     }
                     // Oracle reads the full-width forms as the ASCII ones.
-                    match &raw[token.range.clone()] {
+                    match &wrapped[token.range.clone()] {
                         "(" | "\u{ff08}" => depth += 1,
                         ")" | "\u{ff09}" => depth -= 1,
                         _ => {}
                     }
-                    if depth < 0 {
-                        return true;
+                    if depth == 0 {
+                        return at + 1 != tokens.len() || token.range.end != wrapped.len();
                     }
                 }
-                depth != 0
+                true
             };
             if rules.readings().into_iter().any(closes_ours) {
                 return Err(Error::Config(
-                    "the filter is one condition: its parentheses must pair up".into(),
+                    "the filter is one condition: its parentheses must pair up, and its strings \
+                     and comments end"
+                        .into(),
                 ));
             }
             // On lines of its own, so that a trailing `--` comment ends
             // with the line and not with the statement.
-            parts.push(format!("(\n{raw}\n)"));
+            parts.push(wrapped);
         }
         Ok((!parts.is_empty()).then(|| parts.join(" AND ")))
     }
@@ -773,6 +780,8 @@ mod tests {
             "1=1) DELETE FROM t --",
             "(1=1",
             "a = 1 \u{ff09} DELETE FROM t WHERE \u{ff08}1=1",
+            "name = N'open",
+            "1=1 /* open",
         ] {
             assert!(
                 refused(filter(&Engined(Engine::SqlServer), raw)).contains("pair up"),

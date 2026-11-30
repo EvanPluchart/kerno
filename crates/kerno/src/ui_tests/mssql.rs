@@ -332,6 +332,88 @@ fn a_stop_pressed_before_the_statement_starts_stops_it(cx: &mut TestAppContext) 
     }
 }
 
+/// The review of D-158's Stop (D-160): on SQLite a Stop pressed at once
+/// stops a long statement too; on PostgreSQL a Stop pressed after a run
+/// ended does not cancel the next run, and a Stop during the second
+/// statement of a script keeps the first one's rows and never sends the
+/// third. Mutation: the tab's `stop_flag` kept asked from one run to the
+/// next (the next run is cancelled).
+#[gpui_kit::test]
+fn a_stop_stops_its_own_run_and_nothing_after(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = super::sqlite::fixture_file(dir.path());
+    let app = connected_as(cx, super::sqlite::file_config(&file));
+    app.press(cx, &["secondary-t"]);
+    app.type_text(
+        cx,
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000000) \
+         SELECT count(*) FROM c",
+    );
+    let started = std::time::Instant::now();
+    app.press(cx, &["secondary-enter"]);
+    app.press(cx, &["secondary-."]);
+    app.wait_until(cx, "the end", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(app.outcomes(cx), ["cancelled"]);
+
+    if !testing::available(Engine::Postgres) {
+        return;
+    }
+    let app = connected(cx, Engine::Postgres);
+    app.run_in_new_tab(cx, "select 1 as one", "secondary-enter");
+    app.wait_until(cx, "the first run", |app, cx| {
+        app.outcomes(cx) == ["1 rows"]
+    });
+    app.press(cx, &["secondary-."]);
+    cx.run_until_parked();
+    app.press(cx, &["secondary-a"]);
+    app.type_text(cx, "select pg_sleep(0.5), 2 as two");
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the next run", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert_eq!(
+        app.outcomes(cx),
+        ["1 rows"],
+        "a Stop after the end stops nothing"
+    );
+
+    app.press(cx, &["secondary-a"]);
+    app.type_text(
+        cx,
+        "select 1 as first;\nselect pg_sleep(30);\ncreate table kerno_test_d160_never (a int);",
+    );
+    app.press(cx, &["secondary-shift-enter"]);
+    app.wait_until(cx, "the second statement on the server", |app, cx| {
+        app.running(cx) && running_on_server(Engine::Postgres, "pg_sleep(30)")
+    });
+    app.press(cx, &["secondary-."]);
+    app.wait_until(cx, "the script's end", |app, cx| !app.running(cx));
+    assert_eq!(app.outcomes(cx), ["1 rows", "cancelled"]);
+    assert_eq!(app.result(cx, 0, 1).1, [[Some("1".to_string())]]);
+    assert_eq!(
+        on_server(
+            Engine::Postgres,
+            "select count(*) from pg_class where relname = 'kerno_test_d160_never'"
+        ),
+        "0"
+    );
+    // The Stop of that run is not the next one's.
+    app.press(cx, &["secondary-a"]);
+    app.type_text(cx, "select 5 as five");
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the run after the stopped script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert_eq!(app.outcomes(cx), ["1 rows"]);
+}
+
 /// D-158: the estimated plan runs nothing, so a read-only connection and
 /// production show it for a read and for a write; the actual plan runs the
 /// statement and follows its class: a read runs, a write is refused on a

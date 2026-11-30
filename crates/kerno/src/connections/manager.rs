@@ -398,7 +398,15 @@ impl Connections {
         cx: &App,
     ) -> Task<kerno_core::Result<Arc<dyn Session>>> {
         let opening = self.open_plain_session(id, database, cx);
-        let Some(this) = self.this.clone() else {
+        // Only where the rights are read: a careful connection on a server
+        // without read-only sessions.
+        let reads_rights =
+            (self.get(id))
+                .zip(self.meta_session(id))
+                .is_some_and(|(saved, meta)| {
+                    careful(&saved.config, cx) && meta.dialect().write_rights_sql().is_some()
+                });
+        let Some(this) = self.this.clone().filter(|_| reads_rights) else {
             return opening;
         };
         let id = id.to_string();
@@ -1142,11 +1150,22 @@ impl Connections {
         cx.spawn(async move |this, cx| {
             let found = reading.await;
             let Some(rights) = rights_found(&found) else {
+                // Nothing to say: what an earlier failed check left goes.
+                let _ = this.update(cx, |this, _| {
+                    this.runtime.entry(id).or_default().rights.remove(&database);
+                });
                 return;
             };
             let (at, kept) = (database.clone(), rights.clone());
+            let failed = found.is_err();
             let _ = this.update(cx, |this, _| {
-                this.runtime.entry(id).or_default().rights.insert(at, kept);
+                let runtime = this.runtime.entry(id).or_default();
+                // A check that failed (its session closed before it ran, the
+                // server's error) is read again by the next session there.
+                if failed {
+                    runtime.rights_read.remove(&at);
+                }
+                runtime.rights.insert(at, kept);
             });
             let message = match rights {
                 LoginRights::Writes(right) => format!(
