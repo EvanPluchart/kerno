@@ -5495,9 +5495,15 @@ named, and is treated as production. Tested against `kerno-oracle` (SYS AS SYSDB
   `ui_tests::oracle::the_dialog_says_what_a_role_is_once_picked` (killed by the sentence never drawn, then by its
   condition forced true), `ui_tests::multi_run::a_connection_with_a_role_is_badged_in_the_list` and
   `ui_tests::transfer::a_target_with_a_role_is_badged_in_the_list` (each killed by its row's `role_badge` taken
-  out).
-- **Not done.** The sidebar at its narrowest (200 px) was not captured: a test's drag does not move the kit's
-  resize handle; there the name keeps its 64 px and the row may cut its last badge. The tab toolbars' connection
+  out); the dialog's test is also killed by None not clearing the role (it fails on "cleared"). The name's room:
+  `ui_tests::oracle::a_badged_connection_s_name_keeps_its_letters` (SYS AS SYSDBA in production, connected: the
+  name at least 64 px wide; killed by the least width taken out, the name then 32 px). The badge's fill has no
+  test: the captures show it.
+- **Not done.** At the sidebar's 200 px minimum (`m13-oracle-sysdba-narrow-*`, taken with the panel's default set
+  to 200 for the capture only: a test's drag does not move the kit's resize handle) the name keeps "Orders w…",
+  SYSDBA is whole, and the Production pill is cut at the row's edge ("Produ"); production still reads on the
+  tab, the editor's frame and the status bar. Letting the pill shrink would cut it at 260 px too; left for the
+  owner. The state's word ("co…") has no tooltip of its own. The tab toolbars' connection
   selectors (query, data, structure, admin, …) carry no badge: the tab above them does; one more call each, left
   for the owner. A production SYSDBA connection also shows the careful-connection toast ("Kerno refuses what it
   reads as a write") while its writes are asked, not refused: D-168's `careful` finding, unchanged.

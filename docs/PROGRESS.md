@@ -2688,7 +2688,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   picker; it has its own fill now (5.42:1 light, 6.20:1 dark; the ratios per surface in D-168). A connection's
   name shrank to four letters beside SYSDBA, Production and its state; it keeps about eight now and the state's
   word gives way.
-- Tests for the dialog's sentence (shown, then gone with None), the multi-run picker's badge and the copy
-  dialog's target list, each seen failing under a named mutation.
-- Not done: the sidebar at its 200 px minimum (a test's drag does not move the resize handle); the tab
-  toolbars' connection selectors carry no badge (the tab above them does).
+- Tests for the dialog's sentence (shown, then gone with None), the multi-run picker's badge, the copy
+  dialog's target list and the name's room in its row, each seen failing under a named mutation.
+- Not done: at the sidebar's 200 px minimum the Production pill is cut at the row's edge (captured,
+  `m13-oracle-sysdba-narrow-*`); the tab toolbars' connection selectors carry no badge (the tab above them does).

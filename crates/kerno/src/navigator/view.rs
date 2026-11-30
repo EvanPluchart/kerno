@@ -4104,6 +4104,8 @@ impl Navigator {
                     // first (D-168).
                     .child(
                         div()
+                            .id(("connection-name", at))
+                            .test_support()
                             .flex_1()
                             .min_w(px(NAME_ROOM))
                             .truncate()
