@@ -46,6 +46,7 @@ pub mod table_draft;
 pub mod test_data;
 #[cfg(feature = "test-support")]
 pub mod testing;
+pub mod tls;
 pub mod tools;
 pub mod transfer;
 pub mod update;

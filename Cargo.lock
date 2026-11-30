@@ -4572,8 +4572,6 @@ dependencies = [
  "futures-util",
  "kerno-core",
  "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "serde_json",
  "tempfile",
  "tokio",
