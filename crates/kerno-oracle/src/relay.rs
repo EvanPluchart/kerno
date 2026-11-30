@@ -372,7 +372,12 @@ impl Relay {
         if let Ok(mut upstream) = self.upstream.try_lock() {
             upstream.take();
         }
-        if let Some(client) = lock(&self.client).as_ref() {
+        // Shut down and let go of: while this copy stays open, Linux keeps
+        // taking the driver's bytes into the socket's buffer, and a driver
+        // in the middle of a large write waits there for ever (macOS throws
+        // them away). Closed, with the threads' copies, the driver's write
+        // fails at once.
+        if let Some(client) = lock(&self.client).take() {
             let _ = client.shutdown(Shutdown::Both);
         }
         // Wake a listener nobody connected to.
@@ -729,13 +734,15 @@ mod tests {
         client.read_exact(&mut accept).unwrap();
         // The server reads nothing more: the driver's large request fills
         // every buffer and the forwarding thread waits in its write.
-        let writer = std::thread::spawn(move || {
+        let (wrote, written) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let data = packet(6, 1024 * 1024, true);
             for _ in 0..64 {
                 if client.write_all(&data).is_err() {
                     break;
                 }
             }
+            let _ = wrote.send(());
         });
         std::thread::sleep(Duration::from_millis(500));
         assert!(
@@ -754,7 +761,12 @@ mod tests {
             "close waited"
         );
         assert_eq!(relay.interrupt(), Err(Unavailable::Closed));
-        writer.join().unwrap();
+        // The driver's own write ends too, with the relay still alive (on
+        // Linux it waited for ever on the socket `close` had kept open).
+        assert!(
+            written.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the driver's write still waits after close"
+        );
         drop(upstream);
     }
 
