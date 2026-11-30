@@ -184,13 +184,35 @@ fn rights_found(found: &kerno_core::Result<Option<Option<String>>>) -> Option<Lo
 /// What a careful connection's check says (D-158, D-160, D-163), for the
 /// connection `name` of `engine`, whose `who` ("login", "user") was read in
 /// `database`; `session_too` when the server has a read-only session (Oracle
-/// 23ai), `failed` the error of a check that could not run.
+/// 23ai), `failed` the error of a check that could not run. `refuses` is
+/// false on a connection that only asks before a write (production, not
+/// read-only): Kerno refuses nothing there and no session is read-only, so
+/// neither is said (seen in a capture of D-168).
 fn rights_message(
     (name, engine, who, database): (&str, &str, &str, &str),
     rights: &LoginRights,
     session_too: bool,
+    refuses: bool,
     failed: Option<&str>,
 ) -> String {
+    if !refuses {
+        return match rights {
+            LoginRights::Writes(right) => format!(
+                "{name}: in database “{database}”, this {engine} {who} can write (it {right}). \
+                 Kerno asks before what it reads as a write, but a function or procedure of \
+                 the database can still write without being asked."
+            ),
+            LoginRights::Unknown => format!(
+                "{name}: Kerno could not check what this {engine} {who} may write in database \
+                 “{database}”{}. Kerno asks before what it reads as a write: the {who}'s rights \
+                 are the real limit.",
+                match failed {
+                    Some(error) => format!(" ({error})"),
+                    None => " (the server's answer was not one Kerno knows)".into(),
+                },
+            ),
+        };
+    }
     match (rights, session_too) {
         (LoginRights::Writes(right), false) => format!(
             "{name}: in database “{database}”, this {engine} {who} can write (it {right}). \
@@ -272,7 +294,15 @@ pub enum LoginRights {
 pub fn careful(config: &ConnectionConfig, cx: &App) -> bool {
     let environments = &AppState::get(cx).settings.environments;
     let rules = &kerno_core::environment::environment(environments, &config.environment).rules;
-    config.read_only || rules.read_only || rules.confirm_writes_twice
+    refuses_writes(config, cx) || rules.confirm_writes_twice
+}
+
+/// Whether Kerno refuses writes on `config` (read-only, or an environment
+/// that starts read-only), rather than asking before them.
+fn refuses_writes(config: &ConnectionConfig, cx: &App) -> bool {
+    let environments = &AppState::get(cx).settings.environments;
+    let rules = &kerno_core::environment::environment(environments, &config.environment).rules;
+    config.read_only || rules.read_only
 }
 
 /// The saved connections and their live state.
@@ -1182,6 +1212,7 @@ impl Connections {
         if !careful(&config, cx) {
             return;
         }
+        let refuses = refuses_writes(&config, cx);
         let database = session.database().unwrap_or_default();
         let runtime = self.runtime.entry(id.to_string()).or_default();
         if !runtime.rights_read.insert(database.clone()) {
@@ -1230,6 +1261,7 @@ impl Connections {
                 (&name, engine, who, &database),
                 &rights,
                 session_too,
+                refuses,
                 failed.as_deref(),
             );
             let _ = this.update(cx, |_, cx| cx.emit(ConnectionsEvent::Warned { message }));
@@ -1738,7 +1770,13 @@ mod tests {
     fn the_rights_warning_says_what_the_server_has() {
         let writes = LoginRights::Writes("is a member of db_owner".into());
         assert_eq!(
-            rights_message(("ms", "SQL Server", "login", "kerno"), &writes, false, None),
+            rights_message(
+                ("ms", "SQL Server", "login", "kerno"),
+                &writes,
+                false,
+                true,
+                None
+            ),
             "ms: in database “kerno”, this SQL Server login can write (it is a member of \
              db_owner). SQL Server has no read-only session: Kerno refuses what it reads as a \
              write, but a function or procedure of the database can still write. Connect with a \
@@ -1749,6 +1787,7 @@ mod tests {
                 ("ms", "SQL Server", "login", "kerno"),
                 &LoginRights::Unknown,
                 false,
+                true,
                 Some("gone")
             ),
             "ms: Kerno could not check what this SQL Server login may write in database \
@@ -1758,6 +1797,7 @@ mod tests {
         let oracle = rights_message(
             ("ora", "Oracle", "user", "FREEPDB1"),
             &LoginRights::Writes("has the privilege CREATE TABLE".into()),
+            true,
             true,
             None,
         );
@@ -1771,11 +1811,39 @@ mod tests {
             ("ora", "Oracle", "user", "ORCL"),
             &LoginRights::Writes("has tables of its own".into()),
             false,
+            true,
             None,
         );
         assert!(
             before_23.contains("Oracle has no read-only session"),
             "{before_23}"
         );
+        // A connection that asks before a write (production, not read-only):
+        // nothing is refused and no session is read-only, so neither is said.
+        // Mutation: `refuses` ignored.
+        for session_too in [false, true] {
+            let asks = rights_message(
+                ("ora", "Oracle", "user", "FREEPDB1"),
+                &LoginRights::Writes("has the privilege CREATE TABLE".into()),
+                session_too,
+                false,
+                None,
+            );
+            assert_eq!(
+                asks,
+                "ora: in database “FREEPDB1”, this Oracle user can write (it has the privilege \
+                 CREATE TABLE). Kerno asks before what it reads as a write, but a function or \
+                 procedure of the database can still write without being asked."
+            );
+            let unknown = rights_message(
+                ("ora", "Oracle", "user", "FREEPDB1"),
+                &LoginRights::Unknown,
+                session_too,
+                false,
+                None,
+            );
+            assert!(!unknown.contains("read-only"), "{unknown}");
+            assert!(unknown.contains("Kerno asks before"), "{unknown}");
+        }
     }
 }
