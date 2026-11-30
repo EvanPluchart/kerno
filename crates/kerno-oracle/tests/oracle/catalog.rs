@@ -1192,6 +1192,18 @@ async fn tables_are_created_altered_renamed_and_dropped() {
     let login = open_as("kerno_test_login").await;
     assert_eq!(login.schemas().await.unwrap()[0].name, "KERNO_TEST_LOGIN");
     login.close().await;
+    // A user's DDL as KERNO (SELECT_CATALOG_ROLE): no password's verifier
+    // leaves the driver (security review of D-161). 23.26 writes none, even
+    // for SYSTEM (asked); the redaction's own proof is its unit test.
+    let ddl = session
+        .ddl(&ObjectRef::Schema("KERNO_TEST_LOGIN".into()))
+        .await
+        .unwrap();
+    assert!(ddl.contains("CREATE USER \"KERNO_TEST_LOGIN\""), "{ddl}");
+    assert!(
+        !ddl.contains("VALUES") && !ddl.contains("S:"),
+        "a verifier shown: {ddl}"
+    );
     // A bitmap index and an invisible one, read with what makes them so.
     run_all(&[
         "ALTER TABLE kerno_test.kerno_test_parent ADD (kind NUMBER(1), code VARCHAR2(5))".into(),

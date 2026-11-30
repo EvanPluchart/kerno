@@ -123,13 +123,71 @@ pub(crate) async fn ddl(session: &OracleSession, object: &ObjectRef) -> Result<S
             .into(),
             _ => error,
         })?;
-    Ok(tidy(&ddl))
+    Ok(without_verifiers(&tidy(&ddl)))
 }
 
 /// `DBMS_METADATA`'s text without its leading and trailing blank space;
 /// the rest as Oracle wrote it.
 fn tidy(ddl: &str) -> String {
     format!("{}\n", ddl.trim())
+}
+
+/// What stands where a password or its verifier was.
+pub(crate) const NOT_SHOWN: &str =
+    "/* IDENTIFIED BY …: left out by Kerno, which never shows a password or its verifier */";
+
+/// `ddl` with every `IDENTIFIED BY [VALUES] <secret>` clause replaced by
+/// [`NOT_SHOWN`] (security review of D-161): `DBMS_METADATA` writes a user's
+/// password verifier (`IDENTIFIED BY VALUES 'S:…;T:…'`) for a session that
+/// may read it, and a database link's (`':1'`, real values in old exports).
+/// Read on Oracle's own tokens, so that a quoted name, a comment or a string
+/// holding the words is never taken for the clause, nor the clause missed
+/// across lines or in any case; the secret may be a string, a quoted or a
+/// bare word. `IDENTIFIED EXTERNALLY`, `GLOBALLY AS '…'` and `NO
+/// AUTHENTICATION` hold no secret and stay. The statement left fails if run
+/// again (no password), which is the careful side.
+pub(crate) fn without_verifiers(ddl: &str) -> String {
+    use kerno_core::sql::{LexRules, TokenKind, lex};
+    let tokens: Vec<kerno_core::sql::Token> = lex(ddl, LexRules::ORACLE)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia())
+        .collect();
+    let word = |at: usize, text: &str| {
+        tokens.get(at).is_some_and(|t| {
+            t.kind == TokenKind::Word && ddl[t.range.clone()].eq_ignore_ascii_case(text)
+        })
+    };
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        if word(at, "IDENTIFIED") && word(at + 1, "BY") {
+            let secret = if word(at + 2, "VALUES") {
+                at + 3
+            } else {
+                at + 2
+            };
+            if let Some(token) = tokens.get(secret).filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::String | TokenKind::QuotedIdent | TokenKind::Word
+                )
+            }) {
+                cuts.push(tokens[at].range.start..token.range.end);
+                at = secret + 1;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    let mut out = String::with_capacity(ddl.len());
+    let mut from = 0;
+    for cut in cuts {
+        out.push_str(&ddl[from..cut.start]);
+        out.push_str(NOT_SHOWN);
+        from = cut.end;
+    }
+    out.push_str(&ddl[from..]);
+    out
 }
 
 #[cfg(test)]
@@ -150,5 +208,56 @@ mod tests {
             tidy("\n\n  CREATE A;\n\n  CREATE B;\n"),
             "CREATE A;\n\n  CREATE B;\n"
         );
+    }
+
+    /// No password and no verifier leaves the driver, whatever the clause
+    /// looks like; names, comments and strings holding the words are left
+    /// alone, and so are the clauses that hold no secret.
+    #[test]
+    fn a_password_s_verifier_never_leaves_the_driver() {
+        for (ddl, kept) in [
+            (
+                "CREATE USER \"U\" IDENTIFIED BY VALUES 'S:ABC123;T:DEF456' DEFAULT TABLESPACE \"USERS\";",
+                "CREATE USER \"U\" ",
+            ),
+            (
+                "create user u identified\n  by\n values 'x''y' quota 1m on users;",
+                "create user u ",
+            ),
+            ("ALTER USER u IDENTIFIED BY \"plain\";", "ALTER USER u "),
+            (
+                "ALTER USER u IDENTIFIED BY plain ACCOUNT LOCK;",
+                "ALTER USER u ",
+            ),
+            (
+                "CREATE DATABASE LINK l CONNECT TO r IDENTIFIED BY VALUES ':1' USING 'x';",
+                "CREATE DATABASE LINK l CONNECT TO r ",
+            ),
+        ] {
+            let out = without_verifiers(ddl);
+            assert!(
+                out.starts_with(kept) && out.contains(NOT_SHOWN),
+                "{ddl} → {out}"
+            );
+            for secret in ["ABC123", "DEF456", "x''y", "plain", "':1'"] {
+                assert!(!out.contains(secret), "{ddl} → {out}");
+            }
+        }
+        // Twice in one text: both.
+        let twice =
+            "CREATE USER a IDENTIFIED BY VALUES 'S:1';\nCREATE USER b IDENTIFIED BY VALUES 'S:2';";
+        let out = without_verifiers(twice);
+        assert_eq!(out.matches(NOT_SHOWN).count(), 2, "{out}");
+        assert!(!out.contains("S:1") && !out.contains("S:2"));
+        // Names, comments and strings that hold the words; clauses with no
+        // secret.
+        for untouched in [
+            "CREATE USER \"IDENTIFIED BY VALUES 'x'\" NO AUTHENTICATION DEFAULT TABLESPACE \"IDENTIFIED BY x\";",
+            "-- IDENTIFIED BY VALUES 'x'\nCREATE USER u IDENTIFIED EXTERNALLY;",
+            "CREATE USER u IDENTIFIED GLOBALLY AS 'CN=u';",
+            "COMMENT ON TABLE t IS 'IDENTIFIED BY VALUES ''x''';",
+        ] {
+            assert_eq!(without_verifiers(untouched), untouched);
+        }
     }
 }

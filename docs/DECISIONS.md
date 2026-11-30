@@ -4981,6 +4981,19 @@ mutation named.
   `SYS.PLAN_TABLE$`, everyone's temporary table: found, left out), or tables of its own. As `KERNO_READONLY`:
   "may INSERT rows of SHOP.AUDIT_LOG", which the fixture grants. Not seen: what a procedure the user may run
   does with its owner's rights.
+- **No password's verifier leaves the driver** (security review of the O2/O3 commit). `DBMS_METADATA.GET_DDL('USER',
+  …)` writes `IDENTIFIED BY VALUES '<verifier>'` for a session that may read it on the releases that do (19c is
+  documented to: not verified here); a database link's DDL holds `IDENTIFIED BY VALUES ':1'`, or real values in
+  old exports. Every DDL Kerno returns goes through `without_verifiers`, which reads Oracle's own tokens (a
+  quoted name, a comment or a string holding the words is never taken for the clause, nor the clause missed
+  across lines, in lower case or twice) and puts a comment saying it was left out in place of every `IDENTIFIED
+  BY [VALUES] <secret>`; `IDENTIFIED EXTERNALLY`, `GLOBALLY AS '…'` and `NO AUTHENTICATION` stay. The statement
+  left fails if run again, the careful side. `a_password_s_verifier_never_leaves_the_driver` (killed by keeping
+  every clause). On 23.26 `GET_DDL('USER')` writes no verifier at all, for KERNO nor for SYSTEM (asked): the
+  form test asserts none comes out. Checked elsewhere: Kerno reads no `DBA_USERS.PASSWORD`, `SPARE4` or
+  `PASSWORD_VERSIONS`, no `SYS.USER$`, no `GET_GRANTED_DDL`, no database link's DDL (no `ObjectRef` reaches
+  one); the admin views name their columns, none of them a password's; `create_user_sql` returns the password
+  in `run` only, `shown` masks it; the driver logs no statement text and its errors do not hold it.
 - **Core changes (additive):** `SchemaObjects.packages`, `.invalid` (`PackageInfo`, `InvalidObject`; one line in
   each other driver, the app's navigator ignores them: a compile line), `Dialect::insert_defaults_for`,
   `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
