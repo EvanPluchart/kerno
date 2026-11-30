@@ -426,3 +426,27 @@ fn cancel_all_stops_every_running_target(cx: &mut TestAppContext) {
     );
     assert_eq!(target_outcomes(&app, cx), vec![vec!["cancelled"]; 2]);
 }
+
+/// D-168: a connection AS SYSDBA carries its role's badge in the list of
+/// connections to run on, its label saying what the role means; the other
+/// carries none. Nothing connects. Mutation: the row's `role_badge` call
+/// removed (no badge).
+#[gpui_kit::test]
+fn a_connection_with_a_role_is_badged_in_the_list(cx: &mut TestAppContext) {
+    let configs = [
+        saved(Engine::Postgres, "plain", |_| {}),
+        saved(Engine::Oracle, "admin", |config| {
+            config.options.insert("role".into(), "sysdba".into());
+        }),
+    ];
+    let app = with_connections(cx, &configs, "SELECT 1 FROM dual");
+    open_dialog(&app, cx);
+    let badged: Vec<usize> = (0..6usize)
+        .filter(|row| app.has(cx, ("multi-role", *row)))
+        .collect();
+    assert_eq!(badged.len(), 1, "{badged:?}");
+    assert_eq!(
+        app.label_of(cx, ("multi-role", badged[0])),
+        kerno_core::environment::role_note("SYSDBA")
+    );
+}

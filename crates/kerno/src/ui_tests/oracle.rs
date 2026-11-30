@@ -1172,6 +1172,30 @@ fn a_sysdba_connection_is_named_with_its_role_and_asks_writes_twice(cx: &mut Tes
     assert_eq!(sysdba_rows(T), "1");
 }
 
+/// D-168: the dialog says what a role is under the Role menu once one is
+/// picked, and says nothing once it is cleared. No server. Mutations: the
+/// sentence never drawn (not shown after SYSDBA), its condition always true
+/// (still shown after None).
+#[gpui_kit::test]
+fn the_dialog_says_what_a_role_is_once_picked(cx: &mut TestAppContext) {
+    let app = open(cx, memory_storage());
+    app.press(cx, &["secondary-n"]);
+    app.click(cx, "engine-oracle");
+    assert!(!app.has(cx, "conn-oracle-role-note"), "no role yet");
+    app.click(cx, "conn-oracle-role");
+    app.click_label(cx, "SYSDBA");
+    assert!(app.has(cx, "conn-oracle-role-note"), "{}", app.situation(cx));
+    assert!(paints(
+        &app,
+        cx,
+        "Connected AS SYSDBA: every right on this database, whatever the user's own. \
+         Every write on it is asked twice, as on production, whatever its environment."
+    ));
+    app.click(cx, "conn-oracle-role");
+    app.click_label(cx, "None");
+    assert!(!app.has(cx, "conn-oracle-role-note"), "cleared");
+}
+
 /// D-168: SYSTEM without a role has no badge and its write in the local
 /// environment runs unasked; PostgreSQL's and MySQL's rows, tabs, status
 /// bar and toolbar carry no badge either. Mutation: `role()` true for every
