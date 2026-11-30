@@ -7,7 +7,7 @@
 //! What a function called from a `SELECT` does cannot be seen here; the
 //! read-only session opened on the server covers that.
 
-use super::lex::{LexRules, TokenKind, lex};
+use super::lex::{LexRules, TokenKind, lex, oracle_ascii};
 
 /// What a statement does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +197,13 @@ pub fn leaves_read_only(statement: &str, rules: LexRules) -> bool {
             matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
                 && (unquoted(token) == "set_config" || escaped(token))
         });
-        read_write || sets || resets_all || configures
+        // Oracle: any `ALTER SESSION` (`SET READ_ONLY = FALSE` ends it, `SET
+        // CONTAINER` and `SET CURRENT_SCHEMA` change what the next
+        // statements reach), and a block, whose dynamic SQL may run one.
+        let oracle = rules.oracle_tokens
+            && ((starts("ALTER") && tokens.get(1).is_some_and(|token| token.is("SESSION")))
+                || super::split::is_plsql_unit(statement, rules));
+        read_write || sets || resets_all || configures || oracle
     })
 }
 
@@ -234,6 +240,14 @@ fn classify_reading(statement: &str, rules: LexRules) -> StatementClass {
 
 /// [`classify`] on one reading of the tokens.
 fn classify_all(tokens: &[Tok], rules: LexRules) -> StatementClass {
+    if rules.oracle_tokens {
+        return oracle(tokens, rules);
+    }
+    classify_parts(tokens, rules)
+}
+
+/// [`classify_all`] but Oracle's own rules.
+fn classify_parts(tokens: &[Tok], rules: LexRules) -> StatementClass {
     let mut parts = tokens
         .split(|token| token.kind == TokenKind::Semicolon)
         .filter(|part| !part.is_empty());
@@ -433,6 +447,137 @@ fn tsql_where(tokens: &[Tok], index: usize) -> bool {
         }
     }
     false
+}
+
+/// Packages of Oracle's own whose functions, called from a query, only
+/// read: everything else of `DBMS_*` and `UTL_*` counts as a write
+/// (`DBMS_XMLGEN.GETXML` runs the query it is given, `DBMS_LOCK.SLEEP`
+/// waits, `UTL_HTTP` reaches another server).
+pub(crate) const ORACLE_READ_PACKAGES: &[&str] =
+    &["DBMS_LOB", "DBMS_RANDOM", "DBMS_XPLAN", "DBMS_METADATA"];
+/// Of those, the functions that write: a LOB written, a seed set.
+pub(crate) const ORACLE_PACKAGE_WRITES: &[&str] = &[
+    "WRITE",
+    "WRITEAPPEND",
+    "APPEND",
+    "ERASE",
+    "TRIM",
+    "COPY",
+    "LOADFROMFILE",
+    "LOADBLOBFROMFILE",
+    "LOADCLOBFROMFILE",
+    "CONVERTTOBLOB",
+    "CONVERTTOCLOB",
+    "FRAGMENT_DELETE",
+    "FRAGMENT_INSERT",
+    "FRAGMENT_MOVE",
+    "FRAGMENT_REPLACE",
+    "OPEN",
+    "CLOSE",
+    "CREATETEMPORARY",
+    "FREETEMPORARY",
+    "SEED",
+    "INITIALIZE",
+    "TERMINATE",
+    "SET_TRANSFORM_PARAM",
+    "SET_FILTER",
+];
+
+/// What an Oracle statement does (K89, D-155). Oracle runs one statement per
+/// call, but a PL/SQL block holds many and a query can call PL/SQL:
+///
+/// - an anonymous block (`DECLARE`, `BEGIN`, `<<label>>`) writes; it
+///   destroys when it holds a `DROP`, a `TRUNCATE`, an `UPDATE` or `DELETE`
+///   without a `WHERE` of its own, a `MERGE`'s `THEN DELETE`, or dynamic SQL
+///   (`EXECUTE IMMEDIATE`, `DBMS_SQL`), whose text cannot be read;
+/// - `SELECT … FOR UPDATE` and `LOCK TABLE` take locks and open a
+///   transaction: writes; `EXPLAIN PLAN` writes the plan table;
+/// - `ALTER SESSION` writes nothing and is no DDL (it commits nothing), but
+///   changes what later statements do ([`leaves_read_only`] counts it);
+///   `SET TRANSACTION` begins a transaction;
+/// - `PURGE` and `FLASHBACK` lose data at once;
+/// - `EXEC` is SQL*Plus's word, which the server refuses: Kerno runs no
+///   SQL*Plus command, and counts it as a call;
+/// - a query that defines PL/SQL (`WITH FUNCTION`), names a database link
+///   (`t@link`: another server runs it, read-only or not), moves a sequence
+///   (`s.NEXTVAL`) or calls a package of Oracle's that acts (`DBMS_*`,
+///   `UTL_*` but [`ORACLE_READ_PACKAGES`]) writes. A function of the
+///   database's own may write too (an autonomous transaction): the read-only
+///   session stops it on 23ai, which is why Kerno opens one.
+fn oracle(tokens: &[Tok], rules: LexRules) -> StatementClass {
+    use StatementKind::*;
+    let Some(first) = tokens.first() else {
+        return other(false);
+    };
+    let second = |word: &str| tokens.get(1).is_some_and(|token| token.is(word));
+    let block = first.is_any(&["DECLARE", "BEGIN"])
+        || (is_punct(first, "<") && tokens.get(1).is_some_and(|t| is_punct(t, "<")));
+    let mut class = if block {
+        class(Other, true, plsql_destroys(tokens), false)
+    } else if first.is("WITH") && (second("FUNCTION") || second("PROCEDURE")) {
+        // Its `;` belong to the functions it defines.
+        class(Select, true, false, true)
+    } else if first.is("ALTER") && second("SESSION") {
+        class(Set, false, false, false)
+    } else if first.is("SET") && second("TRANSACTION") {
+        class(Transaction(TxCommand::Begin), false, false, false)
+    } else if first.is("EXPLAIN") {
+        class(Explain, true, false, false)
+    } else if first.is_any(&["PURGE", "FLASHBACK"]) {
+        class(Other, true, true, false)
+    } else if first.is_any(&["EXEC", "EXECUTE"]) {
+        class(Call, true, false, false)
+    } else {
+        classify_parts(tokens, rules)
+    };
+    // What a query or a write reaches beyond its rows, at any depth.
+    let acts = tokens.iter().enumerate().any(|(at, token)| {
+        let next = tokens.get(at + 1);
+        let previous = at.checked_sub(1).map(|before| &tokens[before]);
+        let package = token.kind == TokenKind::Word
+            && ["DBMS_", "UTL_"].iter().any(|prefix| {
+                token.text.len() > prefix.len()
+                    && token.text[..prefix.len()].eq_ignore_ascii_case(prefix)
+            });
+        let reads_only = ORACLE_READ_PACKAGES
+            .iter()
+            .any(|name| token.text.eq_ignore_ascii_case(name))
+            && !(next.is_some_and(|dot| is_punct(dot, "."))
+                && tokens
+                    .get(at + 2)
+                    .is_some_and(|name| name.is_any(ORACLE_PACKAGE_WRITES)));
+        (package && !reads_only)
+            || token.is("NEXTVAL")
+            || (token.is("FOR") && next.is_some_and(|word| word.is("UPDATE")))
+            || (token.is("WITH")
+                && next.is_some_and(|word| word.is_any(&["FUNCTION", "PROCEDURE"])))
+            || (is_punct(token, "@")
+                && previous.is_some_and(|name| {
+                    matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdent)
+                }))
+    });
+    class.writes |= acts || first.is("LOCK");
+    class
+}
+
+/// Whether a PL/SQL block loses data at once, read on the careful side
+/// ([`oracle`]).
+fn plsql_destroys(tokens: &[Tok]) -> bool {
+    tokens.iter().enumerate().any(|(at, token)| {
+        let previous = at.checked_sub(1).map(|before| &tokens[before]);
+        let after = |word: &str| previous.is_some_and(|previous| previous.is(word));
+        // Not a statement: a cursor's `FOR UPDATE`. A `MERGE`'s `DELETE`
+        // always has its `WHERE` in Oracle.
+        let modifies = token.is_any(&["UPDATE", "DELETE"]) && !after("FOR");
+        let unbounded = modifies
+            && !tokens[at + 1..]
+                .iter()
+                .take_while(|next| next.kind != TokenKind::Semicolon)
+                .any(|next| next.depth == token.depth && next.is("WHERE"));
+        token.is_any(&["DROP", "TRUNCATE", "DBMS_SQL"])
+            || (token.is("IMMEDIATE") && after("EXECUTE"))
+            || unbounded
+    })
 }
 
 /// The meaningful tokens of `statement`, each with the number of
@@ -643,7 +788,11 @@ fn collect<'a>(
             kind if kind.is_trivia() => {}
             kind => out.push(Tok {
                 kind,
-                text,
+                // Oracle reads `（` as `(`, `；` as `;` (K89).
+                text: match rules.oracle_tokens {
+                    true => text.chars().next().and_then(oracle_ascii).unwrap_or(text),
+                    false => text,
+                },
                 depth: 0,
                 comment,
             }),
@@ -1814,6 +1963,193 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// Oracle (K89, D-155).
+    const ORACLE: &[Case] = &[
+        ("SELECT * FROM shop.customers WHERE id = 1", Select, F, F, T),
+        ("SELECT q'[it's; DELETE FROM t]' FROM dual", Select, F, F, T),
+        ("SELECT ’x; DELETE' FROM dual", Select, F, F, T),
+        ("SELECT dbms_lob.getlength(c) FROM t", Select, F, F, T),
+        ("SELECT a#b, x$y FROM t", Select, F, F, T),
+        ("SELECT * FROM t FOR UPDATE", Select, T, F, T),
+        ("SELECT * FROM t WHERE 1 = 1FOR UPDATE", Select, F, F, T),
+        ("SELECT * FROM t FOR UPDATE OF a NOWAIT", Select, T, F, T),
+        ("SELECT s.NEXTVAL FROM dual", Select, T, F, T),
+        ("SELECT s.currval FROM dual", Select, F, F, T),
+        (
+            "SELECT sys.dbms_xmlgen.getxml('delete from t') FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT dbms_lock.sleep(1) FROM dual", Select, T, F, T),
+        ("SELECT utl_http.request('x') FROM dual", Select, T, F, T),
+        (
+            "SELECT dbms_lob.write(c, 1, 1, 'x') FROM t",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT * FROM t@remote", Select, T, F, T),
+        ("SELECT * FROM t @ remote", Select, T, F, T),
+        ("SELECT * FROM t＠remote", Select, T, F, T),
+        (
+            "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "WITH a AS (SELECT 1 x FROM dual) SELECT * FROM a",
+            Select,
+            F,
+            F,
+            T,
+        ),
+        ("BEGIN NULL; END;", Other, T, F, F),
+        ("DECLARE n NUMBER; BEGIN n := 1; END;", Other, T, F, F),
+        ("<<l>> BEGIN NULL; END;", Other, T, F, F),
+        ("BEGIN DELETE FROM t WHERE id = 1; END;", Other, T, F, F),
+        ("BEGIN DELETE FROM t; END;", Other, T, T, F),
+        ("BEGIN DELETE t; END;", Other, T, T, F),
+        (
+            "BEGIN IF x THEN UPDATE t SET a = 1; END IF; END;",
+            Other,
+            T,
+            T,
+            F,
+        ),
+        (
+            "DECLARE CURSOR c IS SELECT * FROM t FOR UPDATE; BEGIN NULL; END;",
+            Other,
+            T,
+            F,
+            F,
+        ),
+        (
+            "BEGIN EXECUTE IMMEDIATE 'select 1 from dual'; END;",
+            Other,
+            T,
+            T,
+            F,
+        ),
+        (
+            "BEGIN EXECUTE IMMEDIATE 'drop table t'; END;",
+            Other,
+            T,
+            T,
+            F,
+        ),
+        ("BEGIN DROP_THINGS; END;", Other, T, F, F),
+        ("CALL p()", Call, T, F, F),
+        ("EXEC p", Call, T, F, F),
+        ("EXECUTE p(1)", Call, T, F, F),
+        (
+            "MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1 \
+             DELETE WHERE a = 2",
+            Merge,
+            T,
+            F,
+            F,
+        ),
+        ("ALTER SESSION SET READ_ONLY = FALSE", Set, F, F, F),
+        ("ALTER SESSION SET CURRENT_SCHEMA = shop", Set, F, F, F),
+        ("ALTER SYSTEM KILL SESSION '1,2'", Ddl, T, F, F),
+        ("ALTER TABLE t DROP COLUMN a", Ddl, T, T, F),
+        ("LOCK TABLE t IN EXCLUSIVE MODE", Other, T, F, F),
+        ("COMMIT", Transaction(TxCommand::Commit), F, F, F),
+        ("ROLLBACK", Transaction(TxCommand::Rollback), F, F, F),
+        (
+            "ROLLBACK TO SAVEPOINT a",
+            Transaction(TxCommand::RollbackTo),
+            F,
+            F,
+            F,
+        ),
+        ("SAVEPOINT a", Transaction(TxCommand::Savepoint), F, F, F),
+        (
+            "SET TRANSACTION READ ONLY",
+            Transaction(TxCommand::Begin),
+            F,
+            F,
+            F,
+        ),
+        ("EXPLAIN PLAN FOR SELECT 1 FROM dual", Explain, T, F, F),
+        ("ANALYZE TABLE t COMPUTE STATISTICS", Other, T, F, F),
+        ("AUDIT SELECT ON t", Other, T, F, F),
+        ("PURGE RECYCLEBIN", Other, T, T, F),
+        ("FLASHBACK TABLE t TO BEFORE DROP", Other, T, T, F),
+        ("GRANT SELECT ON t TO u", Other, T, F, F),
+        ("TRUNCATE TABLE t", Truncate, T, T, F),
+        ("DELETE FROM t", Delete, T, T, F),
+        ("DELETE t WHERE id = 1", Delete, T, F, F),
+        ("UPDATE t SET a = 1 WHERE id = 1", Update, T, F, F),
+        // A subquery's WHERE in fullwidth brackets is the subquery's.
+        (
+            "UPDATE t SET a = （SELECT b FROM u WHERE id = 1）",
+            Update,
+            T,
+            T,
+            F,
+        ),
+        (
+            "UPDATE t SET a = (SELECT b FROM u WHERE id = 1）",
+            Update,
+            T,
+            T,
+            F,
+        ),
+        ("SELECT 1 FROM dual； DELETE FROM t", Select, T, T, T),
+        (
+            "CREATE OR REPLACE PROCEDURE p IS BEGIN DELETE FROM t; END;",
+            Ddl,
+            T,
+            F,
+            F,
+        ),
+        // A comment Oracle reads where Kerno would see code, or the reverse.
+        (
+            "SELECT 1 FROM dual ／* ' */ WHERE dbms_lock.sleep(1) = 1",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT 1 FROM dual －- '\nWHERE 1 = 1", Select, F, F, T),
+        ("DELETE FROM t -- c\r WHERE id = 1", Delete, T, T, F),
+    ];
+
+    #[test]
+    fn oracle_statements_are_read_as_the_server_runs_them() {
+        let failures = check(LexRules::ORACLE, ORACLE);
+        assert!(
+            failures.is_empty(),
+            "{} wrong:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        let ora = LexRules::ORACLE;
+        for sql in [
+            "ALTER SESSION SET READ_ONLY = FALSE",
+            "alter session set container = cdb$root",
+            "ALTER SESSION SET CURRENT_SCHEMA = shop",
+            "SET TRANSACTION READ WRITE",
+            "BEGIN EXECUTE IMMEDIATE 'alter session set read_only = false'; END;",
+        ] {
+            assert!(leaves_read_only(sql, ora), "{sql}");
+        }
+        for sql in ["SELECT 1 FROM dual", "SET TRANSACTION READ ONLY", "COMMIT"] {
+            assert!(!leaves_read_only(sql, ora), "{sql}");
+        }
+        // Elsewhere `ALTER SESSION` is no such thing.
+        assert!(!leaves_read_only(
+            "ALTER SESSION SET x = 1",
+            LexRules::POSTGRES
+        ));
     }
 
     fn check(rules: LexRules, cases: &[Case]) -> Vec<String> {

@@ -57,6 +57,8 @@ impl Field {
             Engine::Sqlite => &[],
             // S3/S4: SQL Server's CREATE DATABASE options (K88).
             Engine::SqlServer => &[],
+            // O4: a pluggable database is the administrator's (K89).
+            Engine::Oracle => &[],
         }
     }
 

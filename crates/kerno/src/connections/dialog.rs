@@ -87,6 +87,8 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::Sqlite => "",
         // S4: SQL Server's form (K88); the engine is not offered yet.
         Engine::SqlServer => "Default database (optional)",
+        // O4: Oracle's form (K89): a service name; the engine is not offered.
+        Engine::Oracle => "Service name",
     }
 }
 
@@ -101,6 +103,8 @@ fn url_placeholder(engine: Engine) -> &'static str {
         Engine::Sqlite => "",
         // S4: no URL opens SQL Server yet (K88).
         Engine::SqlServer => "",
+        // O4: no URL opens Oracle yet (K89).
+        Engine::Oracle => "",
     }
 }
 
@@ -1479,6 +1483,8 @@ impl ConnectionDialog {
             Engine::Sqlite => None,
             // SQL Server's clients keep no password file of the user's.
             Engine::SqlServer => None,
+            // Oracle's clients keep their passwords in a wallet (K89).
+            Engine::Oracle => None,
         };
         let fields = match choice {
             PasswordChoice::Keychain => note(
@@ -2038,6 +2044,7 @@ impl ConnectionDialog {
                         // Not drawn for a database file, which takes no option.
                         Engine::Sqlite => "",
                         Engine::SqlServer => "connect_timeout is the only option of SQL Server connections.",
+                        Engine::Oracle => "connect_timeout and sid (a SID instead of the service name) are the options of Oracle connections.",
                     }),
             ))
     }
@@ -2264,6 +2271,7 @@ fn engine_key(engine: Engine) -> &'static str {
         Engine::MariaDb => "mariadb",
         Engine::Sqlite => "sqlite",
         Engine::SqlServer => "sqlserver",
+        Engine::Oracle => "oracle",
     }
 }
 

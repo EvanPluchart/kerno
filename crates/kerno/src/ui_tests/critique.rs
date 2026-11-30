@@ -209,7 +209,9 @@ impl Locker {
                 format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"),
             ],
             Engine::MySql | Engine::MariaDb => vec![format!("LOCK TABLES {table} WRITE")],
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -234,14 +236,18 @@ impl Locker {
         let own_id = match engine {
             Engine::Postgres => "SELECT pg_backend_pid()",
             Engine::MySql | Engine::MariaDb => "SELECT CONNECTION_ID()",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
         let unlock = match engine {
             Engine::Postgres => "ROLLBACK",
             Engine::MySql | Engine::MariaDb => "UNLOCK TABLES",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -262,7 +268,9 @@ impl Locker {
                     Engine::MySql | Engine::MariaDb => {
                         kerno_mysql::MysqlDriver.connect(&params).await
                     }
-                    kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                    kerno_core::Engine::Sqlite
+                    | kerno_core::Engine::SqlServer
+                    | kerno_core::Engine::Oracle => {
                         unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                     }
                 }
@@ -319,7 +327,9 @@ impl Locker {
                 "SELECT count(*) FROM sys.schema_table_lock_waits WHERE blocking_pid = {}",
                 self.id
             ),
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -341,7 +351,9 @@ impl Drop for Locker {
             let sql = match self.engine {
                 Engine::Postgres => format!("SELECT pg_terminate_backend({})", self.id),
                 Engine::MySql | Engine::MariaDb => format!("KILL CONNECTION {}", self.id),
-                kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                kerno_core::Engine::Sqlite
+                | kerno_core::Engine::SqlServer
+                | kerno_core::Engine::Oracle => {
                     unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                 }
             };
@@ -372,7 +384,7 @@ fn k2_path(engine: Engine, name: &str) -> Vec<&str> {
     match engine {
         Engine::Postgres => vec!["kerno", name, "Tables", "t"],
         Engine::MySql | Engine::MariaDb => vec![name, "Tables", "t"],
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -693,7 +705,7 @@ fn k3_sql(engine: Engine, place: &str) -> (String, &'static str) {
         Engine::MySql | Engine::MariaDb => {
             (format!("use {place}"), "select database(), connection_id()")
         }
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -755,7 +767,7 @@ fn k3_moves_and_survives_a_reconnect(cx: &mut TestAppContext, engine: Engine, pl
     let unmoved = match engine {
         Engine::Postgres => "set statement_timeout to 0",
         Engine::MySql | Engine::MariaDb => "set @kerno_ui_k3 = 1",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };
@@ -772,7 +784,7 @@ fn k3_moves_and_survives_a_reconnect(cx: &mut TestAppContext, engine: Engine, pl
     let (what, how) = match engine {
         Engine::Postgres => ("schema", "search_path"),
         Engine::MySql | Engine::MariaDb => ("database", "USE"),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };
@@ -811,7 +823,9 @@ fn k3_moves_and_survives_a_reconnect(cx: &mut TestAppContext, engine: Engine, pl
                 target.and_then(|target| match engine {
                     Engine::Postgres => target.schema,
                     Engine::MySql | Engine::MariaDb => target.database,
-                    kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                    kerno_core::Engine::Sqlite
+                    | kerno_core::Engine::SqlServer
+                    | kerno_core::Engine::Oracle => {
                         unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                     }
                 })
@@ -850,7 +864,7 @@ fn k3_moves_and_survives_a_reconnect(cx: &mut TestAppContext, engine: Engine, pl
     let kill = match engine {
         Engine::Postgres => format!("SELECT pg_terminate_backend({first_id})"),
         Engine::MySql | Engine::MariaDb => format!("KILL {first_id}"),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };
@@ -1060,7 +1074,9 @@ fn the_transaction_badge_goes_when_it_ends(cx: &mut TestAppContext) {
         let begin = match engine {
             Engine::Postgres => "begin",
             Engine::MySql | Engine::MariaDb => "start transaction",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -1159,7 +1175,9 @@ fn a_transaction_ended_behind_another_tab_leaves_the_strip(cx: &mut TestAppConte
         let sleep = match engine {
             Engine::Postgres => "select pg_sleep(1) as kerno_ui_k4_behind;\ncommit",
             Engine::MySql | Engine::MariaDb => "select sleep(1) as kerno_ui_k4_behind;\ncommit",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -1193,7 +1211,9 @@ fn a_transaction_begun_in_a_script_is_dated_from_its_begin(cx: &mut TestAppConte
             Engine::MySql | Engine::MariaDb => {
                 ("start transaction", "select sleep(2) as kerno_ui_k4_script")
             }
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -1278,7 +1298,9 @@ fn a_lost_connection_takes_the_badge_away(cx: &mut TestAppContext) {
         let own = match engine {
             Engine::Postgres => "select pg_backend_pid()::text",
             Engine::MySql | Engine::MariaDb => "select connection_id()",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -1290,7 +1312,9 @@ fn a_lost_connection_takes_the_badge_away(cx: &mut TestAppContext) {
             &match engine {
                 Engine::Postgres => format!("SELECT pg_terminate_backend({id})"),
                 Engine::MySql | Engine::MariaDb => format!("KILL {id}"),
-                kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                kerno_core::Engine::Sqlite
+                | kerno_core::Engine::SqlServer
+                | kerno_core::Engine::Oracle => {
                     unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                 }
             },
@@ -1490,7 +1514,7 @@ fn k5_begin(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "begin",
         Engine::MySql | Engine::MariaDb => "start transaction",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -1680,7 +1704,9 @@ fn set_as_default_asks_before_rolling_back(cx: &mut TestAppContext) {
         let (path, other, kind): (Vec<&str>, Vec<&str>, &str) = match engine {
             Engine::Postgres => (vec!["kerno", first], vec!["kerno", second], "schema"),
             Engine::MySql | Engine::MariaDb => (vec![first], vec![second], "database"),
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -1690,7 +1716,9 @@ fn set_as_default_asks_before_rolling_back(cx: &mut TestAppContext) {
                 tab.read(cx).target().and_then(|target| match engine {
                     Engine::Postgres => target.schema.clone(),
                     Engine::MySql | Engine::MariaDb => target.database.clone(),
-                    kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                    kerno_core::Engine::Sqlite
+                    | kerno_core::Engine::SqlServer
+                    | kerno_core::Engine::Oracle => {
                         unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                     }
                 })
@@ -2181,7 +2209,9 @@ fn deleting_a_connection_unbinds_its_query_tabs_and_closes_the_others(cx: &mut T
         let sleep = match engine {
             Engine::Postgres => format!("select '{marker}', pg_sleep(60)"),
             Engine::MySql | Engine::MariaDb => format!("select '{marker}', sleep(60)"),
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -2939,7 +2969,7 @@ fn k10_slow_rows(engine: Engine, marker: &str) -> String {
             "select id as {marker}, username from kerno_analytics.big_table \
              where id <= 4000 and if(id <= 1000, 0, sleep(0.02)) = 0"
         ),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -3376,7 +3406,7 @@ fn k12_a_routine_typed_without_delimiter(cx: &mut TestAppContext, engine: Engine
             ),
             format!("DROP PROCEDURE {name}.p"),
         ),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };
@@ -3650,7 +3680,7 @@ fn k14_path<'a>(engine: Engine, name: &'a str, table: &'a str) -> Vec<&'a str> {
     match engine {
         Engine::Postgres => vec!["kerno", name, "Tables", table],
         Engine::MySql | Engine::MariaDb => vec![name, "Tables", table],
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -4453,7 +4483,7 @@ fn k16_own_id(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "select pg_backend_pid()::text",
         Engine::MySql | Engine::MariaDb => "select connection_id()",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -4464,7 +4494,7 @@ fn k16_end(engine: Engine, id: &str) -> String {
     match engine {
         Engine::Postgres => format!("SELECT pg_terminate_backend({id})"),
         Engine::MySql | Engine::MariaDb => format!("KILL {id}"),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }
@@ -4534,7 +4564,9 @@ fn a_tab_whose_session_the_server_closed_says_so_before_commit(cx: &mut TestAppC
         let why = match engine {
             Engine::Postgres => "An administrator ended it (pg_terminate_backend)",
             Engine::MySql | Engine::MariaDb => "or it was killed",
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -4593,7 +4625,9 @@ fn the_server_s_idle_timeout_still_closes_a_watched_session(cx: &mut TestAppCont
                 "(idle_in_transaction_session_timeout)",
             ),
             Engine::MySql | Engine::MariaDb => ("set session wait_timeout = 2", "wait_timeout"),
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+            kerno_core::Engine::Sqlite
+            | kerno_core::Engine::SqlServer
+            | kerno_core::Engine::Oracle => {
                 unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
             }
         };
@@ -4848,7 +4882,9 @@ fn an_idle_tab_whose_session_died_runs_on_a_new_one(cx: &mut TestAppContext) {
                         Engine::MySql | Engine::MariaDb => format!(
                             "SELECT count(*) FROM information_schema.PROCESSLIST WHERE ID = {id}"
                         ),
-                        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+                        kerno_core::Engine::Sqlite
+                        | kerno_core::Engine::SqlServer
+                        | kerno_core::Engine::Oracle => {
                             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
                         }
                     },

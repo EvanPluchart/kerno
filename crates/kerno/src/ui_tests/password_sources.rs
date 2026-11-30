@@ -36,7 +36,7 @@ fn url(engine: Engine) -> String {
         Engine::Postgres => "postgres",
         Engine::MySql => "mysql",
         Engine::MariaDb => "mariadb",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };

@@ -191,7 +191,9 @@ fn driver(engine: Engine) -> Arc<dyn Driver> {
         Engine::Postgres => Arc::new(kerno_postgres::PostgresDriver),
         Engine::MySql | Engine::MariaDb => Arc::new(kerno_mysql::MysqlDriver),
         Engine::Sqlite => Arc::new(kerno_sqlite::SqliteDriver),
-        Engine::SqlServer => unreachable!("SQL Server is not one of these tests' servers"),
+        Engine::SqlServer | Engine::Oracle => {
+            unreachable!("SQL Server and Oracle are not among these tests' servers")
+        }
     }
 }
 

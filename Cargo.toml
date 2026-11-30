@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kerno", "crates/kerno-core", "crates/kerno-postgres", "crates/kerno-mysql", "crates/kerno-sqlite", "crates/kerno-mssql"]
+members = ["crates/kerno", "crates/kerno-core", "crates/kerno-postgres", "crates/kerno-mysql", "crates/kerno-sqlite", "crates/kerno-mssql", "crates/kerno-oracle"]
 
 [workspace.package]
 version = "2026.11.6"
@@ -14,6 +14,7 @@ kerno-postgres = { path = "crates/kerno-postgres" }
 kerno-mysql = { path = "crates/kerno-mysql" }
 kerno-sqlite = { path = "crates/kerno-sqlite" }
 kerno-mssql = { path = "crates/kerno-mssql" }
+kerno-oracle = { path = "crates/kerno-oracle" }
 
 # GPUI and gpui-component, pinned together through the gpui-kit facade
 # (see docs/DECISIONS.md, D-001).
@@ -58,6 +59,11 @@ russh = { version = "0.65", default-features = false, features = ["ring", "flate
 tiberius = { package = "tiberius-ng", version = "=0.13.2", default-features = false, features = ["tds80", "rustls-no-provider", "sql-browser-tokio"] }
 # SQL Server's XML plans (K88 S3); already in the lock through xcb.
 quick-xml = "0.41"
+# Oracle (K89, D-155; the owner's yes of 2026-11-29): Oracle's own pure-Rust
+# thin driver, blocking, a beta pinned exactly. Its rustls keeps the aws-lc
+# provider (no feature turns it off); Kerno installs ring as the process
+# default, which the driver then uses (D-155).
+oracledb = "=26.0.0-beta.6"
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: one function may expect it, the macOS Dock icon of

@@ -4649,6 +4649,171 @@ The plan's S2 and S3 rows (M13 ▸ SQL Server ▸ Parts), on D-154's driver; pro
   came late; PostgreSQL's cancel request has the same window and the suites wait for the statement on the server
   before cancelling (`docs/plans/README.md`). Left for S4 to decide with the tab's own state.
 
+## D-155 — Oracle, part O1: the core's new engine and the driver's core (K89; 2026-11-30)
+
+The owner's yes of 2026-11-29 covers `oracledb` and starting `gvenzl/oracle-free` here and in CI (M13's Y1, Y4).
+This is the plan's O1; the catalog (O2), the dialect's DDL and plans (O3), the app's screens (O4) and the tools
+(O5) are later parts: their methods say `Unsupported`, each marked `O2:` or `O3:`. Every fact below marked
+"verified" was asked of `kerno-oracle` (Oracle AI Database Free 23.26.4) by a test of `crates/kerno-oracle` or by
+the scans of this part (kept in the report, not in the repository).
+
+- **Not offered yet.** `Engine::Oracle` (serde `oracle`, "Oracle", 1521, no default user, scheme `oracle://`) is
+  left out of `Engine::ALL` (no card in the picker), so a URL naming it (`kerno <url>`, the dialog's paste, `kerno
+  query <url>`), the form, the export and the import refuse it ("Oracle connections are not available in Kerno
+  yet"), and `cli::run::Kerno::connect`, which the command line and `kerno mcp` both open their sessions with, now
+  says so for a saved connection of an engine not offered before it looks for a driver (it said "This build has
+  no driver"). The driver is registered nowhere in the app (O4). Two tests used `oracle` as an engine Kerno does
+  not know: they say `db2` now.
+- **Oracle's tokens, as the server ends them** (`LexRules::ORACLE`, three new fields, all `false` elsewhere: a
+  test reads the other engines' tokens as before). Scanned with `DBMS_SQL.PARSE` (which parses a query and runs
+  nothing) for every code point of every plane: Oracle skips NUL, tab to carriage return, space and U+3000, no
+  other (`ORACLE_SPACES`); a `--` comment ends at a line feed only, not at a carriage return, U+2028 or U+0085
+  (`ORACLE_LINE_ENDS`; the plan's `return_ends_comments` guess was wrong); block comments do not nest. Twenty
+  statements per code point found the characters Oracle's SQL reads as ASCII signs: the fullwidth `（ ） ， ； ＋ ＝
+  ＜ ＞ ！ ＆ ＊ － ． ／ ： ＠ ［ ］ ＾ ｛ ｜ ｝` (`ORACLE_PUNCTUATION`: `UPDATE t SET a = （SELECT … WHERE …）`
+  is an `UPDATE` of every row, and `；` ends a statement); `／*` and `－-` open comments where `/＊`, `－－` and
+  `＊/` do nothing; `’` (U+2019) opens a string only `'` closes and `”` (U+201D) a name only `"` closes (`’x’'` is
+  the string `x’`); `＇` and `＂` quote nothing. Kerno reads each so (a desync there let a quote inside what
+  Oracle takes for a comment hide the rest of a statement from Kerno). Names take `$` and `#` after their first
+  character; a character above ASCII that is no space and no sign is a name's to Kerno, a superset of Oracle's
+  (Oracle refuses the rest as invalid: never a keyword Kerno sees where Oracle sees a name). A number is digits,
+  `.` and digits, an exponent only when digits follow `e` and its sign, then one `d` or `f` (`1FROM` is `1F`
+  then `ROM`, `1e` is `1` then `e`, `1dd` is `1d` then `d`; told by the column names the server describes).
+  Strings: `'…'` with `''`, no backslash; `n'…'` and `u'…'` (23ai takes `u'…'`); `q'…'`, `nq'…'`, `uq'…'` in any
+  case with any delimiter but a space, a tab or a line feed (a carriage return, a NUL and U+3000 are taken),
+  `[] {} <> ()` in pairs, fullwidth brackets closing themselves, the first `<close>'` ending it. `@` after a name
+  names a database link, spaces around it too. `kerno_ends_tokens_where_the_server_does` asks the server for
+  all of this (both scans in about 85 s).
+- **Not asked and why**: PL/SQL's own compiler, which is not the SQL parser (`；` ends nothing in a block,
+  verified): blocks are always writes, and their destructive reading is best effort.
+- **The splitter** (`plsql_blocks`, which covers the plan's `slash_terminator`): SQL*Plus's rule. A PL/SQL unit —
+  `DECLARE`, `BEGIN`, a `<<label>>`, a `CREATE [OR REPLACE] [EDITIONABLE | NONEDITIONABLE]` of a procedure,
+  function, package (body), trigger, type (body), library or Java source, and a query `WITH FUNCTION` or `WITH
+  PROCEDURE` — runs to a line holding only `/`, its last `;` kept (`END;` without it is PLS-00103, verified);
+  a plain statement ends at `;` or at a `/` line (the server refuses the `/`, ORA-03048, verified); a `/` line is
+  never sent and never runs a statement twice. A unit with no `/` line holds the rest of the text, as SQL*Plus
+  waits for one: the server then refuses it whole (or, for a `CREATE OR REPLACE`, stores it with compilation
+  errors, which Kerno then shows). DBeaver ends blocks by `BEGIN … END` depth; Kerno does not guess where a
+  package spec without `BEGIN` ends. A line `/` inside a block is a division SQL*Plus would cut too.
+- **The classifier on Oracle** (`classify::oracle`): an anonymous block writes, and destroys when it holds `DROP`,
+  `TRUNCATE`, an `UPDATE` or `DELETE` without a `WHERE` before its `;`, or dynamic SQL (`EXECUTE IMMEDIATE`,
+  `DBMS_SQL`), whose text cannot be read; `SELECT … FOR UPDATE` and `LOCK TABLE` write (locks, a transaction);
+  `EXPLAIN PLAN` writes (`PLAN_TABLE`); `ALTER SESSION` writes nothing and is no DDL but counts in
+  `leaves_read_only` whatever it sets (`READ_ONLY`, `CONTAINER`, `CURRENT_SCHEMA`), as a block does; `SET
+  TRANSACTION` begins a transaction; `PURGE` and `FLASHBACK` destroy; `CALL` is a call; `EXEC` and `EXECUTE` are
+  SQL*Plus's words, which the server refuses (ORA-00900, verified): **Kerno runs no SQL*Plus command**, and counts
+  them as calls. A query writes when it defines PL/SQL (`WITH FUNCTION`), names a database link (another server
+  runs it, read-only or not, as D-156 decided for `OPENQUERY`), moves a sequence (`s.NEXTVAL`, a pseudo-column, no
+  call) or calls a package of Oracle's that acts: every `DBMS_*` and `UTL_*` but `DBMS_LOB`, `DBMS_RANDOM`,
+  `DBMS_XPLAN` and `DBMS_METADATA`, and of those the writing functions (`DBMS_LOB.WRITE`…) still count.
+  Optimizer hints (`/*+ … */`) are comments to Kerno: none writes. A function of the database's own with an
+  autonomous transaction cannot be seen: the read-only session stops it (verified, ORA-28193). The command line's
+  guard refuses the same words in a read, those packages, `NEXTVAL` and links with `--write` too, and a counted
+  `CREATE TABLE … AS SELECT`, which Oracle commits at once as MySQL does (`CommitsAtOnce`).
+- **`Session::one_statement`**: Oracle runs one SQL statement per call (a second is ORA-03048 or ORA-03405 with or
+  without `;`, verified; 23ai takes a trailing `;`). A query or a DML statement goes to the server's parse
+  (`ensure_fully_parsed`, `exclude_from_cache`, a parse round trip): verified to run nothing (row counts and
+  sums unchanged after `INSERT`, `UPDATE`, `DELETE`, `MERGE`; no transaction opened). A block, a routine's
+  `CREATE` and a `CALL` are refused in words, never `Unsupported` (the app sends an `Unsupported` text that is
+  plainly one statement, and a block is one to the splitter). Anything else (DDL, `ALTER SESSION`, `COMMIT`,
+  `LOCK`…) is `Unsupported`: the driver says DDL runs as it is parsed, and Oracle's grammar takes one statement
+  anyway. The driver's own reading of the first word must agree with Kerno's, or nothing is sent.
+- **Read-only.** On 23ai the session runs `ALTER SESSION SET READ_ONLY = TRUE` at connect (`read_only_session_sql`
+  by the server's release; before 23ai none, so `no_read_only_session` says so as for an old MySQL and `kerno mcp`
+  serves the schema only there — only a unit test on the release number covers that path: no older server runs
+  here). K86's check after each statement: a session cannot read its own `READ_ONLY` without privilege
+  (`V$PARAMETER` needs `SELECT_CATALOG_ROLE`, `SYS_CONTEXT` has no such attribute, `GET_PARAMETER_VALUE` is
+  refused, verified as a user with `CREATE SESSION` only), so it asks the server by doing: a local function with
+  `PRAGMA AUTONOMOUS_TRANSACTION` runs `SAVEPOINT` then `ROLLBACK` (a `SAVEPOINT` in the session's own transaction
+  opens one, verified); ORA-28193 means still read-only. A function called from a query that runs `ALTER SESSION
+  SET READ_ONLY = FALSE` is caught so, the session made read-only again and the statement failed in words
+  (`left_read_only`); if it cannot be (a transaction open: ORA-02097), the session is closed. Found on the way: in
+  a read-only session `SET TRANSACTION READ WRITE` succeeds and opens a transaction that neither `COMMIT` nor
+  `ROLLBACK` can end (both ORA-28193): a read-only session never sends `SET TRANSACTION` (it completes, nothing
+  runs; nothing can be written to need it), and the classifier counts `READ WRITE` as leaving read-only.
+- **The driver** (`crates/kerno-oracle`: `connect`, `relay`, `session`, `types`, a minimal `dialect`). One thread
+  owns the connection (D-102's pattern); the sink's rows are written there and the thread waits in `end_row`, a
+  cancel waking it. Kerno writes the descriptor itself: a service name (the database field) or a SID (option
+  `sid`), `RETRY_DELAY=0` (no second added to a failed connect, verified), the timeouts (option
+  `connect_timeout`); a host, service or SID holding `( ) = '` `"`, `\`, a space or a control character is
+  refused, never written into it. Streaming: the first fetch 64 rows, then 500 (bounded), `fetch_lobs()`, a LOB
+  read in 1 MiB pages and cut at 16 MiB (`CELL_LIMIT`, at a character's end), said in a notice. Values by
+  `db_type()` (the plan's table, verified on `SAMPLE_TYPES`): `NUMBER` exact, `BINARY_FLOAT/DOUBLE` shortest with
+  `Inf`, `-Inf`, `Nan` as `TO_CHAR` writes them, `DATE` with its time, timestamps to their nanoseconds, a year
+  before 1 as `-4712`, intervals as Oracle writes them (`+01-02`, `+03 04:05:06.789000000`), RAW and BLOB as
+  bytes, an empty LOB empty and NULL NULL, `ROWID` as text, vectors `[1.5,-2.25,3]`, objects and collections as
+  their constructors (`SHOP.ADDRESS('1 Main St', 'Paris', …)`, `SHOP.TAG_LIST('vip', 'newsletter')`). **A
+  `TIMESTAMP WITH TIME ZONE` comes from the driver as its instant in UTC, its zone lost**: shown with ` UTC`
+  after it and a notice once per result (`TO_CHAR(col, '… TZR')` shows the zone); `WITH LOCAL TIME ZONE` is shown
+  in UTC too, marked the same. **JSON: the driver gives objects as a `HashMap`** (two reads gave two key orders):
+  Kerno writes the keys in alphabetical order, the same each time, rather than ask the server for its text
+  (`JSON_SERIALIZE`) behind the user's statement; the user can. `''` is NULL (`empty_string_is_null`), `ROWID`
+  finds a row without a key (`row_locator`): both new `Dialect` methods default to today's behaviour.
+- **Server messages.** `DBMS_OUTPUT.ENABLE(NULL)` at connect; after each statement one anonymous block reads the
+  lines (through a temporary CLOB: an out bind of text holds 4,000 bytes, a larger value is ORA-06502, verified),
+  whether a transaction is open (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID`, which opens none), the current schema
+  and the read-only check, in one round trip; past a million characters of output the next block reads the rest.
+  After a PL/SQL `CREATE`, `ALL_ERRORS` for the object named (its owner, name and type read from the text): one
+  notice per error with its line and column, and one that says it was created with errors (the driver's
+  `last_warning` is never cleared). An error's offset, in UTF-8 bytes, becomes a character's position; offset 0
+  (also the server's "no place") gives none; the first line is the message, the `ORA-06512` stack the detail, the
+  code `ORA-nnnnn` (written so, `[28000]` of MySQL's is never matched by ORA-28000).
+- **Connect errors in words** (`error::explain`): ORA-01017 the login refused, ORA-28000 a locked account,
+  ORA-28001 an expired password, ORA-28009 SYS without SYSDBA, the listener's "not registered" for a service or a
+  SID, a refused port, a host not found and a timeout as the system says them (the relay connects first, so they
+  are the system's words for the server's address), TCPS on a plain port as TLS. Tested on the server, the
+  password in no error and in no `Debug` of the parameters.
+- **oracledb's panics.** `todo!()`s in its reading of some answers (an empty statement, batch errors, a server
+  asking for native network encryption) panic, and poison its lock. The owner thread catches a panic, drops the
+  connection and says it closed; an empty statement never reaches the driver.
+- **Transactions.** Oracle is always in a transaction of its making. Kerno's auto-commit is the session's `COMMIT`
+  after a statement that left one open; the dialect's `begin_sql` is `SET TRANSACTION READ WRITE` (Oracle has no
+  `BEGIN`: it opens a block), after which nothing is committed until the transaction ends; the state is the
+  server's after every statement, so it stays true after DDL (which commits), a failed statement (undone alone,
+  the transaction kept) and a `COMMIT` inside a block (all verified). Oracle has no failed-transaction state.
+- **Stop, as the plan's verdict, every way tested on the server.** With `ALTER SYSTEM` (read once from
+  `SESSION_PRIVS`): `ALTER SYSTEM CANCEL SQL 'sid, serial'` from a side connection opened at the first cancel;
+  it stops a sleep and a row-lock wait within the second and keeps the session. Found: **a `CANCEL SQL` that
+  reaches an idle session fails its next call once**, like the marker (verified); the cancel holds a lock from its
+  check of the statement to the server's answer, the statement's end waits for it, and a break that came too
+  late is taken by a `SELECT 1 FROM DUAL` of Kerno's. Without the privilege, on plain TCP and through an SSH
+  tunnel: **every such session goes through Kerno's relay** (the privilege is unknown before connecting), which
+  forwards whole TNS packets (each one's length read, 2 bytes until the server's `ACCEPT`, 4 after; a length
+  outside 8 B to 16 MiB closes it rather than misframe), and writes the interrupt marker only between two packets
+  (asked mid-packet, at that packet's end; a marker still waiting when the call ends is dropped). The server takes
+  a marker that lands between two packets of one large request (a 32 MiB statement: thousands of 8 KiB packets
+  after the marker, verified) and the session goes on. It stops running SQL and a fetch at once (same session),
+  twice, idle (nothing sent), racing the natural end 30 times (the late break taken); a statement that waits reads
+  it only when the wait ends, so past `WAIT_GRACE` (3 s) the relay's sockets are closed, a new connection opened in
+  the same session and a notice says what went (settings, the open transaction); the old server session ends its
+  statement alone. Over TCPS (no relay: the driver checks the certificate against the address it connects to)
+  without the privilege, `cancel` says in words that nothing can stop the statement but disconnecting. Fifty
+  statements through the relay give what a direct connection gives. The relay goes when the driver has a
+  `cancel()`.
+- **TLS: one provider, and D-068's "no aws-lc in the tree" ends here.** oracledb's rustls has its default
+  features, `aws_lc_rs` among them, and no feature turns it off; the owner accepted the dependency knowing it. In
+  any build with the Oracle driver rustls holds both providers, and a bare `rustls::ClientConfig::builder()`
+  panics unless a default is installed. Every rustls user was read: PostgreSQL passes ring itself; `mysql_async`
+  and tiberius-ng take the process default, which their drivers install before they connect; `ureq` (the AI
+  client and the update check) takes the default or ring; oracledb takes the default (else aws-lc explicitly);
+  russh uses ring directly; no Kerno code calls a bare builder. The app, the command line and `kerno mcp` are one
+  binary whose `main` installs ring first; the Oracle driver installs it before each connect.
+  `testing::tls_default_is_ring` (the default's key exchanges are ring's, a bare builder works) is asserted by a
+  core test and after an Oracle connect. `cargo tree` gained `oracledb` 26.0.0-beta.6 (the newest, 2026-11-12),
+  `aws-lc-rs` 1.19.0, `aws-lc-sys` 0.47.0 and the build dependencies `cmake` 0.1.58 and `fs_extra` 1.3.0;
+  `cargo deny check` passes. TCPS: `require`, `verify-ca`, `verify-full` are TCPS (all three check the
+  certificate and the name: the driver always does), `disable` and `prefer` plain TCP (TCPS has a port of its
+  own: nothing to fall back from); a CA file names the wallet folder (`ewallet.pem`); TCPS through an SSH tunnel is
+  refused in words. Unit-tested; **never run against a TCPS listener** (the image has none).
+- **CI** (unverified until a push): the Linux test job starts `kerno-oracle` (`up --legacy --mssql --oracle`) and
+  names it in `KERNO_REQUIRE_SERVERS`; a plain `KERNO_REQUIRE_CONTAINERS` does not require it (2 GiB, never
+  started by a plain `up`), as SQL Server; macOS and Windows do not start it. `aws-lc-sys` is now compiled by every
+  job: on the targets with its pregenerated bindings (Linux and macOS on x86_64 and aarch64, Windows MSVC x86_64)
+  it builds with the `cc` crate, no CMake; Linux and macOS have their C compilers; Windows x86_64 needs NASM or
+  the crate's prebuilt NASM objects, which rustls's `aws_lc_rs` feature turns on; the release container's GCC 9.4
+  (Ubuntu 20.04) is outside the GCC memcmp bug its build script refuses (9.0 to 9.3, 10.0 to 10.1). No job is
+  expected to fail; if Windows does, the smallest fix is a `choco install nasm` step before the build.
+
 ## D-154 — SQL Server, parts S0 and S1: the test server, the core's new engine, the driver's core (K88; 2026-11-29)
 
 The owner's yes of 2026-11-29 ("oui aux trois pour SQL Server et Oracle") covers `tiberius-ng`, `ACCEPT_EULA=Y`

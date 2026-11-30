@@ -28,6 +28,9 @@ pub enum Engine {
     /// until the app shows it (K88, D-154).
     #[serde(rename = "sqlserver")]
     SqlServer,
+    /// Oracle Database, 12c and later. Not offered yet: it is not in
+    /// [`Engine::ALL`] until the app shows it (K89, D-155).
+    Oracle,
 }
 
 impl Engine {
@@ -49,11 +52,13 @@ impl Engine {
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
             Self::SqlServer => "SQL Server",
+            Self::Oracle => "Oracle",
         }
     }
 
     /// Whether the user can make a connection of this engine: it is in
-    /// [`Engine::ALL`]. SQL Server is not yet (K88, D-154).
+    /// [`Engine::ALL`]. SQL Server is not yet (K88, D-154), nor Oracle (K89,
+    /// D-155).
     pub fn is_offered(self) -> bool {
         Self::ALL.contains(&self)
     }
@@ -62,7 +67,7 @@ impl Engine {
     /// than a server: no host, port, user, password, TLS or SSH tunnel.
     pub fn is_file(self) -> bool {
         match self {
-            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer => false,
+            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer | Self::Oracle => false,
             Self::Sqlite => true,
         }
     }
@@ -70,7 +75,7 @@ impl Engine {
     /// Whether tables and columns can carry a comment. SQLite has none.
     pub fn has_comments(self) -> bool {
         match self {
-            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer => true,
+            Self::Postgres | Self::MySql | Self::MariaDb | Self::SqlServer | Self::Oracle => true,
             Self::Sqlite => false,
         }
     }
@@ -81,18 +86,20 @@ impl Engine {
             Self::Postgres => 5432,
             Self::MySql | Self::MariaDb => 3306,
             Self::SqlServer => 1433,
+            Self::Oracle => 1521,
             Self::Sqlite => 0,
         }
     }
 
     /// The user name the engine's own tools default to; empty for an
-    /// engine without users.
+    /// engine without users or without such a default.
     pub fn default_user(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
             Self::MySql | Self::MariaDb => "root",
             Self::SqlServer => "sa",
-            Self::Sqlite => "",
+            // Oracle's tools name no default user: each database has its own.
+            Self::Oracle | Self::Sqlite => "",
         }
     }
 
@@ -102,6 +109,9 @@ impl Engine {
             "mysql" => Some(Self::MySql),
             "mariadb" => Some(Self::MariaDb),
             "sqlserver" | "mssql" => Some(Self::SqlServer),
+            // Kerno's own form (`oracle://user@host:1521/service`): Oracle
+            // has no standard URL (K89).
+            "oracle" => Some(Self::Oracle),
             _ => None,
         }
     }
@@ -1552,6 +1562,7 @@ pub fn connection_url(config: &ConnectionConfig) -> String {
         Engine::MySql => "mysql",
         Engine::MariaDb => "mariadb",
         Engine::SqlServer => "sqlserver",
+        Engine::Oracle => "oracle",
         // A database file has no server URL: its path names it.
         Engine::Sqlite => {
             return config
@@ -1674,6 +1685,44 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle (K89, D-155): known to the core and its driver, offered by no
+    /// door: the engine picker (`Engine::ALL`), a URL (`kerno <url>`, the
+    /// dialog's paste), a connection's check (the form, the export, the
+    /// import); the command line and MCP refuse a saved one (`cli::run`).
+    #[test]
+    fn oracle_is_known_but_not_offered_yet() {
+        let ora = Engine::Oracle;
+        assert_eq!(serde_json::to_string(&ora).unwrap(), "\"oracle\"");
+        assert_eq!(serde_json::from_str::<Engine>("\"oracle\"").unwrap(), ora);
+        assert_eq!(ora.label(), "Oracle");
+        assert_eq!((ora.default_port(), ora.default_user()), (1521, ""));
+        assert!(!ora.is_file() && ora.has_comments());
+        assert_eq!(Engine::from_url_scheme("oracle"), Some(ora));
+        assert!(!Engine::ALL.contains(&ora) && !ora.is_offered());
+        let refused = parse_connection_url("oracle://kerno@db.example:1521/FREEPDB1").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("Oracle connections are not available"),
+            "{refused}"
+        );
+        let config = ConnectionConfig {
+            host: "db.example".into(),
+            user: "kerno".into(),
+            ..ConnectionConfig::new(ora)
+        };
+        assert!(config.validate().is_err());
+        assert!(export_connections(std::slice::from_ref(&config)).is_err());
+        let offered = ConnectionConfig {
+            engine: Engine::Postgres,
+            ..config
+        };
+        let file = export_connections(&[offered]).unwrap();
+        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"oracle\"");
+        let refused = import_connections(&file).unwrap_err();
+        assert!(refused.to_string().contains("not available"), "{refused}");
+    }
 
     #[test]
     fn sql_server_is_known_but_not_offered_yet() {
@@ -2737,7 +2786,7 @@ mod tests {
                 "connection 2 (\"broken\")",
             ),
             (
-                r#"{"kerno_connections": 1, "connections": [{"name":"x","engine":"oracle","host":"h","port":1,"user":"u"}]}"#,
+                r#"{"kerno_connections": 1, "connections": [{"name":"x","engine":"db2","host":"h","port":1,"user":"u"}]}"#,
                 "not a Kerno connections file",
             ),
         ] {

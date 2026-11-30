@@ -2430,7 +2430,7 @@ mod tests {
         let storage = Storage::open(&path).unwrap();
         let first = storage.save_connection(None, &config("first")).unwrap();
         let second = storage.save_connection(None, &config("second")).unwrap();
-        const BROKEN: &str = r#"{"engine":"oracle","name":"from a newer Kerno"}"#;
+        const BROKEN: &str = r#"{"engine":"db2","name":"from a newer Kerno"}"#;
         storage
             .with(|c| {
                 c.execute(

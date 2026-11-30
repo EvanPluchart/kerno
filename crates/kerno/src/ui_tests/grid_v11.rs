@@ -405,7 +405,7 @@ pub(super) fn layout_key(engine: Engine, schema: &str, table: &str) -> String {
     let database = match engine {
         Engine::Postgres => "kerno",
         Engine::MySql | Engine::MariaDb => "",
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     };

@@ -475,6 +475,21 @@ pub trait Dialect: Send + Sync {
     fn transactional_ddl(&self) -> bool {
         false
     }
+
+    /// Whether the engine stores an empty text as NULL (Oracle: `SELECT ''`
+    /// and a bound `''` are NULL; an empty CLOB is not): the grid, the cell
+    /// editor and pending edits say so instead of pretending to store an
+    /// empty string (K89). The default keeps them apart.
+    fn empty_string_is_null(&self) -> bool {
+        false
+    }
+
+    /// The pseudo-column that finds a row of a table without a primary or
+    /// unique key (Oracle's `ROWID`, as DBeaver's `oracle.support.rowid`),
+    /// or `None` where rows have none (K89). The default has none.
+    fn row_locator(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A transaction isolation level of the SQL standard, as DBeaver lists them

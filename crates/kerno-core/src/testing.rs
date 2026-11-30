@@ -33,6 +33,18 @@ pub const SSH_JUMP_PORT: u16 = 52223;
 /// The SQL Server test container (`scripts/test-env.sh up --mssql`).
 const MSSQL: &str = "kerno-mssql";
 
+/// The Oracle test container (`scripts/test-env.sh up --oracle`).
+const ORACLE: &str = "kerno-oracle";
+
+/// The service of the Oracle test container's pluggable database, which
+/// [`config`] names as the connection's database (K89).
+pub const ORACLE_SERVICE: &str = "FREEPDB1";
+
+/// The table the Oracle seed creates last (`tests/fixtures/oracle/99_done.sql`):
+/// the listener answers before the seed has run, so the driver's tests
+/// check it is there before they rely on the fixture (K89).
+pub const ORACLE_SEED_MARKER: &str = "KERNO.KERNO_SEED_DONE";
+
 /// What a SQLite test asked of a container: there is none.
 const NO_CONTAINER: &str = "SQLite has no test container: its tests open files they create";
 
@@ -46,6 +58,7 @@ pub fn port(engine: Engine) -> u16 {
         Engine::MySql => 53306,
         Engine::MariaDb => 53307,
         Engine::SqlServer => 51433,
+        Engine::Oracle => 51521,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -61,6 +74,7 @@ pub fn service_name(engine: Engine) -> &'static str {
         Engine::MySql => "kerno-mysql",
         Engine::MariaDb => "kerno-mariadb",
         Engine::SqlServer => MSSQL,
+        Engine::Oracle => ORACLE,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     }
 }
@@ -82,6 +96,8 @@ fn check(name: &str, port: u16) -> bool {
         " --legacy"
     } else if name == MSSQL {
         " --mssql"
+    } else if name == ORACLE {
+        " --oracle"
     } else {
         ""
     };
@@ -99,15 +115,37 @@ fn check(name: &str, port: u16) -> bool {
 
 /// Whether a missing container `name` fails the test: every container
 /// with `all` (KERNO_REQUIRE_CONTAINERS) but SQL Server's, whose image is
-/// amd64 only and emulated on Apple Silicon (K88, D-154); any container
-/// `named` (KERNO_REQUIRE_SERVERS: SQL Server's on the Linux CI job).
+/// amd64 only and emulated on Apple Silicon (K88, D-154), and Oracle's,
+/// which takes 2 GiB and is never started by a plain `up` (K89, D-155); any
+/// container `named` (KERNO_REQUIRE_SERVERS: both on the Linux CI job).
 fn required(name: &str, all: bool, named: &str) -> bool {
-    (all && name != MSSQL) || names(named, name)
+    (all && name != MSSQL && name != ORACLE) || names(named, name)
 }
 
 /// Whether the comma-separated `list` names the container `name`.
 fn names(list: &str, name: &str) -> bool {
     list.split(',').any(|item| item.trim() == name)
+}
+
+/// Whether rustls's process default is ring (its key exchanges are ring's;
+/// aws-lc's lead with a post-quantum one), and a bare
+/// `rustls::ClientConfig::builder()` works: what every binary of the
+/// workspace must have before any TLS, since `oracledb` compiled aws-lc in
+/// (K89, D-155). The panic of a bare builder with two providers and no
+/// default is caught and said `false`.
+pub fn tls_default_is_ring() -> bool {
+    let groups = |provider: &rustls::crypto::CryptoProvider| -> Vec<String> {
+        provider
+            .kx_groups
+            .iter()
+            .map(|group| format!("{:?}", group.name()))
+            .collect()
+    };
+    let Some(default) = rustls::crypto::CryptoProvider::get_default() else {
+        return false;
+    };
+    let bare = std::panic::catch_unwind(|| drop(rustls::ClientConfig::builder())).is_ok();
+    bare && groups(default) == groups(&rustls::crypto::ring::default_provider())
 }
 
 /// Whether the test container of `engine` is up. Prints a `SKIPPED` line
@@ -268,6 +306,7 @@ pub fn openssh_config(engine: Engine) -> ConnectionConfig {
         Engine::Postgres => 5432,
         Engine::MySql | Engine::MariaDb => 3306,
         Engine::SqlServer => 1433,
+        Engine::Oracle => 1521,
         Engine::Sqlite => panic!("{NO_CONTAINER}"),
     };
     config.ssh = Some(SshConfig {
@@ -313,7 +352,10 @@ pub fn config(engine: Engine) -> ConnectionConfig {
         host: "127.0.0.1".into(),
         port: port(engine),
         user: "kerno".into(),
-        database: Some("kerno".into()),
+        database: Some(match engine {
+            Engine::Oracle => ORACLE_SERVICE.into(),
+            _ => "kerno".into(),
+        }),
         tls: TlsConfig {
             mode: TlsMode::Disable,
             ..TlsConfig::default()
@@ -1244,6 +1286,29 @@ mod tests {
         assert!(!super::names(list, "kerno-mysql57"));
         assert!(!super::names(list, "kerno-mariadb"));
         assert!(!super::names("", "kerno-postgres"));
+    }
+
+    /// After `install_tls_provider` the default is ring and a bare builder
+    /// works, in this test binary too (K89): in a build with the Oracle
+    /// driver, rustls holds aws-lc as well.
+    #[test]
+    fn ring_is_the_tls_default_once_installed() {
+        crate::install_tls_provider();
+        assert!(super::tls_default_is_ring());
+    }
+
+    #[test]
+    fn oracle_is_required_only_where_it_is_named() {
+        assert!(!super::required("kerno-oracle", true, ""));
+        assert!(super::required(
+            "kerno-oracle",
+            true,
+            "kerno-mssql,kerno-oracle"
+        ));
+        assert!(super::required("kerno-oracle", false, "kerno-oracle"));
+        let config = super::config(crate::config::Engine::Oracle);
+        assert_eq!(config.database.as_deref(), Some("FREEPDB1"));
+        assert_eq!(super::port(crate::config::Engine::Oracle), 51521);
     }
 
     #[test]

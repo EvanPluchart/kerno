@@ -379,6 +379,9 @@ impl TransferDialog {
             // S5: SQL Server's tables are not copied yet (K88); `dbo` is
             // the schema a database starts with.
             Engine::SqlServer => (database, "dbo".to_string()),
+            // O5: Oracle's tables are not copied yet (K89); a schema is a
+            // user, the connected one's by default.
+            Engine::Oracle => (database, String::new()),
             // No schemas: the database is where the tables go.
             Engine::MySql | Engine::MariaDb | Engine::Sqlite => (String::new(), database),
         };

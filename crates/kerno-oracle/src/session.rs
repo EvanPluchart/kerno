@@ -1,0 +1,1213 @@
+//! An Oracle session: one connection, owned by a thread of its own (D-102's
+//! pattern, `kerno-sqlite`). oracledb is blocking and every call holds the
+//! client's lock, so every call is a job sent to that thread; a statement's
+//! rows go to the sink from there, and the thread waits in
+//! [`ExecSink::end_row`] when the consumer has not asked for more: nothing is
+//! fetched ahead of demand but the driver's own batch (K89, D-155).
+//!
+//! After each statement one anonymous block reads what the driver does not
+//! pass on: `DBMS_OUTPUT`'s lines (the notices), whether a transaction is
+//! open (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID`), the current schema, and on
+//! a read-only session whether it still is. Oracle is always in a
+//! transaction of its own making: unless a `SET TRANSACTION` began one (the
+//! dialect's `begin_sql`), the session commits after each statement, which
+//! is Kerno's auto-commit.
+//!
+//! Stop ([`Session::cancel`], never waiting): `ALTER SYSTEM CANCEL SQL` from
+//! a side connection when the user holds `ALTER SYSTEM`; else the interrupt
+//! marker written by Kerno's relay ([`crate::relay`]), and when the statement
+//! is waiting (a lock, a sleep: Oracle reads the marker only once the wait
+//! ends) the relay's sockets are closed after [`WAIT_GRACE`] and a new
+//! connection replaces the old one, said in a notice.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, mpsc};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kerno_core::config::ConnectParams;
+use kerno_core::dialect::Dialect;
+use kerno_core::exec::{self, ExecSink, Notice, RowLimit, Stopped};
+use kerno_core::schema::{
+    DatabaseInfo, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects, ServerInfo, TableRef,
+    TableStructure,
+};
+use kerno_core::sql::{Catalog, LexRules, TokenKind, lex};
+use kerno_core::{AdminView, Column, DbError, Engine, Error, Result, Session, TxState};
+use oracledb::{Connection, ErrorKind, Metadata};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+
+use crate::connect::{self, Link, chain, server_error};
+use crate::dialect::{OracleDialect, READ_ONLY_SESSION};
+use crate::relay::Relay;
+use crate::types;
+
+/// How long a statement interrupted by the marker has to end before Kerno
+/// takes it for a wait (a lock, `DBMS_SESSION.SLEEP`), closes the
+/// connection and opens a new one. A running statement or a fetch ends
+/// within milliseconds of the marker (verified: 2 ms).
+pub const WAIT_GRACE: Duration = Duration::from_secs(3);
+
+/// Rows of the first fetch, then of each one after: bounded, so that memory
+/// grows with what was asked.
+const FIRST_FETCH: u32 = 64;
+const FETCH: u32 = 500;
+
+/// Characters of `DBMS_OUTPUT` read in one round trip; more are read in
+/// the next.
+const OUTPUT_PIECE: u32 = 1_000_000;
+
+/// Work for the thread that owns the connection.
+type Job = Box<dyn FnOnce(&mut Option<Link>) + Send>;
+
+/// What the session last learnt of the server.
+#[derive(Debug, Clone, Default)]
+struct State {
+    tx: TxState,
+    /// A `SET TRANSACTION` began the open transaction: no commit after each
+    /// statement until it ends.
+    explicit: bool,
+    schema: Option<String>,
+}
+
+/// What [`Session::cancel`] and the owner thread share.
+#[derive(Default)]
+struct Shared {
+    state: StdMutex<State>,
+    /// The current connection's relay (none over TCPS).
+    relay: StdMutex<Option<Arc<Relay>>>,
+    /// The current connection's session id and serial number.
+    ids: StdMutex<(usize, usize)>,
+    running: AtomicBool,
+    /// Counts statements: a cancel meant for one never reaches the next.
+    generation: AtomicU64,
+    asked: AtomicBool,
+    asked_now: Notify,
+    /// Held by a `CANCEL SQL` from its check of the statement to the
+    /// server's answer, and by a statement's end: no cancel meant for one
+    /// statement reaches the next.
+    inflight: StdMutex<()>,
+    /// A `CANCEL SQL` was sent since the statement started.
+    break_sent: AtomicBool,
+    /// What a replaced connection lost, when nobody was left to hear it.
+    unheard: StdMutex<Option<Notice>>,
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Shared {
+    fn state(&self) -> State {
+        lock(&self.state).clone()
+    }
+
+    fn start(&self) -> u64 {
+        self.asked.store(false, Ordering::Release);
+        self.running.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Ends a statement, once no `CANCEL SQL` is under way; whether one was
+    /// sent for it. A cancel that reaches an idle session fails its next
+    /// call once (verified for `CANCEL SQL` as for the marker).
+    fn stop(&self) -> bool {
+        let _held = lock(&self.inflight);
+        self.running.store(false, Ordering::Release);
+        self.break_sent.swap(false, Ordering::AcqRel)
+    }
+
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+
+    /// Resolves once a cancel is asked.
+    async fn asked(&self) {
+        loop {
+            let notified = self.asked_now.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_asked() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// What a connection tells of itself once open.
+struct Facts {
+    major: u32,
+    version: String,
+    container: Option<String>,
+    privileged: bool,
+}
+
+fn closed() -> Error {
+    Error::Closed("the session was closed".into())
+}
+
+/// A failure of the driver while running `sql`, in Kerno's terms.
+pub(crate) fn statement_error(error: oracledb::Error, sql: &str) -> Error {
+    match error.kind() {
+        ErrorKind::DbError(_) => server_error(&error, Some(sql)),
+        ErrorKind::DeadConnection | ErrorKind::NotConnected | ErrorKind::StreamOperation => {
+            Error::Closed(chain(&error))
+        }
+        ErrorKind::MissingBindValue(name) => DbError::message(format!(
+            "the statement has the bind variable :{name}, which has no value: Kerno asks for \
+             the values of :name parameters before running; write it that way, or put the value \
+             in the statement"
+        ))
+        .into(),
+        ErrorKind::WrongNumPositionalBinds(..) => DbError::message(
+            "the statement has a positional bind variable (:1), which has no value: write it \
+             :name, which Kerno asks for before running, or put the value in the statement",
+        )
+        .into(),
+        ErrorKind::ParseError(..) => DbError::message(format!(
+            "Oracle's driver could not read the statement (a quote left open?): {}",
+            chain(&error)
+        ))
+        .into(),
+        _ => DbError::message(chain(&error)).into(),
+    }
+}
+
+/// Runs `work` and turns a panic of the driver into a closed connection
+/// (oracledb 26.0.0-beta.6 has `todo!()`s in its reading of some server
+/// answers, and poisons its lock after one).
+fn guarded<T>(slot: &mut Option<Link>, work: impl FnOnce(&mut Link) -> Result<T>) -> Result<T> {
+    let Some(link) = slot.as_mut() else {
+        return Err(closed());
+    };
+    match std::panic::catch_unwind(AssertUnwindSafe(|| work(link))) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            if let Some(link) = slot.take()
+                && let Some(relay) = &link.relay
+            {
+                relay.close();
+            }
+            Err(Error::Closed(
+                "Oracle's driver failed on the server's answer, and Kerno closed the connection"
+                    .into(),
+            ))
+        }
+    }
+}
+
+/// The first value of the first row of `sql`.
+fn scalar(conn: &Connection, sql: &str) -> Result<Option<String>> {
+    let row = conn
+        .query_row(sql, &[])
+        .map_err(|error| statement_error(error, sql))?;
+    row.get::<Option<String>>(0)
+        .map_err(|error| statement_error(error, sql))
+}
+
+/// Sets a new connection up: `DBMS_OUTPUT` on, read-only on 23ai when the
+/// session must be, and what Kerno keeps of it.
+fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts> {
+    let conn = &link.conn;
+    let version = conn.version().map_err(|error| statement_error(error, ""))?;
+    let major = u32::try_from(version.0).unwrap_or(0);
+    let enable = "BEGIN DBMS_OUTPUT.ENABLE(NULL); END;";
+    conn.execute(enable, &[])
+        .map_err(|error| statement_error(error, enable))?;
+    if params.read_only && (OracleDialect { major }).has_read_only_session() {
+        conn.execute(READ_ONLY_SESSION, &[]).map_err(|error| {
+            Error::Connect(format!(
+                "the session could not be made read-only: {}",
+                statement_error(error, READ_ONLY_SESSION)
+            ))
+        })?;
+    }
+    let privileged = scalar(
+        conn,
+        "SELECT COUNT(*) FROM session_privs WHERE privilege = 'ALTER SYSTEM'",
+    )?
+    .is_some_and(|count| count != "0");
+    let row = conn
+        .query_row(
+            "SELECT SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
+            &[],
+        )
+        .map_err(|error| statement_error(error, ""))?;
+    let container: Option<String> = row.get(0).map_err(|error| statement_error(error, ""))?;
+    let schema: Option<String> = row.get(1).map_err(|error| statement_error(error, ""))?;
+    let ids = (
+        conn.session_id().unwrap_or_default(),
+        conn.serial_num().unwrap_or_default(),
+    );
+    *lock(&shared.ids) = ids;
+    *lock(&shared.relay) = link.relay.clone();
+    *lock(&shared.state) = State {
+        tx: TxState::Idle,
+        explicit: false,
+        schema,
+    };
+    Ok(Facts {
+        major,
+        version: version.to_string(),
+        container,
+        privileged,
+    })
+}
+
+/// Where the server is reached: the host, or a new entrance of the SSH
+/// tunnel (each forward serves one connection).
+async fn entrance(params: &ConnectParams) -> Result<(String, u16)> {
+    Ok(match &params.tunnel {
+        None => (params.host.clone(), params.port),
+        Some(tunnel) => {
+            let entrance = tunnel.forward_once(&params.host, params.port).await?;
+            (entrance.ip().to_string(), entrance.port())
+        }
+    })
+}
+
+/// One connection to an Oracle database.
+pub struct OracleSession {
+    /// `None` once the session is closed; dropping the sender ends the
+    /// thread after its current job.
+    jobs: StdMutex<Option<mpsc::Sender<Job>>>,
+    runtime: Handle,
+    server: ServerInfo,
+    dialect: OracleDialect,
+    shared: Arc<Shared>,
+    params: ConnectParams,
+    /// The user holds `ALTER SYSTEM` (read once from `SESSION_PRIVS`): a
+    /// cancel is `ALTER SYSTEM CANCEL SQL`, which stops waits too.
+    privileged: bool,
+    /// The connection that sends `CANCEL SQL`, opened at the first cancel.
+    side: Arc<StdMutex<Option<Connection>>>,
+    container: Option<String>,
+}
+
+impl OracleSession {
+    /// Opens the connection on a new thread, which then owns it.
+    pub(crate) async fn connect(params: &ConnectParams) -> Result<Self> {
+        let options = connect::options(params)?;
+        let shared = Arc::new(Shared::default());
+        let way_in = entrance(params).await?;
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        let (thread_params, thread_shared) = (params.clone(), shared.clone());
+        std::thread::Builder::new()
+            .name("kerno-oracle".into())
+            .spawn(move || {
+                let mut slot = None;
+                let facts = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let link = connect::open(&thread_params, way_in)?;
+                    let facts = set_up(&link, &thread_params, &thread_shared)?;
+                    slot = Some(link);
+                    Ok(facts)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(Error::Connect(
+                        "Oracle's driver failed while connecting".into(),
+                    ))
+                });
+                let failed = facts.is_err();
+                if ready.send(facts).is_err() || failed {
+                    return;
+                }
+                while let Ok(job) = queue.recv() {
+                    job(&mut slot);
+                }
+                if let Some(link) = slot.take()
+                    && let Some(relay) = &link.relay
+                {
+                    relay.close();
+                }
+            })
+            .map_err(|error| Error::io("could not start the thread of an Oracle session", error))?;
+        let facts =
+            match tokio::time::timeout(options.timeout + Duration::from_secs(5), opened).await {
+                Ok(facts) => facts.map_err(|_| closed())??,
+                // The thread goes on alone and ends with its connect.
+                Err(_) => {
+                    return Err(Error::Connect(format!(
+                        "no answer from {}:{} after {} s",
+                        params.host,
+                        params.port,
+                        options.timeout.as_secs()
+                    )));
+                }
+            };
+        Ok(Self {
+            jobs: StdMutex::new(Some(jobs)),
+            runtime: Handle::current(),
+            server: ServerInfo {
+                version: format!("Oracle {}", facts.version),
+                version_number: (facts.major, 0, 0),
+            },
+            dialect: OracleDialect { major: facts.major },
+            shared,
+            params: params.clone(),
+            privileged: facts.privileged,
+            side: Arc::new(StdMutex::new(None)),
+            container: facts.container,
+        })
+    }
+
+    /// Runs `work` on the connection's thread and returns what it gives.
+    async fn call<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Option<Link>) -> T + Send + 'static,
+    ) -> Result<T> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |slot| {
+            let _ = answer.send(work(slot));
+        });
+        lock(&self.jobs)
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(job)
+            .map_err(|_| closed())?;
+        answered.await.map_err(|_| closed())
+    }
+
+    /// Whether the user may run `ALTER SYSTEM` (cancel through `CANCEL
+    /// SQL`).
+    pub fn may_cancel_on_the_server(&self) -> bool {
+        self.privileged
+    }
+}
+
+/// What a statement's run needs on the owner thread.
+struct Run {
+    params: ConnectParams,
+    shared: Arc<Shared>,
+    runtime: Handle,
+    read_only: bool,
+}
+
+impl Run {
+    fn block<T>(&self, future: impl Future<Output = T>) -> T {
+        self.runtime.block_on(future)
+    }
+
+    /// Waits in `end_row` until the consumer asks for more, or a cancel.
+    fn end_row(&self, sink: &mut ExecSink) -> Result<(), Stopped> {
+        let shared = self.shared.clone();
+        self.block(async {
+            tokio::select! {
+                biased;
+                () = shared.asked() => Err(Stopped),
+                taken = sink.end_row() => taken,
+            }
+        })
+    }
+}
+
+/// Words for what a statement's values cannot show as stored.
+fn result_notices(columns: &[Metadata], cut: usize) -> Vec<Notice> {
+    let warning = |message: String| Notice {
+        severity: "WARNING".into(),
+        message,
+        code: None,
+        detail: None,
+    };
+    let mut notices = Vec::new();
+    if columns
+        .iter()
+        .any(|column| column.db_type().name() == "DB_TYPE_TIMESTAMP_TZ")
+    {
+        notices.push(warning(
+            "TIMESTAMP WITH TIME ZONE values are shown as their instant in UTC: Oracle's driver \
+             does not give their time zone. TO_CHAR(column, 'YYYY-MM-DD HH24:MI:SS.FF TZR') in \
+             the statement shows it."
+                .into(),
+        ));
+    }
+    if cut > 0 {
+        notices.push(warning(format!(
+            "{cut} value(s) were longer than {} MiB: only their start is shown.",
+            types::CELL_LIMIT / (1024 * 1024)
+        )));
+    }
+    notices
+}
+
+/// Runs `sql` on `conn` and writes what it gives to `sink`; whether it was
+/// PL/SQL (its count means nothing).
+fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Result<()> {
+    let error = |error| statement_error(error, sql);
+    if sql.trim().is_empty() {
+        // oracledb panics on an empty statement (`todo!()`, execute.rs 215).
+        run.block(sink.complete(Some(0)))?;
+        return Ok(());
+    }
+    let mut prepared = conn
+        .statement(sql)
+        .and_then(|builder| {
+            builder
+                .prefetch_rows(FIRST_FETCH)
+                .fetch_array_size(FETCH)
+                .fetch_lobs()
+                .build()
+        })
+        .map_err(error)?;
+    if !prepared.is_query() {
+        let plsql = prepared.is_plsql();
+        let done = prepared.execute(&[]).map_err(error)?;
+        run.block(sink.complete((!plsql).then(|| done.rows_affected())))?;
+        return Ok(());
+    }
+    let cursor = prepared.query(&[]).map_err(error)?;
+    let columns: Vec<Metadata> = cursor.columns().to_vec();
+    let described = columns
+        .iter()
+        .map(|column| Column::new(column.name(), types::type_name(column), types::kind(column)))
+        .collect();
+    run.block(sink.columns(described))?;
+    let (mut count, mut cut) = (0u64, 0usize);
+    for row in cursor {
+        let mut row = row.map_err(error)?;
+        for (index, column) in columns.iter().enumerate() {
+            let cell = types::push(sink.row(), &mut row, index, column).map_err(error)?;
+            cut += usize::from(cell.cut);
+        }
+        // Waits here, the cursor open, until more rows are asked for.
+        run.end_row(sink)?;
+        count += 1;
+    }
+    for notice in result_notices(&columns, cut) {
+        run.block(sink.notice(notice))?;
+    }
+    run.block(sink.complete(Some(count)))?;
+    Ok(())
+}
+
+/// What the session reads after each statement: `DBMS_OUTPUT`'s lines (in
+/// a temporary CLOB, at most [`OUTPUT_PIECE`] characters at a time: an out
+/// bind of text holds 4,000 bytes), whether more are left, the transaction,
+/// the schema, and the read-only check's code.
+fn after_block(read_only: bool) -> String {
+    // The check runs as an autonomous transaction: in the session's own, a
+    // `SAVEPOINT` would open one (verified), and the user's work is left
+    // alone. Read-only, `SAVEPOINT` fails with ORA-28193.
+    let (declare, check) = match read_only {
+        true => (
+            "FUNCTION kerno_read_only RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; \
+             BEGIN SAVEPOINT kerno_read_only_check; ROLLBACK; RETURN 0; \
+             EXCEPTION WHEN OTHERS THEN RETURN SQLCODE; END;",
+            "kerno_read_only()",
+        ),
+        false => ("", "0"),
+    };
+    format!(
+        "DECLARE l VARCHAR2(32767); s INTEGER; r CLOB; m INTEGER := 0; {declare}
+         BEGIN
+           LOOP
+             DBMS_OUTPUT.GET_LINE(l, s);
+             EXIT WHEN s <> 0;
+             IF r IS NULL THEN DBMS_LOB.CREATETEMPORARY(r, TRUE); END IF;
+             DBMS_LOB.WRITEAPPEND(r, NVL(LENGTH(l), 0) + 1, l || CHR(10));
+             IF DBMS_LOB.GETLENGTH(r) > {OUTPUT_PIECE} THEN
+               m := 1;
+               EXIT;
+             END IF;
+           END LOOP;
+           :lines := r;
+           :more := m;
+           :tx := DBMS_TRANSACTION.LOCAL_TRANSACTION_ID;
+           :schema := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
+           :ro := {check};
+         END;"
+    )
+}
+
+/// What [`after_block`] read.
+#[derive(Debug, Default)]
+struct After {
+    lines: Vec<String>,
+    tx: bool,
+    schema: Option<String>,
+    /// 0, or the read-only check's error: ORA-28193 is "still read-only".
+    read_only_check: i64,
+}
+
+fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
+    let sql = after_block(read_only);
+    let mut after = After::default();
+    loop {
+        let mut done = conn
+            .execute(
+                &sql,
+                &[
+                    &oracledb::DB_TYPE_CLOB,
+                    &oracledb::DB_TYPE_NUMBER,
+                    &oracledb::DB_TYPE_VARCHAR,
+                    &oracledb::DB_TYPE_VARCHAR,
+                    &oracledb::DB_TYPE_NUMBER,
+                ],
+            )
+            .map_err(|error| statement_error(error, &sql))?;
+        let mut data = done.out_bind_data();
+        let lines = data
+            .take::<Option<oracledb::Lob>>(0)
+            .map_err(|error| statement_error(error, &sql))?;
+        if let Some(mut lines) = lines {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut lines, &mut text)
+                .map_err(|error| statement_error(error.into(), &sql))?;
+            after.lines.extend(text.lines().map(str::to_string));
+        }
+        let get = |index: usize| -> Result<Option<String>> {
+            data.get::<Option<String>>(index)
+                .map_err(|error| statement_error(error, &sql))
+        };
+        after.tx = get(2)?.is_some();
+        after.schema = get(3)?;
+        after.read_only_check = get(4)?.and_then(|code| code.parse().ok()).unwrap_or(0);
+        if get(1)?.as_deref() != Some("1") {
+            return Ok(after);
+        }
+    }
+}
+
+/// The object a PL/SQL `CREATE` made: its owner (when written), name and
+/// `ALL_ERRORS` type (`PACKAGE BODY`…), as the server stores them.
+fn created_object(sql: &str) -> Option<(Option<String>, String, String)> {
+    let tokens: Vec<(TokenKind, &str)> = lex(sql, LexRules::ORACLE)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia())
+        .map(|token| (token.kind, &sql[token.range]))
+        .collect();
+    let is = |at: usize, word: &str| {
+        tokens
+            .get(at)
+            .is_some_and(|(kind, text)| *kind == TokenKind::Word && text.eq_ignore_ascii_case(word))
+    };
+    if !is(0, "CREATE") {
+        return None;
+    }
+    let mut at = 1;
+    while [
+        "OR",
+        "REPLACE",
+        "EDITIONABLE",
+        "NONEDITIONABLE",
+        "AND",
+        "RESOLVE",
+        "COMPILE",
+        "NOFORCE",
+    ]
+    .iter()
+    .any(|word| is(at, word))
+    {
+        at += 1;
+    }
+    let kind = tokens.get(at)?.1.to_ascii_uppercase();
+    if !["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE"].contains(&kind.as_str()) {
+        return None;
+    }
+    at += 1;
+    let kind = match is(at, "BODY") {
+        true => {
+            at += 1;
+            format!("{kind} BODY")
+        }
+        false => kind,
+    };
+    let name = |at: usize| -> Option<String> {
+        let (token, text) = tokens.get(at)?;
+        match token {
+            TokenKind::QuotedIdent => Some(text.trim_matches('"').to_string()),
+            TokenKind::Word => Some(text.to_uppercase()),
+            _ => None,
+        }
+    };
+    let first = name(at)?;
+    match tokens.get(at + 1) {
+        Some((TokenKind::Punct, ".")) => Some((Some(first), name(at + 2)?, kind)),
+        _ => Some((None, first, kind)),
+    }
+}
+
+/// The compile errors of what a PL/SQL `CREATE` made, as notices: Oracle
+/// says only "created with compilation errors", and the driver's
+/// `last_warning` is never cleared (K89), so `ALL_ERRORS` is read.
+fn compile_errors(conn: &Connection, sql: &str) -> Result<Vec<Notice>> {
+    let Some((owner, name, kind)) = created_object(sql) else {
+        return Ok(Vec::new());
+    };
+    let query = "SELECT line, position, attribute, text FROM all_errors \
+                 WHERE owner = NVL(:1, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AND name = :2 \
+                 AND type = :3 ORDER BY sequence";
+    let error = |error| statement_error(error, query);
+    let owner = owner.unwrap_or_default();
+    let rows = conn.query(query, &[&owner, &name, &kind]).map_err(error)?;
+    let mut notices = Vec::new();
+    for row in rows {
+        let row = row.map_err(error)?;
+        let text = |index: usize| -> Result<String> {
+            Ok(row
+                .get::<Option<String>>(index)
+                .map_err(error)?
+                .unwrap_or_default())
+        };
+        let message = text(3)?.trim().to_string();
+        let code = message
+            .split_once(':')
+            .map(|(code, _)| code.to_string())
+            .filter(|code| code.starts_with("PLS-") || code.starts_with("ORA-"));
+        notices.push(Notice {
+            severity: text(2)?,
+            message: format!("line {}, column {}: {message}", text(0)?, text(1)?),
+            code,
+            detail: None,
+        });
+    }
+    if !notices.is_empty() {
+        notices.insert(
+            0,
+            Notice {
+                severity: "WARNING".into(),
+                message: format!(
+                    "{} {name} was created with compilation errors: it cannot run until they are \
+                     fixed.",
+                    kind.to_lowercase()
+                ),
+                code: None,
+                detail: None,
+            },
+        );
+    }
+    Ok(notices)
+}
+
+/// Whether `sql` begins a transaction of its own (`SET TRANSACTION`).
+fn begins(sql: &str) -> bool {
+    let words: Vec<String> = lex(sql, LexRules::ORACLE)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia())
+        .take(2)
+        .map(|token| sql[token.range].to_ascii_uppercase())
+        .collect();
+    words == ["SET", "TRANSACTION"]
+}
+
+/// Whether `error` is ORA-01013, the server's answer to a cancel.
+fn is_cancel(error: &Error) -> bool {
+    error
+        .db()
+        .and_then(|db| db.code.as_deref())
+        .is_some_and(|code| code == "ORA-01013")
+}
+
+/// Runs one statement and what follows it, on the owner thread.
+fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecSink) -> Result<()> {
+    if let Some(lost) = lock(&run.shared.unheard).take() {
+        run.block(sink.notice(lost))?;
+    }
+    // A read-only session that began a transaction could end it neither
+    // way (ORA-28193 for COMMIT and ROLLBACK, verified): there is nothing
+    // to begin, since it writes nothing.
+    if run.read_only && begins(sql) {
+        run.block(sink.complete(Some(0)))?;
+        return Ok(());
+    }
+    let shared = run.shared.clone();
+    shared.start();
+    let outcome = guarded(slot, |link| statement(run, &link.conn, sql, sink));
+    let side_break = shared.stop();
+    let asked = shared.is_asked();
+    let Some(link) = slot.as_mut() else {
+        return outcome;
+    };
+    let marker = link.relay.as_ref().is_some_and(|relay| relay.take_sent()) || side_break;
+    // The connection went: a cancel that closed it (a wait), or the network.
+    if let Err(Error::Closed(_)) = &outcome {
+        let was = shared.state();
+        *slot = None;
+        if !asked {
+            return outcome;
+        }
+        let lost = reopen(run, slot, was.tx != TxState::Idle);
+        if sink.is_stopped() || run.block(sink.notice(lost.clone())).is_err() {
+            *lock(&shared.unheard) = Some(lost);
+        }
+        return Err(Error::Cancelled);
+    }
+    // A marker that came after the statement's end fails the next call once:
+    // it is taken here, by a statement of Kerno's.
+    if marker && !outcome.as_ref().err().is_some_and(is_cancel) {
+        absorb(slot);
+    }
+    let outcome = match outcome {
+        Err(error) if asked && (is_cancel(&error) || matches!(error, Error::Cancelled)) => {
+            Err(Error::Cancelled)
+        }
+        // The consumer left: the cursor was dropped, nothing runs.
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        other => other,
+    };
+    let compiled = match &outcome {
+        Ok(()) if kerno_core::sql::split::is_plsql_unit(sql, LexRules::ORACLE) => {
+            guarded(slot, |link| compile_errors(&link.conn, sql)).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let after = guarded(slot, |link| read_after(&link.conn, run.read_only));
+    let after = match after {
+        Ok(after) => after,
+        Err(error) => {
+            *slot = None;
+            return Err(error);
+        }
+    };
+    for line in &after.lines {
+        let notice = Notice {
+            severity: "OUTPUT".into(),
+            message: line.clone(),
+            code: None,
+            detail: None,
+        };
+        if run.block(sink.notice(notice)).is_err() {
+            break;
+        }
+    }
+    for notice in compiled {
+        let _ = run.block(sink.notice(notice));
+    }
+    let mut state = shared.state();
+    state.schema = after.schema;
+    let began = outcome.is_ok() && begins(sql);
+    state.explicit = after.tx && (state.explicit || began);
+    state.tx = if after.tx {
+        TxState::Open
+    } else {
+        TxState::Idle
+    };
+    // Kerno's auto-commit: what the statement left open is committed.
+    if after.tx && !state.explicit {
+        let committed = guarded(slot, |link| {
+            link.conn
+                .commit()
+                .map_err(|error| statement_error(error, "COMMIT"))
+        });
+        if let Err(error) = committed {
+            *lock(&shared.state) = state;
+            return outcome.and(Err(error));
+        }
+        state.tx = TxState::Idle;
+    }
+    *lock(&shared.state) = state;
+    // A read-only session that stopped being one (a function that ran
+    // `ALTER SESSION SET READ_ONLY = FALSE`) is made read-only again; if it
+    // cannot be, it is closed (K86's check, D-155).
+    if run.read_only && after.read_only_check != -28193 {
+        let repaired = guarded(slot, |link| {
+            link.conn
+                .execute(READ_ONLY_SESSION, &[])
+                .map_err(|error| statement_error(error, READ_ONLY_SESSION))
+        });
+        if let Err(error) = repaired {
+            *slot = None;
+            return Err(Error::Closed(format!(
+                "Kerno could not make sure the read-only session stays read-only ({error}), and \
+                 closed it"
+            )));
+        }
+        return Err(kerno_core::error::left_read_only(false));
+    }
+    outcome
+}
+
+/// Takes a break that came after its statement's end, which would fail the
+/// next statement once.
+fn absorb(slot: &mut Option<Link>) {
+    let probe = "SELECT 1 FROM DUAL";
+    let _ = guarded(slot, |link| match link.conn.query_row(probe, &[]) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(statement_error(error, probe)),
+    });
+}
+
+/// Opens a new connection in place of one a cancel closed; the notice says
+/// what went with the old one.
+fn reopen(run: &Run, slot: &mut Option<Link>, open_transaction: bool) -> Notice {
+    let notice = |message: String| Notice {
+        severity: "WARNING".into(),
+        message,
+        code: None,
+        detail: None,
+    };
+    let opened = run.block(entrance(&run.params)).and_then(|way_in| {
+        let link = connect::open(&run.params, way_in)?;
+        set_up(&link, &run.params, &run.shared)?;
+        Ok(link)
+    });
+    match opened {
+        Ok(link) => {
+            *slot = Some(link);
+            let rolled_back = match open_transaction {
+                true => " The open transaction was rolled back.",
+                false => "",
+            };
+            notice(format!(
+                "The statement was waiting on the server (a lock, a sleep): Oracle stops such a \
+                 statement only when the wait ends, so Kerno closed the connection and opened a new \
+                 one. The old session's settings are gone, and Oracle ends the statement on its \
+                 own.{rolled_back}"
+            ))
+        }
+        Err(error) => notice(format!(
+            "The statement was waiting on the server, so Kerno closed the connection; a new one \
+             could not be opened: {error}"
+        )),
+    }
+}
+
+/// Words for the server's reading of a text ([`Session::one_statement`]).
+const RUNS_WHOLE: &str = "Oracle runs a PL/SQL block or a call as one, whatever its statements \
+     do: Kerno cannot have the server read it first, so it is not sent on this connection";
+
+#[async_trait]
+impl Session for OracleSession {
+    fn engine(&self) -> Engine {
+        Engine::Oracle
+    }
+
+    fn dialect(&self) -> &dyn Dialect {
+        &self.dialect
+    }
+
+    fn server(&self) -> &ServerInfo {
+        &self.server
+    }
+
+    /// The pluggable database (`CON_NAME`), or the service given.
+    fn database(&self) -> Option<String> {
+        self.container
+            .clone()
+            .or_else(|| self.params.database.clone())
+    }
+
+    /// `CURRENT_SCHEMA` after the last statement: it follows `ALTER SESSION
+    /// SET CURRENT_SCHEMA`.
+    fn schema(&self) -> Option<String> {
+        self.shared.state().schema
+    }
+
+    /// Open while the server has a transaction for the session; Oracle has
+    /// no failed-transaction state (a failed statement is undone alone).
+    fn tx_state(&self) -> TxState {
+        self.shared.state().tx
+    }
+
+    async fn execute(&self, sql: &str, sink: &mut ExecSink) -> Result<()> {
+        let run = Run {
+            params: self.params.clone(),
+            shared: self.shared.clone(),
+            runtime: self.runtime.clone(),
+            read_only: self.params.read_only && self.dialect.has_read_only_session(),
+        };
+        let stop = sink.stop_signal();
+        // The thread takes the sink while it runs the statement; the
+        // caller's is given back after.
+        let mut owned = std::mem::replace(sink, exec::channel(RowLimit::All).0);
+        let sql = sql.to_string();
+        let reply = self.call(move |slot| {
+            let outcome = run_statement(&run, slot, &sql, &mut owned);
+            (owned, outcome)
+        });
+        tokio::pin!(reply, stop);
+        let (owned, outcome) = tokio::select! {
+            biased;
+            reply = &mut reply => reply?,
+            () = &mut stop => {
+                // The consumer left while the statement runs: it stops.
+                self.cancel().await.ok();
+                reply.await?
+            }
+        };
+        *sink = owned;
+        outcome
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        let shared = &self.shared;
+        if !shared.running.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let generation = shared.generation.load(Ordering::Acquire);
+        shared.asked.store(true, Ordering::Release);
+        shared.asked_now.notify_waiters();
+        if self.privileged {
+            let (side, params, shared) = (self.side.clone(), self.params.clone(), shared.clone());
+            let (sid, serial) = *lock(&shared.ids);
+            tokio::spawn(async move {
+                let way_in = match side_entrance(&params, &side).await {
+                    Ok(way_in) => way_in,
+                    Err(error) => {
+                        tracing::warn!(%error, "no side connection for CANCEL SQL");
+                        return;
+                    }
+                };
+                let _ = tokio::task::spawn_blocking(move || {
+                    cancel_sql(&side, &params, way_in, &shared, generation, sid, serial)
+                })
+                .await;
+            });
+            return Ok(());
+        }
+        let relay = lock(&shared.relay).clone();
+        match relay {
+            Some(relay) if !relay.redirected() => {
+                if relay.interrupt().is_err() {
+                    relay.close();
+                    return Ok(());
+                }
+                // A statement that waits reads the marker only once the
+                // wait ends: past the grace, its connection is closed.
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(WAIT_GRACE).await;
+                    if shared.running.load(Ordering::Acquire)
+                        && shared.generation.load(Ordering::Acquire) == generation
+                    {
+                        relay.close();
+                    }
+                });
+                Ok(())
+            }
+            _ => Err(Error::Unsupported(
+                "Oracle cannot stop this statement on this connection: it goes over TCPS, or the \
+                 listener sent it elsewhere, and the user may not run ALTER SYSTEM; disconnect to \
+                 stop waiting for it"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Oracle runs one SQL statement per call: a second is a syntax error
+    /// (ORA-03048, ORA-03405, verified). A query or a DML statement is read
+    /// by the server without running (a parse round trip: the rows of an
+    /// `INSERT`, `UPDATE`, `DELETE` or `MERGE` stay as they were, verified);
+    /// a PL/SQL block, a routine's `CREATE` and a `CALL` hold or run
+    /// statements of their own and are refused in words; anything else (DDL,
+    /// `ALTER SESSION`, `COMMIT`…) would run as it is read (DDL does, the
+    /// driver says) and is `Unsupported`: one statement by Oracle's grammar.
+    async fn one_statement(&self, sql: &str) -> Result<bool> {
+        let rules = LexRules::ORACLE;
+        let words: Vec<String> = lex(sql, rules)
+            .into_iter()
+            .filter(|token| {
+                !token.kind.is_trivia()
+                    && !(token.kind == TokenKind::Punct && &sql[token.range.clone()] == "(")
+            })
+            .take(2)
+            .map(|token| sql[token.range].to_ascii_uppercase())
+            .collect();
+        let first = words.first().map(String::as_str).unwrap_or_default();
+        if kerno_core::sql::split::is_plsql_unit(sql, rules) && first != "WITH" || first == "CALL" {
+            return Err(DbError::message(RUNS_WHOLE).into());
+        }
+        if !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"].contains(&first) {
+            return Err(Error::Unsupported(
+                "Oracle runs this kind of statement as it reads it; its grammar takes one".into(),
+            ));
+        }
+        let query = matches!(first, "SELECT" | "WITH");
+        let shared = self.shared.clone();
+        let text = sql.to_string();
+        let checked = self
+            .call(move |slot| {
+                shared.start();
+                let parsed = guarded(slot, |link| {
+                    let mut prepared = link
+                        .conn
+                        .statement(&text)
+                        .and_then(|builder| builder.exclude_from_cache().build())
+                        .map_err(|error| statement_error(error, &text))?;
+                    // The driver reads the first word too: when it does not
+                    // agree with Kerno, nothing is sent.
+                    if prepared.is_plsql() || prepared.is_ddl() || prepared.is_query() != query {
+                        return Err(DbError::message(RUNS_WHOLE).into());
+                    }
+                    prepared
+                        .ensure_fully_parsed()
+                        .map_err(|error| statement_error(error, &text))
+                });
+                let side_break = shared.stop();
+                if side_break
+                    || slot
+                        .as_ref()
+                        .and_then(|link| link.relay.as_ref())
+                        .is_some_and(|relay| relay.take_sent())
+                {
+                    absorb(slot);
+                }
+                (parsed, shared.is_asked())
+            })
+            .await?;
+        match checked {
+            (_, true) => Err(Error::Cancelled),
+            (parsed, false) => parsed.map(|()| true),
+        }
+    }
+
+    async fn ping(&self) -> Result<()> {
+        self.call(|slot| {
+            guarded(slot, |link| {
+                link.conn.ping().map_err(|e| statement_error(e, ""))
+            })
+        })
+        .await?
+    }
+
+    async fn close(&self) {
+        let jobs = lock(&self.jobs).take();
+        if let Some(relay) = lock(&self.shared.relay).take() {
+            relay.close();
+        }
+        if let Some(side) = lock(&self.side).take() {
+            drop(side);
+        }
+        drop(jobs);
+    }
+
+    // O2: `ALL_USERS` and `V$PDBS`.
+    async fn databases(&self) -> Result<Vec<DatabaseInfo>> {
+        Err(Error::Unsupported("listing Oracle databases".into()))
+    }
+
+    // O2: `ALL_USERS`, the connected user first.
+    async fn schemas(&self) -> Result<Vec<SchemaInfo>> {
+        Err(Error::Unsupported("listing Oracle schemas".into()))
+    }
+
+    // O2: `ALL_OBJECTS` and the kinds under a schema.
+    async fn objects(&self, _schema: &str) -> Result<SchemaObjects> {
+        Err(Error::Unsupported("listing Oracle objects".into()))
+    }
+
+    // O2: `ALL_TAB_COLUMNS`, `ALL_INDEXES`, `ALL_CONSTRAINTS`, `ALL_TRIGGERS`.
+    async fn table_structure(&self, _table: &TableRef) -> Result<TableStructure> {
+        Err(Error::Unsupported("reading Oracle tables".into()))
+    }
+
+    // O3: `DBMS_METADATA.GET_DDL`.
+    async fn ddl(&self, _object: &ObjectRef) -> Result<String> {
+        Err(Error::Unsupported("showing Oracle DDL".into()))
+    }
+
+    /// Oracle has no extensions.
+    async fn extensions(&self) -> Result<Vec<ExtensionInfo>> {
+        Ok(Vec::new())
+    }
+
+    // O2: one catalog query over `ALL_TAB_COLUMNS` and `ALL_CONSTRAINTS`.
+    async fn completion_catalog(&self) -> Result<Catalog> {
+        Err(Error::Unsupported("completing Oracle names".into()))
+    }
+
+    // O3: `V$SESSION`, `V$LOCK`, `DBA_ROLE_PRIVS`, sizes, `V$PARAMETER`.
+    fn admin_query(&self, _view: AdminView) -> Option<String> {
+        None
+    }
+
+    // O3: `ALTER SYSTEM CANCEL SQL 'sid, serial'`.
+    async fn cancel_session(&self, id: &str) -> Result<()> {
+        self.dialect.cancel_session_sql(id).map(drop)
+    }
+
+    // O3: `ALTER SYSTEM KILL SESSION 'sid,serial' IMMEDIATE`.
+    async fn terminate_session(&self, id: &str) -> Result<()> {
+        self.dialect.terminate_session_sql(id).map(drop)
+    }
+}
+
+/// Where the side connection is opened: `None` when one is already open.
+async fn side_entrance(
+    params: &ConnectParams,
+    side: &StdMutex<Option<Connection>>,
+) -> Result<Option<(String, u16)>> {
+    if lock(side).is_some() {
+        return Ok(None);
+    }
+    entrance(params).await.map(Some)
+}
+
+/// `ALTER SYSTEM CANCEL SQL` for the session `sid, serial`, from the side
+/// connection (opened the first time), unless the statement it was meant
+/// for has already ended.
+fn cancel_sql(
+    side: &StdMutex<Option<Connection>>,
+    params: &ConnectParams,
+    way_in: Option<(String, u16)>,
+    shared: &Shared,
+    generation: u64,
+    sid: usize,
+    serial: usize,
+) {
+    let mut guard = lock(side);
+    if guard.is_none()
+        && let Some(way_in) = way_in
+    {
+        // Straight to the server (no relay): the side connection only ever
+        // sends this one statement.
+        let mut direct = params.clone();
+        direct.read_only = false;
+        match connect::open_direct(&direct, way_in) {
+            Ok(conn) => *guard = Some(conn),
+            Err(error) => {
+                tracing::warn!(%error, "the side connection for CANCEL SQL did not open");
+                return;
+            }
+        }
+    }
+    let Some(conn) = guard.as_ref() else {
+        return;
+    };
+    // From the check to the server's answer the statement cannot end
+    // unseen: its end waits ([`Shared::stop`]), then takes the break if it
+    // came too late for it.
+    let _held = lock(&shared.inflight);
+    if !shared.running.load(Ordering::Acquire)
+        || shared.generation.load(Ordering::Acquire) != generation
+    {
+        return;
+    }
+    let sql = format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'");
+    match conn.execute(&sql, &[]) {
+        Ok(_) => shared.break_sent.store(true, Ordering::Release),
+        Err(error) => tracing::warn!(error = %chain(&error), "CANCEL SQL refused"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plsql_create_names_what_it_made() {
+        assert_eq!(
+            created_object("create or replace editionable package body shop.p as begin null; end;"),
+            Some((Some("SHOP".into()), "P".into(), "PACKAGE BODY".into()))
+        );
+        assert_eq!(
+            created_object("CREATE PROCEDURE \"MixedCase\" IS BEGIN NULL; END;"),
+            Some((None, "MixedCase".into(), "PROCEDURE".into()))
+        );
+        assert_eq!(created_object("create table t (a number)"), None);
+        assert_eq!(created_object("begin null; end;"), None);
+        assert!(begins("  set transaction read write"));
+        assert!(!begins("set role all"));
+    }
+
+    #[test]
+    fn the_after_block_checks_read_only_only_when_it_must() {
+        assert!(after_block(true).contains("PRAGMA AUTONOMOUS_TRANSACTION"));
+        assert!(!after_block(false).contains("SAVEPOINT"));
+    }
+}

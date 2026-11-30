@@ -477,6 +477,15 @@ impl Kerno {
             }
             command_takes(&target.saved.config, database)?;
         }
+        // A saved connection of an engine the app does not offer yet (edited
+        // by hand, or written by a newer Kerno) is refused in words, before
+        // the driver list is looked at (K89).
+        if !target.saved.config.engine.is_offered() {
+            return Err(Failure::Failed(format!(
+                "{} connections are not available in Kerno yet.",
+                target.saved.config.engine.label()
+            )));
+        }
         let mut config = target.saved.config.clone();
         config.read_only |= !write;
         let driver = drivers
@@ -759,9 +768,10 @@ pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Fail
         true => super::guard::changes(text, LexRules::of(engine)),
         false => Changes::Nothing,
     };
-    // MySQL commits a CREATE TABLE … SELECT at once: no rollback to count it.
+    // MySQL and Oracle commit a CREATE TABLE … SELECT at once: no rollback
+    // to count it.
     if matches!(&changes, Changes::Counted(counted) if counted.creates)
-        && matches!(engine, Engine::MySql | Engine::MariaDb)
+        && matches!(engine, Engine::MySql | Engine::MariaDb | Engine::Oracle)
     {
         return Err(Refusal::CommitsAtOnce.into());
     }
@@ -1215,6 +1225,10 @@ fn begin(engine: Engine) -> &'static str {
         Engine::MySql | Engine::MariaDb => "START TRANSACTION",
         Engine::Postgres | Engine::Sqlite => "BEGIN",
         Engine::SqlServer => "BEGIN TRANSACTION",
+        // Oracle has no `BEGIN` (it opens a PL/SQL block): `SET TRANSACTION`
+        // opens one, and tells the session not to commit after the write
+        // (K89, D-155).
+        Engine::Oracle => "SET TRANSACTION READ WRITE",
     }
 }
 
@@ -1598,6 +1612,81 @@ mod tests {
             )),
             Refusal::Writes
         );
+    }
+
+    /// A saved Oracle connection (Oracle is not offered yet, K89) is refused
+    /// in words by the command line and the MCP server, which both open
+    /// their sessions here; a URL never makes one.
+    #[tokio::test]
+    async fn an_engine_not_offered_yet_is_refused_in_words() {
+        let saved = SavedConnection {
+            id: "o".into(),
+            config: ConnectionConfig {
+                name: "Ora".into(),
+                host: "db.example".into(),
+                ..ConnectionConfig::new(Engine::Oracle)
+            },
+        };
+        let kerno = kerno(vec![saved]);
+        let target = kerno.find("Ora").unwrap();
+        match kerno
+            .connect(&[], &target, Secrets::default(), false, None)
+            .await
+        {
+            Err(Failure::Failed(text)) => {
+                assert!(
+                    text.contains("Oracle connections are not available"),
+                    "{text}"
+                );
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("opened"),
+        }
+        assert!(matches!(
+            kerno.find("oracle://kerno@db.example:1521/FREEPDB1"),
+            Err(Failure::Usage(text)) if text.contains("not available")
+        ));
+    }
+
+    /// Oracle (K89): the statement Kerno reads is the one the server runs,
+    /// fullwidth brackets and `；` included.
+    #[test]
+    fn an_oracle_statement_runs_only_when_kerno_reads_one_read() {
+        let ora = Engine::Oracle;
+        assert!(statement("select * from shop.customers", ora, false).is_ok());
+        for (sql, write, refusal) in [
+            (
+                "update t set a = （select b from u where id = 1）",
+                true,
+                Refusal::Destructive,
+            ),
+            // The server refuses a statement after `；` (ORA-03405); Kerno
+            // reads what follows it all the same.
+            (
+                "select 1 from dual； delete from t",
+                false,
+                Refusal::Destructive,
+            ),
+            (
+                "select 1 from dual\n/\nselect 2 from dual",
+                false,
+                Refusal::Several(2),
+            ),
+            (
+                "begin delete from t where id = 1; end;",
+                false,
+                Refusal::Writes,
+            ),
+            ("begin delete from t; end;", false, Refusal::Destructive),
+            // DDL commits at once: a counted copy could not be undone.
+            (
+                "create table t2 as select * from t",
+                true,
+                Refusal::CommitsAtOnce,
+            ),
+        ] {
+            assert_eq!(refused(statement(sql, ora, write)), refusal, "{sql:?}");
+        }
     }
 
     /// T-SQL needs no `;` between the statements of a batch: what is

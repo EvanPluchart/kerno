@@ -147,6 +147,9 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         // S4: the neutral glyph (Y8: Microsoft's logo may not be used); the
         // engine is not offered yet (K88), so an empty square of its size.
         Engine::SqlServer => div().size(size).into_any_element(),
+        // O4: the same for Oracle (Y8: Oracle's logo may not be used); the
+        // engine is not offered yet (K89).
+        Engine::Oracle => div().size(size).into_any_element(),
     }
 }
 

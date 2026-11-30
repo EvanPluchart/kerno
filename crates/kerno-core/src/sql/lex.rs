@@ -56,6 +56,21 @@ pub struct LexRules {
     /// starts money: `€1`), and a number ends at its first letter but an
     /// exponent's `e` (`1INTO` is `1 INTO`, `0xDELETE` is `0xDE LETE`).
     pub tsql_tokens: bool,
+    /// Oracle's alternative quotes: `q'[…]'` with any delimiter (`[]`, `{}`,
+    /// `<>` and `()` in pairs, any other character closing itself), after
+    /// `n` or `u` too (`nq'…'`), and the `n'…'` and `u'…'` strings.
+    pub q_quotes: bool,
+    /// Oracle scripts (SQL*Plus's rule): a PL/SQL unit (an anonymous block,
+    /// a `CREATE` of a procedure, function, package, trigger or type, a
+    /// query `WITH FUNCTION`) runs to a line holding only `/`, its `;` kept;
+    /// a `/` line also ends a plain statement.
+    pub plsql_blocks: bool,
+    /// Oracle's token boundaries (K89, D-155), as Oracle Free 23.26 reads
+    /// them: [`ORACLE_SPACES`] separate tokens, a name takes `$` and `#`, a
+    /// number ends as the server's does (`1d`, `1.e5f`), `’` opens a string
+    /// and `”` a name, the characters of [`ORACLE_PUNCTUATION`] stand for
+    /// ASCII ones, and a `--` comment ends at any of [`ORACLE_LINE_ENDS`].
+    pub oracle_tokens: bool,
 }
 
 impl LexRules {
@@ -76,6 +91,9 @@ impl LexRules {
         national_strings: false,
         go_batches: false,
         tsql_tokens: false,
+        q_quotes: false,
+        plsql_blocks: false,
+        oracle_tokens: false,
     };
 
     /// MySQL and MariaDB.
@@ -95,6 +113,9 @@ impl LexRules {
         national_strings: false,
         go_batches: false,
         tsql_tokens: false,
+        q_quotes: false,
+        plsql_blocks: false,
+        oracle_tokens: false,
     };
 
     /// SQLite: `"name"` and `` `name` `` quote names, strings have no
@@ -115,6 +136,9 @@ impl LexRules {
         national_strings: false,
         go_batches: false,
         tsql_tokens: false,
+        q_quotes: false,
+        plsql_blocks: false,
+        oracle_tokens: false,
     };
 
     /// SQL Server (T-SQL): `[name]` and `"name"` quote names (`"…"` is a
@@ -139,6 +163,35 @@ impl LexRules {
         national_strings: true,
         go_batches: true,
         tsql_tokens: true,
+        q_quotes: false,
+        plsql_blocks: false,
+        oracle_tokens: false,
+    };
+
+    /// Oracle (SQL and PL/SQL): `"name"`, `'…'` without backslash escapes,
+    /// `n'…'`, `u'…'` and `q'[…]'` strings, block comments that do not nest,
+    /// PL/SQL units to their `/` line, and the token boundaries the server
+    /// has ([`LexRules::oracle_tokens`]). One reading: no session setting
+    /// changes where Oracle's strings end.
+    pub const ORACLE: Self = Self {
+        dollar_quotes: false,
+        backslash_escapes: false,
+        hash_comments: false,
+        return_ends_comments: false,
+        nested_comments: false,
+        backtick_identifiers: false,
+        double_quoted_strings: false,
+        question_parameters: false,
+        delimiter_command: false,
+        begin_blocks: false,
+        versioned_comments_run: false,
+        bracket_identifiers: false,
+        national_strings: false,
+        go_batches: false,
+        tsql_tokens: false,
+        q_quotes: true,
+        plsql_blocks: true,
+        oracle_tokens: true,
     };
 
     /// Every way a server of these rules may read a text, these rules
@@ -200,6 +253,7 @@ impl LexRules {
             Engine::MySql | Engine::MariaDb => Self::MYSQL,
             Engine::Sqlite => Self::SQLITE,
             Engine::SqlServer => Self::MSSQL,
+            Engine::Oracle => Self::ORACLE,
         }
     }
 }
@@ -341,6 +395,126 @@ fn scan_tsql_number(bytes: &[u8], start: usize) -> usize {
     end
 }
 
+/// What Oracle skips between tokens: `SELECT 1 a<c>FROM dual` reads the
+/// alias `a` for exactly these code points of every plane (NUL among them),
+/// scanned on Oracle Free 23.26 with `DBMS_SQL.PARSE` (K89, D-155).
+pub const ORACLE_SPACES: [char; 8] = ['\u{0}', '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{3000}'];
+
+/// What ends an Oracle `--` comment, scanned the same way (`SELECT 1 a
+/// FROM --x<c>dual`): the line feed alone, not a carriage return.
+pub const ORACLE_LINE_ENDS: [char; 1] = ['\n'];
+
+/// The characters above ASCII that Oracle's SQL reads as ASCII signs (the
+/// fullwidth forms), with what each stands for: scanned the same way, each
+/// compared with every ASCII sign in twenty statements, then each one in
+/// its own statements (`sys．dual`, `（1)`, `1 ＜＞ 2`, `：x` a bind). In
+/// comments only the first sign is read so: `／*` and `－-` open one,
+/// `/＊`, `－－` and `＊/` do nothing (K89, D-155). `＇` and `＂` quote
+/// nothing; the other fullwidth characters are invalid to Oracle.
+pub const ORACLE_PUNCTUATION: [(char, &str); 22] = [
+    ('\u{ff01}', "!"),
+    ('\u{ff06}', "&"),
+    ('\u{ff08}', "("),
+    ('\u{ff09}', ")"),
+    ('\u{ff0a}', "*"),
+    ('\u{ff0b}', "+"),
+    ('\u{ff0c}', ","),
+    ('\u{ff0d}', "-"),
+    ('\u{ff0e}', "."),
+    ('\u{ff0f}', "/"),
+    ('\u{ff1a}', ":"),
+    ('\u{ff1b}', ";"),
+    ('\u{ff1c}', "<"),
+    ('\u{ff1d}', "="),
+    ('\u{ff1e}', ">"),
+    ('\u{ff20}', "@"),
+    ('\u{ff3b}', "["),
+    ('\u{ff3d}', "]"),
+    ('\u{ff3e}', "^"),
+    ('\u{ff5b}', "{"),
+    ('\u{ff5c}', "|"),
+    ('\u{ff5d}', "}"),
+];
+
+/// The ASCII sign an Oracle character stands for, itself when it is one.
+pub fn oracle_ascii(c: char) -> Option<&'static str> {
+    ORACLE_PUNCTUATION
+        .iter()
+        .find(|(wide, _)| *wide == c)
+        .map(|(_, ascii)| *ascii)
+}
+
+/// A character of an Oracle name after its first: letters and digits,
+/// `_`, `$` and `#`, and every character above ASCII that is not a space or
+/// a sign to Oracle. Oracle takes fewer of them (a symbol is an invalid
+/// character to it, and the statement fails); never more, so no word Oracle
+/// reads as part of a name is a keyword to Kerno.
+fn is_oracle_word_part(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '$' | '#')
+        || (!c.is_ascii()
+            && !ORACLE_SPACES.contains(&c)
+            && !matches!(c, '\u{2019}' | '\u{201d}')
+            && oracle_ascii(c).is_none())
+}
+
+/// The end of an Oracle number at `start` (a digit, or a `.` before one),
+/// as the server reads it: digits, a `.` and digits, an exponent only when
+/// digits follow its `e` (and sign), then one `d` or `f` (BINARY_DOUBLE,
+/// BINARY_FLOAT): `1e` is `1` then `e`, `1dd` is `1d` then `d`, `1FROM` is
+/// `1F` then `ROM`.
+fn scan_oracle_number(bytes: &[u8], start: usize) -> usize {
+    let digits = |from: usize| {
+        let mut end = from;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        end
+    };
+    let mut end = digits(start);
+    if bytes.get(end) == Some(&b'.') {
+        end = digits(end + 1);
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        if bytes.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
+            end = digits(end + 1 + sign);
+        }
+    }
+    if matches!(bytes.get(end), Some(b'd' | b'D' | b'f' | b'F')) {
+        end += 1;
+    }
+    end
+}
+
+/// The end of Oracle's alternative quote whose `'` is at `quote`: the
+/// character after it opens, its pair (`]`, `}`, `>`, `)`) or itself
+/// closes when a `'` follows. `None` when the opener cannot be one (a space
+/// or a line end: the server refuses the text).
+fn scan_q_quote(source: &str, quote: usize) -> Option<usize> {
+    let open = source[quote + 1..].chars().next()?;
+    // Oracle refuses these three, and takes any other (a carriage return,
+    // a NUL, `　`, `'` itself: verified).
+    if matches!(open, ' ' | '\t' | '\n') {
+        return None;
+    }
+    let close = match open {
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '(' => ')',
+        other => other,
+    };
+    let body = quote + 1 + open.len_utf8();
+    let mut ending = [0u8; 4];
+    let ending = close.encode_utf8(&mut ending).to_string() + "'";
+    Some(
+        source[body..]
+            .find(&ending)
+            .map_or(source.len(), |at| body + at + ending.len()),
+    )
+}
+
 /// Advances `pos` past one token and returns its kind.
 fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
     let bytes = source.as_bytes();
@@ -348,6 +522,46 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
     let byte = bytes[start];
     let peek = |offset: usize| bytes.get(start + offset).copied();
 
+    if rules.oracle_tokens {
+        let c = source[start..].chars().next().unwrap_or_default();
+        if ORACLE_SPACES.contains(&c) {
+            *pos = scan_chars(source, start, |c| ORACLE_SPACES.contains(&c));
+            return TokenKind::Whitespace;
+        }
+        // `’` opens a string that only `'` closes, `”` a name that only `"`
+        // closes: the server reads them so, and neither closes anything.
+        if c == '\u{2019}' || c == '\u{201d}' {
+            let last = start + c.len_utf8() - 1;
+            let (quote, kind) = match c {
+                '\u{2019}' => (b'\'', TokenKind::String),
+                _ => (b'"', TokenKind::QuotedIdent),
+            };
+            *pos = scan_quoted(bytes, last, quote, false);
+            return kind;
+        }
+        // `/*` or `／*` opens a block comment, which only `*/` ends; `--`
+        // or `－-` a line comment, which only a line feed ends.
+        let after = start + c.len_utf8();
+        if matches!(c, '/' | '\u{ff0f}') && bytes.get(after) == Some(&b'*') {
+            *pos = scan_block_comment(bytes, after - 1, false);
+            return TokenKind::BlockComment;
+        }
+        if matches!(c, '-' | '\u{ff0d}') && bytes.get(after) == Some(&b'-') {
+            *pos = scan_chars(source, start, |c| !ORACLE_LINE_ENDS.contains(&c));
+            return TokenKind::LineComment;
+        }
+        if let Some(ascii) = oracle_ascii(c) {
+            *pos = start + c.len_utf8();
+            return match ascii {
+                ";" => TokenKind::Semicolon,
+                _ => TokenKind::Punct,
+            };
+        }
+        if byte.is_ascii_digit() || (byte == b'.' && peek(1).is_some_and(|b| b.is_ascii_digit())) {
+            *pos = scan_oracle_number(bytes, start);
+            return TokenKind::Number;
+        }
+    }
     if rules.tsql_tokens {
         let c = source[start..].chars().next().unwrap_or_default();
         if is_tsql_space(c) {
@@ -445,7 +659,11 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
                 .next_back()
                 .is_some_and(is_tsql_word_part);
         if !label && peek(1).is_some_and(is_word_start) {
-            *pos = scan_while(bytes, start + 1, is_word_part);
+            *pos = match rules.oracle_tokens {
+                // The driver's bind names take `#` too (`:a#b`).
+                true => scan_chars(source, start + 1, is_oracle_word_part),
+                false => scan_while(bytes, start + 1, is_word_part),
+            };
             return TokenKind::NamedParam;
         }
     }
@@ -470,6 +688,26 @@ fn next_token(source: &str, pos: &mut usize, rules: LexRules) -> TokenKind {
         }
         *pos = end;
         return TokenKind::Number;
+    }
+    if is_word_start(byte) && rules.oracle_tokens {
+        let end = scan_chars(source, start, is_oracle_word_part);
+        // Oracle's string prefixes: `n'…'`, `u'…'`, and the alternative
+        // quotes `q'…'`, `nq'…'`, `uq'…'` (any case).
+        if rules.q_quotes && bytes.get(end) == Some(&b'\'') {
+            let prefix = source[start..end].to_ascii_lowercase();
+            if matches!(prefix.as_str(), "q" | "nq" | "uq")
+                && let Some(close) = scan_q_quote(source, end)
+            {
+                *pos = close;
+                return TokenKind::String;
+            }
+            if matches!(prefix.as_str(), "n" | "u") {
+                *pos = scan_quoted(bytes, end, b'\'', false);
+                return TokenKind::String;
+            }
+        }
+        *pos = end;
+        return TokenKind::Word;
     }
     if is_word_start(byte) {
         let end = match rules.tsql_tokens {
@@ -1048,5 +1286,157 @@ mod tests {
         // The other engines read as before: a number runs on, a letter of
         // any byte above ASCII is a name's.
         assert_eq!(kinds("1INTO a\u{a0}b", LexRules::POSTGRES).len(), 2);
+    }
+
+    /// K89 (D-155): Oracle's tokens, as Oracle Free 23.26 ends them (each
+    /// shape asked of the server in `kerno-oracle`'s
+    /// `kerno_ends_tokens_where_the_server_does`).
+    #[test]
+    fn oracle_tokens_end_where_the_server_ends_them() {
+        let ora = LexRules::ORACLE;
+        for space in ORACLE_SPACES {
+            assert_eq!(
+                kinds(&format!("a{space}FROM"), ora),
+                vec![(Word, "a"), (Word, "FROM")],
+                "U+{:04X}",
+                u32::from(space)
+            );
+        }
+        // Not spaces: a name's, as every other character above ASCII.
+        for other in ['\u{a0}', '\u{2028}', '\u{85}'] {
+            assert_eq!(kinds(&format!("a{other}FROM"), ora).len(), 1, "{other:?}");
+        }
+        for (number, rest) in [
+            ("1", "a"),
+            ("1d", "FROM"),
+            ("1F", "ROM"),
+            ("1", "e"),
+            ("1", "eFROM"),
+            ("1e5", "x"),
+            ("1e+5", "x"),
+            ("1.e5", "x"),
+            ("1.", "a"),
+            ("1.5f", "x"),
+            (".5d", "x"),
+            ("1d", "d"),
+            ("1e5", "e5"),
+            ("0", "x1"),
+        ] {
+            let source = format!("{number}{rest}");
+            assert_eq!(
+                kinds(&source, ora),
+                vec![(Number, number), (Word, rest)],
+                "{source}"
+            );
+        }
+        // `1e+` is `1` then `e`, `+`.
+        assert_eq!(
+            kinds("1e+", ora),
+            vec![(Number, "1"), (Word, "e"), (Punct, "+")]
+        );
+        // Names take `$` and `#`; `@` names a database link.
+        assert_eq!(
+            kinds("a$b a#b t@l é", ora),
+            vec![
+                (Word, "a$b"),
+                (Word, "a#b"),
+                (Word, "t"),
+                (Punct, "@"),
+                (Word, "l"),
+                (Word, "é")
+            ]
+        );
+        // The string prefixes and the alternative quotes, any delimiter.
+        for quoted in [
+            "q'[a]'b]'",
+            "q'[a]]'",
+            "q'!a'b!'",
+            "q'<a>'",
+            "Q'(a(b)'",
+            "nq'{a}'",
+            "Uq'#a#'",
+            "q''''",
+            "q'\ra\r'",
+            "q'\u{3000}x\u{3000}'",
+            "q'éaé'",
+            "n'a'",
+            "U'a'",
+            "N'it''s'",
+        ] {
+            let tokens = kinds(quoted, ora);
+            assert_eq!(tokens[0].0, String, "{quoted:?}: {tokens:?}");
+        }
+        assert_eq!(kinds("q'[a]'b]'", ora)[0], (String, "q'[a]'"));
+        assert_eq!(kinds("q''''", ora), vec![(String, "q''''")]);
+        // Not a quote: a space, a tab or a line feed after it; `uN'…'`.
+        assert_eq!(kinds("q' a '", ora)[0], (Word, "q"));
+        assert_eq!(kinds("qq'a'", ora), vec![(Word, "qq"), (String, "'a'")]);
+        // `’` opens a string only `'` closes; `”` a name only `"` closes.
+        assert_eq!(
+            kinds("’x’' , ”a”\" b", ora),
+            vec![
+                (String, "’x’'"),
+                (Punct, ","),
+                (QuotedIdent, "”a”\""),
+                (Word, "b")
+            ]
+        );
+        assert_eq!(kinds("'l’a'", ora), vec![(String, "'l’a'")]);
+        // Comments: a `--` ends at a line feed only; `/*` does not nest;
+        // `／*` and `－-` open one, `/＊`, `－－` do not.
+        assert_eq!(
+            kinds("-- a\rb\nc", ora),
+            vec![(LineComment, "-- a\rb"), (Word, "c")]
+        );
+        assert_eq!(
+            kinds("/* /* */ x", ora),
+            vec![(BlockComment, "/* /* */"), (Word, "x")]
+        );
+        assert_eq!(
+            kinds("\u{ff0f}* ' */ x", ora)[0],
+            (BlockComment, "\u{ff0f}* ' */")
+        );
+        assert_eq!(
+            kinds("\u{ff0d}- ' \nx", ora)[0],
+            (LineComment, "\u{ff0d}- ' ")
+        );
+        assert_eq!(kinds("/\u{ff0a} x", ora)[0], (Punct, "/"));
+        assert_eq!(kinds("\u{ff0d}\u{ff0d} x", ora)[0], (Punct, "\u{ff0d}"));
+        // Fullwidth signs are signs; `；` ends a statement.
+        assert_eq!(
+            kinds("（1） ， 2；", ora),
+            vec![
+                (Punct, "（"),
+                (Number, "1"),
+                (Punct, "）"),
+                (Punct, "，"),
+                (Number, "2"),
+                (Semicolon, "；")
+            ]
+        );
+        assert_eq!(oracle_ascii('）'), Some(")"));
+        assert_eq!(oracle_ascii('＇'), None);
+        // A bind takes `#` too.
+        assert_eq!(kinds(":a#b", ora), vec![(NamedParam, ":a#b")]);
+        assert_eq!(LexRules::of(crate::config::Engine::Oracle), ora);
+        assert_eq!(ora.readings(), vec![ora]);
+    }
+
+    /// The other engines' tokens did not move with Oracle's rules.
+    #[test]
+    fn oracle_rules_change_no_other_engine() {
+        for rules in [
+            LexRules::POSTGRES,
+            LexRules::MYSQL,
+            LexRules::SQLITE,
+            LexRules::MSSQL,
+        ] {
+            assert!(!rules.q_quotes && !rules.plsql_blocks && !rules.oracle_tokens);
+            assert_eq!(kinds("q'[a]'", rules)[0], (Word, "q"));
+            assert_eq!(
+                kinds("a#b", rules).len(),
+                if rules.hash_comments { 2 } else { 3 }
+            );
+        }
     }
 }

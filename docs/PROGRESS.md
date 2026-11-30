@@ -2446,3 +2446,26 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Tests: 28 unit tests in the driver (15 new), 25 integration tests (14 new), 1 new core unit test, each new one
   seen failing under a named mutation; the suites of `kerno-core`, `kerno-mssql`, `kerno-postgres` and
   `kerno-mysql` pass.
+
+## 2026-11-30 — K89, O1: Oracle's engine in the core and the driver's core (D-155)
+
+- `Engine::Oracle` in the core, not offered yet: no card, no URL, no import, and the command line and `kerno mcp`
+  refuse a saved one in words. `testing.rs` knows `kerno-oracle` (port 51521, `FREEPDB1`, the seed's marker),
+  required only where named; the Linux CI job starts it and names it (unverified until a push).
+- Oracle's tokens as the server ends them, scanned with `DBMS_SQL.PARSE` for every code point of every plane:
+  its spaces (NUL and U+3000 among them), `--` ending at a line feed only, numbers with `d`/`f`, names with `$`
+  and `#`, `q'…'` quotes with every delimiter, `n'…'` and `u'…'`, `’` and `”` opening a string and a name, and the
+  fullwidth signs Oracle reads as ASCII ones (`（…）` brackets, `；` a statement's end, `／*` a comment).
+- The splitter keeps a PL/SQL unit to its `/` line (SQL*Plus's rule); the classifier reads blocks, locking reads,
+  `EXPLAIN PLAN`, `ALTER SESSION`, `PURGE`, `FLASHBACK`, database links, `NEXTVAL`, `WITH FUNCTION` and Oracle's
+  acting packages; the command line's guard refuses them. `Dialect::empty_string_is_null` and `row_locator`.
+- `crates/kerno-oracle` on oracledb 26.0.0-beta.6: one owner thread per session, Kerno's connect descriptor,
+  bounded streaming with LOBs cut at 16 MiB and said, every fixture type as text (a zoned timestamp in UTC,
+  marked), `DBMS_OUTPUT` and compile errors as notices, error positions in characters, Kerno's auto-commit over
+  Oracle's transactions, 23ai's read-only session kept so after each statement, the server's parse for one
+  statement, and Stop: `CANCEL SQL` for a user who may, else the interrupt marker written between whole TNS
+  packets by Kerno's relay, a wait cut and the connection replaced, late breaks taken.
+- aws-lc is in the tree now (oracledb's rustls, no way round): ring stays the process default, checked by a test.
+- Tests: 19 integration tests of the driver (8 of Stop, one of the tokens against every code point), 14 unit tests in the
+  driver, 11 new unit tests in the core; the suites of every crate touched pass.
+

@@ -56,7 +56,12 @@ fn words(statement: &str, rules: LexRules) -> Vec<Word> {
             continue;
         }
         let raw = statement[token.range].to_string();
-        let text = raw.to_uppercase();
+        // Oracle reads `（` as `(` (K89): the words say what it reads.
+        let text = match rules.oracle_tokens {
+            true => raw.chars().next().and_then(crate::sql::lex::oracle_ascii),
+            false => None,
+        }
+        .map_or_else(|| raw.to_uppercase(), str::to_string);
         if token.kind == TokenKind::Punct && text == ")" {
             depth = depth.saturating_sub(1);
         }
@@ -107,6 +112,22 @@ const NOT_IN_A_TSQL_READ: [&str; 16] = [
     "SEND",
     "WRITETEXT",
     "UPDATETEXT",
+];
+
+/// What else an Oracle read never holds (K89, D-155): PL/SQL defined or
+/// run in it (`WITH FUNCTION`, a block, a call, dynamic SQL), a lock, a
+/// sequence moved (`s.NEXTVAL` is no call).
+const NOT_IN_AN_ORACLE_READ: [&str; 10] = [
+    "BEGIN",
+    "DECLARE",
+    "CALL",
+    "EXEC",
+    "EXECUTE",
+    "IMMEDIATE",
+    "FUNCTION",
+    "PROCEDURE",
+    "LOCK",
+    "NEXTVAL",
 ];
 
 /// T-SQL table hints that take or keep locks a plain read does not.
@@ -191,6 +212,7 @@ fn is_read(words: &[Word], class: &StatementClass, engine: Engine) -> bool {
     });
     let (more, hints): (&[&str], &[&str]) = match engine {
         Engine::SqlServer => (&NOT_IN_A_TSQL_READ, &TSQL_LOCKING_HINTS),
+        Engine::Oracle => (&NOT_IN_AN_ORACLE_READ, &[]),
         Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => (&[], &[]),
     };
     let locks = locks || holds(hints);
@@ -310,6 +332,39 @@ const SQLITE_SIDE_EFFECTS: &[&str] = &["LOAD_EXTENSION", "READFILE", "WRITEFILE"
 /// SQL Server's functions that reach another server or a file, where a
 /// query may run anything (`OPENQUERY` sends its text as it is).
 const MSSQL_SIDE_EFFECTS: &[&str] = &["OPENQUERY", "OPENROWSET", "OPENDATASOURCE"];
+/// Oracle's are packages rather than functions ([`oracle_side_effect`]).
+const ORACLE_SIDE_EFFECTS: &[&str] = &[];
+
+/// Oracle: the first package of Oracle's that acts (`DBMS_*`, `UTL_*`, but
+/// the reading ones of `classify`'s list), a sequence moved, or a database
+/// link (`t@link`, another server runs it), named.
+fn oracle_side_effect(words: &[Word]) -> Option<String> {
+    use crate::sql::classify::{ORACLE_PACKAGE_WRITES, ORACLE_READ_PACKAGES};
+    words.iter().enumerate().find_map(|(at, word)| {
+        let package = word.kind == TokenKind::Word
+            && (word.text.starts_with("DBMS_") || word.text.starts_with("UTL_"))
+            && word.text.len() > 5;
+        let reading = ORACLE_READ_PACKAGES.contains(&word.text.as_str())
+            && !(words.get(at + 1).is_some_and(|dot| dot.text == ".")
+                && words
+                    .get(at + 2)
+                    .is_some_and(|name| ORACLE_PACKAGE_WRITES.contains(&name.text.as_str())));
+        let link = word.kind == TokenKind::Punct
+            && word.text == "@"
+            && at.checked_sub(1).is_some_and(|before| {
+                matches!(words[before].kind, TokenKind::Word | TokenKind::QuotedIdent)
+            });
+        if package && !reading {
+            Some(word.text.to_lowercase())
+        } else if word.is("NEXTVAL") {
+            Some("nextval".into())
+        } else if link {
+            Some("a database link".into())
+        } else {
+            None
+        }
+    })
+}
 
 /// The first function of the engine's list that `words` call, by name:
 /// a name, then `(`, with whatever comments or spaces between (the words
@@ -319,11 +374,17 @@ const MSSQL_SIDE_EFFECTS: &[&str] = &["OPENQUERY", "OPENROWSET", "OPENDATASOURCE
 /// INTO t (`, `CREATE TABLE t (`, `CREATE INDEX i ON t (`, `REFERENCES t (`)
 /// is not a call.
 fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
+    if engine == Engine::Oracle
+        && let Some(name) = oracle_side_effect(words)
+    {
+        return Some(name);
+    }
     let list = match engine {
         Engine::Postgres => POSTGRES_SIDE_EFFECTS,
         Engine::MySql | Engine::MariaDb => MYSQL_SIDE_EFFECTS,
         Engine::Sqlite => SQLITE_SIDE_EFFECTS,
         Engine::SqlServer => MSSQL_SIDE_EFFECTS,
+        Engine::Oracle => ORACLE_SIDE_EFFECTS,
     };
     let listed = |name: &str| {
         list.iter().any(|entry| match entry.strip_suffix('*') {
@@ -338,7 +399,7 @@ fn side_effect(words: &[Word], engine: Engine) -> Option<String> {
     });
     let has_next_value = match engine {
         Engine::MySql | Engine::MariaDb | Engine::SqlServer => true,
-        Engine::Postgres | Engine::Sqlite => false,
+        Engine::Postgres | Engine::Sqlite | Engine::Oracle => false,
     };
     if next_value && has_next_value {
         return Some("next value for".into());
@@ -467,7 +528,11 @@ pub fn check(
         };
         let tsql = match engine {
             Engine::SqlServer => true,
-            Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => false,
+            Engine::Postgres
+            | Engine::MySql
+            | Engine::MariaDb
+            | Engine::Sqlite
+            | Engine::Oracle => false,
         };
         let after_on = words[at - 1].is("ON") && (!tsql || action());
         // `INSERT … EXEC` is one statement that runs a text or a procedure
@@ -1040,6 +1105,52 @@ mod tests {
             for (sql, expected) in ALL {
                 assert_eq!(&gets(sql, engine), expected, "{engine:?}: {sql}");
             }
+        }
+    }
+
+    /// K89 (D-155): what the command line runs on Oracle.
+    #[test]
+    fn oracle_reads_only_what_is_known() {
+        let ora = Engine::Oracle;
+        for (sql, expected) in [
+            ("select id from shop.customers where id < 5", Read),
+            ("select q'[delete from t]' from dual", Read),
+            ("select dbms_lob.getlength(c) from t", Read),
+            ("select * from t for update", No(NotUnderstood)),
+            (
+                "select s.nextval from dual",
+                No(SideEffect("nextval".into())),
+            ),
+            (
+                "select sys.dbms_xmlgen.getxml('delete from t') from dual",
+                No(SideEffect("dbms_xmlgen".into())),
+            ),
+            (
+                "select * from t@remote",
+                No(SideEffect("a database link".into())),
+            ),
+            (
+                "insert into t select * from u@remote",
+                No(SideEffect("a database link".into())),
+            ),
+            ("insert into t values (dbms_random.value)", Write),
+            (
+                "insert into t values (dbms_session.unique_session_id)",
+                No(SideEffect("dbms_session".into())),
+            ),
+            (
+                "with function f return number is begin return 1; end; select f from dual",
+                No(NotUnderstood),
+            ),
+            ("begin null; end;", No(NotUnderstood)),
+            ("call p()", No(NotUnderstood)),
+            ("alter session set read_only = false", No(NotUnderstood)),
+            ("explain plan for select 1 from dual", No(NotUnderstood)),
+            ("lock table t in share mode", No(NotUnderstood)),
+            ("delete from t where 1 ＝ 1", No(EveryRow)),
+            ("update t set a = 1 where id = 1", Write),
+        ] {
+            assert_eq!(gets(sql, ora), expected, "{sql}");
         }
     }
 

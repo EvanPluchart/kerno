@@ -69,6 +69,24 @@ pub fn split_statements(source: &str, rules: LexRules) -> Vec<StatementSpan> {
             continue;
         }
         let opaque = runs || matches!(token.kind, TokenKind::String | TokenKind::QuotedIdent);
+        // Oracle: a `/` line ends the statement or PL/SQL unit, whatever is
+        // open in it (SQL*Plus's rule); the line itself is never sent.
+        if rules.plsql_blocks
+            && let Some((line_start, line_end)) = slash_line(source, &tokens, index)
+        {
+            push_statement(
+                source,
+                segment_start..line_start,
+                line_end,
+                rules,
+                &mut statements,
+            );
+            segment_start = line_end;
+            cursor = line_end;
+            has_content = false;
+            blocks = Blocks::default();
+            continue;
+        }
         // T-SQL: a `GO` line ends the batch, whatever is open in it.
         if rules.go_batches
             && let Some((line_start, line_end)) = go_line(source, token)
@@ -209,6 +227,19 @@ const END_OF_OTHER: &[&str] = &["IF", "LOOP", "WHILE", "REPEAT", "CASE", "FOR"];
 impl Blocks {
     /// Takes the meaningful token at `index` into account.
     fn see(&mut self, source: &str, tokens: &[Token], index: usize, rules: LexRules) {
+        // Oracle: a PL/SQL unit runs to its `/` line, its `;` kept.
+        if rules.plsql_blocks {
+            if self.state == Body::Start {
+                self.state = match plsql_unit(source, tokens, index) {
+                    true => {
+                        self.depth = 1;
+                        Body::Batch
+                    }
+                    false => Body::Plain,
+                };
+            }
+            return;
+        }
         if rules.go_batches {
             self.see_tsql(source, tokens, index);
             self.previous = Some(index);
@@ -432,6 +463,83 @@ fn tsql_definition(source: &str, tokens: &[Token], index: usize) -> bool {
             .iter()
             .any(|word| is_word(source, &tokens[object], word))
     })
+}
+
+/// Whether the Oracle statement starting at `index` (its first meaningful
+/// token) is a PL/SQL unit, which SQL*Plus ends only at a `/` line: an
+/// anonymous block (`DECLARE`, `BEGIN`, or a `<<label>>` before one), a
+/// `CREATE [OR REPLACE] [EDITIONABLE | NONEDITIONABLE]` of a `PROCEDURE`,
+/// `FUNCTION`, `PACKAGE [BODY]`, `TRIGGER`, `TYPE [BODY]`, `LIBRARY` or `JAVA`
+/// source, and a query that defines PL/SQL first (`WITH FUNCTION`, `WITH
+/// PROCEDURE`).
+fn plsql_unit(source: &str, tokens: &[Token], index: usize) -> bool {
+    let mut words = tokens[index..]
+        .iter()
+        .filter(|token| !token.kind.is_trivia())
+        .map(|token| (token.kind, source[token.range.clone()].to_ascii_uppercase()));
+    let Some((kind, first)) = words.next() else {
+        return false;
+    };
+    match (kind, first.as_str()) {
+        (TokenKind::Word, "DECLARE" | "BEGIN") => true,
+        (TokenKind::Punct, "<") => words.next().is_some_and(|(_, next)| next == "<"),
+        (TokenKind::Word, "WITH") => words
+            .next()
+            .is_some_and(|(_, next)| next == "FUNCTION" || next == "PROCEDURE"),
+        (TokenKind::Word, "CREATE") => {
+            const BEFORE: [&str; 5] = ["OR", "REPLACE", "EDITIONABLE", "NONEDITIONABLE", "AND"];
+            const MORE: [&str; 3] = ["RESOLVE", "COMPILE", "NOFORCE"];
+            words
+                .take(8)
+                .find(|(_, word)| {
+                    !BEFORE.contains(&word.as_str()) && !MORE.contains(&word.as_str())
+                })
+                .is_some_and(|(_, object)| {
+                    [
+                        "PROCEDURE",
+                        "FUNCTION",
+                        "PACKAGE",
+                        "TRIGGER",
+                        "TYPE",
+                        "LIBRARY",
+                        "JAVA",
+                    ]
+                    .contains(&object.as_str())
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `statement`, one Oracle statement as [`split_statements`] cuts
+/// them, is a PL/SQL unit (see [`plsql_unit`]): it holds statements of its
+/// own, and its `;` are part of it.
+pub fn is_plsql_unit(statement: &str, rules: LexRules) -> bool {
+    let tokens = lex(statement, rules);
+    tokens
+        .iter()
+        .position(|token| !token.kind.is_trivia())
+        .is_some_and(|first| plsql_unit(statement, &tokens, first))
+}
+
+/// When the token at `index` is a `/` alone on its line (spaces aside),
+/// where that line starts and ends: SQL*Plus's end of a statement or of a
+/// PL/SQL unit, read by the client, never by the server.
+fn slash_line(source: &str, tokens: &[Token], index: usize) -> Option<(usize, usize)> {
+    let token = &tokens[index];
+    if token.kind != TokenKind::Punct || &source[token.range.clone()] != "/" {
+        return None;
+    }
+    // The token is code, so what precedes it on its line is too: spaces
+    // only, or something else (a comment after it is something else).
+    let line_start = source[..token.range.start]
+        .rfind(['\n', '\r'])
+        .map_or(0, |at| at + 1);
+    let after = &source[token.range.end..];
+    let line_end = token.range.end + after.find(['\n', '\r']).unwrap_or(after.len());
+    let blank = |text: &str| text.trim().is_empty();
+    (blank(&source[line_start..token.range.start]) && blank(&source[token.range.end..line_end]))
+        .then_some((line_start, line_end))
 }
 
 /// When `token` is the `GO` of a line that holds only it, an optional
@@ -1112,6 +1220,77 @@ mod tests {
                 "CREATE TRIGGER t AFTER INSERT ON a BEGIN\n  UPDATE a SET x = 1;\n  DELETE FROM b;\nEND",
                 "COMMIT",
             ]
+        );
+    }
+
+    /// K89 (D-155): an Oracle script as SQL*Plus reads it. A PL/SQL unit
+    /// (block, routine, package, trigger, type, `WITH FUNCTION`) runs to its
+    /// `/` line with its last `;`; a plain statement ends at `;` or at a `/`
+    /// line; a `/` line is never sent, nor run twice. Fails with
+    /// `plsql_blocks` off.
+    #[test]
+    fn oracle_plsql_units_run_to_their_slash_line() {
+        let ora = LexRules::ORACLE;
+        let script = "SELECT 1 FROM dual;\n\
+                      BEGIN\n  DELETE FROM t;\n  COMMIT;\nEND;\n/\n\
+                      DECLARE x NUMBER := 1;\nBEGIN NULL; END;\n/\n\
+                      CREATE OR REPLACE EDITIONABLE PACKAGE BODY p AS\n  \
+                      PROCEDURE a IS BEGIN NULL; END;\nEND p;\n/\n\
+                      CREATE TYPE pt AS OBJECT (a NUMBER);\n/\n\
+                      CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW\n\
+                      BEGIN :NEW.a := 1; END;\n  /  \n\
+                      WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nSELECT f FROM dual\n/\n\
+                      <<l>> BEGIN NULL; END;\n/\n\
+                      SELECT 2 FROM dual\n/\n/\n\
+                      UPDATE t SET a = 1 WHERE b = '/\n';\n\
+                      CREATE TABLE t2 (a NUMBER);\n\
+                      SELECT 10\n/ 2 FROM dual;";
+        assert_eq!(
+            texts(script, ora),
+            [
+                "SELECT 1 FROM dual",
+                "BEGIN\n  DELETE FROM t;\n  COMMIT;\nEND;",
+                "DECLARE x NUMBER := 1;\nBEGIN NULL; END;",
+                "CREATE OR REPLACE EDITIONABLE PACKAGE BODY p AS\n  PROCEDURE a IS BEGIN NULL; END;\nEND p;",
+                "CREATE TYPE pt AS OBJECT (a NUMBER);",
+                "CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW\nBEGIN :NEW.a := 1; END;",
+                "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nSELECT f FROM dual",
+                "<<l>> BEGIN NULL; END;",
+                "SELECT 2 FROM dual",
+                "UPDATE t SET a = 1 WHERE b = '/\n'",
+                "CREATE TABLE t2 (a NUMBER)",
+                "SELECT 10\n/ 2 FROM dual",
+            ]
+        );
+        // A unit with no `/` line holds the rest of the text, as SQL*Plus
+        // waits for one: the server then refuses it whole.
+        assert_eq!(
+            texts("BEGIN NULL; END;\nSELECT 1 FROM dual;", ora),
+            ["BEGIN NULL; END;\nSELECT 1 FROM dual;"]
+        );
+        // A `/` inside a comment or with a comment after it is no `/` line.
+        assert_eq!(
+            texts(
+                "BEGIN NULL; END;\n/ -- run\n/* \n/\n */ SELECT 1 FROM dual",
+                ora
+            )
+            .len(),
+            1
+        );
+        assert!(is_plsql_unit("  begin null; end;", ora));
+        assert!(is_plsql_unit(
+            "create or replace function f return number is",
+            ora
+        ));
+        assert!(!is_plsql_unit("create table t (a number)", ora));
+        assert!(!is_plsql_unit(
+            "with x as (select 1 from dual) select * from x",
+            ora
+        ));
+        // Elsewhere a `/` line is a division.
+        assert_eq!(
+            texts("select 10\n/\n2;", LexRules::POSTGRES),
+            ["select 10\n/\n2"]
         );
     }
 }

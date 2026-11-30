@@ -145,6 +145,11 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
         (Engine::SqlServer, _) | (_, Engine::SqlServer) => Err(Unmapped(
             "copying tables to or from SQL Server is still to come in Kerno".into(),
         )),
+        // ponytail: the same for Oracle (`NUMBER`, a `DATE` that holds a
+        // time, `''` stored as NULL): K89's part O5 maps them.
+        (Engine::Oracle, _) | (_, Engine::Oracle) => Err(Unmapped(
+            "copying tables to or from Oracle is still to come in Kerno".into(),
+        )),
         _ if from == to => match column.kind {
             TypeKind::Enum if to == Engine::Postgres => noted(
                 column.data_type.clone(),
@@ -1444,6 +1449,16 @@ mod tests {
         ] {
             let refused = map(from, to, "int", TypeKind::Integer).unwrap_err();
             assert!(refused.contains("SQL Server is still to come"), "{refused}");
+        }
+    }
+
+    /// Nor Oracle before its mapping exists (K89's part O5).
+    #[test]
+    fn oracle_is_refused_both_ways_and_to_itself() {
+        use Engine::{MySql, Oracle, Postgres};
+        for (from, to) in [(Postgres, Oracle), (Oracle, MySql), (Oracle, Oracle)] {
+            let refused = map(from, to, "NUMBER(10)", TypeKind::Integer).unwrap_err();
+            assert!(refused.contains("Oracle is still to come"), "{refused}");
         }
     }
 

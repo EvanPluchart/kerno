@@ -337,13 +337,15 @@ pub const SERVER_TOO_OLD: &str = "is older than Kerno supports";
 /// pre-4.1 hash (K22); read by [`explain`].
 pub const OLD_PASSWORD_HASH: &str = "has a pre-4.1 password hash";
 
-/// PostgreSQL's, MySQL's, then SQL Server's "Login failed" (18456).
-const AUTHENTICATION: [&str; 6] = [
+/// PostgreSQL's, MySQL's, SQL Server's "Login failed" (18456), then
+/// Oracle's "invalid credential" (01017: the password or the user).
+const AUTHENTICATION: [&str; 7] = [
     "[28P01]",
     "[28000]",
     "1045 (28000)",
     "1698 (28000)",
     "[18456]",
+    "[ORA-01017]",
     "the server asks for a password and none was given",
 ];
 
@@ -356,6 +358,10 @@ const CANNOT_OPEN_DATABASE: &str = "[4060]";
 /// PostgreSQL's "permission denied for database", at connect: no CONNECT
 /// privilege; SQL Server's "not able to access the database" (916).
 const NOT_ALLOWED: [&str; 2] = ["[42501]", "[916]"];
+
+/// Part of oracledb's message when the listener has no such service or
+/// SID (its own "Similar to ORA-12514 / ORA-12505"); read by [`explain`].
+pub const ORACLE_NOT_REGISTERED: &str = "is not registered with the listener";
 
 fn any(raw: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| raw.contains(marker))
@@ -530,6 +536,41 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
             FailureKind::Tls,
             "The secure (TLS) connection could not be set up.".to_string(),
             "Check the SSL mode and the CA, certificate and key files on the SSL tab.".to_string(),
+        )
+    } else if raw.contains("[ORA-28000]") {
+        (
+            FailureKind::Authentication,
+            format!("The account of user “{user}” is locked."),
+            "Ask the database's administrator to unlock it (ALTER USER … ACCOUNT UNLOCK)."
+                .to_string(),
+        )
+    } else if raw.contains("[ORA-28001]") {
+        (
+            FailureKind::Authentication,
+            format!("The password of user “{user}” has expired."),
+            "Set a new one (ALTER USER … IDENTIFIED BY …, or with SQL*Plus), then connect again."
+                .to_string(),
+        )
+    } else if raw.contains("[ORA-28009]") {
+        (
+            FailureKind::Authentication,
+            "SYS may only connect as SYSDBA or SYSOPER.".to_string(),
+            "Connect as another user, or as SYS with the SYSDBA role.".to_string(),
+        )
+    } else if raw.contains(ORACLE_NOT_REGISTERED) {
+        let what = match raw.contains("SID \"") {
+            true => "SID",
+            false => "service",
+        };
+        let name = (config.database.as_deref())
+            .filter(|name| !name.is_empty())
+            .map_or(String::new(), |name| format!(" “{name}”"));
+        (
+            FailureKind::NoDatabase,
+            format!("The listener on {host}:{port} knows no {what}{name}."),
+            "Check the name: a pluggable database is a service (FREEPDB1, ORCLPDB1), the \
+             container's instance a SID."
+                .to_string(),
         )
     } else if any(raw, &AUTHENTICATION) {
         use crate::config::PasswordSource;

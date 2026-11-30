@@ -32,7 +32,7 @@ async fn session(engine: Engine) -> Arc<dyn Session> {
     match engine {
         Engine::Postgres => kerno_postgres::PostgresDriver.connect(&params).await,
         Engine::MySql | Engine::MariaDb => kerno_mysql::MysqlDriver.connect(&params).await,
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }

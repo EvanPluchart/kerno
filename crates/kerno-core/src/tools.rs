@@ -175,13 +175,14 @@ impl ClientFamily {
     pub const ALL: [ClientFamily; 2] = [Self::Postgres, Self::MySql];
 
     /// The family whose tools reach `engine`; `None` for SQLite, whose
-    /// files Kerno opens itself, and for SQL Server until Kerno runs its
-    /// tools (`sqlcmd`, `bcp`, `sqlpackage`: K88's part S5).
+    /// files Kerno opens itself, and for SQL Server and Oracle until Kerno
+    /// runs their tools (`sqlcmd`, `bcp`, `sqlpackage`: K88's part S5;
+    /// `sqlplus`, SQLcl, Data Pump: K89's part O5).
     pub fn of(engine: Engine) -> Option<Self> {
         match engine {
             Engine::Postgres => Some(Self::Postgres),
             Engine::MySql | Engine::MariaDb => Some(Self::MySql),
-            Engine::Sqlite | Engine::SqlServer => None,
+            Engine::Sqlite | Engine::SqlServer | Engine::Oracle => None,
         }
     }
 
@@ -547,11 +548,16 @@ pub const NO_CLIENT_TOOLS: &str = "SQLite has no client tools in Kerno: Kerno op
 pub const NO_SQL_SERVER_TOOLS: &str = "Kerno does not run SQL Server's client tools yet (sqlcmd, \
      bcp, sqlpackage)";
 
+/// The same for Oracle, whose tools Kerno does not run yet (K89, O5).
+pub const NO_ORACLE_TOOLS: &str = "Kerno does not run Oracle's client tools yet (sqlplus, SQLcl, \
+     Data Pump)";
+
 /// Why `engine` has no client tools in Kerno, in words.
 fn no_client_tools(engine: Engine) -> Error {
     Error::Unsupported(
         match engine {
             Engine::SqlServer => NO_SQL_SERVER_TOOLS,
+            Engine::Oracle => NO_ORACLE_TOOLS,
             Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => NO_CLIENT_TOOLS,
         }
         .into(),
@@ -769,7 +775,7 @@ pub fn compatibility(
             }
         }
         // No client tools: no version to compare.
-        Engine::Sqlite | Engine::SqlServer => Compatibility::Unknown,
+        Engine::Sqlite | Engine::SqlServer | Engine::Oracle => Compatibility::Unknown,
     }
 }
 
@@ -1148,7 +1154,7 @@ pub fn backup_tool(engine: Engine) -> Option<Tool> {
     match engine {
         Engine::Postgres => Some(Tool::PgDump),
         Engine::MySql | Engine::MariaDb => Some(Tool::MysqlDump),
-        Engine::Sqlite | Engine::SqlServer => None,
+        Engine::Sqlite | Engine::SqlServer | Engine::Oracle => None,
     }
 }
 
@@ -1159,7 +1165,7 @@ pub fn restore_tool(engine: Engine, format: BackupFormat) -> Option<Tool> {
         (Engine::Postgres, BackupFormat::Sql) => Some(Tool::Psql),
         (Engine::Postgres, _) => Some(Tool::PgRestore),
         (Engine::MySql | Engine::MariaDb, _) => Some(Tool::Mysql),
-        (Engine::Sqlite | Engine::SqlServer, _) => None,
+        (Engine::Sqlite | Engine::SqlServer | Engine::Oracle, _) => None,
     }
 }
 
@@ -1413,7 +1419,7 @@ impl BackupOptions {
             // No dump tool: `backup_command` refuses SQLite and SQL Server
             // whatever the options say, and no wizard opens for them. A plain
             // SQL file is what a SQLite backup will be once it comes (`.dump`).
-            Engine::Sqlite | Engine::SqlServer => (
+            Engine::Sqlite | Engine::SqlServer | Engine::Oracle => (
                 BackupFormat::Sql,
                 EngineBackup::MySql(MySqlBackup::default()),
             ),
@@ -2405,7 +2411,9 @@ fn restore_command_for(
         (Engine::MySql | Engine::MariaDb, _) => Err(Error::Unsupported(
             "MySQL backups are SQL scripts; the archive formats are PostgreSQL's".into(),
         )),
-        (engine @ (Engine::Sqlite | Engine::SqlServer), _) => Err(no_client_tools(engine)),
+        (engine @ (Engine::Sqlite | Engine::SqlServer | Engine::Oracle), _) => {
+            Err(no_client_tools(engine))
+        }
     }
 }
 
@@ -2536,7 +2544,9 @@ fn script_command_for(
                 }
             }
         }
-        engine @ (Engine::Sqlite | Engine::SqlServer) => return Err(no_client_tools(engine)),
+        engine @ (Engine::Sqlite | Engine::SqlServer | Engine::Oracle) => {
+            return Err(no_client_tools(engine));
+        }
     }
     args.extend(extra);
     Ok(command)
@@ -2599,7 +2609,9 @@ fn sql_script_command(
             }
             command.stdin = Some(script.input.to_path_buf());
         }
-        engine @ (Engine::Sqlite | Engine::SqlServer) => return Err(no_client_tools(engine)),
+        engine @ (Engine::Sqlite | Engine::SqlServer | Engine::Oracle) => {
+            return Err(no_client_tools(engine));
+        }
     }
     Ok(command)
 }
@@ -2701,7 +2713,9 @@ fn connection_command(tool_path: &Path, params: &ConnectParams) -> Result<ToolCo
             args.push(format!("--user={}", params.user));
             mysql_tls_args(is_mariadb_client(tool_path), &params.tls, &mut args);
         }
-        engine @ (Engine::Sqlite | Engine::SqlServer) => return Err(no_client_tools(engine)),
+        engine @ (Engine::Sqlite | Engine::SqlServer | Engine::Oracle) => {
+            return Err(no_client_tools(engine));
+        }
     }
     let port_arg = args
         .iter()

@@ -53,10 +53,13 @@ pub mod xlsx;
 
 /// Makes ring rustls's process default, once, before any TLS. Every crate of
 /// the workspace that speaks TLS uses ring; a client library that builds its
-/// configuration from the process default (`mysql_async`, `tiberius-ng`)
-/// finds it set, and none falls back to another provider (D-068, K88). The app
-/// calls it at start; drivers call it before they connect, for their tests and
-/// the command line. Harmless when a default is already installed.
+/// configuration from the process default (`mysql_async`, `tiberius-ng`,
+/// `oracledb`, `ureq`) finds it set, and none falls back to another provider
+/// (D-068, K88). Since `oracledb` (K89, D-155) rustls also holds aws-lc in
+/// any build that has the Oracle driver, and a bare
+/// `rustls::ClientConfig::builder()` panics there unless a default is set. The
+/// app calls it at start; drivers call it before they connect, for their tests
+/// and the command line. Harmless when a default is already installed.
 pub fn install_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();

@@ -34,7 +34,7 @@ fn url(engine: Engine, password: &str, host: &str, port: u16, database: &str) ->
         Engine::MySql | Engine::MariaDb => {
             format!("mysql://kerno:{password}@{host}:{port}/{database}?ssl-mode=DISABLED")
         }
-        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
+        kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle => {
             unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
         }
     }

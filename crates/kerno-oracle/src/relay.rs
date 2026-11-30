@@ -1,0 +1,579 @@
+//! A relay Kerno owns between the driver and the server (K89, D-155): the
+//! driver connects to it on 127.0.0.1, it connects to the server (or to an
+//! SSH tunnel's entrance), and it forwards whole TNS packets. Owning the
+//! socket lets Kerno stop a running statement without any privilege: it
+//! writes Oracle's interrupt marker between two packets of the driver's, as
+//! the driver itself does on its call timeout; and it can close the socket,
+//! which returns the driver's call at once.
+//!
+//! oracledb 26.0.0-beta.6 has no cancel callable from another thread (every
+//! call holds the client's lock) and no out-of-band break; the request to
+//! its authors is in D-155. With a `Connection::cancel()` this relay goes.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// TNS packet types the relay reads.
+const ACCEPT: u8 = 2;
+const REDIRECT: u8 = 5;
+const MARKER: u8 = 12;
+
+/// The interrupt marker (type 12, data `1 0 3`) with the 4-byte length the
+/// driver uses once the connection is accepted (`transport.rs`).
+const INTERRUPT: [u8; 11] = [0, 0, 0, 11, MARKER, 0, 0, 0, 1, 0, 3];
+
+/// The largest packet the relay forwards: Oracle's session data unit is at
+/// most 2 MiB; a length past this is no TNS stream, and the relay closes
+/// rather than misframe it.
+const MAX_PACKET: usize = 16 * 1024 * 1024;
+
+/// A packet's header: 8 bytes, its length first (2 bytes before the
+/// connection is accepted, 4 after).
+const HEADER: usize = 8;
+
+/// Reads a stream of TNS packets as it comes, in pieces of any size, and
+/// says where packets end.
+#[derive(Debug, Default)]
+pub(crate) struct Framer {
+    /// The bytes of the header being read.
+    header: Vec<u8>,
+    /// Bytes of the current packet still to come after its header.
+    remaining: usize,
+    /// Lengths are 4 bytes (the connection was accepted).
+    wide: bool,
+    /// The type of the packet being read, once its header is in.
+    pub kind: Option<u8>,
+}
+
+/// A stream that is not TNS: the relay closes the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Malformed(pub usize);
+
+impl Framer {
+    /// Whether the stream stands between two packets.
+    pub fn at_boundary(&self) -> bool {
+        self.remaining == 0 && self.header.is_empty()
+    }
+
+    /// Switches to 4-byte lengths, after the server's `ACCEPT`.
+    pub fn widen(&mut self) {
+        self.wide = true;
+    }
+
+    /// Takes the next bytes; returns how many of them belong to the packet
+    /// under way (all of them, or up to its end), so that a caller can stop
+    /// at each end. `Ok(0)` only for an empty `bytes`.
+    pub fn take(&mut self, bytes: &[u8]) -> Result<usize, Malformed> {
+        let mut used = 0;
+        while used < bytes.len() {
+            if self.remaining > 0 {
+                let n = self.remaining.min(bytes.len() - used);
+                self.remaining -= n;
+                used += n;
+                if self.remaining == 0 {
+                    return Ok(used);
+                }
+                continue;
+            }
+            // A header, byte by byte until it is whole.
+            let need = HEADER - self.header.len();
+            let n = need.min(bytes.len() - used);
+            self.header.extend_from_slice(&bytes[used..used + n]);
+            used += n;
+            if self.header.len() < HEADER {
+                return Ok(used);
+            }
+            let length = match self.wide {
+                true => u32::from_be_bytes([
+                    self.header[0],
+                    self.header[1],
+                    self.header[2],
+                    self.header[3],
+                ]) as usize,
+                false => usize::from(u16::from_be_bytes([self.header[0], self.header[1]])),
+            };
+            if !(HEADER..=MAX_PACKET).contains(&length) {
+                return Err(Malformed(length));
+            }
+            self.kind = Some(self.header[4]);
+            self.header.clear();
+            self.remaining = length - HEADER;
+            if self.remaining == 0 {
+                return Ok(used);
+            }
+        }
+        Ok(used)
+    }
+}
+
+/// The client-to-server side, shared by the forwarding thread and the one
+/// that interrupts: the marker is written by whoever holds it, and only
+/// between two packets.
+struct Upstream {
+    server: TcpStream,
+    framer: Framer,
+    /// An interrupt asked while the client was sending a packet: written at
+    /// its end.
+    pending: bool,
+    /// Markers written since [`Relay::take_sent`].
+    sent: bool,
+}
+
+/// Why the relay cannot interrupt: its connection was redirected
+/// elsewhere, or it is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    Redirected,
+    Closed,
+}
+
+/// One relayed connection.
+pub(crate) struct Relay {
+    /// Where the driver connects.
+    pub address: SocketAddr,
+    upstream: Arc<Mutex<Option<Upstream>>>,
+    client: Arc<Mutex<Option<TcpStream>>>,
+    /// The server redirected the client (to another address the relay does
+    /// not serve).
+    redirected: Arc<AtomicBool>,
+    /// The server accepted the connection: lengths are 4 bytes.
+    accepted: Arc<AtomicBool>,
+    /// Closed by Kerno: a connection that comes after is not relayed.
+    closed: Arc<AtomicBool>,
+    /// An interrupt asked while the forwarding thread held the stream (it
+    /// writes the marker at the next packet's end): asking never waits on
+    /// its write.
+    asked: Arc<AtomicBool>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Relay {
+    /// Connects to `upstream` (so that a refused port or a timeout is the
+    /// system's own error), then listens on 127.0.0.1 for the driver's one
+    /// connection and relays it there.
+    pub fn start(upstream: SocketAddr, timeout: Duration) -> io::Result<Relay> {
+        let server = TcpStream::connect_timeout(&upstream, timeout)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let relay = Relay {
+            address,
+            upstream: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(None)),
+            redirected: Arc::new(AtomicBool::new(false)),
+            accepted: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            asked: Arc::new(AtomicBool::new(false)),
+        };
+        let (shared, client_slot) = (relay.upstream.clone(), relay.client.clone());
+        let (redirected, accepted) = (relay.redirected.clone(), relay.accepted.clone());
+        let closed = relay.closed.clone();
+        let asked = relay.asked.clone();
+        std::thread::Builder::new()
+            .name("kerno-oracle-relay".into())
+            .spawn(move || {
+                // One connection, then the listener is gone. A driver that
+                // never comes leaves this thread waiting until the session
+                // drops the relay (`close` connects to wake it).
+                let Ok((client, _)) = listener.accept() else {
+                    return;
+                };
+                drop(listener);
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                let (Ok(server_write), Ok(client_write), Ok(client_read)) =
+                    (server.try_clone(), client.try_clone(), client.try_clone())
+                else {
+                    return;
+                };
+                *lock(&shared) = Some(Upstream {
+                    server: server_write,
+                    framer: Framer::default(),
+                    pending: false,
+                    sent: false,
+                });
+                *lock(&client_slot) = Some(client);
+                let forward_shared = shared.clone();
+                let forward_accepted = accepted.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kerno-oracle-relay-up".into())
+                    .spawn(move || {
+                        to_server(client_read, &forward_shared, &forward_accepted, &asked)
+                    });
+                to_client(server, client_write, &accepted, &redirected);
+                // The server side ended: so does the client's.
+                if let Some(client) = lock(&client_slot).as_ref() {
+                    let _ = client.shutdown(Shutdown::Both);
+                }
+            })?;
+        Ok(relay)
+    }
+
+    /// Writes the interrupt marker into the client-to-server stream, now if
+    /// it stands between two packets, else at the end of the packet being
+    /// sent. Never waits on the network beyond one small write.
+    pub fn interrupt(&self) -> Result<(), Unavailable> {
+        if self.redirected.load(Ordering::Acquire) {
+            return Err(Unavailable::Redirected);
+        }
+        let mut guard = match self.upstream.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // The forwarding thread is writing the client's bytes: it takes
+            // the request at its next packet's end.
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.asked.store(true, Ordering::Release);
+                // Once more: the thread may have let go just before the
+                // request was left for it.
+                match self.upstream.try_lock() {
+                    Ok(guard) if self.asked.swap(false, Ordering::AcqRel) => guard,
+                    _ => return Ok(()),
+                }
+            }
+        };
+        let Some(upstream) = guard.as_mut() else {
+            return Err(Unavailable::Closed);
+        };
+        if !self.accepted.load(Ordering::Acquire) {
+            // Still connecting: nothing runs yet.
+            return Ok(());
+        }
+        if upstream.framer.at_boundary() {
+            upstream
+                .server
+                .write_all(&INTERRUPT)
+                .map_err(|_| Unavailable::Closed)?;
+            upstream.sent = true;
+        } else {
+            upstream.pending = true;
+        }
+        Ok(())
+    }
+
+    /// Whether a marker was written since the last call, which then forgets
+    /// it; a marker still waiting for a packet's end is dropped (the call it
+    /// was for has ended).
+    pub fn take_sent(&self) -> bool {
+        self.asked.store(false, Ordering::Release);
+        match lock(&self.upstream).as_mut() {
+            Some(upstream) => {
+                upstream.pending = false;
+                std::mem::take(&mut upstream.sent)
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the server redirected the connection away from the relay.
+    pub fn redirected(&self) -> bool {
+        self.redirected.load(Ordering::Acquire)
+    }
+
+    /// Closes both sockets: the driver's call returns at once (its
+    /// connection is then dead), the server ends the statement on its own.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(upstream) = lock(&self.upstream).take() {
+            let _ = upstream.server.shutdown(Shutdown::Both);
+        }
+        if let Some(client) = lock(&self.client).as_ref() {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        // Wake a listener nobody connected to.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Client to server, packet by packet, a pending marker written at the
+/// first end of a packet.
+fn to_server(
+    mut client: TcpStream,
+    shared: &Mutex<Option<Upstream>>,
+    accepted: &AtomicBool,
+    asked: &AtomicBool,
+) {
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match client.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        let mut guard = lock(shared);
+        let Some(upstream) = guard.as_mut() else {
+            break;
+        };
+        if accepted.load(Ordering::Acquire) {
+            upstream.framer.widen();
+        }
+        let mut at = 0;
+        let mut broken = false;
+        while at < read {
+            let part = match upstream.framer.take(&buffer[at..read]) {
+                Ok(part) => part,
+                Err(_) => {
+                    broken = true;
+                    break;
+                }
+            };
+            if upstream.server.write_all(&buffer[at..at + part]).is_err() {
+                broken = true;
+                break;
+            }
+            at += part;
+            if asked.swap(false, Ordering::AcqRel) {
+                upstream.pending = true;
+            }
+            if upstream.pending && upstream.framer.at_boundary() {
+                upstream.pending = false;
+                if upstream.server.write_all(&INTERRUPT).is_err() {
+                    broken = true;
+                    break;
+                }
+                upstream.sent = true;
+            }
+        }
+        if broken {
+            let _ = upstream.server.shutdown(Shutdown::Both);
+            *guard = None;
+            break;
+        }
+    }
+    if let Some(upstream) = lock(shared).as_ref() {
+        let _ = upstream.server.shutdown(Shutdown::Write);
+    }
+}
+
+/// Server to client: framed until the server accepts the connection (to
+/// see its `ACCEPT` and a `REDIRECT`), then copied as it comes.
+fn to_client(
+    mut server: TcpStream,
+    mut client: TcpStream,
+    accepted: &AtomicBool,
+    redirected: &AtomicBool,
+) {
+    let mut framer = Framer::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match server.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if !accepted.load(Ordering::Acquire) {
+            let mut at = 0;
+            while at < read {
+                let Ok(part) = framer.take(&buffer[at..read]) else {
+                    let _ = server.shutdown(Shutdown::Both);
+                    return;
+                };
+                at += part;
+                if framer.at_boundary() {
+                    match framer.kind {
+                        // From now on both sides use 4-byte lengths; the
+                        // client reads this packet before it sends again.
+                        Some(ACCEPT) => accepted.store(true, Ordering::Release),
+                        Some(REDIRECT) => redirected.store(true, Ordering::Release),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if client.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A packet of `length` bytes in all (header included), its length
+    /// written in `wide` or narrow form.
+    fn packet(kind: u8, length: usize, wide: bool) -> Vec<u8> {
+        let mut bytes = match wide {
+            true => (length as u32).to_be_bytes().to_vec(),
+            false => {
+                let mut narrow = (length as u16).to_be_bytes().to_vec();
+                narrow.extend([0, 0]);
+                narrow
+            }
+        };
+        bytes.extend([kind, 0, 0, 0]);
+        bytes.extend((HEADER..length).map(|at| at as u8));
+        bytes
+    }
+
+    /// Where a framer finds the ends of packets in `stream`, fed in pieces
+    /// of `piece` bytes.
+    fn ends(stream: &[u8], piece: usize, wide: bool) -> Vec<usize> {
+        let mut framer = Framer::default();
+        if wide {
+            framer.widen();
+        }
+        let mut ends = Vec::new();
+        let mut at = 0;
+        while at < stream.len() {
+            let chunk = &stream[at..(at + piece).min(stream.len())];
+            let mut used = 0;
+            while used < chunk.len() {
+                used += framer.take(&chunk[used..]).unwrap();
+                if framer.at_boundary() {
+                    ends.push(at + used);
+                }
+            }
+            at += chunk.len();
+        }
+        ends
+    }
+
+    #[test]
+    fn packets_end_where_their_length_says_in_every_split_read() {
+        for wide in [false, true] {
+            let mut stream = packet(6, 8, wide);
+            stream.extend(packet(6, 300, wide));
+            stream.extend(packet(MARKER, 11, wide));
+            stream.extend(packet(6, 9, wide));
+            let expected = vec![8, 308, 319, 328];
+            for piece in 1..=stream.len() {
+                assert_eq!(ends(&stream, piece, wide), expected, "{wide} {piece}");
+            }
+        }
+    }
+
+    /// A packet cut at every offset: the framer is between two packets
+    /// only at its end, never inside it (a marker never lands there).
+    #[test]
+    fn a_packet_cut_anywhere_is_never_a_boundary_inside() {
+        let stream = packet(6, 4096, true);
+        for cut in 1..stream.len() {
+            let mut framer = Framer::default();
+            framer.widen();
+            let mut used = 0;
+            while used < cut {
+                used += framer.take(&stream[used..cut]).unwrap();
+            }
+            assert!(!framer.at_boundary(), "{cut}");
+            let mut rest = cut;
+            while rest < stream.len() {
+                rest += framer.take(&stream[rest..]).unwrap();
+            }
+            assert!(framer.at_boundary());
+        }
+    }
+
+    #[test]
+    fn a_length_no_tns_stream_has_is_refused() {
+        let mut framer = Framer::default();
+        framer.widen();
+        let huge = [0xff, 0xff, 0xff, 0xff, 6, 0, 0, 0];
+        assert_eq!(framer.take(&huge), Err(Malformed(u32::MAX as usize)));
+        let mut framer = Framer::default();
+        assert_eq!(framer.take(&[0, 3, 0, 0, 6, 0, 0, 0]), Err(Malformed(3)));
+        // The marker Kerno writes is one whole packet of the wide form.
+        let mut framer = Framer::default();
+        framer.widen();
+        assert_eq!(framer.take(&INTERRUPT), Ok(INTERRUPT.len()));
+        assert!(framer.at_boundary());
+        assert_eq!(framer.kind, Some(MARKER));
+    }
+
+    /// On real sockets: a Stop asked while the client is half way through a
+    /// packet is written right after that packet, never inside it; asked
+    /// between packets, at once.
+    #[test]
+    fn a_marker_waits_for_the_packet_the_client_is_sending() {
+        use std::io::{Read as _, Write as _};
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let relay = Relay::start(server.local_addr().unwrap(), Duration::from_secs(5)).unwrap();
+        let mut client = TcpStream::connect(relay.address).unwrap();
+        let (mut upstream, _) = server.accept().unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        // The server accepts: lengths are 4 bytes from now on.
+        upstream.write_all(&packet(ACCEPT, 8, false)).unwrap();
+        let mut accept = [0u8; 8];
+        client.read_exact(&mut accept).unwrap();
+        let data = packet(6, 300, true);
+        client.write_all(&data[..100]).unwrap();
+        let mut got = vec![0u8; 100];
+        upstream.read_exact(&mut got).unwrap();
+        relay.interrupt().unwrap();
+        let mut more = [0u8; 1];
+        assert!(
+            upstream.read(&mut more).is_err(),
+            "a marker inside a packet"
+        );
+        client.write_all(&data[100..]).unwrap();
+        let mut rest = vec![0u8; 200 + INTERRUPT.len()];
+        upstream.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest[..200], &data[100..]);
+        assert_eq!(&rest[200..], &INTERRUPT);
+        assert!(relay.take_sent());
+        // Between packets: at once.
+        relay.interrupt().unwrap();
+        let mut marker = [0u8; INTERRUPT.len()];
+        upstream.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, INTERRUPT);
+        // A pending one the call no longer needs is dropped.
+        client.write_all(&data[..10]).unwrap();
+        let mut got = [0u8; 10];
+        upstream.read_exact(&mut got).unwrap();
+        relay.interrupt().unwrap();
+        assert!(relay.take_sent());
+        client.write_all(&data[10..]).unwrap();
+        let mut rest = vec![0u8; 290];
+        upstream.read_exact(&mut rest).unwrap();
+        assert!(
+            upstream.read(&mut more).is_err(),
+            "a dropped marker was written"
+        );
+        // While the forwarding thread holds the stream (here, the test does),
+        // asking waits for nothing; the thread writes it after its packet.
+        let held = relay.upstream.lock().unwrap();
+        let asked = std::time::Instant::now();
+        relay.interrupt().unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        drop(held);
+        client.write_all(&data).unwrap();
+        let mut rest = vec![0u8; 300 + INTERRUPT.len()];
+        upstream.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest[300..], &INTERRUPT);
+        relay.close();
+    }
+
+    /// The narrow lengths of the connect negotiation, then the wide ones
+    /// once the server accepted: the switch happens between packets.
+    #[test]
+    fn lengths_widen_after_the_accept() {
+        let mut stream = packet(1, 60, false);
+        let wide = packet(6, 70_000, true);
+        stream.extend(&wide);
+        let mut framer = Framer::default();
+        let first = framer.take(&stream).unwrap();
+        assert_eq!(first, 60);
+        assert!(framer.at_boundary());
+        framer.widen();
+        let mut at = first;
+        while at < stream.len() {
+            at += framer.take(&stream[at..]).unwrap();
+        }
+        assert!(framer.at_boundary());
+        assert_eq!(wide.len(), 70_000);
+    }
+}
