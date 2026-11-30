@@ -106,10 +106,13 @@ mod archive;
 pub mod mysql_folder;
 mod roles;
 mod stops;
+mod task_file;
 
 pub use stops::Stop;
+pub use task_file::{settings_from_file, stops_at_first_error};
 
 pub use archive::{
+    EXTENSIONS, Lacking, ROLES, absent, archive_list, errors_ignored, ignored_commands, lacking,
     list_database, list_extensions, list_without, missing_owners, refused_extensions,
 };
 pub use roles::{RefusedRole, refused_roles};
@@ -558,15 +561,17 @@ pub const NO_REDIS_TOOLS: &str = "Kerno does not run Redis's client tools (redis
 
 /// Why `engine` has no client tools in Kerno, in words.
 fn no_client_tools(engine: Engine) -> Error {
-    Error::Unsupported(
-        match engine {
-            Engine::SqlServer => NO_SQL_SERVER_TOOLS,
-            Engine::Oracle => NO_ORACLE_TOOLS,
-            Engine::Redis => NO_REDIS_TOOLS,
-            Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => NO_CLIENT_TOOLS,
-        }
-        .into(),
-    )
+    Error::Unsupported(no_client_tools_text(engine).into())
+}
+
+/// [`no_client_tools`]'s sentence.
+fn no_client_tools_text(engine: Engine) -> &'static str {
+    match engine {
+        Engine::SqlServer => NO_SQL_SERVER_TOOLS,
+        Engine::Oracle => NO_ORACLE_TOOLS,
+        Engine::Redis => NO_REDIS_TOOLS,
+        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => NO_CLIENT_TOOLS,
+    }
 }
 
 /// Why no client can be used for a connection.
@@ -1535,6 +1540,14 @@ pub struct RestoreOptions {
     /// MySQL / MariaDB: `SET SESSION FOREIGN_KEY_CHECKS=0` first.
     #[serde(default)]
     pub disable_foreign_keys: bool,
+    /// PostgreSQL archives: leave out what this server lacks, found before
+    /// the run from the archive's list (K39, K91): the extensions it does
+    /// not offer (with their comments), and the backup's owners and
+    /// privileges when it names roles the server does not have. What uses a
+    /// left-out extension may then fail, and is said. Off unless asked: the
+    /// window asks at each run, a task keeps the answer.
+    #[serde(default)]
+    pub leave_out_missing: bool,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -1590,6 +1603,7 @@ impl RestoreOptions {
             jobs: None,
             single_transaction: engine == Engine::Postgres,
             disable_foreign_keys: false,
+            leave_out_missing: false,
             extra_args: String::new(),
             auth_user: None,
             allow_client_commands: false,
@@ -2318,10 +2332,13 @@ fn restore_command_for(
                 "a SQL script runs as it is: clean, create, owner, privileges and jobs are \
                  pg_restore's options, for archives",
             )?;
-            refuse(
-                options.disable_foreign_keys,
-                "foreign-key checks off is MySQL's",
-            )?;
+            if options.disable_foreign_keys {
+                return Err(Error::Unsupported(task_file::other_engine(
+                    "disable_foreign_keys",
+                    ClientFamily::MySql,
+                    params.engine,
+                )));
+            }
             let mut command = sql_script_command(
                 tool_path,
                 &params,
@@ -2360,10 +2377,13 @@ fn restore_command_for(
                 options.jobs.is_some() && format == BackupFormat::Tar,
                 "parallel jobs read custom and directory archives only",
             )?;
-            refuse(
-                options.disable_foreign_keys,
-                "foreign-key checks off is MySQL's",
-            )?;
+            if options.disable_foreign_keys {
+                return Err(Error::Unsupported(task_file::other_engine(
+                    "disable_foreign_keys",
+                    ClientFamily::MySql,
+                    params.engine,
+                )));
+            }
             let mut command = connection_command(tool_path, &params)?;
             let args = &mut command.args;
             args.push("--verbose".into());
@@ -2392,8 +2412,26 @@ fn restore_command_for(
             Ok(command)
         }
         (Engine::MySql | Engine::MariaDb, BackupFormat::Sql) => {
+            // Named as a task file writes it (K91); the jobs of a folder
+            // backup's restore are its own (`mysql_folder`).
+            let pg_only = [
+                (options.clean, "clean"),
+                (options.if_exists, "if_exists"),
+                (options.create, "create"),
+                (options.no_owner, "no_owner"),
+                (options.no_privileges, "no_privileges"),
+                (options.single_transaction, "single_transaction"),
+                (options.leave_out_missing, "leave_out_missing"),
+            ];
+            if let Some((_, field)) = pg_only.iter().find(|(on, _)| *on) {
+                return Err(Error::Unsupported(task_file::other_engine(
+                    field,
+                    ClientFamily::Postgres,
+                    params.engine,
+                )));
+            }
             refuse(
-                archive_only || options.single_transaction,
+                archive_only,
                 "these are pg_restore's options; mysql runs the file statement by statement",
             )?;
             let mut command = sql_script_command(
@@ -2511,13 +2549,15 @@ fn script_command_for(
     }
     let family = ClientFamily::required(params.engine)?;
     let extra = extra_args(&options.extra_args, family)?;
-    let mysql_only = options.log_level != ScriptLogLevel::Normal
-        || options.no_beep
-        || options.disable_foreign_keys;
-    refuse(
-        params.engine == Engine::Postgres && mysql_only,
-        "the log level, the beep and the foreign-key checks are mysql's options",
-    )?;
+    // MySQL's beep and log level change nothing psql does: ignored there.
+    // Foreign-key checks off would change what the script does (K91).
+    if params.engine == Engine::Postgres && options.disable_foreign_keys {
+        return Err(Error::Unsupported(task_file::other_engine(
+            "disable_foreign_keys",
+            ClientFamily::MySql,
+            params.engine,
+        )));
+    }
     let params = with_user(params, &options.auth_user);
     let mut command = sql_script_command(
         tool_path,
@@ -3776,9 +3816,11 @@ impl TaskSettings {
         Some(format!("{note}."))
     }
 
-    /// Refuses what a task must not keep: extra arguments the tool refuses,
-    /// a password among them ([`extra_args`]).
+    /// Refuses what a task must not keep: settings that do not fit its
+    /// engine ([`TaskSettings::fits`]), extra arguments the tool refuses, a
+    /// password among them ([`extra_args`]).
     pub fn check(&self, engine: Engine) -> Result<()> {
+        self.fits(engine).map_err(Error::Unsupported)?;
         let extra = match self {
             Self::Backup(options) => &options.extra_args,
             Self::GlobalBackup(options) => &options.extra_args,
@@ -5429,7 +5471,11 @@ mod tests {
                 },
                 "custom and directory",
             ),
-            (|o| o.disable_foreign_keys = true, "MySQL's"),
+            (
+                |o| o.disable_foreign_keys = true,
+                "remove \"disable_foreign_keys\": it is a MySQL and MariaDB option, and this task \
+                 runs on PostgreSQL",
+            ),
         ];
         for (change, why) in refused {
             match pg_restore(change) {
@@ -5464,11 +5510,23 @@ mod tests {
         };
         let args = mysql(|o| o.disable_foreign_keys = true).unwrap().args;
         assert!(args.ends_with(&["--init-command=SET SESSION FOREIGN_KEY_CHECKS=0".into()]));
-        for change in [
-            (|o: &mut RestoreOptions| o.single_transaction = true) as Change,
-            |o| o.no_owner = true,
+        for (change, field) in [
+            (
+                (|o: &mut RestoreOptions| o.single_transaction = true) as Change,
+                "single_transaction",
+            ),
+            (|o| o.no_owner = true, "no_owner"),
+            (|o| o.leave_out_missing = true, "leave_out_missing"),
         ] {
-            assert!(matches!(mysql(change), Err(Error::Unsupported(_))));
+            let Err(Error::Unsupported(text)) = mysql(change) else {
+                panic!("{field}")
+            };
+            assert_eq!(
+                text,
+                format!(
+                    "remove \"{field}\": it is a PostgreSQL option, and this task runs on MySQL"
+                )
+            );
         }
     }
 
@@ -5497,8 +5555,15 @@ mod tests {
         mysql_only.disable_foreign_keys = true;
         assert!(matches!(
             script_command(Path::new("/x/psql"), &params(Engine::Postgres), &mysql_only),
-            Err(Error::Unsupported(_))
+            Err(Error::Unsupported(text)) if text.starts_with("remove \"disable_foreign_keys\"")
         ));
+        // MySQL's beep and log level change nothing psql does: a task file
+        // that left `no_beep` out got MySQL's beep, and still runs (K91).
+        let mut beeps = ScriptOptions::new(Engine::Postgres, "shop", "/s/fix.sql");
+        beeps.no_beep = true;
+        beeps.log_level = ScriptLogLevel::Verbose;
+        let ran = script_command(Path::new("/x/psql"), &params(Engine::Postgres), &beeps).unwrap();
+        assert_eq!(own_args(&ran), own_args(&pg));
 
         let my = |change: fn(&mut ScriptOptions)| {
             let mut options = ScriptOptions::new(Engine::MySql, "shop", "/s/fix.sql");

@@ -634,6 +634,8 @@ fn the_handshake_and_the_tools_list() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    // Read-only: no task tool, which could restore or run a script (K91,
+    // D-165).
     assert_eq!(names, ["connections", "schema", "query"]);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");

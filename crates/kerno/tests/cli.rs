@@ -1789,3 +1789,626 @@ fn oracle_is_listed_described_and_read_and_its_leaks_refused() {
     }
     assert_eq!(sequence(), before, "the sequence did not move");
 }
+
+// Saved tasks (K91, D-165) --------------------------------------------------
+
+/// Runs `sql` on the test server of `engine`, in `database`.
+fn on_database(engine: Engine, database: &str, sql: &str) -> Vec<Vec<Option<String>>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut params = testing::params(engine);
+        params.database = Some(database.into());
+        let session: Arc<dyn Session> = driver(engine).connect(&params).await.unwrap();
+        let collected = exec::collect(session.clone(), sql).await.unwrap();
+        session.close().await;
+        collected
+            .results
+            .last()
+            .map(|result| result.rows())
+            .unwrap_or_default()
+    })
+}
+
+/// Scratch databases, dropped when the test ends, also when it fails.
+struct Databases {
+    engine: Engine,
+    names: Vec<&'static str>,
+}
+
+impl Databases {
+    fn new(engine: Engine, names: &[&'static str]) -> Self {
+        let made = Self {
+            engine,
+            names: names.to_vec(),
+        };
+        made.drop_all();
+        for name in names {
+            assert!(name.starts_with("kerno_test_k91_"));
+            on_server(engine, &format!("CREATE DATABASE {name}"));
+        }
+        made
+    }
+
+    fn drop_all(&self) {
+        for name in &self.names {
+            let force = if self.engine == Engine::Postgres {
+                " WITH (FORCE)"
+            } else {
+                ""
+            };
+            on_server(
+                self.engine,
+                &format!("DROP DATABASE IF EXISTS {name}{force}"),
+            );
+        }
+    }
+}
+
+impl Drop for Databases {
+    fn drop(&mut self) {
+        self.drop_all();
+    }
+}
+
+/// The J15 file holding `tasks`, each `(name, connection id, engine,
+/// settings)`.
+fn tasks_file(dir: &std::path::Path, tasks: &[(&str, &str, &str, Value)]) -> PathBuf {
+    let tasks: Vec<Value> = tasks
+        .iter()
+        .map(|(name, id, engine, settings)| {
+            serde_json::json!({"name": name, "connection_id": id, "engine": engine,
+                "settings": settings})
+        })
+        .collect();
+    let path = dir.join(format!("tasks-{}.json", tasks.len()));
+    let file = serde_json::json!({"kerno_connections": 2, "connections": [], "tasks": tasks});
+    std::fs::write(&path, file.to_string()).unwrap();
+    path
+}
+
+/// The run said what it skipped because a client tool is missing: the
+/// test stops there, with a line.
+fn no_client(run: &Run) -> bool {
+    let missing = run.code != 0
+        && [
+            "no client",
+            "No client",
+            "has no pg_",
+            "has no mysql",
+            "found no",
+        ]
+        .iter()
+        .any(|said| run.stderr.contains(said));
+    if missing {
+        eprintln!("SKIPPED: no usable client tool: {}", run.stderr);
+    }
+    missing
+}
+
+/// A hand-written file with fields left out takes the values of each
+/// task's engine (the report of 2026-11-30: a PostgreSQL script task got
+/// MySQL's beep and could not start); what does not fit is refused, naming
+/// the field; an import says what it added, replaced or left alone; the
+/// export holds no secret; `kerno tasks` lists them. Commands, not a window.
+#[test]
+fn tasks_are_imported_listed_and_exported_without_a_window() {
+    let home = Home::new();
+    let pg = home.server(Engine::Postgres, "Local");
+    let my = home.server(Engine::MySql, "Shop");
+    let dir = tempfile::tempdir().unwrap();
+    home.run(&["tasks"]).ok();
+    let script = serde_json::json!({"kind": "execute_script",
+        "settings": {"database": "kerno", "input": "/tmp/kerno_test_k91.sql"}});
+    let file = tasks_file(
+        dir.path(),
+        &[
+            ("Seed", &pg, "postgres", script.clone()),
+            ("Seed shop", &my, "mysql", script.clone()),
+        ],
+    );
+    let run = home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+    assert!(
+        run.stdout
+            .contains("added task “Seed” (Runs /tmp/kerno_test_k91.sql in “kerno”.)"),
+        "{run:?}"
+    );
+    let again = home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+    assert!(again.stdout.contains("unchanged task “Seed”"), "{again:?}");
+
+    let stored = Storage::open(&home.paths().database())
+        .unwrap()
+        .tasks()
+        .unwrap();
+    let beep = |name: &str| match &stored
+        .iter()
+        .find(|task| task.name == name)
+        .unwrap()
+        .settings
+    {
+        kerno_core::tools::TaskSettings::ExecuteScript(options) => options.no_beep,
+        other => panic!("{other:?}"),
+    };
+    assert!(!beep("Seed"), "PostgreSQL's value");
+    assert!(beep("Seed shop"), "MySQL's value");
+
+    let listed = home.run(&["tasks", "--json"]).ok().json();
+    assert_eq!(listed[0]["name"], "Seed");
+    assert_eq!(listed[0]["kind"], "execute_script");
+    assert_eq!(listed[0]["connection"], "Local");
+    assert_eq!(listed[0]["writes"], true);
+    let text = home.run(&["tasks"]).ok();
+    assert!(text.stdout.starts_with("NAME"), "{text:?}");
+
+    // What does not fit its engine refuses the file, by the field's name.
+    let wrong = serde_json::json!({"kind": "restore", "settings": {"database": "kerno",
+        "input": "/tmp/a.dump", "disable_foreign_keys": true}});
+    let file = tasks_file(dir.path(), &[("Wrong", &pg, "postgres", wrong)]);
+    home.run(&["tasks", "import", file.to_str().unwrap()])
+        .failed(
+            1,
+            "task \"Wrong\": remove \"disable_foreign_keys\": it is a MySQL and MariaDB option, \
+         and this task runs on PostgreSQL",
+        );
+    // A task written for another engine than its connection's.
+    let file = tasks_file(
+        dir.path(),
+        &[
+            ("Other", &pg, "mysql", script.clone()),
+            ("x", &pg, "postgres", script.clone()),
+        ],
+    );
+    home.run(&["tasks", "import", file.to_str().unwrap()])
+        .failed(1, "its connection “Local” is PostgreSQL");
+    // A task whose connection is not here.
+    let file = tasks_file(
+        dir.path(),
+        &[
+            (
+                "Lost",
+                "00000000-0000-4000-8000-000000000000",
+                "postgres",
+                script.clone(),
+            ),
+            ("Seed", &pg, "postgres", script),
+        ],
+    );
+    let run = home
+        .run(&["tasks", "import", file.to_str().unwrap()])
+        .failed(1, "1 item of the file was refused");
+    assert!(
+        run.stdout.contains("refused task “Lost”: its connection"),
+        "{run:?}"
+    );
+
+    let exported = home
+        .run(&[
+            "tasks",
+            "export",
+            "--connection",
+            "Local",
+            "--with-connections",
+        ])
+        .ok()
+        .json();
+    assert_eq!(exported["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        exported["tasks"][0]["settings"]["settings"]["no_beep"],
+        false
+    );
+    assert_eq!(exported["connections"][0]["name"], "Local");
+    assert!(!exported.to_string().contains(DB_PASSWORD));
+    home.run(&["task", "run", "Seed"])
+        .failed(1, "The task “Seed” writes to the database: add --write");
+    home.run(&["task", "run", "Nothing"])
+        .failed(1, "No saved task is named “Nothing”");
+    // The console program on Windows takes them too.
+    finish(home.start(env!("CARGO_BIN_EXE_kerno-cli"), &["tasks", "--json"], None)).ok();
+}
+
+/// A task that writes is refused on a read-only connection and where the
+/// environment asks first (production), with --write too; a backup runs
+/// there.
+#[test]
+fn a_task_that_writes_is_refused_where_kerno_would_ask() {
+    let home = Home::new();
+    let locked = home.save(
+        &ConnectionConfig {
+            name: "Locked".into(),
+            read_only: true,
+            ..testing::config(Engine::Postgres)
+        },
+        Some(DB_PASSWORD),
+    );
+    let live = home.save(
+        &ConnectionConfig {
+            name: "Live".into(),
+            environment: PRODUCTION.into(),
+            ..testing::config(Engine::Postgres)
+        },
+        Some(DB_PASSWORD),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let restore = serde_json::json!({"kind": "restore", "settings": {"database": "kerno",
+        "input": dir.path().join("x.dump")}});
+    let backup = serde_json::json!({"kind": "backup", "settings": {"database": "kerno",
+        "output_folder": dir.path(), "file_pattern": "kerno_test_k91_live",
+        "content": "schema_only"}});
+    let file = tasks_file(
+        dir.path(),
+        &[
+            ("Into locked", &locked, "postgres", restore.clone()),
+            ("Into live", &live, "postgres", restore),
+            ("Live backup", &live, "postgres", backup),
+        ],
+    );
+    home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+    home.run(&["task", "run", "Into locked", "--write"])
+        .failed(1, "Connection “Locked” is read-only in Kerno");
+    home.run(&["task", "run", "Into live", "--write"])
+        .failed(1, "environment (Production) asks for a confirmation");
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let run = home.run(&["task", "run", "Live backup"]);
+    if no_client(&run) {
+        return;
+    }
+    let run = run.ok();
+    assert!(
+        dir.path().join("kerno_test_k91_live.dump").is_file(),
+        "{run:?}"
+    );
+    // Never replaced without --overwrite.
+    home.run(&["task", "run", "Live backup"])
+        .failed(1, "already exists: give --overwrite");
+    home.run(&["task", "run", "Live backup", "--overwrite"])
+        .ok();
+}
+
+/// The report of 2026-11-30, end to end on the PostgreSQL test server:
+/// yesterday's archive of a server that has an extension this one lacks,
+/// restored "Faster" into a local database, replacing what the archive
+/// holds, as ONE task and ONE command. Without "leave_out_missing" and with
+/// `--exit-on-error`, pg_restore stops at the extension and Kerno says so
+/// (not "went on past it"); without `--exit-on-error` it goes on and Kerno
+/// says that; with it, the extension is left out before the run and the
+/// restore ends well.
+#[test]
+fn yesterday_s_archive_is_restored_by_one_task_without_what_the_server_lacks() {
+    if !servers().contains(&Engine::Postgres) {
+        return;
+    }
+    let (source, target) = ("kerno_test_k91_src", "kerno_test_k91_dst");
+    let _databases = Databases::new(Engine::Postgres, &[source, target]);
+    on_database(
+        Engine::Postgres,
+        source,
+        "CREATE EXTENSION \"uuid-ossp\"; CREATE TABLE items (id int PRIMARY KEY, name text); \
+         INSERT INTO items VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+    );
+    on_database(
+        Engine::Postgres,
+        target,
+        "CREATE TABLE items (id int PRIMARY KEY, name text); INSERT INTO items VALUES (9, 'old')",
+    );
+    let home = Home::new();
+    let local = home.server(Engine::Postgres, "Local");
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::fs::canonicalize(dir.path()).unwrap();
+    let archive = folder.join("yesterday.dump");
+    let restore = |extra: &str, leave_out: bool| {
+        serde_json::json!({"kind": "restore", "settings": {"database": target,
+            "input": archive, "jobs": 4, "clean": true, "if_exists": true, "no_owner": true,
+            "no_privileges": true, "leave_out_missing": leave_out, "extra_args": extra}})
+    };
+    let file = tasks_file(
+        &folder,
+        &[
+            (
+                "Back up the source",
+                &local,
+                "postgres",
+                serde_json::json!({"kind": "backup", "settings": {"database": source,
+                    "output_folder": folder, "file_pattern": "yesterday"}}),
+            ),
+            (
+                "Restore, stopping",
+                &local,
+                "postgres",
+                restore("--exit-on-error", false),
+            ),
+            ("Restore, going on", &local, "postgres", restore("", false)),
+            (
+                "Restore yesterday",
+                &local,
+                "postgres",
+                restore("--exit-on-error", true),
+            ),
+        ],
+    );
+    home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+    let run = home.run(&["task", "run", "Back up the source"]);
+    if no_client(&run) {
+        return;
+    }
+    run.ok();
+    // The archive as a server with an extension this one lacks writes it:
+    // its table of contents names "kerno-k91" (same length, so the
+    // archive stays whole; its strings are not compressed).
+    let bytes = std::fs::read(&archive).unwrap();
+    let patched: Vec<u8> = {
+        let (from, to) = (b"uuid-ossp", b"kerno-k91");
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at..].starts_with(from) {
+                out.extend_from_slice(to);
+                at += from.len();
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        out
+    };
+    assert_ne!(patched, bytes, "the archive names the extension");
+    std::fs::write(&archive, patched).unwrap();
+
+    let rows = || {
+        on_database(
+            Engine::Postgres,
+            target,
+            "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM items",
+        )[0][0]
+            .clone()
+            .unwrap()
+    };
+    // Told to stop at the first error: it did, and Kerno says so.
+    let stopped = home
+        .run(&["task", "run", "Restore, stopping", "--write"])
+        .failed(1, "pg_restore failed");
+    assert!(
+        stopped.stderr.contains("stopped at that error")
+            && !stopped.stderr.contains("went on")
+            && stopped.stderr.contains("“kerno-k91”")
+            && stopped.stderr.contains("--leave-out-missing"),
+        "{stopped:?}"
+    );
+    // Left to go on: it did, and Kerno says that.
+    let went_on = home
+        .run(&["task", "run", "Restore, going on", "--write"])
+        .failed(1, "pg_restore went to the end past");
+    assert!(went_on.stderr.contains("CREATE EXTENSION"), "{went_on:?}");
+
+    on_database(
+        Engine::Postgres,
+        target,
+        "TRUNCATE items; INSERT INTO items VALUES (9, 'old')",
+    );
+    // A dry run says what it would do, and does nothing.
+    home.run(&["task", "run", "Restore yesterday"])
+        .failed(1, "add --write");
+    let dry = home
+        .run(&["task", "run", "Restore yesterday", "--write", "--dry-run"])
+        .ok();
+    assert!(
+        dry.stdout.contains("--use-list=") && dry.stdout.contains("--jobs=4"),
+        "{dry:?}"
+    );
+    assert!(
+        dry.stderr.contains("left out: the extension “kerno-k91”")
+            && dry
+                .stderr
+                .contains(&format!("into the database “{target}” of “Local”")),
+        "{dry:?}"
+    );
+    assert_eq!(rows(), "9");
+    // The one command.
+    let done = home
+        .run(&["task", "run", "Restore yesterday", "--write"])
+        .ok();
+    assert!(
+        done.stderr.contains("pg_restore finished (exit status 0)"),
+        "{done:?}"
+    );
+    assert_eq!(rows(), "1,2,3");
+    assert_eq!(
+        on_database(
+            Engine::Postgres,
+            target,
+            "SELECT count(*)::text FROM pg_extension WHERE extname LIKE 'kerno%'"
+        )[0][0]
+            .as_deref(),
+        Some("0")
+    );
+    let listed = home.run(&["tasks", "--json"]).ok().json();
+    let last = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["name"] == "Restore yesterday")
+        .unwrap()
+        .clone();
+    assert_eq!(last["last_status"], "ok");
+    let leftover = std::fs::read_dir(home.paths().data_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".list"));
+    assert!(!leftover, "the list file is removed after the run");
+}
+
+/// "Faster" on MySQL and MariaDB as tasks (K63, K78): the folder of one
+/// file per table written by several mysqldump at once, and restored by
+/// several clients into another database. The folder backup that blocks
+/// writes needs --write and is refused on production.
+#[test]
+fn a_faster_mysql_backup_and_restore_run_as_tasks() {
+    for engine in [Engine::MySql, Engine::MariaDb] {
+        if !servers().contains(&engine) {
+            continue;
+        }
+        let (source, target) = ("kerno_test_k91_my_src", "kerno_test_k91_my_dst");
+        let _databases = Databases::new(engine, &[source, target]);
+        on_database(
+            engine,
+            source,
+            "CREATE TABLE items (id int PRIMARY KEY, name varchar(20)); \
+             INSERT INTO items VALUES (1, 'one'), (2, 'two')",
+        );
+        let home = Home::new();
+        let local = home.server(engine, "Local");
+        let live = home.save(
+            &ConnectionConfig {
+                name: "Live".into(),
+                environment: PRODUCTION.into(),
+                ..testing::config(engine)
+            },
+            Some(DB_PASSWORD),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let tag = engine.label().to_lowercase();
+        let backup = |method: &str| {
+            serde_json::json!({"kind": "backup", "settings": {"database": source,
+                "format": "directory", "output_folder": folder, "file_pattern": "faster",
+                "engine": {"jobs": 2, "method": method}}})
+        };
+        let file = tasks_file(
+            &folder,
+            &[
+                (
+                    "Faster backup",
+                    &local,
+                    tag.as_str(),
+                    backup("single_transaction"),
+                ),
+                (
+                    "Locked backup",
+                    &live,
+                    tag.as_str(),
+                    backup("lock_all_tables"),
+                ),
+                (
+                    "Faster restore",
+                    &local,
+                    tag.as_str(),
+                    serde_json::json!({"kind": "restore", "settings": {"database": target,
+                        "input": folder.join("faster"), "jobs": 2}}),
+                ),
+            ],
+        );
+        home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+        home.run(&["task", "run", "Locked backup"])
+            .failed(1, "holds the server's read lock");
+        home.run(&["task", "run", "Locked backup", "--write"])
+            .failed(1, "environment (Production) asks for a confirmation");
+        let run = home.run(&["task", "run", "Faster backup"]);
+        if no_client(&run) {
+            continue;
+        }
+        let run = run.ok();
+        assert!(folder.join("faster").is_dir(), "{engine:?}: {run:?}");
+        home.run(&["task", "run", "Faster backup"])
+            .failed(1, "already exists: the backup is written into a new folder");
+        let restored = home.run(&["task", "run", "Faster restore", "--write"]).ok();
+        assert!(
+            restored.stderr.contains("restores the folder"),
+            "{restored:?}"
+        );
+        assert_eq!(
+            on_database(engine, target, "SELECT count(*) FROM items")[0][0].as_deref(),
+            Some("2"),
+            "{engine:?}"
+        );
+    }
+}
+
+/// The guide's task files (`tests/fixtures/tasks/`), pointed at the test
+/// servers: each imports, and each task a dry run can build prints its
+/// command without running it (a dry run reads the server: its version
+/// picks the client). The MySQL folder restore needs a real folder: the
+/// tests above run it.
+#[test]
+fn the_guide_s_task_files_import_and_build_their_commands() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tasks");
+    for (file, engine) in [
+        ("postgres.json", Engine::Postgres),
+        ("mysql.json", Engine::MySql),
+    ] {
+        if !servers().contains(&engine) {
+            continue;
+        }
+        let home = Home::new();
+        home.server(engine, "Store");
+        // The files a project names, here under the test's home.
+        let home_dir = home.dir.path().join("home");
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let text = text
+            .replace("/var/backups/", &format!("{}/backups/", home_dir.display()))
+            .replace("/srv/", &format!("{}/srv/", home_dir.display()));
+        let mut json: Value = serde_json::from_str(&text).unwrap();
+        let config = testing::config(engine);
+        let connection = &mut json["connections"][0];
+        connection["host"] = config.host.clone().into();
+        connection["port"] = config.port.into();
+        connection["user"] = config.user.clone().into();
+        connection["database"] = "kerno".into();
+        connection["tls"] = serde_json::json!({"mode": "disable"});
+        let id = connection["id"].as_str().unwrap().to_string();
+        for task in json["tasks"].as_array_mut().unwrap() {
+            if task["settings"]["settings"].get("database").is_some() {
+                task["settings"]["settings"]["database"] = "kerno".into();
+            }
+        }
+        let path = home.dir.path().join(file);
+        std::fs::write(&path, json.to_string()).unwrap();
+        let imported = home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+        assert!(imported.stdout.contains("added connection"), "{imported:?}");
+        save_secrets(
+            &FileSecretStore::new(&home.paths().data_dir),
+            &id,
+            &Secrets {
+                password: Some(Secret::new(DB_PASSWORD)),
+                ..Secrets::default()
+            },
+        )
+        .unwrap();
+        // The files the restores and scripts read.
+        for folder in ["backups/app", "backups/shop", "srv/app", "srv/shop"] {
+            std::fs::create_dir_all(home_dir.join(folder)).unwrap();
+        }
+        for script in [
+            "srv/app/seed.sql",
+            "srv/shop/seed.sql",
+            "backups/shop/shop.sql",
+        ] {
+            std::fs::write(home_dir.join(script), "select 1;\n").unwrap();
+        }
+        for dump in ["app.dump", "production.dump"] {
+            std::fs::write(
+                home_dir.join("backups/app").join(dump),
+                b"PGDMP\x01\x0e\x00",
+            )
+            .unwrap();
+        }
+        for task in json["tasks"].as_array().unwrap() {
+            let name = task["name"].as_str().unwrap();
+            if name == "Restore shop, faster" {
+                continue;
+            }
+            let run = home.run(&["task", "run", name, "--write", "--dry-run"]);
+            if no_client(&run) {
+                break;
+            }
+            let run = run.ok();
+            assert!(run.stdout.starts_with("$ "), "{name}: {run:?}");
+            assert!(
+                run.stderr.contains("dry run: nothing was run"),
+                "{name}: {run:?}"
+            );
+        }
+    }
+}

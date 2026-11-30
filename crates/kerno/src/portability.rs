@@ -483,6 +483,8 @@ pub fn open_import(
             kerno_core::Error::io(format!("reading {}", source.display()), error)
         })?;
         let file = import_connections_file(&json)?;
+        // A task written for another engine than its connection's (K91).
+        kerno_core::config::check_task_connections(&file, &saved)?;
         let tasks = storage.tasks()?;
         let plan = plan_import(&file, &saved, &environments, &tasks);
         // Whether any secret is filed under the id; only the answer is kept.

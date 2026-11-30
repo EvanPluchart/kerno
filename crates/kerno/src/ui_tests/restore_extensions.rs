@@ -371,3 +371,61 @@ fn a_real_archive_restores_without_a_left_out_extension(cx: &mut TestAppContext)
     );
     app.tap(cx, "backup-close");
 }
+
+/// K91: a saved restore task keeps "leave out what this server lacks". Run
+/// from the Tasks view it waits for the server's answer before it starts
+/// (it used to start as soon as the client was found, so the extension
+/// was not left out), and leaves out what the task says: the extension
+/// with "leave_out_missing", nothing without it.
+#[gpui_kit::test]
+fn a_restore_task_waits_for_the_server_and_leaves_out_what_it_says(cx: &mut TestAppContext) {
+    if !super::tool_wizards::fake_tools_run() {
+        return;
+    }
+    if !testing::available(Engine::Postgres) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = client(&root);
+    let prod = root.join("prod_dump");
+    std::fs::write(&prod, b"PGDMP\x01\x0e\x00 an archive").unwrap();
+    let app = connected(cx, Engine::Postgres);
+    app.use_client(cx, ClientFamily::Postgres, &client);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let task = |name: &str, leave_out: bool| {
+        let mut options = kerno_core::tools::RestoreOptions::new(
+            Engine::Postgres,
+            "kerno_ui_restore_never",
+            &prod,
+            kerno_core::tools::BackupFormat::Custom,
+        );
+        options.leave_out_missing = leave_out;
+        let task = kerno_core::storage::SavedTask::new(
+            name,
+            connection.clone(),
+            kerno_core::tools::TaskSettings::Restore(options),
+        );
+        app.storage.save_task(&task).unwrap()
+    };
+    let leaving = task("kerno_ui_k91 leaving", true);
+    let keeping = task("kerno_ui_k91 keeping", false);
+    let view = app.tasks_view(cx);
+    for (id, leaves) in [(leaving, true), (keeping, false)] {
+        app.task_does(cx, &view, crate::tasks_view::TaskAction::Run, id);
+        app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
+        let dialog = app.task_wizard(cx, &view);
+        // What the confirmation runs, not what the wizard would run now.
+        assert_eq!(paints(&app, cx, "--use-list="), leaves);
+        assert_eq!(paints(&app, cx, "--no-owner"), leaves);
+        if leaves {
+            app.click(cx, "sql-confirm");
+            let state = app.wait_backup(cx, &dialog, &["done", "failed"]);
+            assert!(state.starts_with("done: pg_restore finished"), "{state}");
+            assert!(root.join("ran.list").is_file(), "the list was given");
+        } else {
+            app.click(cx, "sql-cancel");
+        }
+        app.tap(cx, "backup-close");
+    }
+}

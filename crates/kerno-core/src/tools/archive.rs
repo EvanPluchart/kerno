@@ -12,9 +12,101 @@
 //! what pg_restore's `--use-list` takes to leave those entries out.
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
 
 use super::roles::{failed_statements, named_in};
+use crate::driver::Session;
+use crate::exec;
 use crate::sql::{LexRules, TokenKind, lex};
+
+/// An archive's list, as `pg_restore --list` prints it with the restore's
+/// own pg_restore; `None` when it could not be read. Blocking.
+pub fn archive_list(pg_restore: &Path, archive: &Path) -> Option<String> {
+    let mut command = std::process::Command::new(pg_restore);
+    command
+        .arg("--list")
+        .arg(super::plain_path(archive))
+        .stdin(std::process::Stdio::null());
+    super::no_console(&mut command);
+    let output = command.output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// What a PostgreSQL archive needs that the server does not have, found
+/// before the run (K39, D-112; K91 for a task and the command line).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lacking {
+    /// Extensions the archive creates that the server does not offer.
+    pub extensions: Vec<String>,
+    /// Roles owning the archive's objects that the server does not have.
+    pub owners: Vec<String>,
+}
+
+impl Lacking {
+    pub fn is_empty(&self) -> bool {
+        self.extensions.is_empty() && self.owners.is_empty()
+    }
+}
+
+/// The roles of the server, of `names`.
+pub const ROLES: &str = "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname IN";
+/// The extensions the server offers (their files are installed), by name.
+pub const EXTENSIONS: &str = "SELECT name FROM pg_catalog.pg_available_extensions WHERE name IN";
+
+/// Asks `session`'s server what the archive whose list is `list` needs and
+/// it lacks; `None` when it could not be asked.
+pub async fn lacking(session: &Arc<dyn Session>, list: &str) -> Option<Lacking> {
+    let extensions = absent(session, EXTENSIONS, &list_extensions(list)).await?;
+    let roles = names_of(session, "SELECT rolname FROM pg_catalog.pg_roles".into()).await?;
+    Some(Lacking {
+        extensions,
+        owners: missing_owners(list, &roles),
+    })
+}
+
+/// The first column of what `sql` returns on `session`; `None` when it
+/// could not be asked.
+async fn names_of(session: &Arc<dyn Session>, sql: String) -> Option<Vec<String>> {
+    let collected = exec::collect(session.clone(), sql).await.ok()?;
+    Some(
+        collected
+            .results
+            .first()
+            .map(|result| result.rows())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+            .collect(),
+    )
+}
+
+/// Which of `names` the catalog `select` (ending in `… IN`) does not
+/// return: the roles or extensions the server lacks.
+pub async fn absent(
+    session: &Arc<dyn Session>,
+    select: &str,
+    names: &[String],
+) -> Option<Vec<String>> {
+    if names.is_empty() {
+        return Some(Vec::new());
+    }
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|name| session.dialect().quote_string(name))
+        .collect();
+    let present = names_of(session, format!("{select} ({})", quoted.join(", "))).await?;
+    Some(
+        names
+            .iter()
+            .filter(|name| !present.contains(name))
+            .cloned()
+            .collect(),
+    )
+}
 
 /// The part of an entry line after its id and catalog ids: `EXTENSION -
 /// pg_trgm `, `TABLE public t kerno`. `None` for a comment line.
@@ -150,6 +242,55 @@ fn created_extension(statement: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// How many errors pg_restore went past: its last line when it reached the
+/// end outside one transaction ends with their number ("warning: errors
+/// ignored on restore: 3"), in whatever language it speaks. `None` when it
+/// stopped instead.
+pub fn errors_ignored<S: AsRef<str>>(log: &[S]) -> Option<u64> {
+    let last = log
+        .iter()
+        .rev()
+        .map(AsRef::as_ref)
+        .find(|line| !line.trim().is_empty())?;
+    let (_, number) = last
+        .strip_prefix("pg_restore:")?
+        .trim_end()
+        .rsplit_once(':')?;
+    number.trim().parse().ok().filter(|errors| *errors > 0)
+}
+
+/// The statements pg_restore reports as failed: the lines it prints after
+/// a translated label ("Command was: CREATE SCHEMA a;"), which are the only
+/// ones that do not start with its name and hold SQL after a colon.
+pub fn ignored_commands<S: AsRef<str>>(log: &[S]) -> Vec<String> {
+    const STARTS: [&str; 12] = [
+        "CREATE ",
+        "ALTER ",
+        "COPY ",
+        "GRANT ",
+        "REVOKE ",
+        "COMMENT ",
+        "SET ",
+        "SELECT ",
+        "INSERT ",
+        "DROP ",
+        "REFRESH ",
+        "SECURITY ",
+    ];
+    log.iter()
+        .map(AsRef::as_ref)
+        .filter(|line| !line.starts_with("pg_restore:"))
+        .filter_map(|line| {
+            let (_, sql) = line.split_once(':')?;
+            let sql = sql.trim();
+            STARTS
+                .iter()
+                .any(|start| sql.starts_with(start))
+                .then(|| sql.to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]

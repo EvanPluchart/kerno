@@ -341,6 +341,10 @@ fn everything_moves_to_a_fresh_data_directory_without_a_secret(
     let mut stranger = json["connections"][1].clone();
     stranger["id"] = STRANGER.into();
     stranger["name"] = "kerno_ui stranger".into();
+    // The PostgreSQL task below runs on it: a task for another engine than
+    // its connection's is refused (K91).
+    stranger["engine"] = "postgres".into();
+    stranger["port"] = json["connections"][0]["port"].clone();
     json["connections"].as_array_mut().unwrap().push(stranger);
     let mut stranger_task = json["tasks"][0].clone();
     stranger_task["name"] = "kerno_ui stranger task".into();

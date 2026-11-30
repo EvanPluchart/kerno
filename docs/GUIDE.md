@@ -459,7 +459,8 @@ folder, a user or database it leaves out) keep what you typed. The field's examp
 
 ## Kerno from the command line
 
-Three commands print without opening a window, for scripts and for agents (Claude Code and the like):
+These commands print without opening a window, for scripts and for agents (Claude Code and the like); the
+saved tasks have theirs too (`kerno tasks`, `kerno task run`: see "Tasks as a file"):
 
 ```sh
 kerno connections                                   # the saved connections, never a password
@@ -541,8 +542,10 @@ more:
   shows its key and asks.
 - A **URL** that reaches a saved connection (same server, port, user and database) brings that connection's
   rules: read-only, environment. When it reaches several, it is refused, naming them: use one of the names.
-- **Kerno's data is only read**: the command line never writes it. If it was written by an older Kerno, open
-  Kerno once (it updates it); if there is none, `kerno connections` says where it looked and lists nothing.
+- **Kerno's data is only read**: the command line never writes it, except `kerno tasks import` (the tasks
+  and new connections it adds) and the record of a `kerno task run` with its task, and only when the data is of
+  this Kerno's version. If it was written by an older Kerno, open Kerno once (it updates it); if there is
+  none, `kerno connections` says where it looked and lists nothing.
 - **What it prints goes to whoever runs it.** An agent that runs `kerno query` sends what it printed, rows
   included, to its model; that is the agent's doing, not Kerno's, and it is why the row cap is on by default.
   Kerno itself sends nothing anywhere: it reads your saved connections and settings, keeps no history of what
@@ -1274,15 +1277,321 @@ the backup needs and the server does not offer (its files are installed on the m
 by a restore) is said above the settings, with **Leave it out of the restore** ticked: the restore then runs
 with pg_restore's `--use-list`, and the command says which entries it leaves out. Roles that own the backup's
 objects and that the server lacks tick **Leave out the backup's owners and privileges**, with the reason. When
-the server has everything, nothing is shown. A failed `CREATE EXTENSION` is said after the run too, and an
-archive gets one button that restores again without what the server lacks.
+the server has everything, nothing is shown. The choice is kept with a saved task ("leave out what this server
+lacks", a checkbox of the wizard too): a task that has it leaves out, at each run, what that run's server lacks;
+a task without it restores as the backup is. A failed `CREATE EXTENSION` is said after the run too, as it
+happened: pg_restore outside one transaction goes on past it unless told to stop at the first error
+(`--exit-on-error` among the extra arguments), and Kerno says which one it did. An archive restored in one
+transaction gets one button that restores again without what the server lacks.
 
 **Advanced settings…** opens the full wizard on what the screen holds (the file, the format, the client): the
 objects to back up (schemas and tables), every option of the tool, the file name pattern with its variables,
-extra arguments, another user, **Save as task…**. **Simple view** goes back; when an option the simple screen
+extra arguments, another user, **Save as task…** (the simple screen has it too, "Faster" included). **Simple
+view** goes back; when an option the simple screen
 does not show was changed, it says which and asks before putting them back to their defaults. Tools ▸ Back up…
 on a schema or a table, a new task and a saved task open in the wizard; the global backup (`pg_dumpall`) and
 Execute script are wizards only.
+
+## Tasks as a file
+
+A saved task (Tools ▸ Tasks) is a wizard's settings with a name: a backup, a restore, a global backup or a
+script, on one connection. **Export connections** writes them to a JSON file, **Import connections** reads one
+back, and so do `kerno tasks export` and `kerno tasks import` (below): a project can keep its tasks in a file
+and install them without the window. The file never holds a password (an "another user" keeps its user only;
+its password is asked at each run).
+
+The file is an object with `"kerno_connections": 2`, the `"connections"` the tasks run on (optional: a task
+can name a connection saved here already) and the `"tasks"`. A connection is its settings as the connection
+dialog keeps them (`name`, `engine`, `host`, `port`, `user`, `database`, and the rest at their defaults when
+left out) with an `id` (a UUID) that the tasks name. A task is:
+
+- `name`: unique; an import replaces the task of the same name.
+- `connection_id`: the id of its connection, in the file or saved here.
+- `engine`: that connection's engine, `postgres`, `mysql` or `mariadb`. A task whose engine is not its
+  connection's is refused. SQLite, SQL Server, Oracle and Redis have no client tools in Kerno yet: a task on
+  one of them is refused.
+- `settings`: `{"kind": …, "settings": {…}}`, the kind one of `backup`, `restore`, `global_backup`,
+  `execute_script`.
+
+A field left out takes the value Kerno's own dialogs give it **on the task's engine**. Up to Kerno 2026.11.6 it took
+one value for every engine, and a PostgreSQL script task that left `no_beep` out got MySQL's beep and could not
+start: the files below write those fields out, so they read the same on today's Kerno and on older ones. An
+import refuses, naming the task and the field: a field Kerno does not know; an option of the other engine's tools
+set to a value that would change what runs ("remove "disable_foreign_keys": it is a MySQL and MariaDB option,
+and this task runs on PostgreSQL"); a backup's `engine` block of the other engine; a backup or restore format the
+engine does not have; extra arguments the tool refuses (a password among them). MySQL's `no_beep` and
+`log_level` on PostgreSQL change nothing psql does: they are let through and ignored.
+
+**PostgreSQL**: a backup, the same "Faster" (a directory archive written on 4 connections), a restore in one
+transaction, the restore of yesterday's production archive into a local database "Faster", replacing what the
+archive holds and leaving out what the local server lacks, a global backup, a script:
+
+<!-- tests/fixtures/tasks/postgres.json -->
+```json
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "name": "Local PostgreSQL",
+      "engine": "postgres",
+      "host": "localhost",
+      "port": 5432,
+      "user": "app",
+      "database": "app"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Back up app",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "app",
+          "format": "custom",
+          "output_folder": "/var/backups/app",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "postgres" }
+        }
+      }
+    },
+    {
+      "name": "Back up app, faster",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "app",
+          "format": "directory",
+          "output_folder": "/var/backups/app",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "postgres", "jobs": 4 }
+        }
+      }
+    },
+    {
+      "name": "Restore app, all or nothing",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "app",
+          "input": "/var/backups/app/app.dump",
+          "format": "custom",
+          "single_transaction": true
+        }
+      }
+    },
+    {
+      "name": "Restore yesterday's production backup",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "app",
+          "input": "/var/backups/app/production.dump",
+          "format": "custom",
+          "clean": true,
+          "if_exists": true,
+          "no_owner": true,
+          "no_privileges": true,
+          "jobs": 4,
+          "single_transaction": false,
+          "leave_out_missing": true
+        }
+      }
+    },
+    {
+      "name": "Back up the whole server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "global_backup",
+        "settings": {
+          "output_folder": "/var/backups/app",
+          "file_pattern": "${host}-${timestamp}"
+        }
+      }
+    },
+    {
+      "name": "Seed app",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40001",
+      "engine": "postgres",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "app",
+          "input": "/srv/app/seed.sql",
+          "no_beep": false
+        }
+      }
+    }
+  ]
+}
+```
+
+**MySQL and MariaDB**: a backup, the same "Faster" (Kerno's folder of one file per table, 4 mysqldump at once),
+the restore of a dump, the "Faster" restore of a folder, a script with foreign-key checks off. For MariaDB, write
+`"engine": "mariadb"` on the connection and on each task; a backup's `engine` block stays `"engine": "mysql"`
+(it holds mysqldump's options, MariaDB's dump tool's too).
+
+<!-- tests/fixtures/tasks/mysql.json -->
+```json
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "name": "Local MySQL",
+      "engine": "mysql",
+      "host": "localhost",
+      "port": 3306,
+      "user": "app",
+      "database": "shop"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Back up shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "shop",
+          "format": "sql",
+          "output_folder": "/var/backups/shop",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "mysql" }
+        }
+      }
+    },
+    {
+      "name": "Back up shop, faster",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "backup",
+        "settings": {
+          "database": "shop",
+          "format": "directory",
+          "output_folder": "/var/backups/shop",
+          "file_pattern": "${database}-${timestamp}",
+          "engine": { "engine": "mysql", "jobs": 4 }
+        }
+      }
+    },
+    {
+      "name": "Restore shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "shop",
+          "input": "/var/backups/shop/shop.sql",
+          "format": "sql"
+        }
+      }
+    },
+    {
+      "name": "Restore shop, faster",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "restore",
+        "settings": {
+          "database": "shop",
+          "input": "/var/backups/shop/shop-folder",
+          "format": "directory",
+          "jobs": 4
+        }
+      }
+    },
+    {
+      "name": "Seed shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40002",
+      "engine": "mysql",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "shop",
+          "input": "/srv/shop/seed.sql",
+          "disable_foreign_keys": true
+        }
+      }
+    }
+  ]
+}
+```
+
+The fields of each kind, their value when left out, and the engine they belong to ("both" for every engine):
+
+| Kind | Field | Left out | Engine |
+| --- | --- | --- | --- |
+| all | `database` (not for `global_backup`) | required | both |
+| all | `extra_args` | none | both; the tool's refused options are refused |
+| all | `auth_user` | the connection's user | both; its password is asked at each run |
+| `backup` | `format` | `custom` on PostgreSQL, `sql` on MySQL and MariaDB | `sql` and `directory` both; `custom`, `tar` PostgreSQL |
+| `backup` | `content` | `all` (`schema_only`, `data_only`) | both |
+| `backup` | `schemas`, `tables` | the whole database | `schemas` PostgreSQL; `tables` both (`{"schema", "name"}`) |
+| `backup` | `output_folder`, `file_pattern` | none (required to run), `${database}-${timestamp}` | both |
+| `backup` | `engine` | the engine's dump tool at its defaults | `{"engine": "postgres", …}` or `{"engine": "mysql", …}` |
+| `backup` `engine` | `compression`, `encoding`, `inserts`, `no_privileges`, `no_owner`, `clean`, `if_exists`, `create`, `jobs` | pg_dump's defaults; `jobs` needs `directory` | PostgreSQL |
+| `backup` `engine` | `method` (`single_transaction`, `lock_all_tables`, `no_locks`), `routines`, `events`, `triggers`, `extended_inserts`, `add_drop_table`, `disable_keys`, `hex_blob`, `comments`, `jobs` | `single_transaction`, routines, triggers, extended inserts, DROP TABLE, keys, hex blobs and comments on, events off; `jobs` needs `directory` | MySQL and MariaDB |
+| `restore` | `input` | required | both (a folder for `directory`) |
+| `restore` | `format` | read from the file at each run | both |
+| `restore` | `jobs` | one connection ("Faster" is 4) | PostgreSQL archives; MySQL and MariaDB folders |
+| `restore` | `single_transaction` | on for PostgreSQL, off with `jobs` or `create` | PostgreSQL |
+| `restore` | `clean`, `if_exists`, `create`, `no_owner`, `no_privileges` | off | PostgreSQL archives |
+| `restore` | `leave_out_missing` | off | PostgreSQL archives |
+| `restore` | `disable_foreign_keys` | off | MySQL and MariaDB |
+| `global_backup` | `output_folder`, `file_pattern`, `encoding`, `schema_only`, `globals_only`, `roles_only`, `tablespaces_only`, `no_privileges`, `no_owner`, `role_passwords`, `exclude_databases` | `${host}-${timestamp}`, the rest off | PostgreSQL |
+| `execute_script` | `input` | required | both |
+| `execute_script` | `no_beep` | on for MySQL and MariaDB, off for PostgreSQL | MySQL and MariaDB (ignored on PostgreSQL) |
+| `execute_script` | `log_level` | `normal` (`verbose`) | MySQL and MariaDB (ignored on PostgreSQL) |
+| `execute_script` | `disable_foreign_keys` | off | MySQL and MariaDB |
+
+`leave_out_missing` (PostgreSQL archives): before the run, Kerno reads the archive's list and asks the server
+what it lacks; the extensions it does not offer are left out with their comments, and when the backup gives its
+objects to roles the server does not have, its owners and privileges are left out too. The run says what it left
+out; what in the backup uses a left-out extension may then fail, and is listed at the end.
+
+**From the command line**, with the file above saved as `kerno-tasks.json`:
+
+```sh
+kerno tasks import kerno-tasks.json      # says what it added, replaced or refused, and why
+kerno tasks                              # name, kind, connection, database, last run and status
+kerno task run "Back up app"             # a backup reads: no flag needed
+kerno task run "Restore yesterday's production backup" --write --dry-run   # the command, and what it changes
+kerno task run "Restore yesterday's production backup" --write
+kerno tasks export --connection "Local PostgreSQL" --with-connections > kerno-tasks.json
+```
+
+`kerno task run` streams the tool's output and ends with its exit status. A backup runs on any connection,
+production included, and never replaces a file unless `--overwrite` is given (a folder never: change the name).
+A restore, a script, or a MySQL folder backup that blocks writes ("lock all tables") needs `--write`, and is
+refused on a read-only connection and wherever the connection's environment asks before statements run
+(production does): run those in Kerno, which shows them and asks. No flag lifts that. Before a write runs,
+standard error says the database it changes and the file it reads. `--leave-out-missing` sets
+`leave_out_missing` for one run. A password is never printed or stored: it comes from where the connection
+takes it (Kerno's secret store, a password command, `~/.pgpass`), or from standard input with
+`--password-stdin`. A connection imported from the command line has no password saved (a file holds none) and a
+password command it brings runs only once confirmed in Kerno; a connection saved here with other settings is
+not replaced from the command line (import the file in Kerno, which asks about its password). The file's
+environments and folder colours are imported in Kerno only. `kerno mcp` runs no task.
+
+A project's install script can hold the file and these two lines:
+
+```sh
+kerno tasks import kerno-tasks.json
+kerno task run "Restore yesterday's production backup" --write
+```
 
 ## PostgreSQL extensions
 

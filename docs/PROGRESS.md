@@ -2616,3 +2616,18 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   tests (its UI suites included) in four bounded runs, then the two tests and the pickers' filter added after
   (57 tests of the Redis, compare, data compare, multi-run and transfer suites); `tests/cli.rs` 27 and `tests/mcp.rs` 18. Every Redis test
   ran on both servers; no `kerno_test:*` key left in database 3 of either.
+
+## 2026-11-30 — K91: saved tasks as a file, and on the command line (D-165)
+
+- A task file's field left out now takes the value of the task's engine (a PostgreSQL script task without
+  `no_beep` got MySQL's beep and could not start); the other engine's options that would change what runs, and
+  unknown fields, are refused by name at import and run; a task of another engine than its connection's too.
+  The beep and the log level never block PostgreSQL.
+- The restore failure box reads from pg_restore's output whether it went on or stopped (`--exit-on-error`), and
+  says the way out. "Leave out what this server lacks" is saved with a restore task, and a task from the Tasks
+  view waits for the server's answer before it starts. The simple dialog has Save as task.
+- `kerno tasks`, `kerno tasks import`, `kerno tasks export`, `kerno task run`: a backup runs freely and never
+  replaces a file without `--overwrite`; what writes needs `--write` and is refused on read-only and production.
+- The guide's "Tasks as a file", its examples in `tests/fixtures/tasks/`, imported and built by tests.
+- Tests: kerno-core 961 (all), `tests/cli.rs` 32, `tests/mcp.rs` 18, UI 65 in the touched modules;
+  the new ones each seen failing under a named mutation (M12, K91).

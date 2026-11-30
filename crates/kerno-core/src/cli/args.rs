@@ -67,6 +67,24 @@ pub struct QueryArgs {
     pub write: bool,
 }
 
+/// `kerno task run` (K91).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRunArgs {
+    /// The task's name (exact, else ignoring case when only one matches).
+    pub name: String,
+    /// `--write`: a task that writes (a restore, a script) may run, where
+    /// the connection and its environment allow it.
+    pub write: bool,
+    /// `--dry-run`: print the command and what it would write, run nothing.
+    pub dry_run: bool,
+    /// `--overwrite`: a backup may replace a file of the same name.
+    pub overwrite: bool,
+    /// `--leave-out-missing`: as the restore's `leave_out_missing`, for
+    /// this run.
+    pub leave_out_missing: bool,
+    pub password_stdin: bool,
+}
+
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -75,6 +93,19 @@ pub enum Command {
     },
     Schema(SchemaArgs),
     Query(QueryArgs),
+    /// `kerno tasks [--json]`.
+    Tasks {
+        json: bool,
+    },
+    /// `kerno tasks import <file>`.
+    TasksImport(PathBuf),
+    /// `kerno tasks export [--connection C] [--with-connections]`.
+    TasksExport {
+        connection: Option<String>,
+        with_connections: bool,
+    },
+    /// `kerno task run <name> […]`.
+    TaskRun(TaskRunArgs),
     /// Print this help and stop.
     Help(&'static str),
 }
@@ -86,7 +117,7 @@ pub const DEFAULT_MAX_ROWS: u64 = 1000;
 pub const DEFAULT_MAX_CHANGES: u64 = 100;
 
 /// The subcommands, as the first argument.
-pub const SUBCOMMANDS: [&str; 4] = ["connections", "schema", "query", "mcp"];
+pub const SUBCOMMANDS: [&str; 6] = ["connections", "schema", "query", "tasks", "task", "mcp"];
 
 /// Reads the arguments after the program name, the subcommand first. `Err`
 /// is the usage error to print (exit 2).
@@ -94,6 +125,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let Some((command, rest)) = args.split_first() else {
         return Ok(Command::Help(super::USAGE));
     };
+    if matches!(command.as_str(), "tasks" | "task") {
+        return parse_tasks(command, rest);
+    }
     let help = match command.as_str() {
         "connections" => super::CONNECTIONS_HELP,
         "schema" => super::SCHEMA_HELP,
@@ -213,6 +247,133 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         sql,
         write: options.write,
     }))
+}
+
+/// `kerno tasks …` and `kerno task run …` (K91): `--name` flags only,
+/// `--connection` the one with a value.
+fn parse_tasks(command: &str, rest: &[String]) -> Result<Command, String> {
+    let mut positional = Vec::new();
+    let mut flags: Vec<&str> = Vec::new();
+    let mut connection = None;
+    let mut words = rest.iter();
+    let mut only_positional = false;
+    while let Some(word) = words.next() {
+        if only_positional || !word.starts_with('-') || word == "-" {
+            positional.push(word.clone());
+            continue;
+        }
+        if word == "--" {
+            only_positional = true;
+            continue;
+        }
+        if matches!(word.as_str(), "-h" | "--help") {
+            return Ok(Command::Help(super::TASKS_HELP));
+        }
+        let (name, inline) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (word.as_str(), None),
+        };
+        const FLAGS: [&str; 7] = [
+            "--json",
+            "--with-connections",
+            "--write",
+            "--dry-run",
+            "--overwrite",
+            "--leave-out-missing",
+            "--password-stdin",
+        ];
+        if name == "--connection" {
+            if connection.is_some() {
+                return Err("--connection is given twice".into());
+            }
+            let value = match inline {
+                Some(value) => value,
+                None => words.next().cloned().ok_or("--connection needs a value")?,
+            };
+            if value.is_empty() {
+                return Err("--connection needs a name".into());
+            }
+            connection = Some(value);
+            continue;
+        }
+        let Some(flag) = FLAGS.into_iter().find(|flag| *flag == name) else {
+            return Err(format!("unknown option {name}"));
+        };
+        if inline.is_some() {
+            return Err(format!("{name} takes no value"));
+        }
+        if flags.contains(&flag) {
+            return Err(format!("{name} is given twice"));
+        }
+        flags.push(flag);
+    }
+    let mut positional = positional.into_iter();
+    let what = positional.next();
+    let allowed: &[&str] = match (command, what.as_deref()) {
+        ("tasks", None) => &["--json"],
+        ("tasks", Some("import")) => &[],
+        ("tasks", Some("export")) => &["--with-connections"],
+        ("task", Some("run")) => &[
+            "--write",
+            "--dry-run",
+            "--overwrite",
+            "--leave-out-missing",
+            "--password-stdin",
+        ],
+        ("tasks", Some(other)) => {
+            return Err(format!(
+                "tasks takes import or export, not {other} (to run one: kerno task run <name>)"
+            ));
+        }
+        (_, other) => {
+            return Err(format!(
+                "task takes run <name>{}",
+                other.map_or(String::new(), |other| format!(", not {other}"))
+            ));
+        }
+    };
+    if let Some(flag) = flags.iter().find(|flag| !allowed.contains(flag)) {
+        return Err(format!(
+            "{command} {} does not take {flag}",
+            what.as_deref().unwrap_or("")
+        )
+        .replace("  ", " "));
+    }
+    if connection.is_some() && what.as_deref() != Some("export") {
+        return Err("only tasks export takes --connection".into());
+    }
+    let has = |flag: &str| flags.contains(&flag);
+    let one = |positional: &mut std::vec::IntoIter<String>, what: &str| {
+        let value = positional.next().ok_or_else(|| format!("give {what}"))?;
+        match positional.next() {
+            Some(extra) => Err(format!("give one {what} ({extra} is one too many)")),
+            None => Ok(value),
+        }
+    };
+    match what.as_deref() {
+        None => Ok(Command::Tasks {
+            json: has("--json"),
+        }),
+        Some("import") => Ok(Command::TasksImport(PathBuf::from(one(
+            &mut positional,
+            "the file to import",
+        )?))),
+        Some("export") => match positional.next() {
+            Some(extra) => Err(format!("tasks export takes no argument ({extra})")),
+            None => Ok(Command::TasksExport {
+                connection,
+                with_connections: has("--with-connections"),
+            }),
+        },
+        _ => Ok(Command::TaskRun(TaskRunArgs {
+            name: one(&mut positional, "the task's name")?,
+            write: has("--write"),
+            dry_run: has("--dry-run"),
+            overwrite: has("--overwrite"),
+            leave_out_missing: has("--leave-out-missing"),
+            password_stdin: has("--password-stdin"),
+        })),
+    }
 }
 
 /// The options that take a value.
@@ -433,6 +594,62 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn tasks_commands_and_their_options() {
+        assert_eq!(parse(&["tasks"]), Ok(Command::Tasks { json: false }));
+        assert_eq!(
+            parse(&["tasks", "--json"]),
+            Ok(Command::Tasks { json: true })
+        );
+        assert_eq!(
+            parse(&["tasks", "import", "kerno-tasks.json"]),
+            Ok(Command::TasksImport("kerno-tasks.json".into()))
+        );
+        assert_eq!(
+            parse(&[
+                "tasks",
+                "export",
+                "--connection=Local",
+                "--with-connections"
+            ]),
+            Ok(Command::TasksExport {
+                connection: Some("Local".into()),
+                with_connections: true
+            })
+        );
+        assert_eq!(
+            parse(&["task", "run", "Restore yesterday", "--write", "--dry-run"]),
+            Ok(Command::TaskRun(TaskRunArgs {
+                name: "Restore yesterday".into(),
+                write: true,
+                dry_run: true,
+                overwrite: false,
+                leave_out_missing: false,
+                password_stdin: false,
+            }))
+        );
+        for args in [
+            &["tasks", "run", "x"][..],
+            &["task", "x"],
+            &["task", "run"],
+            &["task", "run", "a", "b"],
+            &["tasks", "import"],
+            &["tasks", "--write"],
+            &["tasks", "import", "f", "--json"],
+            &["task", "run", "a", "--write=yes"],
+            &["task", "run", "a", "--write", "--write"],
+            &["task", "run", "a", "--connection", "c"],
+            &["tasks", "export", "--connection"],
+            &["task", "run", "a", "--allow-production"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            parse(&["task", "run", "--help"]),
+            Ok(Command::Help(super::super::TASKS_HELP))
+        );
     }
 
     #[test]

@@ -258,6 +258,10 @@ pub struct Kerno {
     /// it started wrote (`ssh`, a ProxyCommand, a password command): the MCP
     /// server, whose reader is a model (review of K87).
     pub quiet_programs: bool,
+    /// Settings ▸ Local clients: the folders added and each family's
+    /// default, as `kerno task run` picks a client (K91).
+    pub client_folders: Vec<std::path::PathBuf>,
+    pub default_clients: std::collections::BTreeMap<crate::tools::ClientFamily, std::path::PathBuf>,
     store: Arc<dyn SecretStore>,
 }
 
@@ -268,6 +272,8 @@ struct StoredSettings {
     environments: Vec<EnvironmentDef>,
     secret_store: StoreChoice,
     null_text: String,
+    client_folders: Vec<std::path::PathBuf>,
+    default_clients: std::collections::BTreeMap<crate::tools::ClientFamily, std::path::PathBuf>,
 }
 
 impl Kerno {
@@ -285,6 +291,8 @@ impl Kerno {
                 null_text: "NULL".into(),
                 no_store: true,
                 quiet_programs: false,
+                client_folders: Vec::new(),
+                default_clients: Default::default(),
                 paths,
             });
         }
@@ -330,6 +338,8 @@ impl Kerno {
             null_text,
             no_store: false,
             quiet_programs: false,
+            client_folders: settings.client_folders,
+            default_clients: settings.default_clients,
             paths,
         })
     }
@@ -544,6 +554,8 @@ impl Kerno {
             null_text: "NULL".into(),
             no_store: false,
             quiet_programs: false,
+            client_folders: Vec::new(),
+            default_clients: Default::default(),
             store,
         }
     }
@@ -1382,6 +1394,8 @@ mod tests {
             null_text: "NULL".into(),
             no_store: false,
             quiet_programs: false,
+            client_folders: Vec::new(),
+            default_clients: Default::default(),
             store: Arc::new(secrets::MemorySecretStore::default()),
         }
     }
