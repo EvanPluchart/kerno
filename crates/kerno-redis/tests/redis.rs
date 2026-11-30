@@ -517,6 +517,68 @@ async fn keys_are_bytes_both_ways_and_a_scan_gives_type_and_ttl() {
     }
 }
 
+/// A user whose ACL is limited to a key pattern still scans every key, and
+/// `TYPE` answers `NOPERM` for the others: the page says which they are
+/// instead of dropping them without a word (K90 review). The user is a
+/// scratch one, removed whatever happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_the_user_may_not_read_is_said_not_dropped() {
+    struct User(u16);
+    impl Drop for User {
+        fn drop(&mut self) {
+            raw(self.0, &[args(&["ACL", "DELUSER", "kerno_test_k90"])]);
+        }
+    }
+    let _server = shared().await;
+    for target in targets() {
+        let (mine, other) = (
+            b"kerno_test:k90app:1".as_slice(),
+            b"kerno_test:k90other:1".as_slice(),
+        );
+        let _scratch = Scratch::new(&target, &[mine, other]);
+        let _user = User(target.params.port);
+        raw(
+            target.params.port,
+            &[
+                args(&[
+                    "ACL",
+                    "SETUSER",
+                    "kerno_test_k90",
+                    "on",
+                    ">kerno_test_k90_pw",
+                    "~kerno_test:k90app:*",
+                    "+@all",
+                ]),
+                args(&["SET", "kerno_test:k90app:1", "a"]),
+                args(&["SET", "kerno_test:k90other:1", "b"]),
+            ],
+        );
+        let params = ConnectParams {
+            user: "kerno_test_k90".into(),
+            password: Some(Secret::new("kerno_test_k90_pw")),
+            read_only: true,
+            ..target.params.clone()
+        };
+        let session = connect(&params).await;
+        let (mut names, mut refused, mut cursor) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let page = kv(&session)
+                .scan(3, cursor, Some(b"kerno_test:k90*"), 1000)
+                .await
+                .unwrap();
+            names.extend(page.keys.into_iter().map(|key| key.name));
+            refused.extend(page.refused);
+            cursor = page.cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert_eq!(names, [KeyName(mine.to_vec())], "{}", target.name);
+        assert_eq!(refused, [KeyName(other.to_vec())], "{}", target.name);
+        session.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_command_is_released_at_once_and_its_console_goes_on() {
     let _server = shared().await;

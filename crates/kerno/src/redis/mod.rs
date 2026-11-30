@@ -235,6 +235,39 @@ mod tests {
         assert_eq!(literal_pattern(b"cache:"), b"cache:".to_vec());
     }
 
+    /// The one door (K90 review): no file of the app but this one reaches a
+    /// session's key-value side, so every command leaves through
+    /// [`Reader`]. Tests may (they set up and check the servers).
+    #[test]
+    fn only_the_reader_reaches_the_key_value_side() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => walk(&path, out),
+                    false if path.extension().is_some_and(|ext| ext == "rs") => out.push(path),
+                    false => {}
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let door = src.join("redis").join("mod.rs");
+        let tests = src.join("ui_tests");
+        let mut reached = Vec::new();
+        for file in files {
+            if file == door || file.starts_with(&tests) || file.ends_with("ui_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            if text.contains("key_value()") || text.contains("KeyValue") {
+                reached.push(file.display().to_string());
+            }
+        }
+        assert!(reached.is_empty(), "outside the Reader: {reached:#?}");
+    }
+
     #[test]
     fn only_the_preview_s_fixed_reads_are_sent() {
         assert!(allowed_admin(&AdminRead::Info(Some("keyspace".into()))));

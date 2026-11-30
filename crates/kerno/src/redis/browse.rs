@@ -132,7 +132,10 @@ impl Navigator {
                         return false;
                     };
                     let more = match page {
-                        Ok(page) => tree.page(db, scan, page.cursor, page.keys, PAGE as usize),
+                        Ok(page) => {
+                            tree.refused(db, scan, page.refused);
+                            tree.page(db, scan, page.cursor, page.keys, PAGE as usize)
+                        }
                         Err(error) => {
                             tree.failed(db, scan, describe(&error).to_string());
                             false

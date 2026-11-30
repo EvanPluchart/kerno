@@ -92,6 +92,9 @@ pub struct ScanPage {
     pub cursor: u64,
     /// The keys of this page that still existed when their type was read.
     pub keys: Vec<KeyInfo>,
+    /// The keys `SCAN` listed whose type this user may not read (`NOPERM`:
+    /// an ACL limited to a key pattern still scans every key).
+    pub refused: Vec<KeyName>,
 }
 
 /// A reply, every RESP3 kind kept as the server sent it.
@@ -575,6 +578,15 @@ impl CommandTable {
                 "TOUCH changes the keys' last-access times, which a read-only connection keeps"
                     .into(),
             );
+        }
+        // Flagged `readonly @read` by Redis 8's search module, yet they
+        // delete cursors, another client's too (K90 review).
+        let deletes_cursors = matches!(name.as_str(), "ft.cursor|del" | "ft.cursor|gc");
+        if deletes_cursors && read_only {
+            return CommandClass::Refused(format!(
+                "{shown} deletes search cursors, another client's too, which a read-only \
+                 connection leaves as they are"
+            ));
         }
         let script = info.category("@scripting");
         // `EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`: the server refuses any write
@@ -1120,6 +1132,38 @@ mod tests {
                 "{refused:?}: {class:?}"
             );
         }
+    }
+
+    /// Redis 8's search module flags `FT.CURSOR DEL` and `GC` `readonly
+    /// @read`, yet they delete cursors, any client's (K90 review): never a
+    /// read on a read-only connection; `FT.CURSOR READ` still is.
+    #[test]
+    fn the_search_module_s_cursor_deletes_are_no_reads() {
+        let sub = |name: &str| entry(name, &["readonly", "module"], &[], &[]);
+        let RespValue::Array(mut container) = entry("FT.CURSOR", &["readonly"], &["@read"], &[])
+        else {
+            unreachable!()
+        };
+        container[8] = RespValue::Set(vec![]);
+        container[9] = RespValue::Array(vec![
+            sub("FT.CURSOR|DEL"),
+            sub("FT.CURSOR|GC"),
+            sub("FT.CURSOR|READ"),
+        ]);
+        let table =
+            CommandTable::from_reply(&RespValue::Array(vec![RespValue::Array(container)]), 1);
+        for line in [
+            &["FT.CURSOR", "DEL", "idx", "1"][..],
+            &["ft.cursor", "gc", "idx"],
+        ] {
+            let class = table.classify(&args(line), true);
+            assert!(
+                matches!(class, CommandClass::Refused(_)),
+                "{line:?}: {class:?}"
+            );
+        }
+        let read = args(&["FT.CURSOR", "READ", "idx", "1"]);
+        assert_eq!(table.classify(&read, true), CommandClass::Read);
     }
 
     #[test]
