@@ -12,11 +12,13 @@ use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    AnyElement, App, AssetSource, DevicePixels, Global, ImageCacheError, ImageSource, Img,
-    IntoElement as _, Pixels, RenderImage, SharedString, Size, Styled as _, SvgSize, img, px, size,
-    svg,
+    AnyElement, App, AssetSource, DevicePixels, ElementId, FontWeight, Global, Hsla,
+    ImageCacheError, ImageSource, Img, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Pixels, RenderImage, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, SvgSize, TestSupportExt as _, div, img, px, size, svg,
 };
 use kerno_core::Engine;
+use kerno_core::config::ConnectionConfig;
 
 const POSTGRESQL: &str = "engines/postgresql.svg";
 const MYSQL: &str = "engines/mysql.svg";
@@ -134,6 +136,41 @@ impl AssetSource for Assets {
         found.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(found)
     }
+}
+
+/// The badge of a connection that connects AS an administrative role
+/// (Oracle's SYSDBA, SYSOPER: D-168), shown beside its name wherever a
+/// connection is named: the role in the danger colour, what it means in its
+/// tooltip. `None` for a connection without one. `on` is the text colour of
+/// a tinted surface it sits on (a production status bar), where the danger
+/// colour would not read.
+pub fn role_badge(
+    config: &ConnectionConfig,
+    id: impl Into<ElementId>,
+    on: Option<Hsla>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let role = config.role()?;
+    let theme = cx.theme();
+    let color = on.unwrap_or(theme.danger);
+    let note = SharedString::from(kerno_core::environment::role_note(&role));
+    Some(
+        div()
+            .id(id)
+            .test_support()
+            .flex_none()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(color)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color)
+            .aria_label(note.clone())
+            .child(SharedString::from(role))
+            .tooltip(crate::tip::tip(note))
+            .into_any_element(),
+    )
 }
 
 /// The logo of `engine` in a square of `size`, proportions kept.

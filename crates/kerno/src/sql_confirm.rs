@@ -80,6 +80,10 @@ pub struct Confirmation {
     /// Id of the connection's environment: its rules say whether a write
     /// asks twice.
     pub environment: String,
+    /// The administrative role the connection connects with
+    /// ([`kerno_core::config::ConnectionConfig::role`]): a write asks twice,
+    /// as production asks, whatever the environment (D-168).
+    pub role: Option<String>,
     /// Whether the statement writes: only a write asks a second time (a
     /// read confirmed because its environment confirms every run does not).
     pub writes: bool,
@@ -126,15 +130,23 @@ struct ReachView {
     _tasks: [Task<()>; 2],
 }
 
+/// Why a write is asked a second time.
+enum Twice {
+    /// The environment's rules (its name).
+    Environment(String),
+    /// The connection connects AS this role (D-168).
+    Role(String),
+}
+
 struct ConfirmView {
     confirmation: Confirmation,
     /// The list of what else it reaches, when the caller asked for one.
     reach: Option<ReachView>,
     name: Option<Entity<InputState>>,
     list: Option<Entity<TextareaState>>,
-    /// The environment's name when it asks twice: the first click on the
-    /// action arms it and the second runs it.
-    twice: Option<String>,
+    /// Why a write is asked twice: the first click on the action arms it
+    /// and the second runs it.
+    twice: Option<Twice>,
     /// The environment's name when its rules ask (every run, or a write
     /// twice): the title names it and the connection.
     asked_by: Option<String>,
@@ -259,9 +271,20 @@ impl ConfirmView {
         }
         let environments = &AppState::get(cx).settings.environments;
         let environment = environment::environment(environments, &confirmation.environment);
-        let twice = (confirmation.writes && environment.rules.confirm_writes_twice)
-            .then(|| environment.name.clone());
-        let asked_by = (twice.is_some() || environment.rules.confirm_execute)
+        let rules = environment.rules.clone();
+        let asks_twice = rules.clone().with_role(confirmation.role.is_some());
+        // Why a write is asked twice: the role when the connection has one
+        // (the stronger fact), else its environment.
+        let twice = (confirmation.writes && asks_twice.confirm_writes_twice).then(|| {
+            match &confirmation.role {
+                Some(role) => Twice::Role(role.clone()),
+                None => Twice::Environment(environment.name.clone()),
+            }
+        });
+        // The title and the band name the environment only where its own
+        // rules ask: a role is not dressed as production (D-168).
+        let asked_by = ((confirmation.writes && rules.confirm_writes_twice)
+            || rules.confirm_execute)
             .then(|| environment.name.clone());
         Self {
             confirmation,
@@ -353,7 +376,10 @@ impl Render for ConfirmView {
         let theme = cx.theme();
         let statement = self.statement(cx);
         let label = match &self.twice {
-            Some(environment) if self.armed => SharedString::from(format!("Run on {environment}")),
+            Some(Twice::Environment(environment)) if self.armed => {
+                SharedString::from(format!("Run on {environment}"))
+            }
+            Some(Twice::Role(role)) if self.armed => SharedString::from(format!("Run AS {role}")),
             _ => SharedString::from(self.confirmation.action),
         };
         let labelled = |label: &'static str, field: gpui_kit::AnyElement| {
@@ -445,7 +471,7 @@ impl Render for ConfirmView {
                             .child(SharedString::from(reason.clone())),
                     }),
             )
-            .when_some(self.twice.as_ref(), |this, environment| {
+            .when_some(self.twice.as_ref(), |this, twice| {
                 // The id names the rule's oldest case, production.
                 this.child(
                     div()
@@ -457,17 +483,28 @@ impl Render for ConfirmView {
                         } else {
                             theme.warning
                         })
-                        .child(SharedString::from(if self.armed {
-                            format!(
+                        .aria_label(SharedString::from(match twice {
+                            Twice::Environment(environment) => environment.clone(),
+                            Twice::Role(role) => format!("AS {role}"),
+                        }))
+                        .child(SharedString::from(match (twice, self.armed) {
+                            (Twice::Environment(environment), true) => format!(
                                 "“{}” is a {environment} connection. Click again to run this on \
                                  {environment}.",
                                 self.confirmation.connection
-                            )
-                        } else {
-                            format!(
+                            ),
+                            (Twice::Environment(environment), false) => format!(
                                 "“{}” is a {environment} connection: you will be asked twice.",
                                 self.confirmation.connection
-                            )
+                            ),
+                            (Twice::Role(role), true) => format!(
+                                "This connection is AS {role}: every right on this database. \
+                                 Click again to run this AS {role}.",
+                            ),
+                            (Twice::Role(role), false) => format!(
+                                "This connection is AS {role}: every right on this database, so \
+                                 you will be asked twice.",
+                            ),
                         })),
                 )
             })

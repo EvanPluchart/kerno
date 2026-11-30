@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::environment::{self, EnvironmentDef};
+use crate::environment::{self, EnvironmentDef, EnvironmentRules};
 use crate::error::{Error, Result};
 
 /// A database engine Kerno can talk to.
@@ -640,6 +640,27 @@ impl ConnectionConfig {
         !self.save_password && self.password_source.is_stored() && secrets.password.is_none()
     }
 
+    /// The administrative role this connection connects with (Oracle's
+    /// `SYSDBA` or `SYSOPER`, upper case): every right at once, whatever the
+    /// user's own. The one reading of the `role` option (D-166, D-168).
+    pub fn role(&self) -> Option<String> {
+        (self.engine == Engine::Oracle)
+            .then(|| self.options.get("role"))
+            .flatten()
+            .map(|role| role.trim().to_uppercase())
+            .filter(|role| !role.is_empty())
+    }
+
+    /// The rules this connection runs under: its environment's, and a write
+    /// asked twice, as production asks, when it connects with a role
+    /// ([`EnvironmentRules::with_role`]).
+    pub fn rules(&self, environments: &[EnvironmentDef]) -> EnvironmentRules {
+        environment::environment(environments, &self.environment)
+            .rules
+            .clone()
+            .with_role(self.role().is_some())
+    }
+
     /// Whether query tabs of this connection start in manual commit: its
     /// own choice, else its environment's rule.
     pub fn starts_in_manual_commit(&self, environments: &[EnvironmentDef]) -> bool {
@@ -654,7 +675,7 @@ impl ConnectionConfig {
     /// environment's name, so a user's own environments follow (the
     /// built-in staging, with local's rules, binds silently).
     pub fn binds_scripts_silently(&self, environments: &[EnvironmentDef]) -> bool {
-        let rules = &environment::environment(environments, &self.environment).rules;
+        let rules = self.rules(environments);
         !(rules.confirm_execute || rules.confirm_writes_twice || rules.read_only || self.read_only)
     }
 
@@ -3059,6 +3080,35 @@ mod tests {
         })
         .unwrap();
         assert!(import_connections_file(&hostile).is_err());
+    }
+
+    /// D-168: an Oracle connection with a role is read once, upper case,
+    /// and its writes are asked twice whatever its environment; a role on
+    /// another engine, or an empty one, is none.
+    #[test]
+    fn a_role_is_read_once_and_asks_writes_twice() {
+        let environments = environment::builtin_environments();
+        let mut config = ConnectionConfig::new(Engine::Oracle);
+        assert_eq!(config.role(), None);
+        assert!(!config.rules(&environments).confirm_writes_twice);
+        config.options.insert("role".into(), " ".into());
+        assert_eq!(config.role(), None, "an empty role");
+        config.options.insert("role".into(), " SysDba ".into());
+        assert_eq!(config.role().as_deref(), Some("SYSDBA"));
+        let rules = config.rules(&environments);
+        assert!(rules.confirm_writes_twice, "local, AS SYSDBA");
+        assert!(!rules.read_only && !rules.confirm_execute && rules.auto_commit);
+        assert!(!config.binds_scripts_silently(&environments));
+        config.options.insert("role".into(), "sysoper".into());
+        assert_eq!(config.role().as_deref(), Some("SYSOPER"));
+        let mut postgres = ConnectionConfig::new(Engine::Postgres);
+        postgres.options.insert("role".into(), "sysdba".into());
+        assert_eq!(postgres.role(), None, "only Oracle reads it");
+        assert!(!postgres.rules(&environments).confirm_writes_twice);
+        assert_eq!(
+            environment::role_note("SYSDBA"),
+            "Connected AS SYSDBA: every right on this database, whatever the user's own."
+        );
     }
 
     /// C6: a script binds silently only where no rule asks first; the

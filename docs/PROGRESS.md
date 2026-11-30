@@ -2648,3 +2648,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - After the merge on main (with K91): `kerno-core` 877 unit tests, `tests/cli.rs` 33, `tests/mcp.rs` 19. The
   reviewer's runs: Oracle driver suite twice (35 + 1 + 43), the app's 285 non-UI and 824 UI tests.
 
+
+## 2026-11-30 — K89: an Oracle connection with a role, seen and asked like production (D-168)
+
+- The owner's answers to D-166: a SYSDBA or SYSOPER connection has a red badge beside its name in the sidebar, on
+  its tabs, in the status bar, in the toolbar's picker and menu, and in the multi-run and copy pickers; every
+  write on it is asked twice, as on production, whatever its environment, saying why; the dialog says it under
+  Role, and an imported file says it on that connection's line. The raw filter's refusal stays everywhere.
+- One reading of the option (`ConnectionConfig::role`) and one rule (`EnvironmentRules::with_role`); the
+  confirmation dialog carries the role from its nineteen callers. Left on their own reading, said in D-168: the
+  rights check at connect, multi-run's notes, the command line's and MCP's (they refuse such a connection).
+- Tests: kerno-core 879 (all), the Oracle driver 35 + 43, the app's Oracle, connections, sidebar, tabs,
+  portability, multi-run, environments, confirmation and status tests 103, `tests/cli.rs` 33, `tests/mcp.rs` 19;
+  the new ones each seen failing under a named mutation. Not done: the headless captures.

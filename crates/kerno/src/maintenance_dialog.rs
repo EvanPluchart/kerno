@@ -184,6 +184,7 @@ pub struct MaintenanceDialog {
     /// The connection's name and environment, as the confirmation shows them.
     connection_name: String,
     environment: String,
+    role: Option<String>,
     /// The session whose dialect writes the statements (the connection's own).
     dialect_of: Option<Arc<dyn Session>>,
     step: Step,
@@ -228,9 +229,15 @@ impl MaintenanceDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let manager = connections.read(cx);
-        let (connection_name, environment) = manager
+        let (connection_name, environment, role) = manager
             .get(&opening.connection)
-            .map(|saved| (saved.config.name.clone(), saved.config.environment.clone()))
+            .map(|saved| {
+                (
+                    saved.config.name.clone(),
+                    saved.config.environment.clone(),
+                    saved.config.role(),
+                )
+            })
             .unwrap_or_default();
         let dialect_of = manager.meta_session(&opening.connection);
         Self {
@@ -238,6 +245,7 @@ impl MaintenanceDialog {
             opening,
             connection_name,
             environment,
+            role,
             dialect_of,
             step: Step::Options,
             ran: String::new(),
@@ -329,6 +337,7 @@ impl MaintenanceDialog {
             destructive,
             connection: self.connection_name.clone(),
             environment: self.environment.clone(),
+            role: self.role.clone(),
             writes: true,
         };
         // TRUNCATE … CASCADE: the tables it empties too, read on a session

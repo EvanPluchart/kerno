@@ -827,7 +827,13 @@ impl Workspace {
                     .min_w_0()
                     .gap_1p5()
                     .children(logo)
-                    .child(div().min_w_0().truncate().child(SharedString::from(text))),
+                    .child(div().min_w_0().truncate().child(SharedString::from(text)))
+                    // AS SYSDBA or SYSOPER (D-168); on the environment's
+                    // wash, in the text colour that reads on it.
+                    .children(saved.filter(|_| item == Connection).and_then(|saved| {
+                        let on = chrome.map(|_| cx.theme().foreground);
+                        crate::engine_logo::role_badge(&saved.config, "toolbar-role", on, cx)
+                    })),
             )
             .dropdown_caret(true)
             .disabled(reason.is_some())
@@ -956,11 +962,17 @@ fn connection_menu(workspace: &Entity<Workspace>, mut menu: PopupMenu, cx: &mut 
         return menu;
     };
     let choices = tab.read(cx).choices(cx);
+    let connections = workspace.read(cx).connections.clone();
     for (id, name, connected) in choices.connections {
+        // AS SYSDBA or SYSOPER, said in the list too (D-168).
+        let role = (connections.read(cx).get(&id))
+            .and_then(|saved| saved.config.role())
+            .map(|role| format!(" · AS {role}"))
+            .unwrap_or_default();
         let label = if connected {
-            name.clone()
+            format!("{name}{role}")
         } else {
-            format!("{name} (not connected)")
+            format!("{name}{role} (not connected)")
         };
         let checked = choices.connection.as_ref() == Some(&id);
         let tab = tab.clone();

@@ -670,6 +670,13 @@ impl MultiRun {
                                     .text_sm()
                                     .child(SharedString::from(config.name.clone())),
                             )
+                            // AS SYSDBA or SYSOPER: asked twice (D-168).
+                            .children(crate::engine_logo::role_badge(
+                                config,
+                                ("multi-role", index),
+                                None,
+                                cx,
+                            ))
                             .when(!notes.is_empty(), |this| {
                                 this.child(
                                     div()

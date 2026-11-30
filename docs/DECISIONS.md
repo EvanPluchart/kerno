@@ -5378,6 +5378,48 @@ mutation named.
   `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
   `browse::select_sql`, `''` matched `IS NULL` where `empty_string_is_null`.
 
+## D-168 — An Oracle connection with a role is seen everywhere and asks like production (K89; 2026-11-30)
+
+The owner's answer to D-166's first open question: a SYSDBA or SYSOPER connection gets a badge wherever it is
+named, and is treated as production. Tested against `kerno-oracle` (SYS AS SYSDBA, SYSTEM without a role).
+
+- **One reading of the option.** `ConnectionConfig::role` (Oracle only, trimmed, upper case, none when empty) is
+  the only reader of `role` outside the driver: the command line's refusal (`cli::run::connect`, D-166) uses it
+  now. `ConnectionConfig::rules` gives the rules a connection runs under, its environment's passed through
+  `EnvironmentRules::with_role`, **the one place** that decides a role asks a write twice
+  (`config::tests::a_role_is_read_once_and_asks_writes_twice`, killed by `with_role` made a no-op).
+- **There was no single place before.** Each surface read `environment(…, &config.environment).rules` itself (the
+  query tab twice, the confirmation dialog, the careful-connection check, test data's caution, a script's binding,
+  multi-run's notes, the command line, MCP). The confirmation dialog only had the environment's id. Now
+  `sql_confirm::Confirmation` carries `role` (all nineteen callers fill it from the connection), and the dialog,
+  the query tab (whether to ask, and its careful mode), test data's caution and `binds_scripts_silently` go
+  through `with_role`. **Left alone, a finding:** `connections::manager::careful` (whether the user's rights are
+  read at connect: not a confirmation; on SYSDBA it would only warn what the badge says), multi-run's notes (the
+  badge is beside them), and `cli::run::write_refusal` and `cli::mcp::needs_naming` (both never see such a
+  connection: it is refused before).
+- **Asks like production, writes only.** A role sets `confirm_writes_twice`: every write is asked twice, with "This
+  connection is AS SYSDBA: every right on this database" and a "Run AS SYSDBA" button. **Decided** (the owner may
+  overrule): production's other rules are not taken: reads are not confirmed (`confirm_execute`), tabs stay in
+  the environment's commit mode, and the environment's colour and title band are not given to the role (the
+  brief: production's warning is not copied). Where the environment asks twice too, the role is named, not the
+  environment. Read-only is unchanged.
+- **Seen.** `engine_logo::role_badge`: the role in the danger token, outlined, with the tooltip "Connected AS
+  SYSDBA: every right on this database, whatever the user's own." Beside the name in the sidebar's row, on its
+  tabs, in the status bar's connection item, in the toolbar's connection picker (its menu says " · AS SYSDBA"), in
+  the multi-run and copy (transfer) pickers. The compares refuse Oracle (D-163), so their pickers were left. On a
+  tinted production status bar, the toolbar's environment wash and the transfer's picked row, the badge takes
+  the surface's text colour, where the danger colour is not checked for contrast.
+- **Never unseen.** The import preview says "It connects AS SYSDBA: every right on this database; its writes are
+  asked twice." on that connection's line (`portability::tests::the_import_plan_says_a_connection_s_role`); the
+  dialog says the role's sentence under the Role menu once one is picked. DBeaver's import leaves Oracle out
+  (D-136's list), so it carries no role.
+- **Tests on the server.** `ui_tests::oracle::a_sysdba_connection_is_named_with_its_role_and_asks_writes_twice`:
+  SYS AS SYSDBA in local; the badge on the row (its tooltip's words), the tab, the status bar and the toolbar; an
+  `INSERT` asks twice, saying why, and the server holds no row after the first yes, one after the second.
+  `without_a_role_nothing_is_badged_or_asked`: SYSTEM without a role inserts unasked; PostgreSQL and MySQL show
+  no badge on any surface.
+- **Unchanged.** The command line and `kerno mcp` refuse such a connection; a URL never sets the role (D-166).
+
 ## D-166 — Review of K89 O4: Oracle in the app, attacked on `kerno-oracle` (2026-11-30)
 
 An adversarial review of D-163 through the app's own paths (GPUI test contexts, the command line's core, the
@@ -5441,6 +5483,9 @@ seen failing under the mutation named.
     keep (a filter is a read); or refuse on careful connections only.
   - *Any user function in the command line or MCP* (`SELECT f(1) FROM dual`) is a read: an autonomous-transaction
     function writes, on 23ai too (D-159's accepted class). `BFILENAME` reads a server file. Left as D-159 says.
+- **The owner's answers (2026-11-30).** SYSDBA: a badge everywhere, and the connection is treated as production
+  (built in D-168). The raw filter's refusal stays on every connection (nothing to build). The external table's
+  log file and user functions were not answered: left as above.
 - **Not tried.** Part 3's values one by one (D-161's round-trips stand; no new type tried), the AI assistant's
   context against a fake endpoint, Copy of a keyless table's rows (read in the code: Copy as INSERT has no
   `ROWID`, Copy as `SELECT … IN` refuses "no column ROWID"), multi-run with an Oracle target, reconnect after

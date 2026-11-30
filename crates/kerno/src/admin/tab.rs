@@ -779,11 +779,11 @@ impl AdminTab {
                 ),
             ),
         };
-        let environment = self
+        let (environment, role) = self
             .connections
             .read(cx)
             .get(&self.target.connection)
-            .map(|saved| saved.config.environment.clone())
+            .map(|saved| (saved.config.environment.clone(), saved.config.role()))
             .unwrap_or_default();
         let view = cx.entity();
         sql_confirm::open(
@@ -795,6 +795,7 @@ impl AdminTab {
                 destructive: signal == Signal::Terminate,
                 connection: self.connection_name(cx),
                 environment,
+                role,
                 writes: true,
             },
             window,

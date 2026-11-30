@@ -761,7 +761,11 @@ impl TransferDialog {
         else {
             return;
         };
-        let (name, environment) = (saved.config.name.clone(), saved.config.environment.clone());
+        let (name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
         let sql = match transfer::statements(&plan, meta.dialect(), &self.existing) {
             Ok(sql) => format!("{};", sql.join(";\n\n")),
             Err(error) => {
@@ -788,6 +792,7 @@ impl TransferDialog {
                 destructive: false,
                 connection: name,
                 environment,
+                role,
                 writes: true,
             },
             window,
@@ -1242,6 +1247,14 @@ impl TransferDialog {
                                     .text_sm()
                                     .child(SharedString::from(config.name.clone())),
                             )
+                            // AS SYSDBA or SYSOPER (D-168); on the picked
+                            // row's wash, in the text colour.
+                            .children(crate::engine_logo::role_badge(
+                                config,
+                                ("transfer-role", index),
+                                picked.then_some(theme.foreground),
+                                cx,
+                            ))
                             .child(Self::muted(details.join(" · "), cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose_target(id.clone(), window, cx)

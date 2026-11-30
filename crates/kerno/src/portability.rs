@@ -949,10 +949,7 @@ impl ImportSetup {
                 .zip(&self.plan.connections)
                 .enumerate()
             {
-                let note = self.rows[index]
-                    .moved
-                    .as_ref()
-                    .map(|(before, after)| format!("Its server changes: {before} → {after}."));
+                let note = connection_note(self.rows[index].moved.as_ref(), &connection.config);
                 items.push(line(
                     ("import-connection", index),
                     connection.config.name.clone(),
@@ -1242,6 +1239,23 @@ impl ImportSetup {
 }
 
 /// `user@host:port` of a connection, and its tunnel's host and jumps.
+/// What the preview says under a connection of the file: its server
+/// changing, and a role it connects with, never set unseen (D-168).
+fn connection_note(moved: Option<&(String, String)>, config: &ConnectionConfig) -> Option<String> {
+    let notes: Vec<String> = [
+        moved.map(|(before, after)| format!("Its server changes: {before} → {after}.")),
+        config.role().map(|role| {
+            format!(
+                "It connects AS {role}: every right on this database; its writes are asked twice."
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 fn server(config: &ConnectionConfig) -> String {
     // A database file (SQLite): its path.
     if config.engine.is_file() {
@@ -1338,6 +1352,27 @@ mod tests {
     use kerno_core::Engine;
 
     use super::*;
+
+    /// D-168: the preview says a role an imported connection connects
+    /// with, beside a server that changes; nothing for one without.
+    #[test]
+    fn the_import_plan_says_a_connection_s_role() {
+        let mut oracle = ConnectionConfig::new(Engine::Oracle);
+        assert_eq!(connection_note(None, &oracle), None);
+        oracle.options.insert("role".into(), "sysdba".into());
+        let note = connection_note(None, &oracle).unwrap();
+        assert!(
+            note.starts_with("It connects AS SYSDBA: every right"),
+            "{note}"
+        );
+        let moved = ("a.example".to_string(), "b.example".to_string());
+        let both = connection_note(Some(&moved), &oracle).unwrap();
+        assert!(
+            both.starts_with("Its server changes: a.example → b.example.")
+                && both.contains("connects AS SYSDBA"),
+            "{both}"
+        );
+    }
 
     /// The four cases of the security review of J15: a saved password goes
     /// by default only to a connection this data directory has, on the

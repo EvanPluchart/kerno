@@ -2352,8 +2352,8 @@ impl DataTab {
             return;
         }
         let saved = self.connections.read(cx).get(&self.target.connection);
-        let environment = saved
-            .map(|saved| saved.config.environment.clone())
+        let (environment, role) = saved
+            .map(|saved| (saved.config.environment.clone(), saved.config.role()))
             .unwrap_or_default();
         let count = self.pending_count(cx);
         let view = cx.entity();
@@ -2381,6 +2381,7 @@ impl DataTab {
                     .any(|change| matches!(change, RowChange::Delete { .. })),
                 connection: self.connection_name(cx),
                 environment,
+                role,
                 writes: true,
             },
             window,

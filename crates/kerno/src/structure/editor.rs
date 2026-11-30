@@ -1020,8 +1020,8 @@ impl TableEditor {
             return;
         }
         let saved = self.connections.read(cx).get(&self.target.connection);
-        let environment = saved
-            .map(|saved| saved.config.environment.clone())
+        let (environment, role) = saved
+            .map(|saved| (saved.config.environment.clone(), saved.config.role()))
             .unwrap_or_default();
         let engine = saved.map_or(Engine::Postgres, |saved| saved.config.engine);
         // What `run_statements` does: one transaction where DDL is
@@ -1061,6 +1061,7 @@ impl TableEditor {
                 destructive,
                 connection: self.connection_name(cx),
                 environment,
+                role,
                 writes: true,
             },
             window,
