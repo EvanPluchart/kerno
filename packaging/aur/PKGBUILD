@@ -1,7 +1,7 @@
 # Maintainer: Evan Pluchart
 
 pkgname=kerno-bin
-pkgver=2026.11.6
+pkgver=2026.11.7
 pkgrel=1
 pkgdesc='Native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, written in Rust with GPUI'
 arch=('x86_64' 'aarch64')
@@ -17,8 +17,8 @@ provides=('kerno')
 conflicts=('kerno')
 source_x86_64=("$url/releases/download/v$pkgver/kerno-$pkgver-linux-x86_64.tar.gz")
 source_aarch64=("$url/releases/download/v$pkgver/kerno-$pkgver-linux-aarch64.tar.gz")
-sha256sums_x86_64=('0c4e925ea9782244f4bb8fe9abf59d7c3d98c5b8fcd147b7ebd5b69b437eaf09')
-sha256sums_aarch64=('95aaae425fe37c981824fd46f8cb4cfdedae35cb8a48b0deeb6c3b1963582063')
+sha256sums_x86_64=('4cd07988062daafc29a5070d691e6a81a0da7c8b71056e20847c52f91709d015')
+sha256sums_aarch64=('0873963f90c3e5641e35b6d5f60f29d8f3c92ef1a95bed546c24f03602124493')
 
 # The tarball is an install prefix under one top folder (scripts/bundle-linux.sh): bin/kerno, the
 # desktop entry in share/applications, the icons in share/icons/hicolor, and the licences, notices
