@@ -564,8 +564,9 @@ impl Dialect for OracleDialect {
 
     /// A function's value from `DUAL`. A pipelined or table function (its
     /// return type a collection: `RoutineInfo::returns`) is read with `SELECT
-    /// * FROM TABLE(f(…))`, which the user writes.
-    fn function_call_sql(&self, routine: &str, values: &str) -> String {
+    /// * FROM TABLE(f(…))`, which the user writes: the return type alone does
+    /// not say whether a function is pipelined (O4 reads its language).
+    fn function_call_sql(&self, routine: &str, values: &str, _returns: Option<&str>) -> String {
         format!("SELECT {routine}({values}) FROM DUAL;\n")
     }
 

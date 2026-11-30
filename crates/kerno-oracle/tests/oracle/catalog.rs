@@ -1181,7 +1181,7 @@ async fn tables_are_created_altered_renamed_and_dropped() {
     assert_eq!(
         one(
             &session,
-            &dialect.function_call_sql("KERNO_TEST.KERNO_TEST_F", "21")
+            &dialect.function_call_sql("KERNO_TEST.KERNO_TEST_F", "21", Some("NUMBER"))
         )
         .await
         .as_deref(),

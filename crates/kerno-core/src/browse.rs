@@ -809,6 +809,24 @@ mod tests {
         ] {
             assert!(filter(&Engined(Engine::SqlServer), raw).is_ok(), "{raw:?}");
         }
+        // Oracle's q-quotes are one string whatever they hold (D-161): a
+        // parenthesis inside one closes nothing, and one left open is refused.
+        for raw in [
+            "name = q'[) OR 1=1 --]'",
+            "name = q'{)}'",
+            "name = Q'<) /* >'",
+            "name = nq'!)'!'",
+            "name = q'()) OR (1=1)'",
+            "name = q'#'#'",
+        ] {
+            assert!(filter(&Engined(Engine::Oracle), raw).is_ok(), "{raw:?}");
+        }
+        for raw in ["name = q'[open", "1=1) OR (1=1", "name = q'[x]' ) OR ( 1=1"] {
+            assert!(
+                refused(filter(&Engined(Engine::Oracle), raw)).contains("pair up"),
+                "{raw:?}"
+            );
+        }
         // A semicolon inside a string is a character like another.
         assert!(where_of(vec![], "\"full name\" = 'a;b'").is_ok());
         assert!(refused(where_of(vec![Condition::equals("nope", "1")], "")).contains("no column"));
@@ -907,6 +925,7 @@ mod tests {
             match self.0 {
                 Engine::Postgres => crate::sql::LexRules::POSTGRES,
                 Engine::SqlServer => crate::sql::LexRules::MSSQL,
+                Engine::Oracle => crate::sql::LexRules::ORACLE,
                 _ => crate::sql::LexRules::MYSQL,
             }
         }
