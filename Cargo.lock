@@ -4468,6 +4468,7 @@ dependencies = [
  "kerno-core",
  "kerno-mssql",
  "kerno-mysql",
+ "kerno-oracle",
  "kerno-postgres",
  "kerno-sqlite",
  "lsp-types",

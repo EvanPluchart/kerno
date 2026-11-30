@@ -1005,6 +1005,9 @@ fn created_object(sql: &str) -> Option<(Option<String>, String, String)> {
             .get(at)
             .is_some_and(|(kind, text)| *kind == TokenKind::Word && text.eq_ignore_ascii_case(word))
     };
+    if is(0, "ALTER") {
+        return compiled_object(&tokens);
+    }
     if !is(0, "CREATE") {
         return None;
     }
@@ -1051,6 +1054,55 @@ fn created_object(sql: &str) -> Option<(Option<String>, String, String)> {
     }
 }
 
+/// The object an `ALTER … COMPILE [BODY]` compiles again (the tree's
+/// Compile, `compile_sql`; D-163), as [`created_object`] gives it.
+fn compiled_object(tokens: &[(TokenKind, &str)]) -> Option<(Option<String>, String, String)> {
+    let word = |at: usize| {
+        tokens
+            .get(at)
+            .filter(|(kind, _)| *kind == TokenKind::Word)
+            .map(|(_, text)| text.to_ascii_uppercase())
+    };
+    let (mut kind, mut at) = (word(1)?, 2);
+    if kind == "MATERIALIZED" && word(2).as_deref() == Some("VIEW") {
+        (kind, at) = ("MATERIALIZED VIEW".into(), 3);
+    }
+    let kinds = [
+        "VIEW",
+        "MATERIALIZED VIEW",
+        "PROCEDURE",
+        "FUNCTION",
+        "PACKAGE",
+        "TRIGGER",
+        "TYPE",
+        "SYNONYM",
+    ];
+    if !kinds.contains(&kind.as_str()) {
+        return None;
+    }
+    let name = |at: usize| -> Option<String> {
+        let (token, text) = tokens.get(at)?;
+        match token {
+            TokenKind::QuotedIdent => Some(text.trim_matches('"').to_string()),
+            TokenKind::Word => Some(text.to_uppercase()),
+            _ => None,
+        }
+    };
+    let first = name(at)?;
+    let (owner, name, after) = match tokens.get(at + 1) {
+        Some((TokenKind::Punct, ".")) => (Some(first), name(at + 2)?, at + 3),
+        _ => (None, first, at + 1),
+    };
+    if word(after).as_deref() != Some("COMPILE") {
+        return None;
+    }
+    let kind = match word(after + 1).as_deref() {
+        Some("BODY") => format!("{kind} BODY"),
+        _ => kind,
+    };
+    Some((owner, name, kind))
+}
+
 /// The compile errors of what a PL/SQL `CREATE` made, as notices: Oracle
 /// says only "created with compilation errors", and the driver's
 /// `last_warning` is never cleared (K89), so `ALL_ERRORS` is read.
@@ -1091,9 +1143,12 @@ fn compile_errors(conn: &Connection, sql: &str) -> Result<Vec<Notice>> {
             Notice {
                 severity: "WARNING".into(),
                 message: format!(
-                    "{} {name} was created with compilation errors: it cannot run until they are \
-                     fixed.",
-                    kind.to_lowercase()
+                    "{} {name} {} with compilation errors: it cannot run until they are fixed.",
+                    kind.to_lowercase(),
+                    match is_alter(sql) {
+                        true => "still compiles",
+                        false => "was created",
+                    }
                 ),
                 code: None,
                 detail: None,
@@ -1101,6 +1156,13 @@ fn compile_errors(conn: &Connection, sql: &str) -> Result<Vec<Notice>> {
         );
     }
     Ok(notices)
+}
+
+/// Whether `sql` is an `ALTER` (a compile, [`compiled_object`]).
+fn is_alter(sql: &str) -> bool {
+    (lex(sql, LexRules::ORACLE).into_iter())
+        .find(|token| !token.kind.is_trivia())
+        .is_some_and(|token| sql[token.range].eq_ignore_ascii_case("ALTER"))
 }
 
 /// Whether `sql` begins a transaction of its own (`SET TRANSACTION`).
@@ -1228,7 +1290,7 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         other => other,
     };
     let compiled = match &outcome {
-        Ok(()) if kerno_core::sql::split::is_plsql_unit(sql, LexRules::ORACLE) => {
+        Ok(()) if kerno_core::sql::split::is_plsql_unit(sql, LexRules::ORACLE) || is_alter(sql) => {
             guarded(slot, |link| compile_errors(&link.conn, sql)).unwrap_or_default()
         }
         _ => Vec::new(),
@@ -1810,6 +1872,22 @@ mod tests {
             Some((None, "MixedCase".into(), "PROCEDURE".into()))
         );
         assert_eq!(created_object("create table t (a number)"), None);
+        // The tree's Compile (D-163).
+        let compiled = created_object;
+        assert_eq!(
+            compiled("ALTER PACKAGE \"KERNO_TEST\".\"Pkg\" COMPILE BODY"),
+            Some((
+                Some("KERNO_TEST".into()),
+                "Pkg".into(),
+                "PACKAGE BODY".into()
+            ))
+        );
+        assert_eq!(
+            compiled("ALTER MATERIALIZED VIEW v COMPILE"),
+            Some((None, "V".into(), "MATERIALIZED VIEW".into()))
+        );
+        assert_eq!(compiled("ALTER TABLE t ADD c NUMBER"), None);
+        assert_eq!(compiled("ALTER VIEW v READ ONLY"), None);
         assert_eq!(created_object("begin null; end;"), None);
         assert!(begins("  set transaction read write"));
         assert!(!begins("set role all"));

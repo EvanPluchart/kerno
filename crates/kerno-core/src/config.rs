@@ -27,8 +27,8 @@ pub enum Engine {
     /// Microsoft SQL Server, offered as a preview (K88, D-154, D-158).
     #[serde(rename = "sqlserver")]
     SqlServer,
-    /// Oracle Database, 12c and later. Not offered yet: it is not in
-    /// [`Engine::ALL`] until the app shows it (K89, D-155).
+    /// Oracle Database, 12c and later, offered as a preview (K89, D-155,
+    /// D-163).
     Oracle,
 }
 
@@ -36,12 +36,13 @@ impl Engine {
     /// Every engine offered to the user, in the order the engine picker
     /// shows them. An engine left out exists for its driver and tests only:
     /// no connection URL or imported file opens one ([`Engine::is_offered`]).
-    pub const ALL: [Engine; 5] = [
+    pub const ALL: [Engine; 6] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
         Engine::Sqlite,
         Engine::SqlServer,
+        Engine::Oracle,
     ];
 
     /// Name shown to the user.
@@ -57,7 +58,7 @@ impl Engine {
     }
 
     /// Whether the user can make a connection of this engine: it is in
-    /// [`Engine::ALL`]. Oracle is not yet (K89, D-155).
+    /// [`Engine::ALL`].
     pub fn is_offered(self) -> bool {
         Self::ALL.contains(&self)
     }
@@ -1611,13 +1612,18 @@ pub struct ParsedUrl {
 }
 
 /// Parses `postgres://`, `postgresql://`, `mysql://`, `mariadb://`,
-/// `sqlserver://` and `mssql://` URLs.
+/// `sqlserver://`, `mssql://` and `oracle://` URLs, and Oracle's own
+/// connect strings ([`parse_oracle_connect_string`]).
 pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
+    if let Some(parsed) = parse_oracle_connect_string(input.trim()) {
+        return parsed;
+    }
     let bad = |why: &str| Error::Config(format!("not a connection URL: {why}"));
     let url = url::Url::parse(input.trim()).map_err(|e| bad(&e.to_string()))?;
     let engine = Engine::from_url_scheme(url.scheme()).ok_or_else(|| {
         bad(&format!(
-            "unknown scheme \"{}\" (expected postgres, postgresql, mysql, mariadb, sqlserver or mssql)",
+            "unknown scheme \"{}\" (expected postgres, postgresql, mysql, mariadb, sqlserver, \
+             mssql or oracle)",
             url.scheme()
         ))
     })?;
@@ -1682,16 +1688,216 @@ pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
     })
 }
 
+/// Oracle's own connect strings, read into the dialog's fields (K89, D-163):
+/// a JDBC thin URL (`jdbc:oracle:thin:@//host:port/service`,
+/// `jdbc:oracle:thin:@host:port/service`, `jdbc:oracle:thin:@host:port:SID`)
+/// and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`,
+/// alone or after `jdbc:oracle:thin:@`). `None` when the text is neither.
+/// Kerno never hands such a string to the driver as it is: it connects
+/// through its own relay (Stop) or an SSH tunnel's entrance, so what it
+/// cannot map onto host, port and service or SID (several addresses, a
+/// failover list, a key it does not know) is refused in words, and so is a
+/// password in the string (a JDBC `user/password@`), which belongs in its
+/// field.
+pub fn parse_oracle_connect_string(input: &str) -> Option<Result<ParsedUrl>> {
+    const JDBC: &str = "jdbc:oracle:thin:";
+    let lower = input.to_ascii_lowercase();
+    let rest = if lower.starts_with(JDBC) {
+        &input[JDBC.len()..]
+    } else if input.starts_with('(') {
+        return Some(parse_descriptor(input));
+    } else {
+        return None;
+    };
+    let refuse = |why: &str| {
+        Some(Err(Error::Config(format!(
+            "not an Oracle connect string: {why}"
+        ))))
+    };
+    let Some(at) = rest.find('@') else {
+        return refuse("a JDBC URL names its server after “@”");
+    };
+    let (who, target) = (&rest[..at], rest[at + 1..].trim());
+    if !who.is_empty() {
+        return refuse(
+            "the user and password go in their own fields, not in the JDBC URL: paste \
+             what follows “@”",
+        );
+    }
+    if target.starts_with('(') {
+        return Some(parse_descriptor(target));
+    }
+    let target = target.strip_prefix("//").unwrap_or(target);
+    let (address, service) = match target.split_once('/') {
+        Some((address, service)) => (address, Some(service)),
+        None => (target, None),
+    };
+    // `host:port:SID` (the old form) or `host:port/service`.
+    let mut parts = address.rsplitn(3, ':').collect::<Vec<_>>();
+    parts.reverse();
+    let (host, port, sid) = match (parts.as_slice(), service) {
+        ([host, port], Some(_)) => (*host, Some(*port), None),
+        ([host], Some(_)) => (*host, None, None),
+        ([host, port, sid], None) => (*host, Some(*port), Some(*sid)),
+        _ => {
+            return refuse(
+                "write it as @//host:port/service or @host:port:SID (a tnsnames.ora alias is \
+                 not read: give the host, port and service)",
+            );
+        }
+    };
+    let port = match port.map(str::parse::<u16>) {
+        Some(Ok(port)) => Some(port),
+        Some(Err(_)) => return refuse("the port is not a number"),
+        None => None,
+    };
+    let mut options = BTreeMap::new();
+    if let Some(sid) = sid.filter(|sid| !sid.is_empty()) {
+        options.insert("sid".to_string(), sid.to_string());
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return refuse("the host is missing");
+    }
+    // Easy Connect's `?options` and `:server` suffixes are the driver's own.
+    let service = service.map(|service| service.split(['?', ':']).next().unwrap_or_default());
+    Some(Ok(ParsedUrl {
+        engine: Engine::Oracle,
+        host: Some(host.to_string()),
+        port,
+        user: None,
+        password: None,
+        database: service.filter(|s| !s.is_empty()).map(str::to_string),
+        tls_mode: None,
+        options,
+    }))
+}
+
+/// A connect descriptor's address and target. Only the keys that map onto
+/// the dialog's fields, and those that change nothing Kerno does, are read.
+fn parse_descriptor(text: &str) -> Result<ParsedUrl> {
+    let refuse = |why: String| {
+        Error::Config(format!(
+            "this connect descriptor cannot be used as it is: {why}. Kerno connects to one \
+             address through its own relay (for Stop) or an SSH tunnel; fill host, port and \
+             the service name or SID instead"
+        ))
+    };
+    // (KEY=VALUE) pairs with their path, outermost first.
+    let mut path: Vec<String> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut key = String::new();
+    let mut value: Option<String> = None;
+    for c in text.trim().chars() {
+        match c {
+            '(' => {
+                if let Some(value) = value.take().filter(|v| !v.trim().is_empty()) {
+                    return Err(refuse(format!("“{}” has a value and a list", value.trim())));
+                }
+                key.clear();
+                path.push(String::new());
+            }
+            '=' if value.is_none() => {
+                if let Some(last) = path.last_mut() {
+                    *last = key.trim().to_ascii_uppercase();
+                }
+                value = Some(String::new());
+            }
+            ')' => {
+                let name = path
+                    .pop()
+                    .ok_or_else(|| refuse("its brackets do not pair".into()))?;
+                if let Some(value) = value.take().filter(|v| !v.trim().is_empty()) {
+                    let mut full = path.clone();
+                    full.push(name);
+                    pairs.push((full.join("/"), value.trim().to_string()));
+                }
+            }
+            _ => match &mut value {
+                Some(value) => value.push(c),
+                None => key.push(c),
+            },
+        }
+    }
+    if !path.is_empty() {
+        return Err(refuse("its brackets do not pair".into()));
+    }
+    let (mut host, mut port, mut protocol, mut service, mut sid) = (None, None, None, None, None);
+    let mut addresses = 0;
+    for (key, value) in pairs {
+        let leaf = key.rsplit('/').next().unwrap_or_default();
+        let set = |slot: &mut Option<String>| match slot.replace(value.clone()) {
+            None => Ok(()),
+            Some(_) => Err(refuse(format!(
+                "it names more than one {}",
+                leaf.to_lowercase()
+            ))),
+        };
+        match leaf {
+            "HOST" => {
+                addresses += 1;
+                if addresses > 1 {
+                    return Err(refuse(
+                        "it names several addresses (a failover or load-balancing list)".into(),
+                    ));
+                }
+                set(&mut host)?;
+            }
+            "PORT" => set(&mut port)?,
+            "PROTOCOL" => set(&mut protocol)?,
+            "SERVICE_NAME" => set(&mut service)?,
+            "SID" => set(&mut sid)?,
+            // What Kerno writes itself, or what changes nothing it does.
+            "RETRY_DELAY"
+            | "RETRY_COUNT"
+            | "CONNECT_TIMEOUT"
+            | "TRANSPORT_CONNECT_TIMEOUT"
+            | "SERVER" => {}
+            other => return Err(refuse(format!("Kerno does not read its {other}"))),
+        }
+    }
+    let host = host.ok_or_else(|| refuse("it names no HOST".into()))?;
+    let port = match port {
+        Some(port) => Some(
+            port.parse::<u16>()
+                .map_err(|_| refuse("its PORT is not a number".into()))?,
+        ),
+        None => None,
+    };
+    let tls_mode = match protocol.as_deref().map(str::to_ascii_uppercase).as_deref() {
+        None | Some("TCP") => None,
+        // Oracle's driver checks the certificate and the name on TCPS.
+        Some("TCPS") => Some(TlsMode::VerifyFull),
+        Some(other) => return Err(refuse(format!("its PROTOCOL is {other}, not TCP or TCPS"))),
+    };
+    if service.is_some() && sid.is_some() {
+        return Err(refuse("it names both a SERVICE_NAME and a SID".into()));
+    }
+    let mut options = BTreeMap::new();
+    if let Some(sid) = sid {
+        options.insert("sid".to_string(), sid);
+    }
+    Ok(ParsedUrl {
+        engine: Engine::Oracle,
+        host: Some(host),
+        port,
+        user: None,
+        password: None,
+        database: service,
+        tls_mode,
+        options,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Oracle (K89, D-155): known to the core and its driver, offered by no
-    /// door: the engine picker (`Engine::ALL`), a URL (`kerno <url>`, the
-    /// dialog's paste), a connection's check (the form, the export, the
-    /// import); the command line and MCP refuse a saved one (`cli::run`).
+    /// Oracle (K89, D-155, D-163): offered as a preview; `oracle://` URLs,
+    /// JDBC thin URLs and connect descriptors open it, read into the
+    /// dialog's fields; what Kerno cannot map is refused in words.
     #[test]
-    fn oracle_is_known_but_not_offered_yet() {
+    fn oracle_is_offered_and_its_connect_strings_open_it() {
         let ora = Engine::Oracle;
         assert_eq!(serde_json::to_string(&ora).unwrap(), "\"oracle\"");
         assert_eq!(serde_json::from_str::<Engine>("\"oracle\"").unwrap(), ora);
@@ -1699,29 +1905,114 @@ mod tests {
         assert_eq!((ora.default_port(), ora.default_user()), (1521, ""));
         assert!(!ora.is_file() && ora.has_comments());
         assert_eq!(Engine::from_url_scheme("oracle"), Some(ora));
-        assert!(!Engine::ALL.contains(&ora) && !ora.is_offered());
-        let refused = parse_connection_url("oracle://kerno@db.example:1521/FREEPDB1").unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("Oracle connections are not available"),
-            "{refused}"
+        assert!(Engine::ALL.contains(&ora) && ora.is_offered());
+        type Target = (
+            String,
+            Option<u16>,
+            Option<String>,
+            Option<String>,
+            Option<TlsMode>,
+        );
+        let target = |text: &str| -> Target {
+            let parsed = parse_connection_url(text).unwrap();
+            assert_eq!(parsed.engine, ora, "{text}");
+            (
+                parsed.host.unwrap_or_default(),
+                parsed.port,
+                parsed.database,
+                parsed.options.get("sid").cloned(),
+                parsed.tls_mode,
+            )
+        };
+        let host = || "db.example".to_string();
+        let service = |port| (host(), port, Some("FREEPDB1".to_string()), None, None);
+        let sid = |tls| (host(), Some(1521), None, Some("FREE".to_string()), tls);
+        assert_eq!(
+            target("oracle://kerno@db.example:1521/FREEPDB1"),
+            service(Some(1521))
+        );
+        assert_eq!(
+            target("jdbc:oracle:thin:@//db.example:1521/FREEPDB1"),
+            service(Some(1521))
+        );
+        assert_eq!(
+            target("JDBC:Oracle:Thin:@db.example:1521/FREEPDB1"),
+            service(Some(1521))
+        );
+        assert_eq!(
+            target("jdbc:oracle:thin:@db.example/FREEPDB1"),
+            service(None)
+        );
+        assert_eq!(target("jdbc:oracle:thin:@db.example:1521:FREE"), sid(None));
+        assert_eq!(target("oracle://kerno@db.example:1521?sid=FREE"), sid(None));
+        let descriptor = "(DESCRIPTION=(RETRY_COUNT=3)(ADDRESS_LIST=(ADDRESS=(PROTOCOL=tcp)\
+                          (HOST=db.example)(PORT=1521)))(CONNECT_DATA=(SERVER=DEDICATED)\
+                          (SERVICE_NAME=FREEPDB1)))";
+        assert_eq!(target(descriptor), service(Some(1521)));
+        assert_eq!(
+            target(&format!("jdbc:oracle:thin:@{descriptor}")),
+            service(Some(1521))
+        );
+        assert_eq!(
+            target(
+                "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db.example)(PORT=1521))\
+                 (CONNECT_DATA=(SID=FREE)))"
+            ),
+            sid(Some(TlsMode::VerifyFull))
+        );
+        // What Kerno cannot hand its relay or a tunnel is refused in words.
+        for (text, words) in [
+            (
+                "jdbc:oracle:thin:kerno/secret@//db.example:1521/FREEPDB1",
+                "own fields",
+            ),
+            ("jdbc:oracle:thin:@MYALIAS", "tnsnames.ora"),
+            ("jdbc:oracle:thin:@db.example:x/FREEPDB1", "not a number"),
+            (
+                "(DESCRIPTION=(ADDRESS=(HOST=a)(PORT=1))(ADDRESS=(HOST=b)(PORT=1))\
+                 (CONNECT_DATA=(SERVICE_NAME=s)))",
+                "several addresses",
+            ),
+            (
+                "(DESCRIPTION=(FAILOVER=on)(ADDRESS=(HOST=a))(CONNECT_DATA=(SID=x)))",
+                "FAILOVER",
+            ),
+            (
+                "(DESCRIPTION=(ADDRESS=(PROTOCOL=IPC)(HOST=a))(CONNECT_DATA=(SID=x)))",
+                "IPC",
+            ),
+            (
+                "(DESCRIPTION=(ADDRESS=(HOST=a))(CONNECT_DATA=(SID=x)(SERVICE_NAME=s)))",
+                "both",
+            ),
+            (
+                "(DESCRIPTION=(ADDRESS=(HOST=a)(CONNECT_DATA=(SID=x))",
+                "do not pair",
+            ),
+        ] {
+            let refused = parse_connection_url(text).unwrap_err().to_string();
+            assert!(refused.contains(words), "{text}: {refused}");
+            assert!(!refused.contains("secret"), "{refused}");
+        }
+        // A string handed to the running Kerno never holds a password.
+        assert_eq!(
+            crate::instance::without_password("jdbc:oracle:thin:@db.example:1521:FREE").as_deref(),
+            Some("jdbc:oracle:thin:@db.example:1521:FREE")
+        );
+        assert_eq!(
+            crate::instance::without_password("jdbc:oracle:thin:a/secret@db.example:1521:FREE"),
+            None
         );
         let config = ConnectionConfig {
             host: "db.example".into(),
             user: "kerno".into(),
+            database: Some("FREEPDB1".into()),
             ..ConnectionConfig::new(ora)
         };
-        assert!(config.validate().is_err());
-        assert!(export_connections(std::slice::from_ref(&config)).is_err());
-        let offered = ConnectionConfig {
-            engine: Engine::Postgres,
-            ..config
-        };
-        let file = export_connections(&[offered]).unwrap();
-        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"oracle\"");
-        let refused = import_connections(&file).unwrap_err();
-        assert!(refused.to_string().contains("not available"), "{refused}");
+        config.validate().unwrap();
+        let file = export_connections(std::slice::from_ref(&config)).unwrap();
+        assert!(file.contains("\"engine\": \"oracle\""), "{file}");
+        assert_eq!(import_connections(&file).unwrap()[0].engine, ora);
     }
 
     #[test]

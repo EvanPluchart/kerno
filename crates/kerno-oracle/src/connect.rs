@@ -15,18 +15,21 @@ use crate::relay::Relay;
 /// Default time allowed for the connection to be established.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The connection's own options: `connect_timeout` (seconds) and `sid` (a
-/// SID to connect to instead of the database field's service name).
+/// The connection's own options: `connect_timeout` (seconds), `sid` (a
+/// SID to connect to instead of the database field's service name) and
+/// `role` (`sysdba` or `sysoper`: an administrative connection, D-163).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
     pub timeout: Duration,
     pub sid: Option<String>,
+    pub auth_mode: Option<u8>,
 }
 
 pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
     let mut options = Options {
         timeout: DEFAULT_CONNECT_TIMEOUT,
         sid: None,
+        auth_mode: None,
     };
     for (key, value) in &params.options {
         match key.as_str() {
@@ -39,9 +42,22 @@ pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
                 options.timeout = Duration::from_secs(seconds.max(1));
             }
             "sid" => options.sid = Some(value.trim().to_string()).filter(|sid| !sid.is_empty()),
+            "role" => {
+                options.auth_mode = match value.trim().to_ascii_lowercase().as_str() {
+                    "" => None,
+                    "sysdba" => Some(oracledb::AUTH_MODE_SYSDBA),
+                    "sysoper" => Some(oracledb::AUTH_MODE_SYSOPER),
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "the role \"{value}\" is not one Kerno connects with (SYSDBA or SYSOPER)"
+                        )));
+                    }
+                }
+            }
             _ => {
                 return Err(Error::Config(format!(
-                    "\"{key}\" is not an option of Oracle connections (only connect_timeout and sid)"
+                    "\"{key}\" is not an option of Oracle connections (only connect_timeout, sid \
+                     and role)"
                 )));
             }
         }
@@ -215,6 +231,9 @@ pub(crate) fn open_direct(
         .map_err(|error| Error::Config(error.to_string()))?
         .set_transport_connect_timeout(Some(options.timeout))
         .set_driver_name("kerno");
+    if let Some(mode) = options.auth_mode {
+        config = config.set_auth_mode(mode);
+    }
     // The wallet folder lives while the driver connects: it reads it then.
     let folder = match wallet(params)? {
         Some(pem) => Some(PrivateFolder::holding(&pem)?),

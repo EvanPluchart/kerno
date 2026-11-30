@@ -88,6 +88,7 @@ mod multi_run;
 mod mysql_folder;
 mod open_url;
 mod openssh;
+mod oracle;
 // A fake `aws` script (`kerno_core::testing::fake_aws`): Unix only (K64).
 #[cfg(unix)]
 mod password_sources;
@@ -162,7 +163,8 @@ fn open(cx: &mut TestAppContext, storage: Arc<Storage>) -> Fixture {
             .with(kerno_postgres::PostgresDriver)
             .with(kerno_mysql::MysqlDriver)
             .with(kerno_sqlite::SqliteDriver)
-            .with(kerno_mssql::MssqlDriver);
+            .with(kerno_mssql::MssqlDriver)
+            .with(kerno_oracle::OracleDriver);
         // No user known_hosts: tests never read the developer's SSH files.
         let connections = cx.new(|_| Connections::new(saved, drivers, None));
         let tabs = storage.tabs().unwrap();
@@ -1985,7 +1987,8 @@ fn on_database(engine: Engine, database: Option<&str>, sql: &str) -> String {
                 Engine::Postgres => kerno_postgres::PostgresDriver.connect(&params).await,
                 Engine::MySql | Engine::MariaDb => kerno_mysql::MysqlDriver.connect(&params).await,
                 Engine::SqlServer => kerno_mssql::MssqlDriver.connect(&params).await,
-                kerno_core::Engine::Sqlite | kerno_core::Engine::Oracle => {
+                Engine::Oracle => kerno_oracle::OracleDriver.connect(&params).await,
+                kerno_core::Engine::Sqlite => {
                     unreachable!("these tests run on servers")
                 }
             }
@@ -2015,7 +2018,16 @@ fn on_database(engine: Engine, database: Option<&str>, sql: &str) -> String {
                      OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t \
                      WHERE s.is_user_process = 1 AND s.session_id <> @@SPID",
                 ),
-                kerno_core::Engine::Sqlite | kerno_core::Engine::Oracle => {
+                // Oracle waits for a row lock as long as it is held: only
+                // DDL has a timeout of its own (D-163).
+                Engine::Oracle => (
+                    "ALTER SESSION SET DDL_LOCK_TIMEOUT = 15",
+                    "SELECT LISTAGG(s.sid || ' | ' || s.username || ' | ' || s.status || ' | ' \
+                     || SUBSTR(q.sql_text, 1, 120), CHR(10)) FROM v$session s \
+                     LEFT JOIN v$sql q ON q.sql_id = s.sql_id AND q.child_number = 0 \
+                     WHERE s.type = 'USER' AND s.sid <> SYS_CONTEXT('USERENV', 'SID')",
+                ),
+                kerno_core::Engine::Sqlite => {
                     unreachable!("these tests run on servers")
                 }
             };
@@ -2085,7 +2097,12 @@ fn running_on_server(engine: Engine, marker: &str) -> bool {
              CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
              WHERE t.text LIKE '%{marker}%' AND r.session_id <> @@SPID"
         ),
-        kerno_core::Engine::Sqlite | kerno_core::Engine::Oracle => {
+        Engine::Oracle => format!(
+            "SELECT count(*) FROM v$session s JOIN v$sql q ON q.sql_id = s.sql_id \
+             WHERE s.status = 'ACTIVE' AND q.sql_text LIKE '%{marker}%' \
+             AND s.sid <> SYS_CONTEXT('USERENV', 'SID')"
+        ),
+        kerno_core::Engine::Sqlite => {
             unreachable!("these tests run on servers")
         }
     };
@@ -7552,7 +7569,8 @@ impl Sleeper {
                         kerno_mysql::MysqlDriver.connect(&params).await
                     }
                     Engine::SqlServer => kerno_mssql::MssqlDriver.connect(&params).await,
-                    kerno_core::Engine::Sqlite | kerno_core::Engine::Oracle => {
+                    Engine::Oracle => kerno_oracle::OracleDriver.connect(&params).await,
+                    kerno_core::Engine::Sqlite => {
                         unreachable!("these tests run on servers")
                     }
                 }

@@ -108,6 +108,11 @@ pub fn redact_url(input: &str) -> String {
 /// checked (Windows' pipe, K64, D-131): the running Kerno asks for the
 /// password when it connects. `None` when the text is not a URL.
 pub fn without_password(input: &str) -> Option<String> {
+    // An Oracle connect string that reads holds no password: it is refused
+    // there (D-163).
+    if let Some(parsed) = crate::config::parse_oracle_connect_string(input.trim()) {
+        return parsed.ok().map(|_| input.trim().to_string());
+    }
     let mut url = url::Url::parse(input.trim()).ok()?;
     if url.password().is_some() {
         url.set_password(None).ok()?;

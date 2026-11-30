@@ -181,6 +181,50 @@ fn rights_found(found: &kerno_core::Result<Option<Option<String>>>) -> Option<Lo
     })
 }
 
+/// What a careful connection's check says (D-158, D-160, D-163), for the
+/// connection `name` of `engine`, whose `who` ("login", "user") was read in
+/// `database`; `session_too` when the server has a read-only session (Oracle
+/// 23ai), `failed` the error of a check that could not run.
+fn rights_message(
+    (name, engine, who, database): (&str, &str, &str, &str),
+    rights: &LoginRights,
+    session_too: bool,
+    failed: Option<&str>,
+) -> String {
+    match (rights, session_too) {
+        (LoginRights::Writes(right), false) => format!(
+            "{name}: in database “{database}”, this {engine} {who} can write (it {right}). \
+             {engine} has no read-only session: Kerno refuses what it reads as a write, but a \
+             function or procedure of the database can still write. Connect with a {who} that \
+             may only read."
+        ),
+        (LoginRights::Writes(right), true) => format!(
+            "{name}: in database “{database}”, this {engine} {who} can write (it {right}). \
+             Kerno refuses what it reads as a write and the session is read-only on the server, \
+             but a function of the database can still write, sequences still move and the \
+             network can still be reached. Connect with a read-only {who} or one without write \
+             privileges."
+        ),
+        (LoginRights::Unknown, _) => format!(
+            "{name}: Kerno could not check what this {engine} {who} may write in database \
+             “{database}”{}. {}",
+            match failed {
+                Some(error) => format!(" ({error})"),
+                None => " (the server's answer was not one Kerno knows)".into(),
+            },
+            match session_too {
+                false => format!(
+                    "{engine} has no read-only session: the {who}'s rights are the real limit."
+                ),
+                true => format!(
+                    "The read-only session stops less than it says: the {who}'s rights are the \
+                     real limit."
+                ),
+            }
+        ),
+    }
+}
+
 /// The live half of a connection.
 #[derive(Default)]
 struct Runtime {
@@ -1140,6 +1184,15 @@ impl Connections {
         }
         let (id, name) = (id.to_string(), config.name.clone());
         let engine = config.engine.label();
+        // Oracle 23ai has a read-only session, which still lets a database's
+        // own code write, a sequence move, the network be reached (D-159);
+        // before 23ai, as SQL Server, it has none (D-163). Oracle logs in
+        // users, SQL Server logins.
+        let session_too = session.dialect().read_only_session_sql().is_some();
+        let who = match config.engine {
+            Engine::SqlServer => "login",
+            _ => "user",
+        };
         let reading = bridge::spawn(cx, async move {
             let collected = kerno_core::exec::collect(session, sql).await?;
             Ok::<_, Error>(
@@ -1167,23 +1220,13 @@ impl Connections {
                 }
                 runtime.rights.insert(at, kept);
             });
-            let message = match rights {
-                LoginRights::Writes(right) => format!(
-                    "{name}: in database “{database}”, this {engine} login can write (it \
-                     {right}). {engine} has no read-only session: Kerno refuses what it reads \
-                     as a write, but a function or procedure of the database can still write. \
-                     Connect with a login that may only read."
-                ),
-                LoginRights::Unknown => format!(
-                    "{name}: Kerno could not check what this {engine} login may write in \
-                     database “{database}”{}. {engine} has no read-only session: the login's \
-                     rights are the real limit.",
-                    match &found {
-                        Err(error) => format!(" ({error})"),
-                        Ok(_) => " (the server's answer was not one Kerno knows)".into(),
-                    }
-                ),
-            };
+            let failed = found.as_ref().err().map(ToString::to_string);
+            let message = rights_message(
+                (&name, engine, who, &database),
+                &rights,
+                session_too,
+                failed.as_deref(),
+            );
             let _ = this.update(cx, |_, cx| cx.emit(ConnectionsEvent::Warned { message }));
         })
         .detach();
@@ -1669,5 +1712,65 @@ mod tests {
                 "{found:?}"
             );
         }
+        // Oracle's answers are rights in the words the app takes (D-163).
+        for right in [
+            "has the privilege CREATE TABLE",
+            "has the privilege INSERT ANY TABLE on schema SHOP",
+            "may INSERT rows of SHOP.AUDIT_LOG",
+            "has tables of its own",
+        ] {
+            assert_eq!(
+                rights_found(&answer(Some(right))),
+                Some(LoginRights::Writes(right.into()))
+            );
+        }
+    }
+
+    /// D-163: SQL Server's words are as they were, byte for byte; Oracle
+    /// 23ai's say that its read-only session stops less than it sounds.
+    /// Mutation: the 23ai branch saying "has no read-only session".
+    #[test]
+    fn the_rights_warning_says_what_the_server_has() {
+        let writes = LoginRights::Writes("is a member of db_owner".into());
+        assert_eq!(
+            rights_message(("ms", "SQL Server", "login", "kerno"), &writes, false, None),
+            "ms: in database “kerno”, this SQL Server login can write (it is a member of \
+             db_owner). SQL Server has no read-only session: Kerno refuses what it reads as a \
+             write, but a function or procedure of the database can still write. Connect with a \
+             login that may only read."
+        );
+        assert_eq!(
+            rights_message(
+                ("ms", "SQL Server", "login", "kerno"),
+                &LoginRights::Unknown,
+                false,
+                Some("gone")
+            ),
+            "ms: Kerno could not check what this SQL Server login may write in database \
+             “kerno” (gone). SQL Server has no read-only session: the login's rights are the \
+             real limit."
+        );
+        let oracle = rights_message(
+            ("ora", "Oracle", "user", "FREEPDB1"),
+            &LoginRights::Writes("has the privilege CREATE TABLE".into()),
+            true,
+            None,
+        );
+        assert!(
+            oracle.contains("this Oracle user can write (it has the privilege"),
+            "{oracle}"
+        );
+        assert!(oracle.contains("sequences still move"), "{oracle}");
+        assert!(!oracle.contains("no read-only session"), "{oracle}");
+        let before_23 = rights_message(
+            ("ora", "Oracle", "user", "ORCL"),
+            &LoginRights::Writes("has tables of its own".into()),
+            false,
+            None,
+        );
+        assert!(
+            before_23.contains("Oracle has no read-only session"),
+            "{before_23}"
+        );
     }
 }

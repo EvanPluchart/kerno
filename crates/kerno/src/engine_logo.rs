@@ -147,8 +147,7 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         // No logo: Microsoft allows none (M13 Y8, D-158). The neutral glyph
         // of every engine without one, a plain cylinder in the text colour.
         Engine::SqlServer => neutral_glyph(size, cx),
-        // O4: Oracle allows none either (Y8); the same glyph. The engine is
-        // not offered yet (K89).
+        // Oracle allows none either (Y8, D-163); the same glyph.
         Engine::Oracle => neutral_glyph(size, cx),
     }
 }
@@ -167,7 +166,7 @@ pub fn neutral_glyph(size: Pixels, cx: &App) -> AnyElement {
 /// Whether `engine` is offered as a preview: part of what a user expects
 /// of it is still to come, and the engine picker says so (D-158).
 pub fn is_preview(engine: Engine) -> bool {
-    matches!(engine, Engine::SqlServer)
+    matches!(engine, Engine::SqlServer | Engine::Oracle)
 }
 
 fn mark(path: &'static str, size: Pixels, cx: &App) -> AnyElement {

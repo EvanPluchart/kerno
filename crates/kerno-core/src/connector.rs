@@ -268,12 +268,7 @@ impl Connector {
             .as_deref()
             .map(str::trim)
             .filter(|schema| !schema.is_empty() && session.dialect().has_schemas())
-            .map(|schema| {
-                format!(
-                    "SET search_path TO {}, public",
-                    session.dialect().quote_ident(schema)
-                )
-            });
+            .and_then(|schema| session.dialect().working_schema_sql(schema));
         // The default schema is a setting the user chose, never ignored.
         if let Some(sql) = schema {
             exec::collect(session.clone(), sql.as_str())

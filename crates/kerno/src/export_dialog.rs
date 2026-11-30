@@ -620,15 +620,12 @@ async fn run(
             }
             Source::Query { sql } => {
                 // The statement ran in the tab's schema; so does its export.
-                // T-SQL has none (D-158).
-                if let Some(schema) = schema.filter(|schema| {
-                    session.dialect().has_schemas()
-                        && session.dialect().schema_path_sql(schema).is_some()
-                }) {
-                    let entering = format!(
-                        "SET search_path TO {}, public",
-                        session.dialect().quote_ident(&schema)
-                    );
+                // T-SQL has none (D-158); Oracle's is its own statement
+                // (D-163: PostgreSQL's was sent to it).
+                let entering = schema
+                    .filter(|_| session.dialect().has_schemas())
+                    .and_then(|schema| session.dialect().working_schema_sql(&schema));
+                if let Some(entering) = entering {
                     exec::collect(session.clone(), entering).await?;
                 }
                 sql

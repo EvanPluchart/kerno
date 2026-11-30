@@ -596,6 +596,11 @@ impl Dialect for OracleDialect {
         ))
     }
 
+    /// A tab's schema is the session's `CURRENT_SCHEMA` (D-163).
+    fn working_schema_sql(&self, schema: &str) -> Option<String> {
+        self.schema_path_sql(schema)
+    }
+
     fn has_synonyms(&self) -> bool {
         true
     }
@@ -1218,7 +1223,7 @@ WHERE u.username = {schema}"
 /// The system privileges that write, as `SESSION_PRIVS` names them.
 macro_rules! writing_privileges {
     () => {
-        "(SELECT MIN('holds the privilege ' || p.privilege) FROM SYS.SESSION_PRIVS p \
+        "(SELECT MIN('has the privilege ' || p.privilege) FROM SYS.SESSION_PRIVS p \
          WHERE (p.privilege LIKE 'CREATE %' OR p.privilege LIKE 'ALTER %' \
            OR p.privilege LIKE 'DROP %' OR p.privilege LIKE 'INSERT %' \
            OR p.privilege LIKE 'UPDATE %' OR p.privilege LIKE 'DELETE %' \
@@ -1240,31 +1245,34 @@ macro_rules! writing_grants {
              OR t.grantee IN (SELECT r.role FROM SYS.SESSION_ROLES r)) \
            AND t.table_schema NOT IN (SELECT u.username FROM SYS.ALL_USERS u \
              WHERE u.oracle_maintained = 'Y')), \
-         (SELECT 'owns tables' FROM SYS.ALL_TABLES a \
+         (SELECT 'has tables of its own' FROM SYS.ALL_TABLES a \
           WHERE a.owner = SYS_CONTEXT('USERENV', 'SESSION_USER') AND ROWNUM = 1)"
     };
 }
 
-/// `write_rights_sql` before 23ai.
+/// `write_rights_sql` before 23ai; `none` ([`kerno_core::dialect::NO_WRITE_RIGHTS`]) when no
+/// right is found, which the app reads as "nothing to say" (a NULL is "could
+/// not check", D-160).
 const RIGHTS: &str = concat!(
     "SELECT COALESCE(",
     writing_privileges!(),
     ", ",
     writing_grants!(),
-    ") FROM SYS.DUAL"
+    ", 'none') FROM SYS.DUAL"
 );
 
-/// `write_rights_sql` on 23ai: a read-only user first (`READ_ONLY`), and
-/// the schema privileges (`SESSION_SCHEMA_PRIVS`), both 23ai's.
+/// `write_rights_sql` on 23ai: a read-only user first (`READ_ONLY`: it can
+/// write nothing, `none`), and the schema privileges
+/// (`SESSION_SCHEMA_PRIVS`), both 23ai's.
 const RIGHTS_23: &str = concat!(
     "SELECT CASE WHEN (SELECT u.read_only FROM SYS.USER_USERS u ",
-    "WHERE u.username = SYS_CONTEXT('USERENV', 'SESSION_USER')) = 'YES' THEN NULL ELSE COALESCE(",
+    "WHERE u.username = SYS_CONTEXT('USERENV', 'SESSION_USER')) = 'YES' THEN 'none' ELSE COALESCE(",
     writing_privileges!(),
-    ", (SELECT MIN('holds the privilege ' || s.privilege || ' on schema ' || s.schema) ",
+    ", (SELECT MIN('has the privilege ' || s.privilege || ' on schema ' || s.schema) ",
     "FROM SYS.SESSION_SCHEMA_PRIVS s ",
     "WHERE s.privilege NOT LIKE 'SELECT %' AND s.privilege NOT LIKE 'READ %'), ",
     writing_grants!(),
-    ") END FROM SYS.DUAL"
+    ", 'none') END FROM SYS.DUAL"
 );
 
 /// A zone as `TZR` writes it: an offset `+02:00` or a region name.

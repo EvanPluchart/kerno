@@ -1614,11 +1614,11 @@ mod tests {
         );
     }
 
-    /// A saved Oracle connection (Oracle is not offered yet, K89) is refused
-    /// in words by the command line and the MCP server, which both open
-    /// their sessions here; a URL never makes one.
+    /// A saved Oracle connection (offered since D-163) goes to its driver in
+    /// the command line and the MCP server, which both open their sessions
+    /// here; a URL names one too. Without the driver it says so.
     #[tokio::test]
-    async fn an_engine_not_offered_yet_is_refused_in_words() {
+    async fn an_oracle_connection_goes_to_its_driver() {
         let saved = SavedConnection {
             id: "o".into(),
             config: ConnectionConfig {
@@ -1634,18 +1634,16 @@ mod tests {
             .await
         {
             Err(Failure::Failed(text)) => {
-                assert!(
-                    text.contains("Oracle connections are not available"),
-                    "{text}"
-                );
+                assert!(text.contains("no driver for Oracle"), "{text}");
             }
             Err(other) => panic!("{other:?}"),
             Ok(_) => panic!("opened"),
         }
-        assert!(matches!(
-            kerno.find("oracle://kerno@db.example:1521/FREEPDB1"),
-            Err(Failure::Usage(text)) if text.contains("not available")
-        ));
+        assert!(
+            kerno
+                .find("oracle://kerno@db.example:1521/FREEPDB1")
+                .is_ok()
+        );
     }
 
     /// Oracle (K89): the statement Kerno reads is the one the server runs,

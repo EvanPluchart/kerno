@@ -5904,22 +5904,30 @@ impl Workspace {
         // SQL Server has no read-only session: what its login may do in the
         // active tab's database stays said here after its notice is gone
         // (D-158, D-160).
-        let rights = (self.active_open())
+        // Oracle logs in users, SQL Server logins (D-163).
+        let (rights, who) = (self.active_open())
             .and_then(|tab| tab.connection(cx))
-            .and_then(|id| {
-                (self.connections.read(cx))
-                    .login_rights(&id, database.as_deref())
-                    .cloned()
-            });
+            .map(|id| {
+                let connections = self.connections.read(cx);
+                let who = match connections.get(&id).map(|saved| saved.config.engine) {
+                    Some(Engine::Oracle) => "user",
+                    _ => "login",
+                };
+                (
+                    connections.login_rights(&id, database.as_deref()).cloned(),
+                    who,
+                )
+            })
+            .unwrap_or((None, "login"));
         let mut items = vec![(StatusItem::Connection, connection, None)];
         items.extend(database.map(|database| (StatusItem::Database, database, None)));
         if read_only {
             items.push((
                 StatusItem::ReadOnly,
                 match rights {
-                    Some(LoginRights::Writes(_)) => "read-only, but the login can write".into(),
+                    Some(LoginRights::Writes(_)) => format!("read-only, but the {who} can write"),
                     Some(LoginRights::Unknown) => {
-                        "read-only, the login's rights not checked here".into()
+                        format!("read-only, the {who}'s rights not checked here")
                     }
                     None => "read-only".into(),
                 },

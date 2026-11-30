@@ -183,6 +183,40 @@ async fn connection_failures_are_said_in_plain_words() {
     assert!(!format!("{base:?}").contains(testing::DB_PASSWORD));
 }
 
+/// The dialog's Role (D-163): `SYS` connects only `AS SYSDBA` (ORA-28009 in
+/// words without it), and the session is then an administrator's; a role
+/// Kerno does not know is refused before anything connects. Mutation:
+/// `set_auth_mode` not called (ORA-28009 with the role).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sys_connects_with_the_sysdba_role() {
+    if !ready() {
+        return;
+    }
+    let sys = ConnectParams {
+        user: "sys".into(),
+        password: Some(Secret::new(SYSTEM_PASSWORD)),
+        ..testing::params(ORA)
+    };
+    let refused = connect(&sys).await.err().expect("SYS without its role");
+    assert!(refused.to_string().contains("28009"), "{refused}");
+    let mut admin = sys.clone();
+    admin.options.insert("role".into(), "SYSDBA".into());
+    let session = connect(&admin).await.unwrap();
+    assert_eq!(
+        one(&session, "SELECT SYS_CONTEXT('USERENV', 'ISDBA') FROM dual")
+            .await
+            .as_deref(),
+        Some("TRUE")
+    );
+    session.close().await;
+    admin.options.insert("role".into(), "dba".into());
+    let unknown = connect(&admin).await.err().expect("an unknown role");
+    assert!(
+        unknown.to_string().contains("SYSDBA or SYSOPER"),
+        "{unknown}"
+    );
+}
+
 /// Every column of `KERNO.SAMPLE_TYPES` as text, by its type: exact
 /// numbers, Oracle's own texts for times and intervals, a zoned timestamp
 /// in UTC and said so, JSON keys in one order, LOBs whole and an empty one

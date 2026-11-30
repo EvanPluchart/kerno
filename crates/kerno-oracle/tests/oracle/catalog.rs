@@ -549,6 +549,44 @@ async fn a_user_without_the_catalog_role_reads_another_schema() {
     session.close().await;
 }
 
+/// O4's warning (D-163): a user that may write nothing answers `none`
+/// (`NO_WRITE_RIGHTS`), never a NULL the app would read as "could not
+/// check": one with `CREATE SESSION` only, and a 23ai read-only user even
+/// when it holds `CREATE TABLE`. A user that can write names the right in
+/// words the app takes ("has …", "may …"). Mutations: the `'none'` of either
+/// branch removed (a NULL), the read-only user's branch removed (it "has the
+/// privilege CREATE TABLE").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rights_check_answers_none_only_when_nothing_writes() {
+    if !ready() {
+        return;
+    }
+    let _users = Scratch::new(
+        &[
+            "DROP USER kerno_test_plain CASCADE",
+            "DROP USER kerno_test_ro CASCADE",
+        ],
+        &[
+            "CREATE USER kerno_test_plain IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION TO kerno_test_plain",
+            "CREATE USER kerno_test_ro IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION, CREATE TABLE TO kerno_test_ro",
+            "ALTER USER kerno_test_ro READ ONLY",
+        ],
+    );
+    for (user, expected) in [
+        ("kerno_test_plain", "none"),
+        ("kerno_test_ro", "none"),
+        ("kerno", "has the privilege "),
+    ] {
+        let session = open_as(user).await;
+        let sql = session.dialect().write_rights_sql().unwrap();
+        let answer = one(&session, sql).await.unwrap_or_default();
+        assert!(answer.starts_with(expected), "{user}: {answer:?}");
+        session.close().await;
+    }
+}
+
 /// No schema of look-alikes can feed Kerno's catalog, DDL or plans: with
 /// `CURRENT_SCHEMA` pointing at one that holds `ALL_TABLES`, `ALL_OBJECTS`,
 /// `ALL_TAB_COLS`, `ALL_USERS`, a `PLAN_TABLE`, a `SYS` package and packages
@@ -1366,7 +1404,7 @@ async fn every_text_the_app_runs_runs() {
     assert!(
         rights
             .as_deref()
-            .is_some_and(|r| r.starts_with("holds the privilege ")),
+            .is_some_and(|r| r.starts_with("has the privilege ")),
         "{rights:?}"
     );
     collect(

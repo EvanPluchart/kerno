@@ -275,6 +275,7 @@ fn drivers() -> Drivers {
         .with(kerno_mysql::MysqlDriver)
         .with(kerno_sqlite::SqliteDriver)
         .with(kerno_mssql::MssqlDriver)
+        .with(kerno_oracle::OracleDriver)
 }
 
 /// The instance socket: `Some` when this instance holds it.

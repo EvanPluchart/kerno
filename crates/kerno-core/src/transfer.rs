@@ -1464,10 +1464,11 @@ mod tests {
 
     #[test]
     fn the_same_engine_keeps_the_type() {
-        // SQL Server's copies are refused until part S5 (the test above).
+        // SQL Server's and Oracle's copies are refused until parts S5 and O5
+        // (the tests above).
         for engine in Engine::ALL
             .into_iter()
-            .filter(|engine| *engine != Engine::SqlServer)
+            .filter(|engine| !matches!(engine, Engine::SqlServer | Engine::Oracle))
         {
             assert_eq!(
                 map(engine, engine, "text[]", TypeKind::Array),

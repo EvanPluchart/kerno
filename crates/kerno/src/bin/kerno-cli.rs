@@ -17,11 +17,12 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "kerno {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let drivers: [Arc<dyn kerno_core::Driver>; 4] = [
+    let drivers: [Arc<dyn kerno_core::Driver>; 5] = [
         Arc::new(kerno_postgres::PostgresDriver),
         Arc::new(kerno_mysql::MysqlDriver),
         Arc::new(kerno_sqlite::SqliteDriver),
         Arc::new(kerno_mssql::MssqlDriver),
+        Arc::new(kerno_oracle::OracleDriver),
     ];
     std::process::exit(kerno_core::cli::main(&args, &drivers));
 }

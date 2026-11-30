@@ -189,6 +189,15 @@ pub trait Dialect: Send + Sync {
         Some(format!("SET search_path TO {}", self.quote_ident(schema)))
     }
 
+    /// The statement a query tab, its export and a connection's default
+    /// schema run to work in `schema`: PostgreSQL's `search_path` with
+    /// `public` after it; `None` where [`Dialect::schema_path_sql`] is.
+    /// Oracle's is its `CURRENT_SCHEMA` (D-163: PostgreSQL's was sent to it).
+    fn working_schema_sql(&self, schema: &str) -> Option<String> {
+        self.schema_path_sql(schema)
+            .map(|_| format!("SET search_path TO {}, public", self.quote_ident(schema)))
+    }
+
     /// Whether the engine has materialized views (SQL Server's indexed
     /// views are views): the tree shows their folder.
     fn has_materialized_views(&self) -> bool {
@@ -1640,6 +1649,17 @@ mod tests {
                 d.table_name(&table),
                 d.limit_offset(50, 0)
             )
+        );
+    }
+
+    /// D-163: the statement a tab, its export and a default schema run to
+    /// enter a schema is PostgreSQL's, byte for byte, by default (the four
+    /// callers wrote it themselves and sent it to Oracle).
+    #[test]
+    fn the_working_schema_is_postgresql_s_search_path_by_default() {
+        assert_eq!(
+            AnsiDialect.working_schema_sql("My Schema").as_deref(),
+            Some("SET search_path TO \"My Schema\", public")
         );
     }
 

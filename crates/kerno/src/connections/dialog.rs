@@ -30,7 +30,9 @@ use kerno_core::error::{Explained, explain};
 use kerno_core::ssh::SshError;
 use kerno_core::storage::SavedConnection;
 
-use super::form::{COMMIT_MODES, ConnectionForm, Field, FieldError, PasswordChoice, SshAuthKind};
+use super::form::{
+    COMMIT_MODES, ConnectionForm, Field, FieldError, ORACLE_ROLES, PasswordChoice, SshAuthKind,
+};
 use super::manager::{Connections, TestReport};
 use crate::engine_logo::engine_logo;
 use crate::state::AppState;
@@ -87,8 +89,8 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::Sqlite => "",
         // The login's default database when empty (often master).
         Engine::SqlServer => "the login's default (often master)",
-        // O4: Oracle's form (K89): a service name; the engine is not offered.
-        Engine::Oracle => "Service name",
+        // A service name (a pluggable database's), or a SID (D-163).
+        Engine::Oracle => "FREEPDB1, ORCLPDB1, …",
     }
 }
 
@@ -102,8 +104,8 @@ fn url_placeholder(engine: Engine) -> &'static str {
         // No URL fills a database file's form (sqlite:// is still to come).
         Engine::Sqlite => "",
         Engine::SqlServer => "sqlserver://user:password@host:1433/database",
-        // O4: no URL opens Oracle yet (K89).
-        Engine::Oracle => "",
+        // Kerno's own form; a JDBC URL or a descriptor fills too (D-163).
+        Engine::Oracle => "oracle://user:password@host:1521/service",
     }
 }
 
@@ -118,6 +120,30 @@ pub const SQL_SERVER_READ_ONLY: &str = "SQL Server has no read-only session: Ker
                                         it reads as a write, but a function or procedure of the \
                                         database can still write. The real limit is the login's \
                                         rights: use a login that may only read.";
+
+/// What a careful Oracle connection says under Read-only (D-155, D-159,
+/// D-163): how far the refusal and the read-only session go.
+pub const ORACLE_READ_ONLY: &str = "A read-only Oracle connection is Kerno's refusal plus, on \
+                                    Oracle 23ai, the server's read-only session: a function \
+                                    already in the database can still write (an autonomous \
+                                    transaction), sequences still move and the network can still \
+                                    be reached. Before 23ai there is no read-only session at all. \
+                                    The guarantee is a read-only user (ALTER USER … READ ONLY on \
+                                    23ai) or one without write privileges.";
+
+/// What the password row says for an Oracle user (D-163): what Kerno does
+/// not read.
+const ORACLE_PASSWORD_HINT: &str = "An Oracle user and its password. Wallets and tnsnames.ora \
+                                    aliases are not read by Kerno: give the host, the port and \
+                                    the service name or SID.";
+
+/// What Oracle's TLS tab says of its files and of Stop (D-155, D-163).
+const ORACLE_TLS_FILES: &str = "A CA file (PEM) is added to the public authorities: it does not \
+                                replace them. A client certificate and its key (PEM, the key \
+                                unencrypted PKCS #8) go together; an encrypted or RSA key is \
+                                refused. TCPS through an SSH tunnel is not available. Over TCPS, \
+                                Stop needs the ALTER SYSTEM privilege: without it only \
+                                disconnecting stops a statement.";
 
 /// What SQL Server's TLS tab says of the CA file (D-154).
 const SQL_SERVER_CA_FILE: &str = "For SQL Server the CA file holds one certificate (.pem, .crt \
@@ -149,7 +175,8 @@ const URL_FILLED: &str = "Filled from the URL: check the fields below.";
 /// waits for Fill or Enter.
 fn fills_on_paste(inserted: usize, text: &str) -> bool {
     inserted > 1
-        && text.contains("://")
+        && (text.contains("://")
+            || kerno_core::config::parse_oracle_connect_string(text.trim()).is_some())
         && kerno_core::config::parse_connection_url(text)
             .map_or(true, |parsed| parsed.host.is_some())
 }
@@ -1295,6 +1322,7 @@ impl ConnectionDialog {
         // A database file: the file in place of the server's fields, which
         // are hidden, not disabled (D-102).
         let file_engine = self.form.engine.is_file();
+        let oracle = self.form.engine == Engine::Oracle;
         let password = (!file_engine).then(|| self.render_password(saved_in, cx));
         let file_field = file_engine.then(|| self.render_file(cx));
 
@@ -1443,10 +1471,15 @@ impl ConnectionDialog {
                         }),
                 )
                 .children(password)
+                .when(oracle, |this| this.child(self.render_oracle_target(cx)))
                 .child(
                     self.field(
-                        "Database",
-                        None,
+                        match (oracle, self.form.oracle_sid) {
+                            (false, _) => "Database",
+                            (true, false) => "Service name",
+                            (true, true) => "SID",
+                        },
+                        Some(Field::Database),
                         v_flex()
                             .gap_1()
                             .child(
@@ -1455,7 +1488,9 @@ impl ConnectionDialog {
                                     .child(div().flex_1().child(
                                         Input::new(&self.inputs.database).id("conn-database"),
                                     ))
-                                    .child(self.database_picker(cx))
+                                    // Oracle's databases are listed once
+                                    // connected to one: its service.
+                                    .when(!oracle, |this| this.child(self.database_picker(cx)))
                                     // Beside the field, not under it: the
                                     // tab grows no taller (K56).
                                     .when(self.form.engine == Engine::Postgres, |this| {
@@ -1474,6 +1509,10 @@ impl ConnectionDialog {
                     } else if self.form.engine == Engine::SqlServer {
                         // No read-only session on SQL Server (D-154).
                         "Read-only: Kerno refuses here what it reads as a write"
+                    } else if oracle {
+                        // Oracle 23ai's session; none before it (D-155).
+                        "Read-only: Kerno refuses writes here, and Oracle 23ai opens a read-only \
+                         session"
                     } else {
                         "Read-only: block writes here and open sessions read-only on the server"
                     })
@@ -1483,28 +1522,81 @@ impl ConnectionDialog {
                         cx.notify();
                     })),
             )
-            .when(self.careful_sql_server(cx), |this| {
+            .when_some(self.read_only_limit(cx), |this, limit| {
                 this.child(
                     div()
                         .id("conn-read-only-limit")
                         .test_support()
                         .text_xs()
                         .text_color(cx.theme().warning)
-                        .child(SQL_SERVER_READ_ONLY)
-                        .test_text(SQL_SERVER_READ_ONLY),
+                        .child(limit)
+                        .test_text(limit),
                 )
             })
     }
 
-    /// A SQL Server connection that is read-only, or whose environment asks
-    /// before writes: the dialog says how far Kerno's refusal goes (D-158).
-    fn careful_sql_server(&self, cx: &App) -> bool {
-        if self.form.engine != Engine::SqlServer {
-            return false;
-        }
+    /// Oracle: whether the Database field is a service name or a SID, and
+    /// the role of an administrative connection (D-163).
+    fn render_oracle_target(&self, cx: &mut Context<Self>) -> AnyElement {
+        let role = self.form.role.clone();
+        let view = cx.entity();
+        h_flex()
+            .id("conn-oracle-target")
+            .test_support()
+            .gap_3()
+            .items_center()
+            .child(
+                RadioGroup::horizontal("conn-oracle-target-choice")
+                    .children(["Service name", "SID"])
+                    .selected_index(Some(usize::from(self.form.oracle_sid)))
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.form.oracle_sid = *index == 1;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("conn-oracle-role")
+                    .outline()
+                    .dropdown_caret(true)
+                    .label(SharedString::from(match role.as_str() {
+                        "" => "Role: none".to_string(),
+                        role => format!("Role: {role}"),
+                    }))
+                    .tooltip(
+                        "SYSDBA or SYSOPER: an administrative connection, as SQL*Plus's AS SYSDBA",
+                    )
+                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        for option in ORACLE_ROLES {
+                            let view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(if option.is_empty() { "None" } else { option })
+                                    .checked(option == role)
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.form.role = option.to_string();
+                                            cx.notify();
+                                        })
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// What a careful connection (read-only, or an environment that asks
+    /// before writes) says of how far Kerno's refusal goes, on the servers
+    /// where it is less than it sounds (D-158, D-163).
+    fn read_only_limit(&self, cx: &App) -> Option<&'static str> {
+        let limit = match self.form.engine {
+            Engine::SqlServer => SQL_SERVER_READ_ONLY,
+            Engine::Oracle => ORACLE_READ_ONLY,
+            _ => return None,
+        };
         let environments = &AppState::get(cx).settings.environments;
         let rules = &environment::environment(environments, &self.form.environment).rules;
-        self.form.read_only || rules.read_only || rules.confirm_writes_twice
+        (self.form.read_only || rules.read_only || rules.confirm_writes_twice).then_some(limit)
     }
 
     /// Where the password comes from (J3), as DBeaver's Authentication
@@ -1583,6 +1675,7 @@ impl ConnectionDialog {
                         self.form.engine.label()
                     ),
                     None if engine == Engine::SqlServer => SQL_LOGIN_ONLY.into(),
+                    None if engine == Engine::Oracle => ORACLE_PASSWORD_HINT.into(),
                     None => "Left empty, Kerno connects without a password.".into(),
                 },
                 muted,
@@ -1809,7 +1902,18 @@ impl ConnectionDialog {
             .iter()
             .position(|mode| *mode == self.form.tls_mode);
         let sql_server = self.form.engine == Engine::SqlServer;
+        let oracle = self.form.engine == Engine::Oracle;
         let explanation = match (self.form.tls_mode, sql_server) {
+            // What Oracle's driver does with each level (D-155).
+            (TlsMode::Disable | TlsMode::Prefer, _) if oracle => {
+                "Plain TCP: statements and rows travel unencrypted. Oracle's TLS (TCPS) listens \
+                 on a port of its own, so prefer has nothing to try first."
+            }
+            (_, _) if oracle => {
+                "TCPS, on the server's TCPS port (often 2484). Oracle's driver checks the \
+                 certificate and the host name at every TLS level: require and verify-ca are \
+                 verify-full here."
+            }
             // What SQL Server's driver does with each level (D-154).
             (TlsMode::Disable, true) => {
                 "Never use TLS: the login, its password included, is sent unencrypted (unless \
@@ -1862,6 +1966,17 @@ impl ConnectionDialog {
                     .child(explanation)
                     .test_text(explanation),
             )
+            .when(oracle, |this| {
+                this.child(
+                    div()
+                        .id("conn-tls-oracle-files")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(ORACLE_TLS_FILES)
+                        .test_text(ORACLE_TLS_FILES),
+                )
+            })
             .when(sql_server, |this| {
                 this.child(
                     div()
@@ -2170,7 +2285,7 @@ impl ConnectionDialog {
                         // Not drawn for a database file, which takes no option.
                         Engine::Sqlite => "",
                         Engine::SqlServer => "connect_timeout is the only free option of SQL Server connections: the instance and the way of logging in are set on the General tab.",
-                        Engine::Oracle => "connect_timeout and sid (a SID instead of the service name) are the options of Oracle connections.",
+                        Engine::Oracle => "connect_timeout is the only free option of Oracle connections: the SID and the role are set on the General tab.",
                     }),
             ))
     }
@@ -2359,6 +2474,7 @@ fn section_of(field: Field) -> Section {
         | Field::Port
         | Field::Instance
         | Field::User
+        | Field::Database
         | Field::PasswordSource
         | Field::PasswordProgram
         | Field::PasswordTimeout
