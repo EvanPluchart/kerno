@@ -874,6 +874,44 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
         };
         let sent = record::all();
         assert!(sent.len() > 50, "{name}: {} sent", sent.len());
+        // Kerno's list of known writers never blocks a view (D-169): each
+        // command the views send is still sent, and none is on the list.
+        let mut views = vec![
+            &["SCAN"][..],
+            &["TYPE"],
+            &["PTTL"],
+            &["GETRANGE"],
+            &["HSCAN"],
+            &["LRANGE"],
+            &["SSCAN"],
+            &["ZRANGE"],
+            &["XREVRANGE"],
+            &["XINFO", "GROUPS"],
+            &["MEMORY", "USAGE"],
+            &["OBJECT", "ENCODING"],
+        ];
+        if name == "kerno-redis8" {
+            views.extend([&["JSON.GET"][..], &["TS.RANGE"], &["BF.INFO"]]);
+        }
+        for view in views {
+            let line: Vec<Vec<u8>> = view.iter().map(|w| w.as_bytes().to_vec()).collect();
+            assert!(
+                !kerno_core::keyvalue::is_known_writer(&line),
+                "{name}: {view:?} is on Kerno's list of writers"
+            );
+            let reached = sent.iter().any(|sent| match sent {
+                Sent::Command(to, args) => {
+                    to == server
+                        && args.len() >= line.len()
+                        && args
+                            .iter()
+                            .zip(&line)
+                            .all(|(a, w)| a.eq_ignore_ascii_case(w))
+                }
+                Sent::Admin(..) => false,
+            });
+            assert!(reached, "{name}: no {view:?} was sent");
+        }
         for sent in sent {
             match sent {
                 Sent::Command(to, _) | Sent::Admin(to, _) if to != server => {}
