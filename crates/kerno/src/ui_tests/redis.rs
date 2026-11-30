@@ -339,6 +339,24 @@ fn keys_are_grouped_by_prefix_and_loaded_by_pages(cx: &mut TestAppContext) {
             )
         });
         assert_eq!(regrouped, (None, total), "{name}");
+        // A pattern few keys match: one "Load more" reads on through the
+        // pages it leaves empty, to the scan's end.
+        on_navigator(&app, cx, |navigator, id, _, cx| {
+            let filter = KeyFilter {
+                text: "kerno:*".into(),
+                pattern: true,
+            };
+            navigator.redis_set_key_filter(id, 0, Some(filter), cx)
+        });
+        wait_scan(&app, cx, 0, name);
+        let (done, seen) = with_tree(&app, cx, |tree| {
+            let db = tree.database(0).unwrap();
+            (db.scan.done, db.seen())
+        });
+        assert!(
+            done && (23..1000).contains(&seen),
+            "{name}: {seen} seen, done {done}"
+        );
     }
 }
 
@@ -1129,4 +1147,120 @@ fn a_closed_connection_is_said_with_the_way_back(cx: &mut TestAppContext) {
         });
         wait_key(&app, cx, &tab, name);
     }
+}
+
+/// `kerno <url>` with Redis's schemes: a `valkeys://` URL opens an unsaved
+/// connection with an empty user (the server's `default`) and a checked
+/// certificate; a `redis://` URL handed to a running instance through its
+/// socket opens there, connects with the password alone, and its database
+/// is browsed. Unix only: on Windows the password does not cross the pipe.
+/// Seen failing: `Engine::ALL` without Redis (the URL refused).
+#[gpui_kit::test]
+fn a_redis_url_opens_in_kerno_and_in_a_running_instance(cx: &mut TestAppContext) {
+    if cfg!(windows) {
+        return;
+    }
+    use kerno_core::instance;
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = open(cx, memory_storage());
+        let tls = format!("valkeys://127.0.0.1:{}/0", target.params.port);
+        let parsed = kerno_core::config::parse_connection_url(&tls).unwrap();
+        let (workspace, connections) = (app.workspace.clone(), app.connections.clone());
+        app.step(cx, |window, cx| {
+            crate::open_url::open(&workspace, &connections, &parsed, window, cx)
+        });
+        let first = cx.update(|cx| app.connections.read(cx).saved()[0].clone());
+        assert_eq!(first.config.engine, Engine::Redis, "{name}");
+        assert_eq!(first.config.user, "", "{name}");
+        assert_eq!(first.config.tls.mode, TlsMode::VerifyFull, "{name}");
+        assert!(cx.update(|cx| app.connections.read(cx).is_unsaved(&first.id)));
+
+        let socket = instance::socket_path(app._data_dir.path()).unwrap();
+        let listener = instance::listen(&socket).unwrap().expect("nobody listens");
+        app.step(cx, |window, cx| {
+            crate::open_url::listen(listener, &workspace, &connections, window, cx)
+        });
+        let plain = format!(
+            "redis://:{}@127.0.0.1:{}/2",
+            testing::DB_PASSWORD,
+            target.params.port
+        );
+        let windows = cx.update(|cx| cx.windows().len());
+        instance::send(&socket, &plain).unwrap();
+        app.wait_until(cx, "the second URL", |app, cx| {
+            cx.update(|cx| app.connections.read(cx).saved().len() == 2)
+        });
+        app.wait_until(cx, "its connection", |app, cx| {
+            let status = app.status(cx, 1);
+            assert!(
+                !matches!(status, Status::Failed { .. }),
+                "{name}: {status:?}"
+            );
+            matches!(status, Status::Connected { .. })
+        });
+        let (id, navigator) = (
+            cx.update(|cx| app.connections.read(cx).saved()[1].id.clone()),
+            navigator_of(&app, cx),
+        );
+        app.wait_until(cx, "db2 read", |_, cx| {
+            cx.update(|cx| {
+                navigator
+                    .read(cx)
+                    .redis_tree(&id)
+                    .and_then(|tree| tree.database(2))
+                    .is_some_and(|db| db.seen() > 0)
+            })
+        });
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            windows,
+            "{name}: the same window"
+        );
+    }
+}
+
+/// The pickers of a SQL connection (a schema or data compare's two sides,
+/// a script run on several connections) never offer a Redis one, and still
+/// offer a SQL one: no server needed, they list what is saved. Seen
+/// failing: the compare's list without its `is_sql` filter.
+#[gpui_kit::test]
+fn the_sql_pickers_never_offer_a_redis_connection(cx: &mut TestAppContext) {
+    let storage = memory_storage();
+    storage
+        .save_connection(None, &testing::config(Engine::Postgres))
+        .unwrap();
+    let redis = ConnectionConfig {
+        name: "cache".into(),
+        host: "127.0.0.1".into(),
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    storage.save_connection(None, &redis).unwrap();
+    let app = open(cx, storage);
+    let (connections, workspace) = (app.connections.clone(), app.workspace.downgrade());
+    app.step(cx, |window, cx| {
+        crate::compare_dialog::open(connections.clone(), workspace.clone(), None, window, cx)
+    });
+    // Rows are numbered side * 1000 + the connection's place in the list.
+    for side in [0usize, 1000] {
+        assert!(app.has(cx, ("compare-connection", side)), "PostgreSQL");
+        assert!(!app.has(cx, ("compare-connection", side + 1)), "Redis");
+    }
+    app.press(cx, &["escape"]);
+    app.step(cx, |window, cx| {
+        crate::data_compare_dialog::open(connections.clone(), workspace.clone(), None, window, cx)
+    });
+    for side in [0usize, 1000] {
+        assert!(app.has(cx, ("data-compare-connection", side)), "PostgreSQL");
+        assert!(!app.has(cx, ("data-compare-connection", side + 1)), "Redis");
+    }
+    app.press(cx, &["escape"]);
+    app.press(cx, &["secondary-t"]);
+    let tab = app.tab(cx);
+    let workspace = app.workspace.clone();
+    app.step(cx, |window, cx| {
+        crate::multi_run::open(&workspace, &tab, connections.clone(), window, cx)
+    });
+    assert!(app.has(cx, ("multi-connection", 0usize)), "PostgreSQL");
+    assert!(!app.has(cx, ("multi-connection", 1usize)), "Redis");
 }

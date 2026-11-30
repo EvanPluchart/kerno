@@ -1207,40 +1207,47 @@ impl TransferDialog {
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.border)
-            .children(manager.saved().iter().enumerate().map(|(index, saved)| {
-                let config = &saved.config;
-                let status = match manager.status(&saved.id) {
-                    Status::Connected { .. } => "connected",
-                    Status::Connecting | Status::WaitingForInput => "connecting…",
-                    Status::Failed { .. } => "failed to connect",
-                    Status::Disconnected => "not connected",
-                };
-                let mut details = vec![config.engine.label(), status];
-                if config.read_only {
-                    details.push("read-only");
-                }
-                let picked = self.target.as_deref() == Some(saved.id.as_str());
-                let id = saved.id.clone();
-                h_flex()
-                    .id(("transfer-target", index))
-                    .test_support()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
-                    .when(picked, |this| this.bg(theme.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .child(SharedString::from(config.name.clone())),
-                    )
-                    .child(Self::muted(details.join(" · "), cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_target(id.clone(), window, cx)
-                    }))
-            }));
+            .children(
+                manager
+                    .saved()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, saved)| saved.config.engine.is_sql())
+                    .map(|(index, saved)| {
+                        let config = &saved.config;
+                        let status = match manager.status(&saved.id) {
+                            Status::Connected { .. } => "connected",
+                            Status::Connecting | Status::WaitingForInput => "connecting…",
+                            Status::Failed { .. } => "failed to connect",
+                            Status::Disconnected => "not connected",
+                        };
+                        let mut details = vec![config.engine.label(), status];
+                        if config.read_only {
+                            details.push("read-only");
+                        }
+                        let picked = self.target.as_deref() == Some(saved.id.as_str());
+                        let id = saved.id.clone();
+                        h_flex()
+                            .id(("transfer-target", index))
+                            .test_support()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .when(picked, |this| this.bg(theme.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .child(SharedString::from(config.name.clone())),
+                            )
+                            .child(Self::muted(details.join(" · "), cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_target(id.clone(), window, cx)
+                            }))
+                    }),
+            );
         let postgres = self.target_engine(cx) == Some(Engine::Postgres);
         let field = |label: &'static str, id: &'static str, input: &Entity<InputState>| {
             h_flex()
