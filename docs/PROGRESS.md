@@ -2531,7 +2531,9 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   NUL inside a string literal; `GO` inside a bracketed name; every write surface refuses on read-only by itself;
   the Entra token below verify-ca refused in the one function every connection goes through; a `KILL` of the
   tab's session said and recovered.
-- Tests: 8 new UI tests in `ui_tests/mssql.rs` and one extended (one on PostgreSQL and MariaDB, one on
-  PostgreSQL and SQL Server), 3 unit tests (core filter, rights reading, tree path); every one seen failing under a
-  named mutation.
+- Tests: 9 new UI tests in `ui_tests/mssql.rs` and one extended (one on PostgreSQL and MariaDB, one on
+  PostgreSQL and SQL Server, one on SQLite and PostgreSQL), a driver test of hostile names through the editor's
+  DDL, 3 unit tests (core filter, rights reading, tree path); every one seen failing under a named mutation.
+- Open for the owner: a `sql_variant` cell is filtered and written back as a string (its base type changes), and
+  `N'é'` in a Japanese-collation `varchar` is stored as `e` by the server, silently (D-160).
 

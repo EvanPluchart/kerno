@@ -4485,7 +4485,8 @@ PostgreSQL 17 and MariaDB 11. Worst first; every fix has a test seen failing und
   `IMPERSONATE ANY LOGIN`, on a login): a reader granted `IMPERSONATE` on a `db_owner` user got no warning and
   `EXECUTE AS USER` then wrote. The query answers `none` (`NO_WRITE_RIGHTS`) when it finds no right; an error, no
   row, a NULL or a text it does not know are said as "could not check what this login may write" (and "the
-  login's rights not checked here" in the status bar), never as "cannot write". Still not seen: a right through a
+  login's rights not checked here" in the status bar), never as "cannot write"; a check that failed is read
+  again by the next session on that database. Still not seen: a right through a
   certificate, what another owner's procedure does, a Windows group (no Windows here), sysadmin and CONTROL
   SERVER (no `sa` used).
 - **The tree.** A table-valued function's generated call was `SELECT f(:a)`, which the server refuses (4121): it
@@ -4495,13 +4496,30 @@ PostgreSQL 17 and MariaDB 11. Worst first; every fix has a test seen failing und
   table still reveal a table of `pg_catalog` or of SQL Server's `guest`; an id from before the fold is mapped
   (`Tree::current_id`) in the put-back after a reconnect (the tree's open state is kept in memory only). SQL
   Server's own views of `sys` are not in the tree (D-157 leaves out `is_ms_shipped` objects).
-- **Held, tried.** `SHOWPLAN_XML` as above; a NUL in a string literal is a character of the string (`LEN(N'a\0b')`
-  is 3, `N'x\0''; SELECT 2 --'` one value), a NUL in a name is refused (1055); a `GO` line inside a bracketed
-  name splits nothing (`split.rs` tests); the drop of a default quotes the table twice correctly; the structure
-  editor, data edits, test data, CSV import, the tree's writes and the admin tab's signals each refuse on a
-  read-only connection themselves; the Entra ID token is refused below verify-ca by `connect::options`, which every
-  connection goes through (the reopen after a cancel too), and tiberius-ng's `Debug` hides it; a `KILL` of a
-  tab's session by the server is said in plain words and the next run opens a new session.
+- **Held, run on the servers.** `SHOWPLAN_XML` as above; a NUL in a string literal is a character of the string
+  (`LEN(N'a\0b')` is 3, `N'x\0''; SELECT 2 --'` one value), a NUL in a name is refused (1055); a schema, table,
+  column, index, foreign key and comments named with a quote, brackets, `;`, `--`, `/*` and a `GO` line go through
+  the structure editor's create and alter statements, the default dropped by its name (`DECLARE @drop … EXEC`)
+  included, and change only what they name (`hostile_names_stay_names_in_the_editor_s_statements`); a Stop on
+  SQLite stops at once, on PostgreSQL a Stop after a run's end stops nothing and one in a script's second
+  statement keeps the first's rows and never sends the third (`a_stop_stops_its_own_run_and_nothing_after`); a
+  `KILL` of a tab's session is said in plain words and the next run opens a new session; every value of
+  `dbo.all_types` read as the data tab reads it, written back by `Dialect::literal`, matches its own row on the
+  server (dates and times of 7 digits, `datetime`'s 1/300 s, `datetimeoffset`, floats, money, `rowversion`,
+  `hierarchyid`, binary), but for the two cases below and the types `=` refuses (`text`, `ntext`, `image`, `xml`,
+  `geometry`, `geography`: the server's error, 402 and 403, nothing wrong shown).
+- **Held, read in the code only (not run).** A `GO` line inside a bracketed name splits nothing (`split.rs`'s own
+  tests); the structure editor, the data edits, test data, CSV import, the tree's writes and the admin tab's signals each check
+  `read_only` themselves; Apply runs the very statements Review SQL shows; the Entra ID token is refused below
+  verify-ca by `connect::options` (its unit test), which every connection goes through, the reopen after a cancel
+  too; tiberius-ng 0.13.2's `Debug` of `AuthMethod::AADToken` prints `<HIDDEN>` (its source).
+- **Open, for the owner (values).** A `sql_variant` cell holding an `int` is written back and filtered as
+  `N'42'`: the filter "by this value" finds no row (the base types' families differ) and an edit or a Copy as
+  INSERT changes the base type to `nvarchar`; options: compare and write through `CONVERT(nvarchar(max), …)`, or
+  refuse filters and edits on `sql_variant`. `N'é'` written to a `varchar` in a Japanese collation is stored as
+  `e` by the server's best-fit mapping, silently (the row then shows `e`, a match on `N'é'` finds nothing);
+  options: warn when a value does not survive the column's code page (`CONVERT` round trip before Apply), or say
+  it in the guide.
 - **Left as it is (fails closed).** On a careful connection `one_statement` refuses unchecked any text with a
   word of a reading setting: `UPDATE STATISTICS`, and an unquoted object named `STATISTICS` or `NOEXEC`.
 
