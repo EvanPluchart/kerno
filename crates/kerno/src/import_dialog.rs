@@ -641,10 +641,15 @@ impl ImportDialog {
             ImportTarget::Existing(table) => (table.clone(), false),
             ImportTarget::New { table, .. } => (table.clone(), true),
         };
+        // What `kerno_core::import` does: the table in the rows' transaction
+        // where DDL is transactional (PostgreSQL, SQL Server).
+        let transactional = (self.connections.read(cx))
+            .meta_session(&self.target.connection)
+            .is_some_and(|meta| meta.dialect().transactional_ddl());
         let explanation = match (new, self.engine(cx)) {
             (false, _) => "The rows are inserted in one transaction: all of them, or none.".into(),
-            (true, Engine::Postgres) => "The table is created and the rows inserted in one \
-                                         transaction: all of them, or none."
+            (true, _) if transactional => "The table is created and the rows inserted in one \
+                                           transaction: all of them, or none."
                 .into(),
             (true, _) => "The table is created first, on its own: MySQL and MariaDB commit a \
                           CREATE TABLE at once. Then the rows are inserted in one transaction. \

@@ -290,6 +290,11 @@ impl Dialect for MssqlDialect {
         None
     }
 
+    /// No session schema in T-SQL: the default schema is the user's.
+    fn schema_path_sql(&self, _schema: &str) -> Option<String> {
+        None
+    }
+
     /// An indexed view stays a view (D-157).
     fn has_materialized_views(&self) -> bool {
         false

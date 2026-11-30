@@ -151,6 +151,13 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// The statement that makes `schema` the session's own, for an engine
+    /// with schemas: PostgreSQL's `search_path`. `None` where the session
+    /// has no such setting (T-SQL: the default schema is the user's).
+    fn schema_path_sql(&self, schema: &str) -> Option<String> {
+        Some(format!("SET search_path TO {}", self.quote_ident(schema)))
+    }
+
     /// Whether the engine has materialized views (SQL Server's indexed
     /// views are views): the tree shows their folder.
     fn has_materialized_views(&self) -> bool {

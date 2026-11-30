@@ -771,7 +771,8 @@ fn the_admin_tab_lists_and_terminates_sessions(cx: &mut TestAppContext) {
     });
     app.click(cx, "sql-confirm");
     app.wait_until(cx, "the refusal", |app, cx| {
-        app.admin_message(cx).is_some_and(|(_, text)| text.contains("Session 1:"))
+        app.admin_message(cx)
+            .is_some_and(|(_, text)| text.contains("Session 1:"))
     });
     let (failed, text) = app.admin_message(cx).unwrap();
     assert!(failed && text.contains("Session 1:"), "{text}");
@@ -796,5 +797,104 @@ fn the_admin_tab_lists_and_terminates_sessions(cx: &mut TestAppContext) {
             .iter()
             .any(|row| row.iter().any(|cell| cell.contains("max server memory"))),
         "{settings:?}"
+    );
+}
+
+/// D-158: what the other surfaces do with SQL Server. A table is exported
+/// to CSV; a CSV file is imported into it (a batch under T-SQL's savepoint)
+/// and into a new table, in one transaction; the compares, the client tools
+/// (S5) and the copy to another connection are refused or absent, in words;
+/// the test data generator reads the table. Mutations: the import's
+/// savepoint written as `SAVEPOINT` again (the import fails), the compare's
+/// refusal removed (the entry offered).
+#[gpui_kit::test]
+fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_s4_more";
+    let _scratch = scratch_database(
+        database,
+        &[
+            "CREATE TABLE dbo.people (id int PRIMARY KEY, name nvarchar(40), age int)",
+            "INSERT INTO dbo.people VALUES (1, N'Ada', 36), (2, N'a, \"quoted\" one', NULL)",
+        ],
+    );
+    let on = |sql: &str| on_database(Engine::SqlServer, Some(database), sql);
+    let app = connected_as(cx, on_scratch(database));
+    let dir = tempfile::tempdir().unwrap();
+
+    // Export.
+    app.open_table(cx, "dbo", "people", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    let tab = app.data(cx);
+    let dialog = app
+        .step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| tab.export(window, cx))
+        })
+        .expect("the export dialog");
+    let csv = dir.path().join("people.csv");
+    app.export_to(cx, &csv);
+    assert_eq!(cx.update(|cx| dialog.read(cx).state()), "done: 2 rows");
+    assert_eq!(
+        std::fs::read_to_string(&csv).unwrap(),
+        "id,name,age\r\n1,Ada,36\r\n2,\"a, \"\"quoted\"\" one\",\r\n"
+    );
+    app.click(cx, "export-close");
+
+    // Import, into the table and into a new one.
+    let file = dir.path().join("more.csv");
+    std::fs::write(&file, "id,name,age\n3,Grace,45\n4,Linus,\n").unwrap();
+    let dialog = app
+        .import_dialog(cx, "dbo", Some(TableRef::new("dbo", "people")))
+        .expect("the import dialog");
+    app.import_file(cx, &dialog, &file);
+    assert_eq!(app.run_import(cx, &dialog), "done: 2 rows");
+    assert_eq!(on("SELECT COUNT(*) FROM dbo.people"), "4");
+    app.click(cx, "import-close");
+    let file = dir.path().join("Prices.csv");
+    std::fs::write(&file, "code,price\nA1,1.5\nB2,2\n").unwrap();
+    let dialog = app
+        .import_dialog(cx, "dbo", None)
+        .expect("the import dialog");
+    app.import_file(cx, &dialog, &file);
+    assert_eq!(app.run_import(cx, &dialog), "done: 2 rows");
+    assert_eq!(on("SELECT COUNT(*) FROM dbo.prices"), "2");
+    app.click(cx, "import-close");
+
+    // Refused, or absent, in words.
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "dbo")
+    });
+    app.toggle(cx, &[database, "dbo"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Tables"))
+    });
+    app.toggle(cx, &[database, "dbo", "Tables"]);
+    let people = [database, "dbo", "Tables", "people"];
+    let compare = app.why_not(cx, Action::CompareWith, &[database, "dbo"]);
+    assert!(
+        compare.is_some_and(|why| why.contains("SQL Server")),
+        "{compare:?}"
+    );
+    let compare = app.why_not(cx, Action::CompareData, &people);
+    assert!(
+        compare.is_some_and(|why| why.contains("SQL Server")),
+        "{compare:?}"
+    );
+    let row = app.tree_row(cx, &people);
+    let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
+    let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    assert!(tools.is_empty(), "no client tools yet (S5): {tools:?}");
+    assert_eq!(app.why_not(cx, Action::GenerateTestData, &people), None);
+    assert_eq!(
+        app.why_not(cx, Action::ExportSchema, &[database, "dbo"]),
+        None
+    );
+    assert_eq!(
+        app.why_not(cx, Action::ViewDiagram, &[database, "dbo"]),
+        None
     );
 }

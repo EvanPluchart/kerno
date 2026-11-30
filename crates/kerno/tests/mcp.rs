@@ -1836,3 +1836,44 @@ fn kerno_cli_serves_too() {
     assert_eq!(rows["rows"], json!([["a"]]));
     assert_eq!(mcp.close(Duration::from_secs(10)), 0);
 }
+
+/// K88 S4 (D-154, D-158): `kerno mcp` with a SQL Server connection serves
+/// its schema and runs no query, as on any server without read-only
+/// sessions: a function the statement calls could write, and nothing in the
+/// session would stop it.
+#[test]
+fn sql_server_serves_its_schema_and_runs_no_query() {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let home = Home::new();
+    let name = "Shop on SQL Server";
+    let config = ConnectionConfig {
+        name: name.into(),
+        ..testing::config(Engine::SqlServer)
+    };
+    home.save(&config, Some(DB_PASSWORD));
+    let mut mcp = home.mcp(&["--connection", name]);
+    mcp.initialize();
+    let listed = mcp.ok("connections", json!({}));
+    assert_eq!(listed["connections"][0]["engine"], "SQL Server", "{listed}");
+    let relations = mcp.ok("schema", json!({ "connection": name, "schema": "shop" }));
+    assert!(
+        (relations["relations"].as_array().unwrap().iter())
+            .any(|relation| relation["name"] == "customers"),
+        "{relations}"
+    );
+    let structure = mcp.ok(
+        "schema",
+        json!({ "connection": name, "schema": "shop", "table": "customers" }),
+    );
+    assert_eq!(structure["columns"][0]["name"], "id", "{structure}");
+    let result = mcp.call(
+        "query",
+        json!({ "connection": name, "sql": "SELECT 1 AS one" }),
+    );
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("has no read-only sessions"), "{text}");
+    assert_eq!(mcp.close(Duration::from_secs(10)), 0);
+}

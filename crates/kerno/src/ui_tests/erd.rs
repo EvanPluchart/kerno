@@ -343,3 +343,34 @@ async fn the_diagram_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
     let tab = restarted.wait_for_diagram(cx);
     assert_eq!(shop_edges(&tab, cx), fixture_keys(Engine::Postgres));
 }
+
+/// K88 S4 (D-158): SQL Server's schema diagram, from the tree, drawn from
+/// its catalog: the fixture's seven foreign keys as edges.
+#[gpui_kit::test]
+fn a_sql_server_schema_diagram_has_the_fixture_s_keys(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let app = connected(cx, Engine::SqlServer);
+    let path = ["kerno", "shop"];
+    app.open_path(cx, &path);
+    let node = app.tree_row(cx, &path);
+    app.right_click(cx, ("node", node), None);
+    click_menu_entry(&app, cx, "View diagram");
+    assert_eq!(app.titles(cx), ["shop · diagram"]);
+    let tab = app.wait_for_diagram(cx);
+    let expected: Vec<(String, String, String)> = [
+        ("categories_parent_fkey", "categories", "categories"),
+        ("order_items_order_fkey", "order_items", "orders"),
+        ("order_items_product_fkey", "order_items", "products"),
+        ("orders_customer_fkey", "orders", "customers"),
+        ("products_category_fkey", "products", "categories"),
+        ("reviews_customer_fkey", "reviews", "customers"),
+        ("reviews_product_fkey", "reviews", "products"),
+    ]
+    .iter()
+    .map(|(key, from, to)| (key.to_string(), from.to_string(), to.to_string()))
+    .collect();
+    assert_eq!(shop_edges(&tab, cx), expected);
+    assert!(app.has(cx, ("erd-table", 0usize)));
+}
