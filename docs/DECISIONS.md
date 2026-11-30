@@ -5476,6 +5476,38 @@ named, and is treated as production. Tested against `kerno-oracle` (SYS AS SYSDB
   `without_a_role_nothing_is_badged_or_asked`: SYSTEM without a role inserts unasked; PostgreSQL and MySQL show
   no badge on any surface.
 - **Unchanged.** The command line and `kerno mcp` refuse such a connection; a URL never sets the role (D-166).
+- **Seen in the captures** (`docs/screenshots/final/m13-oracle-sysdba-*`, headless, light and dark: the window in
+  local and in production, the toolbar's picker open, the two confirmations, the import plan, the dialog, a long
+  name in production). Two faults found and fixed:
+  - **The badge fell under AA on four surfaces.** Its danger red sat directly on what was under it: 4.58:1 on the
+    selected sidebar row (light; 4.86 dark), 4.04 on the toolbar picker hovered and 4.01 open (light; 4.33 open
+    in dark). It now has its own fill, the window's background, so its text reads at the ratio the theme
+    already checks (`danger.background` on `background`): **5.42:1 light, 6.20:1 dark**, on every surface. Its
+    outline against what is around it (non-text, 3:1): selected row 4.58 / 4.86, tab bar 4.79 / 6.57, a dialog
+    5.42 / 5.77, the picker hovered 4.04 / above 3.72. Where `on` gives it a surface's text colour, it has no
+    fill: production's status bar, white on `#C62F3D` 5.42:1 light, `#E6E9ED` on the darkened bar 7.2:1 dark
+    (`chrome_colors` holds 7:1); the toolbar's wash and the transfer's picked row, the theme's text at 4.5:1 or
+    more by construction (`chrome_colors`, `foreground` on `accent.background` 13.14 / 8.86).
+  - **A connection's name shrank to four letters** in its sidebar row beside SYSDBA, Production and its state
+    ("Orde…" at the default 260 px). The name now keeps 64 px (about eight letters) and the state's word gives
+    way first ("co…"; the tree under it and the status bar say it too). The toolbar's picker and the status bar
+    keep the whole badge beside a cut name; a tab's title is not the connection's name.
+- **Tests added** for the three surfaces checked only by compiling:
+  `ui_tests::oracle::the_dialog_says_what_a_role_is_once_picked` (killed by the sentence never drawn, then by its
+  condition forced true), `ui_tests::multi_run::a_connection_with_a_role_is_badged_in_the_list` and
+  `ui_tests::transfer::a_target_with_a_role_is_badged_in_the_list` (each killed by its row's `role_badge` taken
+  out); the dialog's test is also killed by None not clearing the role (it fails on "cleared"). The name's room:
+  `ui_tests::oracle::a_badged_connection_s_name_keeps_its_letters` (SYS AS SYSDBA in production, connected: the
+  name at least 64 px wide; killed by the least width taken out, the name then 32 px). The badge's fill has no
+  test: the captures show it.
+- **Not done.** At the sidebar's 200 px minimum (`m13-oracle-sysdba-narrow-*`, taken with the panel's default set
+  to 200 for the capture only: a test's drag does not move the kit's resize handle) the name keeps "Orders w…",
+  SYSDBA is whole, and the Production pill is cut at the row's edge ("Produ"); production still reads on the
+  tab, the editor's frame and the status bar. Letting the pill shrink would cut it at 260 px too; left for the
+  owner. The state's word ("co…") has no tooltip of its own. The tab toolbars' connection
+  selectors (query, data, structure, admin, …) carry no badge: the tab above them does; one more call each, left
+  for the owner. A production SYSDBA connection also shows the careful-connection toast ("Kerno refuses what it
+  reads as a write") while its writes are asked, not refused: D-168's `careful` finding, unchanged.
 
 ## D-166 — Review of K89 O4: Oracle in the app, attacked on `kerno-oracle` (2026-11-30)
 

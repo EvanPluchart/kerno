@@ -709,6 +709,29 @@ impl Fixture {
     }
 }
 
+/// D-168: in the list of connections to copy to, a connection AS SYSDBA
+/// carries its role's badge, its label saying what the role means; the
+/// source carries none. The Oracle row is not clicked (nothing connects as
+/// SYS). Mutation: the row's `role_badge` call removed (no badge).
+#[gpui_kit::test]
+fn a_target_with_a_role_is_badged_in_the_list(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) {
+        return;
+    }
+    let mut admin = testing::config(Engine::Oracle);
+    admin.options.insert("role".into(), "sysdba".into());
+    let app = two_connections(cx, testing::config(Engine::Postgres), admin);
+    let dialog = app.transfer_dialog(cx, None, vec![TableRef::new("shop", "customers")]);
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.click(cx, "transfer-next");
+    assert!(app.has(cx, ("transfer-target", 1usize)));
+    assert!(!app.has(cx, ("transfer-role", 0usize)), "the source");
+    assert_eq!(
+        app.label_of(cx, ("transfer-role", 1usize)),
+        kerno_core::environment::role_note("SYSDBA")
+    );
+}
+
 /// DBeaver #17767: the wizard end to end, PostgreSQL to MySQL; a column
 /// without a MySQL counterpart blocks Start until it is skipped.
 #[gpui_kit::test]
