@@ -4636,13 +4636,14 @@ minutes: what was not reached is listed by name at the end.
 - The admin exception: `allowed_admin` matches `INFO keyspace` and `CONFIG GET databases` exactly, one
   argument each, no glob; `CONFIG GET` as a command is `@admin` and refused by the classifier. No path reads
   `requirepass`, `masterauth`, `masteruser` or `tls-key-file-pass`.
-- The classifier's list of reads on both servers (293 commands with an argument line of the arity): besides
-  `FT.CURSOR`, nothing changes keys, config or clients by its documentation. Redis 8.12's `AR*` and Valkey
-  9.2's `PH*` and `CLUSTERSCAN` are flagged reads and stateless by `COMMAND DOCS`, but `read_sweep` makes no
-  key of their types: unmeasured. `PFCOUNT` (key spec `RW`) is refused; `SORT_RO`, `GEORADIUS_RO`, `XREAD`
-  have no storing form; `GETEX`, `GETDEL`, `XREADGROUP`, `XAUTOCLAIM`, `LMPOP` are writes; module commands
-  without key specifications get `RW … variable_flags` from the server and are refused. A name in odd case
-  folds by ASCII only; a look-alike, a NUL, an empty or `A|B` name is in no table: refused.
+- The classifier's list of reads, Read or connection-local for the name followed by four arguments: 112
+  commands and subcommands on Valkey, 178 on Redis 8. Besides `FT.CURSOR`, nothing there changes keys, config
+  or clients by its documentation. Redis 8.12's `AR*` and Valkey 9.2's `PH*` and `CLUSTERSCAN` are flagged
+  reads and stateless by `COMMAND DOCS`, but `read_sweep` makes no key of their types: unmeasured. `GETEX`,
+  `GETDEL`, `XREADGROUP`, `XAUTOCLAIM`, `LMPOP` and `PFCOUNT` (key spec `RW`) are not in the list; `SORT_RO`,
+  `GEORADIUS_RO` and `XREAD` have no storing form. The module commands seen carry key specifications
+  (`BF.EXISTS`: `RO`). A name in odd case folds by ASCII only; a look-alike, a NUL, an empty or `A|B` name is
+  in no table: refused.
 - The one door: no file of the app but `redis/mod.rs` names `key_value()` or `KeyValue` (guard test
   `only_the_reader_reaches_the_key_value_side`). Every SQL method of `RedisSession` answers `not_sql()` with
   no I/O; `bootstrap` returns first for Redis; keep-alive and Test connection send `PING` only.
@@ -4679,6 +4680,9 @@ minutes: what was not reached is listed by name at the end.
    redis crate buffers any whole reply anyway, so no cap is complete).
 3. *`rediss://…?sslmode=require`* skips the certificate check the scheme implies by default; kept, since a
    self-signed test server needs it. Options: keep, or ask in the dialog.
+4. *The names of the keys refused.* The tree keeps each name it may not show, so that a key a scan repeats is
+   counted once: with a narrow ACL on a large database, memory grows with what is not shown. Options: keep
+   the names (exact count), or a count only (may count a repeated key twice; the line would say "about").
 
 **Not tried, by name:** the hostile fake-RESP server (a cursor that never ends, the same page forever, a
 10 MiB page, a table that lies, `COMMAND` refused, `MODULE LOAD` or failover after connect); the GPUI test with
@@ -4688,6 +4692,13 @@ a 2 s server (UI thread, Stop, closing the tab); the 512 MB string, the 1,000,00
 between `TYPE` and the read; `AUTH` and `HELLO … AUTH` in `tracing` at trace level; plain text on the TLS port
 and the reverse; cluster, sentinel, Redis 6, a RESP2-only fork; TLS through SSH and SQL Server's regression
 (servers down); the shared UI suites for PostgreSQL, MySQL and SQLite (part 4).
+
+**Checks run.** `kerno-core` unit tests 876 passed and 1 failed, twice; `kerno-redis`'s integration tests
+12 passed and 1 failed, twice: both failures the TLS tests, whose gitignored fixtures
+(`tests/fixtures/generated/tls`) were missing from the review's worktree; with them copied in, each passed
+(1/1). `read_sweep` 1/1 twice, `kerno-redis` unit 8/8 twice, the app's Redis UI module and unit tests 29/29,
+`cli` 33/33, `mcp` 19/19; fmt clean; clippy `-D warnings` on `kerno-core`, `kerno-redis` and `kerno` (all
+targets) clean; `cargo deny check` clean. Not run: the whole workspace's clippy and the other crates' suites.
 
 **What R3 (console) and R4 (edits) must not undo:** every command through `Reader` (or its successor with
 the same check before any byte), the door test kept and widened rather than deleted; the forced read-only on
