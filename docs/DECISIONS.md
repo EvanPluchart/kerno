@@ -4582,84 +4582,94 @@ under the mutation named; the server is the arbiter (`docker exec kerno-oracle s
 driver's tests for the proof).
 
 - **The panic at `result.rs:137` was the test's, and the store said it badly.** `every_sample_type_reads_as_text`
-  read `batches[0].cell(2, …)`: the sink flushes a row that comes 30 ms after the last flush, the first row's
-  LOBs and objects are round trips, and under load row 0 came alone in the first batch. `RowBatch::cell`
-  checked the column only, so a row past the batch read past the NULL bitmap. Now it says `row 2 out of range (1
-  in this batch)` (`a_batch_says_which_row_is_not_in_it`; without the check the panic is the reported one), and
-  the test finds row 2 in whichever batch holds it. The store trusts no driver's row count beyond that: the
-  sink builds every batch, and a partial row is only ever left by a driver error, after which nothing flushes.
-- **Stop's late break, both ways.** (1) The marker was written with no lock against the statement's end
-  (`CANCEL SQL` had one): a marker written just after the end was never absorbed, failed Kerno's after-block,
-  and the session dropped its connection for good. Both breaks now go through `Shared::while_running`, which the
-  end waits for (`a_break_is_sent_only_while_its_statement_runs`; killed by removing the lock or the check).
-  (2) Oracle answers `CANCEL SQL` before it delivers it: the one probe that took a late break missed it, which
-  then landed on Kerno's commit or the user's next statement. The session now probes until the break comes, at
-  most 1 s (`LATE_BREAK_WAIT`); in 120 raced rounds some breaks never came (the wait is then paid once). (3) A
-  break that reaches the server once a write has done its work fails the call with ORA-01013 and keeps the
-  work: Kerno said "cancelled" and its auto-commit then committed it. What a failed statement leaves open in
-  auto-commit is now rolled back. `a_stop_racing_a_write_commits_it_or_undoes_it` (40 rounds per user, the Stop
-  swept across the end of a 35 ms `UPDATE`, as KERNO through the marker and as a user with `ALTER SYSTEM`):
-  done means committed, cancelled means undone, the next statement runs in the same session, nothing open.
-  With one probe and no rollback it failed ("round 8: Err(Cancelled)" with the row committed); with the
-  rollback alone it passed three runs. (4) A Stop that lands while the server parses runs into its recursive
-  SQL: the error is ORA-22303 … ORA-00604 … ORA-01013 and was shown as such; `is_cancel` reads ORA-01013 in the
-  stack too (seen once in three, before the fix, by the test below).
-- **The relay's main promise is now proved against the server.** The server takes a marker written inside a
-  packet as well as one between two (the connection dies, Kerno reopens, and "the session is usable" holds), so
-  `a_stop_while_a_large_statement_is_sent_writes_the_marker_between_packets` puts a TCP tee between the relay
-  and the server, reads every byte the server got with a framer of the test's own (2-byte lengths until the
-  `ACCEPT` went back, 4-byte after) and asserts whole packets only; it stops a 14 MB block six times while the
-  tee sees it go by, twelve rounds, and asserts the same session after each, no connection replaced, and a CLOB
-  the block writes absent or whole (compared in full from SYSTEM). Killed three runs in three by a marker
-  written inside a packet; the test before survived it. `fifty_statements…` now also compares 100,000 rows
-  (thousands of packets): a relay that flips one byte of a large read made it fail with rows that differ, no
-  error, which is what a relay bug would look like to a user.
+  read `batches[0].cell(2, …)`: the sink flushes a row that comes 30 ms after the last flush, the first row's LOBs
+  and objects are round trips, and under load row 0 came alone in the first batch. `RowBatch::cell` checked the
+  column only, so a row past the batch read past the NULL bitmap. Now it says `row 2 out of range (1 in this
+  batch)` (`a_batch_says_which_row_is_not_in_it`; without the check the panic is the reported one), and the test
+  finds row 2 in whichever batch holds it. The store trusts no driver's row count beyond that: the sink builds
+  every batch, and a partial row is only ever left by a driver error, after which nothing flushes.
+- **Stop's late break, both ways.** (1) The marker was written with no lock against the statement's end (`CANCEL
+  SQL` had one): a marker written just after the end was never absorbed, failed Kerno's after-block, and the
+  session dropped its connection for good. Both breaks now go through `Shared::while_running`, which the end waits
+  for (`a_break_is_sent_only_while_its_statement_runs`; killed by removing the lock or the check). That `cancel`
+  uses it for the marker no test catches: the window is microseconds wide, and a `cancel` that skips it passed the
+  race below three runs in three. (2) Oracle answers `CANCEL SQL` before it delivers it: the one probe that took a
+  late break missed it, which then landed on Kerno's commit or the user's next statement. The session now probes
+  until the break comes, at most 1 s (`LATE_BREAK_WAIT`); in 120 raced rounds some breaks never came (the wait is
+  then paid once). (3) A break can fail with ORA-01013 a call whose write was done and kept: seen once, with one
+  probe, when a break left over from the round before landed on the next write; Kerno said "cancelled" and its
+  auto-commit then committed it. Never seen in 120 raced rounds with the fixes in place. What a failed statement
+  leaves open in auto-commit is now rolled back. In a transaction of the user's (`SET TRANSACTION`) such a write
+  would stay in it, said cancelled, and the user's `COMMIT` would keep it: **for the owner**, a savepoint before
+  each statement and a rollback to it on a cancel (a round trip each), or a notice.
+  `a_stop_racing_a_write_commits_it_or_undoes_it` (40 rounds per user, the Stop swept across the end of a 35 ms
+  `UPDATE`, as KERNO through the marker and as a user with `ALTER SYSTEM`): done means committed, cancelled means
+  undone, the next statement runs in the same session, nothing open. With one probe and no rollback it failed
+  ("round 8: Err(Cancelled)" with the row committed); with the rollback alone it passed three runs. (4) A Stop that
+  lands while the server parses runs into its recursive SQL: the error is ORA-22303 … ORA-00604 … ORA-01013 and was
+  shown as such; `is_cancel` reads ORA-01013 in the stack too (seen once in three, before the fix, by the test
+  below).
+- **The relay's main promise is now proved against the server.** The server takes a marker written inside a packet
+  as well as one between two (the connection dies, Kerno reopens, and "the session is usable" holds), so
+  `a_stop_while_a_large_statement_is_sent_writes_the_marker_between_packets` puts a TCP tee between the relay and
+  the server, reads every byte the server got with a framer of the test's own (2-byte lengths until the `ACCEPT`
+  went back, 4-byte after) and asserts whole packets only; it stops a 14 MB block six times while the tee sees it
+  go by, twelve rounds, and asserts the same session after each, no connection replaced, and a CLOB the block
+  writes absent or whole (compared in full from SYSTEM). Killed three runs in three by a marker written inside a
+  packet; the test before survived it. `fifty_statements…` now also compares 100,000 rows (thousands of packets): a
+  relay that flips one byte of a large read made it fail with rows that differ, no error, which is what a relay bug
+  would look like to a user.
 - **The relay** (unit tests on real sockets): `close` waited on the lock the forwarding thread holds while it
-  writes to a server that no longer reads (a black-holed tunnel), holding a Tokio worker for as long as the
-  system kept the connection; it now shuts the socket through a clone of its own
-  (`close_never_waits_on_a_server_that_stopped_reading`, which hung before). A Stop asked while the thread held
-  the stream during the connect was written after the `CONNECT` packet, in the 4-byte form, which breaks it
-  (`no_marker_before_the_server_accepts`). Through an SSH tunnel a listener's `REDIRECT` reached the driver,
-  which then connects to the address named by itself, outside the tunnel: the relay closes instead and the
-  connect says so (`a_redirect_is_refused_through_a_tunnel`, built from the driver's `connect.rs`: a `REDIRECT`
-  then a `DATA` packet holding the address). On plain TCP a redirect is followed as before (a RAC SCAN
-  listener does it), and Stop is then refused in words. `REFUSE` and `RESEND` are forwarded and read by the
-  driver; protocol versions below 315 never get to the 4-byte form (the driver refuses them).
+  writes to a server that no longer reads (a black-holed tunnel), holding a Tokio worker for as long as the system
+  kept the connection; it now shuts the socket through a clone of its own
+  (`close_never_waits_on_a_server_that_stopped_reading`, which hung before). A Stop asked while the thread held the
+  stream during the connect was written after the `CONNECT` packet, in the 4-byte form, which breaks it
+  (`no_marker_before_the_server_accepts`). Through an SSH tunnel a listener's `REDIRECT` reached the driver, which
+  then connects to the address named by itself, outside the tunnel: the relay closes instead and the connect says
+  so (`a_redirect_is_refused_through_a_tunnel`, built from the driver's `connect.rs`: a `REDIRECT` then a `DATA`
+  packet holding the address). On plain TCP a redirect is followed as before (a RAC SCAN listener does it), and
+  Stop is then refused in words. `REFUSE` and `RESEND` are forwarded and read by the driver; protocol versions
+  below 315 never get to the 4-byte form (the driver refuses them).
 - **Kerno's own statements resolved in the current schema.** `ALTER SESSION SET CURRENT_SCHEMA` makes another
-  user's schema the first place bare names are looked up: a `DBMS_OUTPUT`, `DBMS_TRANSACTION` or `DBMS_LOB` of
-  that schema ran in the session after every statement (asked of the server: a package
-  `KERNO_TEST.DBMS_TRANSACTION` answered for Oracle's), and a `DUAL` or `ALL_ERRORS` there answered Kerno's
-  probes. Oracle's own built-ins (`SYS_CONTEXT`, `NVL`, `LENGTH`, `CHR`) are not captured (asked too). Kerno now
-  names them `SYS.…` (`another_schema_cannot_stand_in_for_oracles_packages`, killed by the bare names). Left: a
-  package named `SYS` in that schema still captures `SYS.DBMS_OUTPUT` (PLS-00225, asked); the most it can do
-  with an object variable of that name is run its code, so the fully safe way is to run the after-block under
-  the session user's own schema when the current one is another's, two more round trips then: **for the owner**.
-- **Sessions leave nothing behind.** `two_hundred_sessions_leave_nothing_behind` opens 200 sessions (a query
-  each, a Stop in a third, half dropped without `close`) and compares this process's files and threads before
-  and after: equal (a relay leaked on purpose ran out of files at once). Paced by 50 ms: the listener counts its
+  user's schema the first place bare names are looked up: a `DBMS_OUTPUT`, `DBMS_TRANSACTION` or `DBMS_LOB` of that
+  schema ran in the session after every statement (asked of the server: a package `KERNO_TEST.DBMS_TRANSACTION`
+  answered for Oracle's), and a `DUAL` or `ALL_ERRORS` there answered Kerno's probes. Oracle's own built-ins
+  (`SYS_CONTEXT`, `NVL`, `LENGTH`, `CHR`) are not captured (asked too). Kerno now names them `SYS.…`
+  (`another_schema_cannot_stand_in_for_oracles_packages`, killed by the bare names). Left: a package named `SYS` in
+  that schema still captures `SYS.DBMS_OUTPUT` (PLS-00225, asked); the most it can do with an object variable of
+  that name is run its code, so the fully safe way is to run the after-block under the session user's own schema
+  when the current one is another's, two more round trips then: **for the owner**.
+- **Sessions leave nothing behind.** `two_hundred_sessions_leave_nothing_behind` (`tests/lifetime.rs`, a binary of
+  its own: it counts the process's files and threads, which other tests would change) opens 200 sessions (a query
+  each, a Stop in a third, half dropped without `close`) and compares this process's files and threads before and
+  after: equal (a relay leaked on purpose ran out of files at once). Paced by 50 ms: the listener counts its
   processes late and a burst gets ORA-12516, which failed the other tests beside it. Seven sockets per plain-TCP
   session (the driver's, the relay's two and their clones): a limit of 256 files would hold about 30 sessions.
 - **`WAIT_GRACE` replaces a connection that is not waiting** (measured, not fixed): a full `UPDATE` of a scratch
   copy of the million rows takes 5.8 s and its rollback 4.3 s; a Stop after a few seconds of such a write takes
-  longer than 3 s to answer, so Kerno closes the connection and opens a new one, and an open transaction goes
-  with it. The notice now says "had not stopped 3 s after Stop: it waits on the server (a lock, a sleep) … or it
-  is still undoing a large change" rather than blaming a wait. **For the owner**: keep 3 s; a longer grace; or,
-  past the grace, say "still stopping" and let the user disconnect (O4's "Disconnect this tab").
+  longer than 3 s to answer, so Kerno closes the connection and opens a new one, and an open transaction goes with
+  it. The notice now says "had not stopped 3 s after Stop: it waits on the server (a lock, a sleep) … or it is
+  still undoing a large change" rather than blaming a wait. **For the owner**: keep 3 s; a longer grace; or, past
+  the grace, say "still stopping" and let the user disconnect (O4's "Disconnect this tab"). What becomes of the old
+  session, watched in `V$SESSION` (a row-lock wait cut, the holder kept for 8 s more): it waits on the lock as long
+  as the holder holds it, then reads the marker, undoes the statement (the row unlocked, nothing kept), and is gone
+  about 20 s later; a sleep sleeps to its end. "Oracle ends the statement on its own" holds, later than the notice
+  suggests.
 - **A server that stops answering held threads.** As a user with `ALTER SYSTEM`, a Stop sends `CANCEL SQL` on the
   side connection, which had no call timeout: against a server that no longer answers it waited for ever, holding
-  the lock the statement's end waits for, and `close` waited on the side connection's lock; a session closed
-  under a running statement then opened a new server session, and waited on that server too.
-  `a_server_that_stops_answering_holds_no_thread` (the tee stops forwarding, its connections open): `close`
-  returns within 3 s and the run ends within 12 s. Each part killed alone: the side call bounded to 3 s
+  the lock the statement's end waits for, and `close` waited on the side connection's lock; a session closed under
+  a running statement then opened a new server session, and waited on that server too.
+  `a_server_that_stops_answering_holds_no_thread` (the tee stops forwarding, its connections open): `close` returns
+  within 3 s and the run ends within 12 s. Each part killed alone: the side call bounded to 3 s
   (`SIDE_CALL_TIMEOUT`, the connection dropped after it fails), `close` never waits for it, nothing reopened once
   closed.
 - **A driver's panic while connecting.** A server that requires Oracle's native network encryption meets a
-  `todo!()` in the driver's reading of its `ACCEPT` (`messages/connect.rs`): `a_panic_of_the_driver_while_connecting…`
-  answers a connect with such an `ACCEPT` (no server needed) and gets an error in words that name it, at once,
-  twice in a row, and a real session works after. The connection a Stop opens in place of one it closed was
-  outside any catch: a panic there ended the session's thread ("the session was closed"); both go through one
-  `open_link` now. The other `todo!()`s (an empty statement, batch errors, DML row counts) Kerno never reaches:
-  an empty text is not sent, and Kerno runs no batch.
+  `todo!()` in the driver's reading of its `ACCEPT` (`messages/connect.rs`):
+  `a_panic_of_the_driver_while_connecting…` answers a connect with such an `ACCEPT` (no server needed) and gets an
+  error in words that name it, at once, twice in a row, and a real session works after. The connection a Stop opens
+  in place of one it closed was outside any catch: a panic there ended the session's thread ("the session was
+  closed"); both go through one `open_link` now. The other `todo!()`s (an empty statement, batch errors, DML row
+  counts) Kerno never reaches: an empty text is not sent, and Kerno runs no batch.
 - **Values that were not the stored ones** (asked of the server). `SYS.ANYDATA.CONVERTNUMBER(5)` showed as
   `SYS.ANYDATA()`: an object type with no attributes is opaque to the driver, and the query now fails in words, as
   a `CURSOR(…)` column and a `BFILE` do (they failed with "unsupported conversion from cursor to String"), and
@@ -4670,30 +4680,31 @@ driver's tests for the proof).
   written out exactly, intervals at nine digits both ways, `DATE '9999-12-31'`, `RAW(2000)`, `NCLOB` and `NCHAR`
   with characters past the Basic Multilingual Plane, sparse and dense vectors, `ROWID` and `UROWID`, empty LOBs,
   collections with quotes and NULLs. `SDO_GEOMETRY` is not in the image (not tried).
-- **A read-only session is less than it says, and two reads reach the network.** Asked of a 23ai read-only
-  session: `s.NEXTVAL` moves the sequence, and so does a function that calls it (no autonomous transaction
-  needed); `EXPLAIN PLAN` succeeds; `HTTPURITYPE('http://…').GETCLOB()` and `UTL_INADDR` reach the network (only
-  the access list stopped them); `SELECT … FOR UPDATE` and a temporary table's `INSERT` are refused. Kerno's
-  classifier counted `UTL_HTTP` as acting but not `HTTPURITYPE` nor `URIFACTORY`, its other names: now it does
-  (cases in `oracle_statements_are_read_as_the_server_runs_them`). D-155's sentence on database functions is
-  corrected. Not changed, said: an inline external table (`SELECT … FROM EXTERNAL (… LOCATION …)`) writes its log
-  file into the directory unless `NOLOGFILE` (a read to Kerno; it needs a directory the user may write);
-  `BFILENAME` reads a server file (a read).
-- **Not changed, for the owner.** The relay's listener takes the first connection made to it on 127.0.0.1, as
-  the SSH tunnel's own one-shot port does, without the tunnel's "contested" check (a second connection queued
-  refuses both); another local user who wins that race gets a raw pipe to the database listener (credentials
-  still needed) and the driver's connect fails. Options: the same contested check, or nothing (the driver has no
-  stream of Kerno's to hand). A Stop asked in the instant the forwarding thread lets go of the stream after its
-  last check is not written (the race is nanoseconds wide); the grace then closes the connection: a bounded spin
-  on the lock would close it. The app's manager says "this build has no driver for Oracle" for a stored Oracle
-  connection edited by hand, where the rest says "not available in Kerno yet" (one line in `manager.rs`, left to
-  the agent on the app). `isolation_sql` answers `READ COMMITTED` whatever `set_isolation_sql` set (O3's).
-- **The six tests no mutation was seen to kill.** `a_plsql_create_names_what_it_made`: killed by dropping
-  `BODY` from a package body's type. `times_and_intervals…`: killed by keeping the trailing zeros of a fraction.
-  `oracle_is_refused_both_ways…`: killed by another message (any narrower match arm does not compile: the
-  match is exhaustive). `fifty_statements…` and `a_stop_while_a_large_statement…`: rewritten, above.
-  `the_after_block_checks_read_only_only_when_it_must` only matched text: removed; the read-only check is
-  proved by `a_read_only_session_stays_read_only` on the server.
+- **A read-only session is less than it says, and two reads reach the network.** Asked of a 23ai read-only session:
+  `s.NEXTVAL` moves the sequence, and so does a function that calls it (no autonomous transaction needed); `EXPLAIN
+  PLAN` succeeds; `HTTPURITYPE('http://…').GETCLOB()` and `UTL_INADDR` reach the network (only the access list
+  stopped them); `SELECT … FOR UPDATE` and a temporary table's `INSERT` are refused. Kerno's classifier counted
+  `UTL_HTTP` as acting but not `HTTPURITYPE` nor `URIFACTORY`, its other names: now it does (cases in
+  `oracle_statements_are_read_as_the_server_runs_them`). D-155's sentence on database functions is corrected. Not
+  changed, said: an inline external table (`SELECT … FROM EXTERNAL (… LOCATION …)`) writes its log file into the
+  directory unless `NOLOGFILE` (a read to Kerno; it needs a directory the user may write); `BFILENAME` reads a
+  server file (a read).
+- **Not changed, for the owner.** The relay's listener takes the first connection made to it on 127.0.0.1, as the
+  SSH tunnel's own one-shot port does, without the tunnel's "contested" check (a second connection queued refuses
+  both); another local user who wins that race gets a raw pipe to the database listener (credentials still needed)
+  and the driver's connect fails. Options: the same contested check, or nothing (the driver has no stream of
+  Kerno's to hand). A Stop asked in the instant the forwarding thread lets go of the stream after its last check is
+  not written (the race is nanoseconds wide); the grace then closes the connection: a bounded spin on the lock
+  would close it. The app's manager says "this build has no driver for Oracle" for a stored Oracle connection
+  edited by hand, where the rest says "not available in Kerno yet" (one line in `manager.rs`, left to the agent on
+  the app). `isolation_sql` answers `READ COMMITTED` whatever `set_isolation_sql` set (O3's).
+- **The six tests no mutation was seen to kill.** `a_plsql_create_names_what_it_made`: killed by dropping `BODY`
+  from a package body's type. `times_and_intervals…`: killed by keeping the trailing zeros of a fraction.
+  `oracle_is_refused_both_ways…`: killed by another message (any narrower match arm does not compile: the match is
+  exhaustive). `fifty_statements…` and `a_stop_while_a_large_statement…`: rewritten, above.
+  `the_after_block_checks_read_only_only_when_it_must` only matched text: removed; the read-only check is proved by
+  `a_read_only_session_stays_read_only` on the server (a check that always answers "still read-only" lets the block
+  that turned it off run, and that test fails).
 
 ## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
 
