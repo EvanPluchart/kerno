@@ -608,6 +608,10 @@ pub(crate) fn oracle_acts(tokens: &[(TokenKind, &str)]) -> Option<String> {
             // server, its PREPROCESSOR runs a program (review of K89 O4,
             // D-166).
             Some("an inline external table".into())
+        } else if this == "EXTERNAL" && name(at + 1).is_some_and(|next| next == "MODIFY") {
+            // An external table's directory and files changed for one
+            // query: the server reads and writes where it names (seen).
+            Some("an external table's MODIFY".into())
         } else if kind == TokenKind::QuotedIdent && punct(at + 1, "(") {
             Some("a quoted function name".into())
         } else {
@@ -2106,6 +2110,23 @@ mod tests {
             T,
         ),
         ("SELECT external FROM t", Select, F, F, T),
+        // The query-time override moves where it reads and logs (seen).
+        (
+            "SELECT count(*) FROM ext EXTERNAL MODIFY (DEFAULT DIRECTORY d \
+             LOCATION ('f.csv') REJECT LIMIT UNLIMITED)",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        (
+            "SELECT * FROM shop.ext x external /* c */ modify (LOCATION ('g'))",
+            Select,
+            T,
+            F,
+            T,
+        ),
+        ("SELECT external, modify FROM t", Select, F, F, T),
         (
             "SELECT dburitype('/SHOP/T').getclob() FROM dual",
             Select,
