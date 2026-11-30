@@ -337,6 +337,32 @@ pub struct SchemaObjects {
     pub events: Vec<EventInfo>,
     /// Synonyms: other names of objects (SQL Server, K88).
     pub synonyms: Vec<SynonymInfo>,
+    /// Packages: routines grouped under one name (Oracle, K89).
+    pub packages: Vec<PackageInfo>,
+    /// Objects the server keeps but cannot use until they compile again
+    /// (Oracle's `INVALID`, K89).
+    pub invalid: Vec<InvalidObject>,
+}
+
+/// A package (Oracle's `CREATE PACKAGE`): a specification naming routines,
+/// usually with a body that implements them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInfo {
+    /// Name.
+    pub name: String,
+    /// Whether it has a body.
+    pub has_body: bool,
+    /// The routines its specification declares, overloads included.
+    pub members: Vec<RoutineInfo>,
+}
+
+/// An object that does not compile as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidObject {
+    /// Its kind as the server names it (`VIEW`, `PACKAGE BODY`, …).
+    pub kind: String,
+    /// Its name, in the schema listed.
+    pub name: String,
 }
 
 /// A synonym: a name that stands for another object (SQL Server's `CREATE

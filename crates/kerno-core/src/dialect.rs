@@ -263,6 +263,24 @@ pub trait Dialect: Send + Sync {
         format!("INSERT INTO {} DEFAULT VALUES", self.table_name(table))
     }
 
+    /// [`Dialect::insert_defaults`] for a table of `columns`: an engine
+    /// without `DEFAULT VALUES` names a column (Oracle, K89). The default
+    /// needs none.
+    fn insert_defaults_for(&self, table: &TableRef, columns: &[ColumnInfo]) -> String {
+        let _ = columns;
+        self.insert_defaults(table)
+    }
+
+    /// The columns an edit finds a row of a table without a primary or
+    /// unique key by (see [`crate::sql::edits::edit_identity`]): the row
+    /// locator ([`Dialect::row_locator`]) and what else the edit compares,
+    /// or `None` where such rows cannot be addressed (the default: the table
+    /// is read-only in the data view).
+    fn keyless_identity(&self, structure: &crate::schema::TableStructure) -> Option<Vec<String>> {
+        let _ = structure;
+        None
+    }
+
     /// The statement that renames `object` to `new_name`, in the schema it
     /// is in. `Unsupported` when the engine cannot rename that kind of
     /// object. The default is the standard `ALTER <kind> <name> RENAME TO`.

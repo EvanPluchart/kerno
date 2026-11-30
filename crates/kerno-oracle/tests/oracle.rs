@@ -8,7 +8,11 @@
 
 #[path = "oracle/cancel.rs"]
 mod cancel;
+#[path = "oracle/catalog.rs"]
+mod catalog;
 mod common;
+#[path = "oracle/edits.rs"]
+mod edits;
 
 use std::time::{Duration, Instant};
 

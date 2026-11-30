@@ -128,6 +128,8 @@ pub(crate) async fn objects(session: &MysqlSession, database: &str) -> Result<Sc
         .await?,
         events: events(session, database).await?,
         synonyms: Vec::new(),
+        packages: Vec::new(),
+        invalid: Vec::new(),
     })
 }
 

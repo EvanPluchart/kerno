@@ -296,8 +296,14 @@ pub fn select_sql(
     sort: Option<(&str, bool)>,
     identity: &[String],
 ) -> Result<String> {
+    // The engine's row locator (Oracle's `ROWID`), when the identity is one:
+    // read after the columns, bare, and alone it orders the rows (K89).
+    let locator = dialect
+        .row_locator()
+        .filter(|locator| identity.iter().any(|c| c == locator))
+        .filter(|locator| !columns.iter().any(|c| c.name == *locator));
     // Every column by name only where one must be read differently (K88).
-    let list = if columns.iter().any(|c| dialect.select_column(c).is_some()) {
+    let list = if locator.is_some() || columns.iter().any(|c| dialect.select_column(c).is_some()) {
         (columns.iter())
             .map(|column| match dialect.select_column(column) {
                 Some(expression) => {
@@ -305,10 +311,19 @@ pub fn select_sql(
                 }
                 None => dialect.quote_ident(&column.name),
             })
+            .chain(locator.map(str::to_string))
             .collect::<Vec<_>>()
             .join(", ")
     } else {
         "*".to_string()
+    };
+    let identity: Vec<String> = match locator {
+        Some(locator) => vec![locator.to_string()],
+        None => identity.to_vec(),
+    };
+    let bare = |column: &str| match locator {
+        Some(locator) if column == locator => column.to_string(),
+        _ => dialect.quote_ident(column),
     };
     let mut sql = format!("SELECT {list} FROM {}", dialect.table_name(table));
     if let Some(condition) = filter.where_sql(dialect, columns)? {
@@ -328,7 +343,7 @@ pub fn select_sql(
         identity
             .iter()
             .filter(|column| sort.is_none_or(|(sorted, _)| sorted != column.as_str()))
-            .map(|column| dialect.quote_ident(column)),
+            .map(|column| bare(column)),
     );
     if !order.is_empty() {
         sql.push_str("\nORDER BY ");

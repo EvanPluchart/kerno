@@ -821,6 +821,9 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
         triggers,
         events,
         synonyms,
+        // Oracle's (K89): the tree shows them in O4.
+        packages: _,
+        invalid: _,
     } = objects;
 
     let relations_of = |kinds: &'static [RelationKind], group_kind: Group| {

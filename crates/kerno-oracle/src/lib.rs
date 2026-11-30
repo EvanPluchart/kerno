@@ -2,12 +2,16 @@
 //! driver (blocking): one owner thread per session, a connect descriptor of
 //! Kerno's, streaming with LOBs, a read-only session on 23ai, server
 //! messages, Kerno's auto-commit, and Stop (`CANCEL SQL`, or the interrupt
-//! marker written by Kerno's relay). The catalog (part O2), the dialect's
-//! DDL and plans (O3) are still to come: those methods say `Unsupported`,
-//! each marked `O2:` or `O3:`.
+//! marker written by Kerno's relay), the catalog from the `ALL_*` views
+//! (part O2), the dialect, DDL through `DBMS_METADATA`, plans and the admin
+//! views (O3, D-161).
 
+mod admin;
 mod connect;
+mod ddl;
 mod dialect;
+mod introspect;
+mod plan;
 mod relay;
 mod session;
 mod types;
@@ -18,7 +22,10 @@ use async_trait::async_trait;
 use kerno_core::config::ConnectParams;
 use kerno_core::{Driver, Engine, Result, Session};
 
-pub use dialect::{OracleDialect, READ_ONLY_SESSION};
+pub use dialect::{
+    CreateUser, OracleDialect, PACKAGE, READ_ONLY_SESSION, compile_sql, create_user_sql,
+    package_ref,
+};
 pub use session::{OracleSession, WAIT_GRACE};
 pub use types::CELL_LIMIT;
 

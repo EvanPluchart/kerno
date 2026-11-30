@@ -4835,6 +4835,157 @@ mutation named.
   tests pass with it). `isolation_sql`: not changed: Oracle keeps a session's level nowhere a user without
   `V$TRANSACTION` can read (its `FLAG`, and only inside a transaction); it answers `READ COMMITTED`, said in O3.
 
+### O2, the catalog
+
+- **From the `ALL_*` views, under `SYS`, with the `DBA_*` ones where `ALL_*` hides things.** Written from
+  Oracle's documentation of the views, checked against DBeaver Community's `ext.oracle` (`OracleSchema`,
+  `OracleTableColumn`, `OracleUtils`); one call per method, several queries in it, each refused alone (a
+  view the user may not read refuses that query only). Found on the server: `ALL_OBJECTS`, `ALL_TRIGGERS` and
+  `ALL_DEPENDENCIES` show another user's package bodies and triggers only to who may change them, so KERNO
+  (with `SELECT_CATALOG_ROLE`) saw no trigger of `SHOP` at all: the `DBA_` view is read when the user may, the
+  `ALL_` one otherwise (a user without the role sees what the role-less `ALL_` views show, said by nothing
+  missing in words: that is Oracle's rule). Kerno's queries bind positionally, and Oracle binds every
+  occurrence of a placeholder of a SQL statement on its own: each is given.
+- **What a connection lists.** `databases()`: the pluggable database (`CON_NAME`) and its character set; from
+  a container's root, its PDBs too (`V$PDBS`, when readable). `schemas()`: `ALL_USERS`, the connected user
+  first, then the others, then Oracle's own (`ORACLE_MAINTAINED = 'Y'`, 12c and later) marked system (the
+  navigator folds them, D-160). `objects()`: tables, views, materialized views (not their container table,
+  nor nested tables, an IOT's overflow or the recycle bin), standalone functions and procedures with their
+  arguments and result (`ALL_ARGUMENTS`; a pipelined function says `PL/SQL PIPELINED`, its result its
+  collection type), packages with their members (overloads by `OVERLOAD`) in the new
+  `SchemaObjects.packages`, sequences (not `ISEQ$$_`, an identity's own), object types (attributes) and
+  collections (`VARRAY(10) OF VARCHAR2(40 BYTE)`), the triggers of the schema's tables, synonyms, and what
+  does not compile in the new `SchemaObjects.invalid` (`InvalidObject`, its kind as Oracle names it; O4's
+  "Compile" is `compile_sql`, `ALTER … COMPILE [BODY]`). Row counts are `NUM_ROWS`, the optimizer's statistic
+  of the last analysis, an estimate (NULL when never analysed); sizes the table's segment, its indexes' and its
+  LOBs' (`DBA_SEGMENTS`, `USER_SEGMENTS` for the user's own schema, none otherwise).
+- **A package is an `ObjectRef::Routine` whose `identity_arguments` is `PACKAGE`** (`package_ref`): no
+  standalone Oracle routine has any (Oracle does not overload them), and a new `ObjectRef` variant would have
+  broken some twenty exhaustive matches in the app and the other drivers. Its DDL is its specification and
+  body, its drop `DROP PACKAGE`.
+- **Columns** (`ALL_TAB_COLS`, `USER_GENERATED = 'YES'`): types as Oracle writes them with their length's
+  unit (`VARCHAR2(50 BYTE)`, `NVARCHAR2(50)`, `NUMBER(*,0)`, `FLOAT(126)`, `VECTOR(3,FLOAT64,DENSE)`), so that
+  no session's `NLS_LENGTH_SEMANTICS` decides; a 23ai domain after the type (`VARCHAR2(320 BYTE) DOMAIN
+  SHOP.EMAIL`, a column definition Oracle takes as it is); identity `ALWAYS` or `BY DEFAULT` (its sequence is
+  no default), virtual (`Virtual(expression)`), a default `ON NULL` kept as `ON NULL <expr>` (again a
+  definition Oracle takes), invisible (12c), the collation when not `USING_NLS_COMP`; defaults as the source
+  typed them (`shop.invoice_number_seq.NEXTVAL`). A column's `NOT NULL` is its `nullable`, never a check of its
+  own. Indexes: function-based columns as their expression, a descending column as itself and `DESC` (Oracle
+  keeps it as an expression), `BITMAP`, `INVISIBLE` (in `method` and the definition), each `CREATE INDEX`
+  naming the index's schema; those of keys marked. Foreign keys with `ON DELETE` (`CASCADE`, `SET NULL`,
+  `NO ACTION`) and `NO ACTION` on update, which Oracle has no clause for; the other tables' keys in
+  `referenced_by`, other schemas' included. Not modelled: 23ai annotations (`DBMS_METADATA`'s DDL keeps
+  them; the fixture has none, not tried).
+- **`completion_catalog`**: every schema not Oracle's, and the current one, with relations, columns, foreign
+  keys and routine names (packages included); `search_path` is the current schema (unqualified names go
+  there, then to public synonyms, which are not listed).
+- **`dependents`**: `DBA_`/`ALL_DEPENDENCIES` (views, routines, package bodies, other tables' triggers,
+  synonyms: they stay, `INVALID`, and Oracle tries to compile them again at their next use: `Breaks`); a
+  table's own triggers go with its drop; other tables' keys block it (`Dropped` with `CASCADE CONSTRAINTS`);
+  tables and types using a type block its drop (ORA-02303 without `FORCE`); `TRUNCATE … CASCADE` (12c)
+  empties the tables whose keys refer `ON DELETE CASCADE`.
+- **Releases.** 23ai only: `DOMAIN_OWNER`, `DOMAIN_NAME` and `VECTOR_INFO` (read only from release 23, else
+  NULL), `USER_USERS.READ_ONLY` and `SESSION_SCHEMA_PRIVS` (`write_rights_sql`'s 23ai text), `BOOLEAN` (a
+  `type_for` of release 23); 21c: `JSON`; 18c: `NO AUTHENTICATION`, `CANCEL SQL`; 12c: `ORACLE_MAINTAINED`,
+  identity columns, `OFFSET … FETCH`, invisible columns. **Nothing ran on a server before 23ai** (only
+  Oracle Free 23.26 runs here).
+
+### O3, the dialect, DDL, plans and edits
+
+- **Quoting.** A name is bare when Oracle would read the bare name as that very name (upper case letters,
+  digits, `_`, `$`, `#`, a letter first, no word of `V$RESERVED_WORDS` marked reserved and none of PL/SQL's),
+  quoted otherwise: never folded (`"kerno_test_form"` stays lower case, tested). A `"` in a name is doubled,
+  which 23ai refuses (ORA-25716, asked): no name closes the quotes; every statement that takes a new name
+  refuses one with `"`, empty or past 128 bytes in words first.
+- **Literals no session setting changes** (`literals_mean_the_same_under_hostile_nls_settings`: `NLS_LANGUAGE`
+  German, a decimal comma, odd date and timestamp masks, the Persian calendar, a `+09:00` time zone; every value
+  read back exact from a session with Oracle's defaults by explicit masks; killed by writing an interval
+  without its precisions): numbers bare with a point; `CAST(TIMESTAMP '…' AS DATE)` and `TIMESTAMP '…'` (ANSI
+  literals, Gregorian whatever `NLS_CALENDAR`, years before 1 too: asked); a zoned value `TIMESTAMP '… +02:00'`
+  or `… EUROPE/PARIS`; `INTERVAL '…' DAY(9) TO SECOND(9)` and `YEAR(9) TO MONTH`; `HEXTORAW`, `TO_BLOB` for a
+  BLOB; the binary floats' `3.14F`, `BINARY_DOUBLE_INFINITY`, `_NAN`; `TRUE`/`FALSE`; `CHARTOROWID`;
+  `TO_VECTOR`; `JSON('…')`; national text `N'…'` when ASCII, `UNISTR` with UTF-16 escapes otherwise (no
+  database character set changes it); text past 4,000 bytes in `TO_CLOB('…') || …` pieces. `''` is NULL: an
+  empty text is written `NULL`, and the core now matches it `IS NULL` for an engine that says so (a unit test,
+  killed by removing that arm).
+- **What is read another way, and what cannot be written** (D-157's `select_column` and `unwritable`). The table
+  view reads a `TIMESTAMP WITH TIME ZONE` as `TO_CHAR(col, 'YYYY-MM-DD HH24:MI:SS.FF9 TZR')` (its zone as
+  stored, region or offset, which the driver drops) and JSON as `JSON_SERIALIZE(col RETURNING CLOB)` (the
+  server's key order; the column then comes as text). An edit writes the shown text back exactly. Refused in
+  words before anything runs: a LOB the driver cut at 16 MiB, a zoned timestamp shown in UTC (a query's, not the
+  table view's), an object or collection's constructor text (an SQL expression writes one), a BLOB past 2,000
+  bytes (a literal's limit).
+- **Edits.** A key of `RAW(16)`, of `NUMBER` and `DATE` together, of a blank-padded `CHAR` (`= 'abc'` matches
+  `'abc  '`, asked) apply in one transaction and roll back when the last statement matches nothing
+  (`edits_by_every_kind_of_key…`, killed by writing a date as a quoted text). **A `TIMESTAMP WITH TIME ZONE`
+  cannot be a key in Oracle** (ORA-02329, the plan's row was wrong): it is tried as a compared value. **A table
+  without a key is edited through its `ROWID`** (`Dialect::keyless_identity`, new, default `None`; the core's
+  `edits::edit_identity` and `browse` read the locator bare, last, and page by it alone), **with every value
+  the row was read with that `=` compares** (not LOBs, `LONG`, JSON, vectors, objects): a row another session
+  changed since, or a `ROWID` reused after a delete, is matched by no statement and the apply says so
+  (`a_table_without_a_key_is_edited_through_its_rowid`, killed by matching the `ROWID` alone). Cost: the
+  `WHERE` names every column, and a change to a LOB or JSON column alone is not seen. `ORA_ROWSCN` not chosen
+  (per block unless `ROWDEPENDENCIES`). A table with a key is matched by its key alone, as on the other
+  engines. Identity `ALWAYS` and virtual columns are marked generated; an insert of nothing writes `INSERT INTO
+  t (first column) VALUES (DEFAULT)` (Oracle has no `DEFAULT VALUES`: `Dialect::insert_defaults_for`, new).
+  Savepoints: `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, no `RELEASE` (killed by writing one: ORA-00900).
+- **Plans.** `explain` writes `EXPLAIN PLAN SET STATEMENT_ID = 'KERNO_PLAN' INTO SYS.PLAN_TABLE$ FOR …` (a
+  user's schema may hold a `PLAN_TABLE`, which a bare `EXPLAIN PLAN` would fill), or, with `analyze`, the
+  statement with `/*+ GATHER_PLAN_STATISTICS */` after its first word behind a comment Kerno recognises (it
+  runs, as PostgreSQL's `EXPLAIN ANALYZE`, and the classifier reads it as the statement it is). The session
+  runs it, reads `DBMS_XPLAN.DISPLAY` (or `DISPLAY_CURSOR(…, 'ALLSTATS LAST')`) as the raw text and the plan's
+  rows (`PLAN_TABLE$`, or `V$SQL_PLAN_STATISTICS_ALL` for the cursor `V$SESSION.PREV_SQL_ID` names), removes
+  what it wrote, and gives one column: Oracle's lines, then one line `Kerno plan rows: [JSON]` that
+  `parse_plan` turns into the tree (cost and rows as estimated, the actual rows, starts and time). **Found by
+  the look-alike test**: `DBMS_XPLAN` runs with its caller's rights and resolved its own names in a hostile
+  current schema (15 lines of plan became 4): Kerno reads the plan with `SYS` as the current schema, given
+  back after (`in_sys`; killed by not switching). Without the right to read the `V$` views, the actual plan is
+  refused in words naming `SELECT_CATALOG_ROLE`. **On a read-only or production connection**: `EXPLAIN PLAN`
+  writes `PLAN_TABLE` (the session's own temporary rows) and runs in a 23ai read-only session (D-159); the
+  classifier counts it a write (D-155), so a read-only connection refuses it and production asks, the careful
+  side; `estimated_plan_runs_nothing` (D-160) stays `false` for Oracle.
+- **DDL.** `DBMS_METADATA.GET_DDL` in a block compiled under `SYS`, with `SQLTERMINATOR` and `PRETTY` on and
+  `SEGMENT_ATTRIBUTES` and `STORAGE` off, set back to Oracle's defaults at its end, also when it fails: a table
+  with its indexes (not its keys', which its `CREATE TABLE` makes), comments and triggers; a view with its
+  comments; a materialized view with its indexes; a package spec and body; a type with its body; a user.
+  Another user's object without `SELECT_CATALOG_ROLE` is refused in words (ORA-31603). `the_ddl_runs_back…`:
+  the DDL of the seven fixture tables, the view, the package, the sequence and the two types, run back in
+  `KERNO_TEST` (every `"SHOP".` and `shop.` there instead; the domain made by the test), reads back as the same
+  structure (system names aside); killed by leaving out the indexes. **Found on the way**: a trigger's DDL is its
+  source as typed (`ON shop.customers`), so the first run of that test made two triggers of `KERNO_TEST` on the
+  fixture's tables; they were dropped at once (the fixture's rows were checked unchanged: 300 audit rows, no
+  customer updated) and the test now refuses to run any statement that still names `SHOP`.
+- **Changes to tables** (`tables_are_created_altered_renamed_and_dropped`, run on the server): `CREATE TABLE`
+  with identity, key, `ON DELETE` foreign keys (Oracle has no `ON UPDATE`: anything but no action refused in
+  words), indexes named in the table's schema (an index named alone goes to the session's schema; killed so),
+  comments; `ADD`, `MODIFY` (type, `DEFAULT`, `DEFAULT NULL` for none, `NULL`/`NOT NULL`, `DROP IDENTITY`,
+  the identity's kind), `RENAME COLUMN`, `DROP COLUMN`, `COMMENT ON … IS ''` (Oracle takes no `IS NULL`).
+  Refused in words: a column made an identity, a column moved. Renamed: tables, indexes, triggers (`ALTER …
+  RENAME TO`); views and sequences only by `RENAME` in their owner's session, the rest not at all: refused in
+  words. Dropped: `DROP TABLE` goes to the recycle bin (no `PURGE`, the careful side; `FLASHBACK TABLE … TO
+  BEFORE DROP` brings it back, its indexes under their `BIN$` names, verified); `DROP PACKAGE`; `DROP USER`.
+  **Cascade:** Oracle's words are `CASCADE CONSTRAINTS` for a table, `CASCADE` for a user, `FORCE` for a type,
+  and the app appends a plain ` CASCADE` to any drop: `drops_with_cascade` is false until O4 writes Oracle's.
+  "Create schema" is `CREATE USER x NO AUTHENTICATION` (a schema nobody logs in as, as the fixture's `SHOP`);
+  a user who logs in is `create_user_sql` (password, `CREATE SESSION`, the grants ticked), which returns the
+  statements to run and the same with the password masked, for the preview, the history and the logs. No
+  create database (a PDB is its administrator's).
+- **Admin**: sessions (`V$SESSION` with `V$SQL`, id `sid,serial#`), users and roles (`DBA_USERS`, `DBA_ROLES`,
+  `DBA_ROLE_PRIVS`), grants (`DBA_TAB_PRIVS`, `DBA_SYS_PRIVS`, roles), database and table sizes (`DBA_*`),
+  `V$PARAMETER`, locks (`BLOCKING_SESSION`, `V$LOCK`): without `SELECT_CATALOG_ROLE` refused in words naming it
+  (tested as `KERNO_READONLY`). `cancel_session` is `ALTER SYSTEM CANCEL SQL 'sid, serial'`, `terminate_session`
+  `KILL SESSION … IMMEDIATE`, the id read as two numbers; without `ALTER SYSTEM` refused in words.
+- **`write_rights_sql`** (O4's warning, D-155): NULL for a 23ai read-only user, else the first right Kerno knows
+  writes: a system privilege that creates, alters, drops or writes, a 23ai schema privilege, an `INSERT`,
+  `UPDATE` or `DELETE` granted on a table outside Oracle's own schemas (`PUBLIC` may delete from
+  `SYS.PLAN_TABLE$`, everyone's temporary table: found, left out), or tables of its own. As `KERNO_READONLY`:
+  "may INSERT rows of SHOP.AUDIT_LOG", which the fixture grants. Not seen: what a procedure the user may run
+  does with its owner's rights.
+- **Core changes (additive):** `SchemaObjects.packages`, `.invalid` (`PackageInfo`, `InvalidObject`; one line in
+  each other driver, the app's navigator ignores them: a compile line), `Dialect::insert_defaults_for`,
+  `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
+  `browse::select_sql`, `''` matched `IS NULL` where `empty_string_is_null`.
+
 ## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
 
 An adversarial review of D-154 on `kerno-mssql`. SQL Server has no read-only session, so Kerno's reading of a

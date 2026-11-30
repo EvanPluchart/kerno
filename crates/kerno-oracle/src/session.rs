@@ -30,8 +30,8 @@ use kerno_core::config::ConnectParams;
 use kerno_core::dialect::Dialect;
 use kerno_core::exec::{self, ExecSink, Notice, Notifier, RowLimit, Stopped};
 use kerno_core::schema::{
-    DatabaseInfo, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects, ServerInfo, TableRef,
-    TableStructure,
+    Change, DatabaseInfo, Dependent, ExtensionInfo, ObjectRef, SchemaInfo, SchemaObjects,
+    ServerInfo, TableRef, TableStructure,
 };
 use kerno_core::sql::{Catalog, LexRules, TokenKind, lex};
 use kerno_core::{AdminView, Column, DbError, Engine, Error, Result, Session, TxState};
@@ -42,7 +42,7 @@ use tokio::sync::Notify;
 use crate::connect::{self, Link, chain, server_error};
 use crate::dialect::{OracleDialect, READ_ONLY_SESSION};
 use crate::relay::Relay;
-use crate::types;
+use crate::{admin, ddl, introspect, plan, types};
 
 /// How long a statement interrupted by the marker has to end before Kerno
 /// takes it for a wait (a lock, `DBMS_SESSION.SLEEP`), closes the
@@ -189,6 +189,7 @@ struct Facts {
     version: String,
     container: Option<String>,
     privileged: bool,
+    session_user: String,
 }
 
 fn closed() -> Error {
@@ -262,6 +263,105 @@ fn scalar(conn: &Connection, sql: &str) -> Result<Option<String>> {
         .map_err(|error| statement_error(error, sql))
 }
 
+/// Runs the text of a plan ([`plan::explain`]) and gives one result of one
+/// column: `DBMS_XPLAN`'s lines, then the plan's rows ([`plan::nodes_line`]).
+/// The estimated plan writes `SYS.PLAN_TABLE$` (the session's own temporary
+/// rows) and removes what it wrote; the actual one runs the statement, its
+/// rows read and dropped, then reads what each step did.
+fn plan_statement(
+    run: &Run,
+    conn: &Connection,
+    sql: &str,
+    kind: plan::Kind,
+    sink: &mut ExecSink,
+) -> Result<()> {
+    let refused = |error: Error| match error.db().and_then(|db| db.code.as_deref()) {
+        Some("ORA-00942" | "ORA-01031" | "ORA-04043") => {
+            DbError::message(plan::ACTUAL_REFUSED).into()
+        }
+        _ => error,
+    };
+    let (text, nodes) = match kind {
+        plan::Kind::Estimated => {
+            conn.execute(sql, &[])
+                .map_err(|error| statement_error(error, sql))?;
+            let read = in_sys(conn, || {
+                Ok((
+                    rows(conn, plan::ESTIMATED_TEXT, &[])?,
+                    rows(conn, plan::ESTIMATED_ROWS, &[])?,
+                ))
+            });
+            conn.execute(plan::ESTIMATED_DONE, &[])
+                .map_err(|error| statement_error(error, plan::ESTIMATED_DONE))?;
+            read?
+        }
+        plan::Kind::Actual => {
+            let body = &sql[plan::ACTUAL.len()..];
+            let error = |error| statement_error(error, body);
+            let mut prepared = conn
+                .statement(body)
+                .and_then(|builder| builder.fetch_array_size(FETCH).build())
+                .map_err(error)?;
+            if prepared.is_query() {
+                for row in prepared.query(&[]).map_err(error)? {
+                    row.map_err(error)?;
+                }
+            } else {
+                prepared.execute(&[]).map_err(error)?;
+            }
+            let cursor = rows(conn, plan::LAST_CURSOR, &[]).map_err(refused)?;
+            let ids: Vec<String> = cursor
+                .first()
+                .map(|row| row.iter().map(|v| v.clone().unwrap_or_default()).collect())
+                .unwrap_or_default();
+            in_sys(conn, || {
+                Ok((
+                    rows(conn, plan::ACTUAL_TEXT, &ids)?,
+                    rows(conn, plan::ACTUAL_ROWS, &ids)?,
+                ))
+            })
+            .map_err(refused)?
+        }
+    };
+    run.block(sink.columns(vec![Column::new(
+        "PLAN",
+        "VARCHAR2",
+        kerno_core::TypeKind::Text,
+    )]))?;
+    let mut count = 0;
+    let lines = text
+        .into_iter()
+        .map(|row| row.into_iter().next().flatten().unwrap_or_default())
+        .chain([plan::nodes_line(&nodes)]);
+    for line in lines {
+        sink.row().push_text(&line);
+        run.end_row(sink)?;
+        count += 1;
+    }
+    run.block(sink.complete(Some(count)))?;
+    Ok(())
+}
+
+/// Runs `read` with `SYS` as the session's current schema, the user's given
+/// back after, also when `read` fails: Oracle's invoker's-rights packages
+/// (`DBMS_XPLAN`) resolve their own bare names in the current schema, so a
+/// schema of look-alikes there changed the plan's text (D-161, found by
+/// `a_schema_of_look_alikes_cannot_feed_the_catalog`). For a query of
+/// Kerno's only: the user's statement resolves where the user chose.
+fn in_sys<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let current = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM SYS.DUAL";
+    let schema = scalar(conn, current)?.unwrap_or_default();
+    let to_sys = "ALTER SESSION SET CURRENT_SCHEMA = SYS";
+    conn.execute(to_sys, &[])
+        .map_err(|error| statement_error(error, to_sys))?;
+    let outcome = read();
+    // A schema's name holds no `"` (ORA-25716).
+    let back = format!("ALTER SESSION SET CURRENT_SCHEMA = \"{schema}\"");
+    conn.execute(&back, &[])
+        .map_err(|error| statement_error(error, &back))?;
+    outcome
+}
+
 /// Kerno's own PL/SQL `inner`, run so that no object of the user's can
 /// stand in for Oracle's (D-161). PL/SQL resolves the first part of a name
 /// in the current schema before it reads it as a schema: with `ALTER
@@ -321,12 +421,14 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
     .is_some_and(|count| count != "0");
     let row = conn
         .query_row(
-            "SELECT SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM sys.dual",
+            "SELECT SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), \
+             SYS_CONTEXT('USERENV', 'SESSION_USER') FROM sys.dual",
             &[],
         )
         .map_err(|error| statement_error(error, ""))?;
     let container: Option<String> = row.get(0).map_err(|error| statement_error(error, ""))?;
     let schema: Option<String> = row.get(1).map_err(|error| statement_error(error, ""))?;
+    let session_user: Option<String> = row.get(2).map_err(|error| statement_error(error, ""))?;
     let ids = (
         conn.session_id().unwrap_or_default(),
         conn.serial_num().unwrap_or_default(),
@@ -344,6 +446,7 @@ fn set_up(link: &Link, params: &ConnectParams, shared: &Shared) -> Result<Facts>
         version: version.to_string(),
         container,
         privileged,
+        session_user: session_user.unwrap_or_default(),
     })
 }
 
@@ -400,6 +503,8 @@ pub struct OracleSession {
     /// The connection that sends `CANCEL SQL`, opened at the first cancel.
     side: Arc<StdMutex<Option<Connection>>>,
     container: Option<String>,
+    /// `SESSION_USER`: the schema of the user's own objects.
+    session_user: String,
 }
 
 impl OracleSession {
@@ -460,6 +565,7 @@ impl OracleSession {
             privileged: facts.privileged,
             side: Arc::new(StdMutex::new(None)),
             container: facts.container,
+            session_user: facts.session_user,
         })
     }
 
@@ -485,6 +591,115 @@ impl OracleSession {
     pub fn may_cancel_on_the_server(&self) -> bool {
         self.privileged
     }
+
+    /// Kerno's own queries (the catalog, the plans, D-161), each with its
+    /// text binds, in one call on the connection's thread, never through
+    /// the user's statement path: no auto-commit, no notices, nothing of the
+    /// session's state changed. Every value comes as text. One result per
+    /// query, so that a view the user may not read refuses that query only.
+    pub(crate) async fn catalog(
+        &self,
+        queries: Vec<(String, Vec<String>)>,
+    ) -> Result<Vec<Result<Vec<Row>>>> {
+        self.call(move |slot| {
+            queries
+                .iter()
+                .map(|(sql, binds)| guarded(slot, |link| rows(&link.conn, sql, binds)))
+                .collect()
+        })
+        .await
+    }
+
+    /// One of Kerno's queries, which must succeed.
+    pub(crate) async fn query(&self, sql: String, binds: Vec<String>) -> Result<Vec<Row>> {
+        self.catalog(vec![(sql, binds)])
+            .await?
+            .pop()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    /// One of Kerno's own PL/SQL blocks (already [`under_sys`]), whose first
+    /// bind is an `OUT` CLOB and the others `IN` text: the CLOB's text.
+    pub(crate) async fn block_clob(&self, sql: String, binds: Vec<String>) -> Result<String> {
+        self.call(move |slot| {
+            guarded(slot, |link| {
+                let mut params: Vec<&dyn oracledb::ToDbValue> = vec![&oracledb::DB_TYPE_CLOB];
+                params.extend(binds.iter().map(|bind| bind as &dyn oracledb::ToDbValue));
+                let mut done = link
+                    .conn
+                    .execute(&sql, &params)
+                    .map_err(|error| statement_error(error, &sql))?;
+                let mut data = done.out_bind_data();
+                let lob = data
+                    .take::<Option<oracledb::Lob>>(0)
+                    .map_err(|error| statement_error(error, &sql))?;
+                let mut text = String::new();
+                if let Some(mut lob) = lob {
+                    std::io::Read::read_to_string(&mut lob, &mut text)
+                        .map_err(|error| statement_error(error.into(), &sql))?;
+                }
+                Ok(text)
+            })
+        })
+        .await?
+    }
+
+    /// The user the session logged in as (`SESSION_USER`).
+    pub(crate) fn user(&self) -> &str {
+        &self.session_user
+    }
+
+    /// The server's major release.
+    pub(crate) fn dialect_major(&self) -> u32 {
+        self.dialect.major
+    }
+
+    /// One of Kerno's own statements that returns no rows (`ALTER SYSTEM`),
+    /// outside the user's statement path; refused in words without the
+    /// right.
+    async fn internal_statement(&self, sql: String) -> Result<()> {
+        self.call(move |slot| {
+            guarded(slot, |link| {
+                link.conn.execute(&sql, &[]).map(drop).map_err(|error| {
+                    let error = statement_error(error, &sql);
+                    match error.db().and_then(|db| db.code.as_deref()) {
+                        Some("ORA-01031") => DbError::message(
+                            "Oracle stops or ends another session only for a user who holds \
+                             the ALTER SYSTEM privilege; this user does not",
+                        )
+                        .into(),
+                        _ => error,
+                    }
+                })
+            })
+        })
+        .await?
+    }
+}
+
+/// A row of one of Kerno's queries, every value as text.
+pub(crate) type Row = Vec<Option<String>>;
+
+/// The rows of `sql` with `binds`, every value as text.
+fn rows(conn: &Connection, sql: &str, binds: &[String]) -> Result<Vec<Row>> {
+    let params: Vec<&dyn oracledb::ToDbValue> = binds
+        .iter()
+        .map(|bind| bind as &dyn oracledb::ToDbValue)
+        .collect();
+    let error = |error| statement_error(error, sql);
+    let cursor = conn.query(sql, &params).map_err(error)?;
+    let width = cursor.columns().len();
+    let mut rows = Vec::new();
+    for row in cursor {
+        let row = row.map_err(error)?;
+        rows.push(
+            (0..width)
+                .map(|at| row.get::<Option<String>>(at))
+                .collect::<std::result::Result<Row, _>>()
+                .map_err(error)?,
+        );
+    }
+    Ok(rows)
 }
 
 /// What a statement's run needs on the owner thread.
@@ -550,6 +765,9 @@ fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Re
         // oracledb panics on an empty statement (`todo!()`, execute.rs 215).
         run.block(sink.complete(Some(0)))?;
         return Ok(());
+    }
+    if let Some(kind) = plan::Kind::of(sql) {
+        return plan_statement(run, conn, sql, kind, sink);
     }
     let mut prepared = conn
         .statement(sql)
@@ -943,6 +1161,8 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
         }
         // The consumer left: the cursor was dropped, nothing runs.
         Err(Error::Cancelled) => Err(Error::Cancelled),
+        // An admin view the user may not read, said in words.
+        Err(error) => Err(admin::refusal(sql, error)),
         other => other,
     };
     let compiled = match &outcome {
@@ -1381,29 +1601,28 @@ impl Session for OracleSession {
         drop(jobs);
     }
 
-    // O2: `ALL_USERS` and `V$PDBS`.
+    /// The pluggable database; from a container's root, its pluggable
+    /// databases too (`V$PDBS`, when the user may read it).
     async fn databases(&self) -> Result<Vec<DatabaseInfo>> {
-        Err(Error::Unsupported("listing Oracle databases".into()))
+        introspect::databases(self).await
     }
 
-    // O2: `ALL_USERS`, the connected user first.
+    /// The users, the connected one first, Oracle's own marked system.
     async fn schemas(&self) -> Result<Vec<SchemaInfo>> {
-        Err(Error::Unsupported("listing Oracle schemas".into()))
+        introspect::schemas(self).await
     }
 
-    // O2: `ALL_OBJECTS` and the kinds under a schema.
-    async fn objects(&self, _schema: &str) -> Result<SchemaObjects> {
-        Err(Error::Unsupported("listing Oracle objects".into()))
+    async fn objects(&self, schema: &str) -> Result<SchemaObjects> {
+        introspect::objects(self, schema).await
     }
 
-    // O2: `ALL_TAB_COLUMNS`, `ALL_INDEXES`, `ALL_CONSTRAINTS`, `ALL_TRIGGERS`.
-    async fn table_structure(&self, _table: &TableRef) -> Result<TableStructure> {
-        Err(Error::Unsupported("reading Oracle tables".into()))
+    async fn table_structure(&self, table: &TableRef) -> Result<TableStructure> {
+        introspect::table_structure(self, table).await
     }
 
-    // O3: `DBMS_METADATA.GET_DDL`.
-    async fn ddl(&self, _object: &ObjectRef) -> Result<String> {
-        Err(Error::Unsupported("showing Oracle DDL".into()))
+    /// `DBMS_METADATA.GET_DDL`, storage clauses left out.
+    async fn ddl(&self, object: &ObjectRef) -> Result<String> {
+        ddl::ddl(self, object).await
     }
 
     /// Oracle has no extensions.
@@ -1411,24 +1630,32 @@ impl Session for OracleSession {
         Ok(Vec::new())
     }
 
-    // O2: one catalog query over `ALL_TAB_COLUMNS` and `ALL_CONSTRAINTS`.
     async fn completion_catalog(&self) -> Result<Catalog> {
-        Err(Error::Unsupported("completing Oracle names".into()))
+        introspect::completion_catalog(self).await
     }
 
-    // O3: `V$SESSION`, `V$LOCK`, `DBA_ROLE_PRIVS`, sizes, `V$PARAMETER`.
-    fn admin_query(&self, _view: AdminView) -> Option<String> {
-        None
+    async fn dependents(&self, change: &Change) -> Result<Vec<Dependent>> {
+        introspect::dependents(self, change).await
     }
 
-    // O3: `ALTER SYSTEM CANCEL SQL 'sid, serial'`.
+    /// `V$SESSION`, `V$LOCK`, `DBA_*` views, `V$PARAMETER`: refused in words
+    /// without `SELECT_CATALOG_ROLE` (D-161).
+    fn admin_query(&self, view: AdminView) -> Option<String> {
+        Some(admin::query(view))
+    }
+
+    /// `ALTER SYSTEM CANCEL SQL 'sid, serial'` (18c and later; it needs
+    /// `ALTER SYSTEM`).
     async fn cancel_session(&self, id: &str) -> Result<()> {
-        self.dialect.cancel_session_sql(id).map(drop)
+        let sql = self.dialect.cancel_session_sql(id)?;
+        self.internal_statement(sql).await
     }
 
-    // O3: `ALTER SYSTEM KILL SESSION 'sid,serial' IMMEDIATE`.
+    /// `ALTER SYSTEM KILL SESSION 'sid,serial' IMMEDIATE` (it needs `ALTER
+    /// SYSTEM`).
     async fn terminate_session(&self, id: &str) -> Result<()> {
-        self.dialect.terminate_session_sql(id).map(drop)
+        let sql = self.dialect.terminate_session_sql(id)?;
+        self.internal_statement(sql).await
     }
 }
 

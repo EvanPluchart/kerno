@@ -2548,3 +2548,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Kerno's own PL/SQL runs compiled under `SYS` and its SQL names Oracle's views under `SYS`: a schema holding a
   `SYS` package, `DBMS_OUTPUT`, `DBMS_LOB`, `DUAL`, `ALL_ERRORS` or `V$SESSION` of its own no longer reaches them.
 - Tests: 2 unit tests and 2 server tests new, 1 server test widened; each seen failing under its mutation.
+
+## 2026-11-30 — K89, O2 and O3: Oracle's catalog, dialect, DDL, plans and edits (D-161)
+
+- The catalog from the `ALL_*` views, the `DBA_*` ones where `ALL_*` hides other users' package bodies and
+  triggers: users as schemas (Oracle's own marked), every kind of object, packages with their members, invalid
+  objects, table structures with Oracle's own type text, completion and what a drop or a rename reaches.
+- The dialect: names quoted only where Oracle needs it and never folded, literals no `NLS_*` setting changes,
+  `''` as NULL, the zoned timestamps and JSON read exactly by the table view, values that are not the stored
+  ones refused in words, tables without a key edited through their `ROWID` and their read values.
+- DDL through `DBMS_METADATA` (runs back as the same tables), the form's `CREATE` and `ALTER`, renames and
+  drops (to the recycle bin), `CREATE USER` with its password masked, `ALTER … COMPILE`, plans as trees with
+  `DBMS_XPLAN`'s text, the admin views refused in words without `SELECT_CATALOG_ROLE`.
+- Tests: 10 server tests and 11 unit tests new; each seen failing under its mutation. Oracle stays not offered.

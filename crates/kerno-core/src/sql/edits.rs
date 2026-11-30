@@ -14,7 +14,7 @@ use crate::dialect::Dialect;
 use crate::driver::{Session, TxState};
 use crate::error::{DbError, Error, Result};
 use crate::exec;
-use crate::schema::{ColumnInfo, TableRef};
+use crate::schema::{ColumnInfo, TableRef, TableStructure};
 
 /// A value to store in a cell, or to match a cell against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,22 @@ fn column<'a>(columns: &'a [ColumnInfo], name: &str, table: &TableRef) -> Result
         })
 }
 
+/// `name` when it is the dialect's row locator and no column of the table.
+fn locator<'a>(dialect: &dyn Dialect, columns: &[ColumnInfo], name: &'a str) -> Option<&'a str> {
+    (dialect.row_locator() == Some(name) && !columns.iter().any(|c| c.name == name)).then_some(name)
+}
+
+/// The columns an edit matches a row of `structure` by: its key and row
+/// version ([`TableStructure::edit_key`]), or, for a table without a key, what
+/// the dialect finds its rows by ([`Dialect::keyless_identity`]: Oracle's
+/// `ROWID` with the values the row was read with, K89). `None`: the rows
+/// cannot be addressed, and the table is read-only in the data view.
+pub fn edit_identity(dialect: &dyn Dialect, structure: &TableStructure) -> Option<Vec<String>> {
+    structure
+        .edit_key()
+        .or_else(|| dialect.keyless_identity(structure))
+}
+
 /// The `WHERE` clause that addresses one row by its identity.
 pub(super) fn where_clause(
     dialect: &dyn Dialect,
@@ -83,10 +99,26 @@ pub(super) fn where_clause(
     }
     let mut conditions = Vec::with_capacity(key.len());
     for (name, value) in key {
+        // The engine's row locator (Oracle's `ROWID`), which no column is:
+        // bare, as the server gave it (K89).
+        if let Some(locator) = locator(dialect, columns, name) {
+            let CellValue::Text(text) = value else {
+                return Err(Error::Config(format!(
+                    "the row's {locator} was not read: the row cannot be found"
+                )));
+            };
+            conditions.push(format!("{locator} = {}", dialect.quote_string(text)));
+            continue;
+        }
         let info = column(columns, name, table)?;
         let ident = dialect.quote_ident(name);
         conditions.push(match value {
             CellValue::Null => format!("{ident} IS NULL"),
+            // An engine that stores `''` as NULL holds no empty text to
+            // match (Oracle, K89).
+            CellValue::Text(text) if text.is_empty() && dialect.empty_string_is_null() => {
+                format!("{ident} IS NULL")
+            }
             CellValue::Default | CellValue::Expression(_) => {
                 return Err(Error::Config(format!(
                     "a column's default or an expression is not a value column \"{name}\" \
@@ -138,7 +170,7 @@ pub fn edit_statements(
     for change in changes {
         match change {
             RowChange::Insert { values } if values.is_empty() => {
-                statements.push(dialect.insert_defaults(table));
+                statements.push(dialect.insert_defaults_for(table, columns));
             }
             RowChange::Insert { values } => {
                 let mut names = Vec::with_capacity(values.len());

@@ -408,6 +408,8 @@ pub(crate) async fn objects(session: &MssqlSession, schema: &str) -> Result<Sche
                 target: text(row, 1),
             })
             .collect(),
+        packages: Vec::new(),
+        invalid: Vec::new(),
     })
 }
 
