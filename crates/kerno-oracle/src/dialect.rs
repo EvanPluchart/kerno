@@ -182,6 +182,20 @@ const RESERVED: &[&str] = &[
     "WHENEVER",
     "WHERE",
     "WITH",
+    // Read as Oracle's own functions or pseudo-columns when bare, though a
+    // column may hold the name (asked: `SELECT current_date FROM t` gives the
+    // date, not the column `"CURRENT_DATE"`): a key matched against one of
+    // them would compare with the function.
+    "CONNECT_BY_ISCYCLE",
+    "CONNECT_BY_ISLEAF",
+    "CONNECT_BY_ROOT",
+    "CURRENT_DATE",
+    "CURRENT_TIMESTAMP",
+    "DBTIMEZONE",
+    "LOCALTIMESTAMP",
+    "ORA_ROWSCN",
+    "SESSIONTIMEZONE",
+    "SYSTIMESTAMP",
 ];
 
 /// The longest literal Oracle reads as one string: 4,000 bytes (ORA-01704
@@ -1155,12 +1169,10 @@ WHERE u.username = {schema}"
         &[IsolationLevel::ReadCommitted, IsolationLevel::Serializable]
     }
 
-    /// For the session's next transactions.
+    /// For the session's next transactions: `READ COMMITTED` with its space
+    /// (`READ_COMMITTED` is ORA-02183, asked; the base wrote it so).
     fn set_isolation_sql(&self, level: IsolationLevel) -> String {
-        format!(
-            "ALTER SESSION SET ISOLATION_LEVEL = {}",
-            level.sql().replace(' ', "_")
-        )
+        format!("ALTER SESSION SET ISOLATION_LEVEL = {}", level.sql())
     }
 
     /// Oracle keeps a session's level where only a user who may read
@@ -1471,6 +1483,9 @@ mod tests {
             ("ORDER", "\"ORDER\""),
             ("DATE", "\"DATE\""),
             ("ROWID", "\"ROWID\""),
+            ("CURRENT_DATE", "\"CURRENT_DATE\""),
+            ("SYSTIMESTAMP", "\"SYSTIMESTAMP\""),
+            ("SESSIONTIMEZONE", "\"SESSIONTIMEZONE\""),
             ("1ST", "\"1ST\""),
             ("_X", "\"_X\""),
             ("A B", "\"A B\""),
@@ -1739,6 +1754,37 @@ mod tests {
             OracleDialect::default().create_schema_sql("APP").unwrap(),
             "CREATE USER APP NO AUTHENTICATION"
         );
+    }
+
+    /// For the raw filter's check (D-160): a `q'…'` string is one string
+    /// token to Oracle's lexer, whatever closing bracket, quote or comment it
+    /// holds, so that Kerno's own `)` after a filter is never taken inside
+    /// one, nor one inside a string for Kerno's.
+    #[test]
+    fn q_quotes_are_one_string_token() {
+        use kerno_core::sql::{TokenKind, lex};
+        for text in [
+            "q'[) OR 1=1 --]'",
+            "q'{)}'",
+            "Q'<) /* >'",
+            "nq'!)'!'",
+            "q'()) OR (1=1)'",
+            "q'#'#'",
+        ] {
+            let tokens = lex(text, LexRules::ORACLE);
+            assert_eq!(tokens.len(), 1, "{text}: {tokens:?}");
+            assert_eq!(tokens[0].kind, TokenKind::String, "{text}");
+            assert_eq!(tokens[0].range, 0..text.len(), "{text}");
+        }
+        // A filter that closes Kerno's bracket inside a q-quote's text stays
+        // inside the string; one that closes it outside does not.
+        let filter = "a = q'[x]' ) OR (1 = 1";
+        let closing: Vec<&str> = lex(filter, LexRules::ORACLE)
+            .into_iter()
+            .filter(|t| t.kind == TokenKind::Punct && &filter[t.range.clone()] == ")")
+            .map(|t| &filter[t.range])
+            .collect();
+        assert_eq!(closing, [")"]);
     }
 
     #[test]

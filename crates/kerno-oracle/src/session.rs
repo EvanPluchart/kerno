@@ -281,7 +281,7 @@ fn plan_statement(
         }
         _ => error,
     };
-    let (text, nodes) = match kind {
+    let ((text, nodes), moved) = match kind {
         plan::Kind::Estimated => {
             conn.execute(sql, &[])
                 .map_err(|error| statement_error(error, sql))?;
@@ -338,6 +338,9 @@ fn plan_statement(
         run.end_row(sink)?;
         count += 1;
     }
+    if let Some(notice) = moved {
+        run.block(sink.notice(notice))?;
+    }
     run.block(sink.complete(Some(count)))?;
     Ok(())
 }
@@ -348,18 +351,59 @@ fn plan_statement(
 /// schema of look-alikes there changed the plan's text (D-161, found by
 /// `a_schema_of_look_alikes_cannot_feed_the_catalog`). For a query of
 /// Kerno's only: the user's statement resolves where the user chose.
-fn in_sys<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
-    let current = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM SYS.DUAL";
-    let schema = scalar(conn, current)?.unwrap_or_default();
+///
+/// Going back is tried twice (a late break may land on it), then, when the
+/// schema's user was dropped since the session chose it (ORA-01435), the
+/// session goes to its own user's schema: `Some(notice)` says so.
+fn in_sys<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<(T, Option<Notice>)> {
+    let current = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), \
+                   SYS_CONTEXT('USERENV', 'SESSION_USER') FROM SYS.DUAL";
+    let row = conn
+        .query_row(current, &[])
+        .map_err(|error| statement_error(error, current))?;
+    let schema: String = row
+        .get::<Option<String>>(0)
+        .map_err(|error| statement_error(error, current))?
+        .unwrap_or_default();
+    let user: String = row
+        .get::<Option<String>>(1)
+        .map_err(|error| statement_error(error, current))?
+        .unwrap_or_default();
     let to_sys = "ALTER SESSION SET CURRENT_SCHEMA = SYS";
     conn.execute(to_sys, &[])
         .map_err(|error| statement_error(error, to_sys))?;
     let outcome = read();
     // A schema's name holds no `"` (ORA-25716).
-    let back = format!("ALTER SESSION SET CURRENT_SCHEMA = \"{schema}\"");
-    conn.execute(&back, &[])
-        .map_err(|error| statement_error(error, &back))?;
-    outcome
+    let go = |schema: &str| {
+        let sql = format!("ALTER SESSION SET CURRENT_SCHEMA = \"{schema}\"");
+        conn.execute(&sql, &[])
+            .map(drop)
+            .map_err(|error| statement_error(error, &sql))
+    };
+    let moved = match go(&schema).or_else(|_| go(&schema)) {
+        Ok(()) => None,
+        Err(_) => {
+            go(&user)?;
+            Some(schema_gone(Some(&schema), Some(&user)))
+        }
+    };
+    Ok((outcome?, moved))
+}
+
+/// What the session says when the schema it was in could not be gone back
+/// to after a statement of Kerno's.
+fn schema_gone(was: Option<&str>, now: Option<&str>) -> Notice {
+    Notice {
+        severity: "WARNING".into(),
+        message: format!(
+            "The schema this session was in{} no longer exists (its user was dropped): Oracle \
+             would not go back to it, so the session is in its own user's schema{} now.",
+            was.map(|w| format!(", {w},")).unwrap_or_default(),
+            now.map(|n| format!(", {n},")).unwrap_or_default()
+        ),
+        code: None,
+        detail: None,
+    }
 }
 
 /// Kerno's own PL/SQL `inner`, run so that no object of the user's can
@@ -381,11 +425,24 @@ fn in_sys<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
 /// `SYS.DBMS_METADATA.GET_DDL(…)` in a query is read schema first, whatever
 /// the current schema holds (asked, with a package and a synonym `SYS`), so
 /// Kerno's queries name every view and package under `SYS`.
+///
+/// Going back can fail: the schema's user may have been dropped since the
+/// session chose it (ORA-01435, asked), or a late break may land on that
+/// statement. It is tried twice, then the session goes to its own user's
+/// schema and `kerno_moved` is 1, which `tail` may report.
 pub(crate) fn under_sys(inner: &str, using: &str, tail: &str) -> String {
     assert!(!inner.contains("~'"), "Kerno's block holds its own quote");
-    let back = "EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = \"' || kerno_schema || '\"';";
+    let go = "EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = \"' || kerno_schema || '\"';";
+    let back = format!(
+        "BEGIN {go} EXCEPTION WHEN OTHERS THEN \
+           BEGIN {go} EXCEPTION WHEN OTHERS THEN \
+             kerno_schema := SYS_CONTEXT('USERENV', 'SESSION_USER'); kerno_moved := 1; {go} \
+           END; \
+         END;"
+    );
     format!(
         "DECLARE kerno_schema VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'); \
+           kerno_moved NUMBER := 0; \
          BEGIN \
            EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = SYS'; \
            BEGIN \
@@ -873,7 +930,7 @@ fn after_block(read_only: bool) -> String {
     under_sys(
         &inner,
         "USING OUT :lines, OUT :more, OUT :tx, OUT :undo, OUT :ro",
-        ":schema := kerno_schema;",
+        ":schema := kerno_schema; :moved := kerno_moved;",
     )
 }
 
@@ -887,6 +944,9 @@ struct After {
     /// 0, or the read-only check's error: ORA-28193 (a read-only session)
     /// and ORA-28194 (a read-only user) are "still read-only".
     read_only_check: i64,
+    /// The schema the session was in could not be gone back to (its user
+    /// dropped): the session is in its own user's schema now.
+    moved: bool,
 }
 
 fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
@@ -903,6 +963,7 @@ fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
                     &oracledb::DB_TYPE_NUMBER,
                     &oracledb::DB_TYPE_NUMBER,
                     &oracledb::DB_TYPE_VARCHAR,
+                    &oracledb::DB_TYPE_NUMBER,
                 ],
             )
             .map_err(|error| statement_error(error, &sql))?;
@@ -924,6 +985,7 @@ fn read_after(conn: &Connection, read_only: bool) -> Result<After> {
         after.undo = get(3)?.and_then(|undo| undo.parse().ok());
         after.read_only_check = get(4)?.and_then(|code| code.parse().ok()).unwrap_or(0);
         after.schema = get(5)?;
+        after.moved |= get(6)?.as_deref() == Some("1");
         if get(1)?.as_deref() != Some("1") {
             return Ok(after);
         }
@@ -1197,6 +1259,12 @@ fn run_statement(run: &Run, slot: &mut Option<Link>, sql: &str, sink: &mut ExecS
     }
     for notice in compiled {
         let _ = run.block(sink.notice(notice));
+    }
+    if after.moved {
+        let _ = run.block(sink.notice(schema_gone(
+            before.schema.as_deref(),
+            after.schema.as_deref(),
+        )));
     }
     let cancelled = outcome
         .as_ref()

@@ -837,7 +837,15 @@ async fn the_ddl_runs_back_as_the_same_tables() {
             .iter()
             .any(|p| p.name == "ORDER_API" && p.has_body)
     );
-    assert_eq!(copied.triggers.len(), 2);
+    // By name: other tests make scratch objects in KERNO_TEST at the same
+    // time (a second run of the suite saw a third trigger, another test's).
+    for trigger in ["CUSTOMERS_SET_UPDATED_AT", "ORDERS_LOG_STATUS"] {
+        assert!(
+            copied.triggers.iter().any(|t| t.name == trigger),
+            "{trigger}: {:?}",
+            copied.triggers
+        );
+    }
     session.close().await;
 }
 
@@ -1159,13 +1167,15 @@ async fn tables_are_created_altered_renamed_and_dropped() {
         "CREATE TABLE kerno_test.kerno_test_gone (a NUMBER)".into(),
         compile,
     ]);
+    // By name: other tests' scratch objects may be invalid at this moment.
     assert!(
-        session
+        !session
             .objects("KERNO_TEST")
             .await
             .unwrap()
             .invalid
-            .is_empty()
+            .iter()
+            .any(|o| o.name == "KERNO_TEST_P")
     );
     // Calls as the dialect writes them.
     assert_eq!(
@@ -1230,5 +1240,273 @@ async fn tables_are_created_altered_renamed_and_dropped() {
     let invisible = index("KERNO_TEST_PARENT_CODE");
     assert_eq!(invisible.method, "normal, invisible");
     assert!(invisible.definition.unwrap().ends_with(" INVISIBLE"));
+    session.close().await;
+}
+
+/// How a run ended, and its notices.
+async fn finished(
+    execution: &mut kerno_core::exec::Execution,
+) -> (kerno_core::Result<()>, Vec<String>) {
+    use kerno_core::exec::ExecEvent;
+    let mut notices = Vec::new();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), execution.next()).await {
+            Err(_) => panic!("the run did not end"),
+            Ok(Some(ExecEvent::Finished(result))) => return (result, notices),
+            Ok(Some(ExecEvent::Notice(notice))) => notices.push(notice.message),
+            Ok(Some(_)) => {}
+            Ok(None) => return (Ok(()), notices),
+        }
+    }
+}
+
+/// Every other text of the dialect and the session that the app runs, on
+/// the server: the seven admin views as a user with `SELECT_CATALOG_ROLE` (the
+/// locks view with a real blocker), the Properties pages, the row estimate,
+/// the write rights, the isolation statements, the three PL/SQL templates,
+/// and another session stopped and ended by a user with `ALTER SYSTEM`, and
+/// refused in words for one without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_text_the_app_runs_runs() {
+    use kerno_core::AdminView;
+    if !ready() {
+        return;
+    }
+    let _scratch = Scratch::new(
+        &[
+            "DROP USER IF EXISTS kerno_test_killer CASCADE",
+            "DROP TABLE IF EXISTS kerno_test.kerno_test_adm PURGE",
+            "DROP FUNCTION kerno_test.kerno_test_tf",
+            "DROP PROCEDURE kerno_test.kerno_test_tp",
+            "DROP TRIGGER kerno_test.kerno_test_tt",
+        ],
+        &[
+            "CREATE USER kerno_test_killer IDENTIFIED BY \"kerno_test_pw\"",
+            "GRANT CREATE SESSION, ALTER SYSTEM, SELECT_CATALOG_ROLE TO kerno_test_killer",
+            "CREATE TABLE kerno_test.kerno_test_adm (id NUMBER PRIMARY KEY, v NUMBER)",
+            "INSERT INTO kerno_test.kerno_test_adm VALUES (1, 0)",
+            "GRANT SELECT, UPDATE ON kerno_test.kerno_test_adm TO kerno",
+        ],
+    );
+    let session = open().await;
+    let dialect = session.dialect();
+    // A lock held by SYSTEM, a session of Kerno's waiting on it.
+    let holder = system();
+    holder
+        .execute(
+            "UPDATE kerno_test.kerno_test_adm SET v = 1 WHERE id = 1",
+            &[],
+        )
+        .unwrap();
+    let waiter = open().await;
+    let waiter_sid = sid(&waiter).await;
+    let mut waiting = kerno_core::exec::run(
+        waiter.clone(),
+        "UPDATE kerno_test.kerno_test_adm SET v = 2 WHERE id = 1".into(),
+        kerno_core::exec::RowLimit::All,
+    );
+    until(
+        "the update waits",
+        std::time::Duration::from_secs(20),
+        || activity(&waiter_sid).contains("enq: TX"),
+    )
+    .await;
+    for (view, first) in [
+        (AdminView::Sessions, "ID"),
+        (AdminView::Roles, "ROLE"),
+        (AdminView::Grants, "GRANTEE"),
+        (AdminView::DatabaseSizes, "database"),
+        (AdminView::TableSizes, "schema"),
+        (AdminView::Settings, "NAME"),
+        (AdminView::Locks, "WAITING_ID"),
+    ] {
+        let sql = session.admin_query(view).unwrap();
+        let collected = collect(&session, &sql).await;
+        let result = &collected.results[0];
+        assert_eq!(result.columns[0].name, first, "{view:?}");
+        assert!(result.row_count() > 0, "{view:?}: no row");
+        if view == AdminView::Locks {
+            let rows = result.rows();
+            assert!(
+                rows.iter().any(|row| row[0]
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(&format!("{waiter_sid},")))),
+                "{rows:?}"
+            );
+        }
+    }
+    holder.rollback().unwrap();
+    let (result, _) = finished(&mut waiting).await;
+    assert!(result.is_ok(), "{result:?}");
+    waiter.close().await;
+
+    // Properties, estimate, rights, isolation.
+    for sql in [
+        dialect.properties_sql(&table("SHOP", "CUSTOMERS"), RelationKind::Table),
+        dialect.properties_sql(&table("SHOP", "ORDER_TOTALS"), RelationKind::View),
+        dialect.properties_sql(
+            &table("SHOP", "PRODUCT_SALES"),
+            RelationKind::MaterializedView,
+        ),
+        dialect.database_properties_sql("FREEPDB1"),
+        dialect.schema_properties_sql("SHOP"),
+    ] {
+        let sql = sql.unwrap();
+        assert_eq!(rows(&session, &sql).await.len(), 1, "{sql}");
+    }
+    assert!(
+        one(
+            &session,
+            &dialect.estimated_rows_sql(&table("SHOP", "CUSTOMERS"))
+        )
+        .await
+        .is_some()
+    );
+    let rights = one(&session, dialect.write_rights_sql().unwrap()).await;
+    assert!(
+        rights
+            .as_deref()
+            .is_some_and(|r| r.starts_with("holds the privilege ")),
+        "{rights:?}"
+    );
+    collect(
+        &session,
+        &dialect.set_isolation_sql(kerno_core::IsolationLevel::Serializable),
+    )
+    .await;
+    collect(
+        &session,
+        &dialect.set_isolation_sql(kerno_core::IsolationLevel::ReadCommitted),
+    )
+    .await;
+    assert_eq!(
+        one(&session, dialect.isolation_sql()).await.as_deref(),
+        Some("READ COMMITTED")
+    );
+
+    // The templates compile.
+    let system = system();
+    for (what, name, on) in [
+        ("function", "KERNO_TEST.KERNO_TEST_TF", ""),
+        ("procedure", "KERNO_TEST.KERNO_TEST_TP", ""),
+        (
+            "trigger",
+            "KERNO_TEST.KERNO_TEST_TT",
+            "KERNO_TEST.KERNO_TEST_ADM",
+        ),
+    ] {
+        let text = dialect.create_template_sql(what, name, on).unwrap();
+        let unit = text.trim_end().strip_suffix('/').unwrap().trim_end();
+        system
+            .execute(unit, &[])
+            .unwrap_or_else(|e| panic!("{e}\n{unit}"));
+        let status = seen(&format!(
+            "SELECT status FROM dba_objects WHERE owner = 'KERNO_TEST' AND object_name = '{}'",
+            name.trim_start_matches("KERNO_TEST.")
+        ));
+        assert_eq!(status.as_deref(), Some("VALID"), "{what}");
+    }
+
+    // Another session stopped, then ended, by a user who may; refused in
+    // words for one who may not.
+    let victim = open().await;
+    let victim_sid = sid(&victim).await;
+    let id = seen(&format!(
+        "SELECT sid || ',' || serial# FROM v$session WHERE sid = {victim_sid}"
+    ))
+    .unwrap();
+    let refused = session.terminate_session(&id).await.unwrap_err();
+    assert!(refused.to_string().contains("ALTER SYSTEM"), "{refused}");
+    let killer = open_as("kerno_test_killer").await;
+    let mut sleeping = kerno_core::exec::run(
+        victim.clone(),
+        "BEGIN DBMS_SESSION.SLEEP(30); END;".into(),
+        kerno_core::exec::RowLimit::All,
+    );
+    until("the sleep runs", std::time::Duration::from_secs(20), || {
+        activity(&victim_sid).starts_with("ACTIVE")
+    })
+    .await;
+    killer.cancel_session(&id).await.unwrap();
+    let (result, _) = finished(&mut sleeping).await;
+    let error = result.unwrap_err();
+    assert_eq!(code(&error).as_deref(), Some("ORA-01013"), "{error}");
+    killer.terminate_session(&id).await.unwrap();
+    until(
+        "the victim gone",
+        std::time::Duration::from_secs(20),
+        || activity(&victim_sid) == "GONE" || activity(&victim_sid).starts_with("KILLED"),
+    )
+    .await;
+    killer.close().await;
+    victim.close().await;
+    session.close().await;
+}
+
+/// The user of the schema a session is in, dropped under it: Kerno's own
+/// statements, which go to `SYS` and back, cannot go back (ORA-01435); the
+/// session keeps its connection, goes to its own user's schema and says so
+/// once, after a statement and after a plan alike (D-161).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schema_dropped_under_the_session_keeps_its_connection() {
+    if !ready() {
+        return;
+    }
+    let _users = Scratch::new(
+        &[
+            "DROP USER IF EXISTS kerno_test_vanish CASCADE",
+            "DROP USER IF EXISTS kerno_test_vanish2 CASCADE",
+        ],
+        &[
+            "CREATE USER kerno_test_vanish NO AUTHENTICATION",
+            "CREATE USER kerno_test_vanish2 NO AUTHENTICATION",
+        ],
+    );
+    let gone = |user: &str| {
+        as_system(&format!("DROP USER {user}"));
+        assert_eq!(
+            seen(&format!(
+                "SELECT TO_CHAR(COUNT(*)) FROM dba_users WHERE username = '{}'",
+                user.to_uppercase()
+            ))
+            .as_deref(),
+            Some("0")
+        );
+    };
+    let session = open().await;
+    let before = sid(&session).await;
+    collect(
+        &session,
+        "ALTER SESSION SET CURRENT_SCHEMA = kerno_test_vanish",
+    )
+    .await;
+    gone("kerno_test_vanish");
+    let said = |collected: &kerno_core::exec::Collected| {
+        collected
+            .notices
+            .iter()
+            .filter(|n| n.message.contains("no longer exists"))
+            .count()
+    };
+    let collected = collect(&session, "SELECT 1 FROM sys.dual").await;
+    assert_eq!(said(&collected), 1, "{:?}", collected.notices);
+    assert_eq!(session.schema().as_deref(), Some("KERNO"));
+    assert_eq!(said(&collect(&session, "SELECT 2 FROM sys.dual").await), 0);
+    // A plan in a schema dropped under it: Oracle's own recursive SQL fails
+    // the `EXPLAIN PLAN` (ORA-00604) before anything of Kerno's reads it;
+    // the session goes on, in its own schema.
+    collect(
+        &session,
+        "ALTER SESSION SET CURRENT_SCHEMA = kerno_test_vanish2",
+    )
+    .await;
+    gone("kerno_test_vanish2");
+    let plan = session
+        .dialect()
+        .explain("SELECT * FROM shop.customers", false);
+    let refused = failure(&session, &plan).await;
+    assert_eq!(code(&refused).as_deref(), Some("ORA-00604"), "{refused}");
+    assert_eq!(session.schema().as_deref(), Some("KERNO"));
+    assert_eq!(sid(&session).await, before, "the connection was dropped");
     session.close().await;
 }

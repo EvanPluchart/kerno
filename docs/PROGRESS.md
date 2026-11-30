@@ -2561,3 +2561,6 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   drops (to the recycle bin), `CREATE USER` with its password masked, `ALTER … COMPILE`, plans as trees with
   `DBMS_XPLAN`'s text, the admin views refused in words without `SELECT_CATALOG_ROLE`.
 - Tests: 10 server tests and 11 unit tests new; each seen failing under its mutation. Oracle stays not offered.
+- After review: no password's verifier leaves a DDL; a schema dropped under the session no longer drops the
+  connection; every admin, Properties, template and isolation text is run on the server (the isolation one was
+  wrong); names Oracle reads as its own functions (`CURRENT_DATE`, `SYSTIMESTAMP`…) are always quoted.

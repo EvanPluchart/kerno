@@ -4994,6 +4994,26 @@ mutation named.
   `PASSWORD_VERSIONS`, no `SYS.USER$`, no `GET_GRANTED_DDL`, no database link's DDL (no `ObjectRef` reaches
   one); the admin views name their columns, none of them a password's; `create_user_sql` returns the password
   in `run` only, `shown` masks it; the driver logs no statement text and its errors do not hold it.
+- **A schema whose user is dropped under the session** (found after the O2/O3 commit): Kerno's own blocks go to
+  `SYS` and back, and going back fails then (ORA-01435, asked), which dropped the connection after the next
+  statement. Going back is now tried twice (a late break may land on it), then the session goes to its own
+  user's schema and says so once (`a_schema_dropped_under_the_session_keeps_its_connection`, killed by raising
+  instead). The same fallback is in the plan's read (`in_sys`), which no test reaches: an `EXPLAIN PLAN` in a
+  dropped schema already fails in Oracle's own recursive SQL (ORA-00604, asked).
+- **Every text the app runs, run** (`every_text_the_app_runs_runs`): the seven admin views as KERNO (the locks
+  view with a real blocker), the Properties pages of a table, a view, a materialized view, the database and a
+  schema, the row estimate, the write rights, the isolation statements, the three templates (compiled
+  `VALID`), `CANCEL SQL` and `KILL SESSION` by a user with `ALTER SYSTEM` and refused in words for KERNO. It
+  failed first on the base's `ISOLATION_LEVEL = READ_COMMITTED` (ORA-02183): Oracle's words are `READ
+  COMMITTED`, now written so.
+- **Bare names Oracle reads as its own** (asked with a column of each name): `CURRENT_DATE`,
+  `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `SYSTIMESTAMP`, `DBTIMEZONE` and `SESSIONTIMEZONE` give the function,
+  `CONNECT_BY_ISLEAF` asks for a `CONNECT BY`; `ORA_ROWSCN`, `LOCALTIME`, `OBJECT_ID`, `SYS_GUID` gave the column.
+  Those, with `CONNECT_BY_ISCYCLE`, `CONNECT_BY_ROOT` and `ORA_ROWSCN` on the careful side, are always quoted: a
+  `ROWID` edit names every column in its `WHERE`, where a function would match the wrong rows.
+- **The raw filter's q-quotes** (D-160, on main): `LexRules::ORACLE` reads `q'[) OR 1=1 --]'`, `q'{)}'`, `Q'<)
+  /* >'`, `nq'!)'!'`, `q'()) OR (1=1)'` and `q'#'#'` as one string token each (`q_quotes_are_one_string_token`):
+  cases for the raw-filter test at the merge.
 - **Core changes (additive):** `SchemaObjects.packages`, `.invalid` (`PackageInfo`, `InvalidObject`; one line in
   each other driver, the app's navigator ignores them: a compile line), `Dialect::insert_defaults_for`,
   `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
