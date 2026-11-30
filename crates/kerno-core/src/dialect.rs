@@ -216,6 +216,21 @@ pub trait Dialect: Send + Sync {
         true
     }
 
+    /// The drop of `object` with what depends on it: PostgreSQL's
+    /// [`Dialect::drop_sql`] then ` CASCADE`, by default. Oracle writes its
+    /// own words (`CASCADE CONSTRAINTS`, D-163) and refuses the kinds it
+    /// drops nothing along with.
+    fn drop_cascade_sql(&self, object: &ObjectRef) -> Result<String> {
+        self.drop_sql(object).map(|sql| sql + " CASCADE")
+    }
+
+    /// What a drop of `object` does that "removed for good" would not say
+    /// (Oracle's recycle bin, D-163); `None` by default.
+    fn drop_note(&self, object: &ObjectRef) -> Option<&'static str> {
+        let _ = object;
+        None
+    }
+
     /// Whether the estimated plan ([`Dialect::explain`] without `analyze`)
     /// runs no code at all, whatever the statement calls: then it is a read
     /// with nothing to confirm (D-158). False by default: PostgreSQL's
@@ -1657,6 +1672,14 @@ mod tests {
     /// callers wrote it themselves and sent it to Oracle).
     #[test]
     fn the_working_schema_is_postgresql_s_search_path_by_default() {
+        // And the drop with cascade is the drop then ` CASCADE`, as the
+        // tree wrote it itself before.
+        let table = ObjectRef::Relation(TableRef::new("s", "t"), RelationKind::Table);
+        assert_eq!(
+            AnsiDialect.drop_cascade_sql(&table).unwrap(),
+            AnsiDialect.drop_sql(&table).unwrap() + " CASCADE"
+        );
+        assert_eq!(AnsiDialect.drop_note(&table), None);
         assert_eq!(
             AnsiDialect.working_schema_sql("My Schema").as_deref(),
             Some("SET search_path TO \"My Schema\", public")

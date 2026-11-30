@@ -36,6 +36,12 @@ use crate::query::tab::TabStatus;
 use crate::tabs::Target;
 use crate::theme;
 
+/// What the confirmation of an Oracle table change says (D-163): its DDL
+/// commits before and after itself.
+pub const STRUCTURE_COMMITS: &str = "Oracle applies each statement at once and commits before \
+     and after it: a structure change cannot be undone, and a failure leaves the earlier ones \
+     applied.";
+
 /// The widths of a column row's Type and Default fields: enough for common
 /// values whole ("timestamp with time zone", "CURRENT_TIMESTAMP"); Comment
 /// takes what is left (at least 100 px), which still fits a 1280 px window.
@@ -270,12 +276,18 @@ impl TableEditor {
             _subscriptions: vec![follow],
         };
         if editor.table.is_none() {
-            editor.fill(
-                &TableDraft::new(TableRef::new(schema, "")),
-                None,
-                window,
-                cx,
-            );
+            let mut draft = TableDraft::new(TableRef::new(schema, ""));
+            // Oracle has no `bigint`: its own 19-digit integer (D-163).
+            if (editor.connections.read(cx))
+                .get(&editor.target.connection)
+                .is_some_and(|saved| saved.config.engine == Engine::Oracle)
+            {
+                draft.columns[0].data_type = "NUMBER(19)".into();
+                // And its upper-case name, which Oracle needs no quotes for.
+                draft.columns[0].name = "ID".into();
+                draft.primary_key = vec!["ID".into()];
+            }
+            editor.fill(&draft, None, window, cx);
             editor.baseline = Some(editor.draft(cx));
         }
         editor.reload(false, window, cx);
@@ -1017,6 +1029,8 @@ impl TableEditor {
             _ if transactional => "These statements run in one transaction: all of them take \
                                    effect, or none does."
                 .to_string(),
+            // DDL commits before and after itself (D-163).
+            Engine::Oracle => STRUCTURE_COMMITS.to_string(),
             _ if statements.len() > 1 => format!(
                 "{} applies each statement at once; a failure leaves the earlier ones applied.",
                 engine.label()

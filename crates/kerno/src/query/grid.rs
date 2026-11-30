@@ -44,6 +44,11 @@ pub(super) const MAX_CELL_CHARS: usize = 300;
 /// Why rows take no change while the find shows matching rows only: they
 /// are shown out of their place.
 const FILTERED: &str = "matching rows only";
+
+/// What an empty cell editor says where the engine stores an empty text as
+/// NULL (Oracle, D-163).
+pub const EMPTY_IS_NULL: &str = "empty: Oracle stores an empty text as NULL";
+
 /// Why the rows of a grid take no change, when its owner gave no reason.
 pub(super) const NOT_EDITABLE: &str = "These rows cannot be edited.";
 
@@ -980,6 +985,9 @@ pub struct Grid {
     pub(super) find: Option<super::find::Find>,
     /// Counts the changes to the columns shown (hidden, pinned, moved).
     layout_version: u64,
+    /// The column of the engine's row locator (Oracle's `ROWID`) a table
+    /// without a key is read with: never shown, copied or exported (D-163).
+    locator: Option<usize>,
     /// The value panel following this grid, while one does (K17).
     pub(super) value_panel: Option<WeakEntity<super::value_panel::ValuePanel>>,
     /// Per column of the result, where the foreign keys holding the table
@@ -1042,6 +1050,7 @@ impl Grid {
             going_to: None,
             find: None,
             layout_version: 0,
+            locator: None,
             generation: 0,
             widths: HashMap::new(),
             value_panel: None,
@@ -1055,6 +1064,22 @@ impl Grid {
     }
 
     /// Lets the grid's owner run the entries of its menus that are its own.
+    /// Keeps the result's column named `locator` (the row locator a table
+    /// without a key was read with, its last column) out of what is shown.
+    pub fn with_locator(mut self, locator: Option<&str>) -> Self {
+        let columns = self.store.columns();
+        self.locator = locator.and_then(|name| {
+            columns
+                .iter()
+                .rposition(|column| column.name == name)
+                .filter(|index| index + 1 == columns.len())
+        });
+        if let Some(locator) = self.locator {
+            self.layout.retain(|column| *column != locator);
+        }
+        self
+    }
+
     pub fn with_owner(mut self, owner: Owner) -> Self {
         self.owner = Some(owner);
         self.find_links();
@@ -1132,6 +1157,7 @@ impl Grid {
             going_to: None,
             find: None,
             layout_version: 0,
+            locator: None,
             generation: 0,
             widths: HashMap::new(),
             value_panel: None,
@@ -1650,7 +1676,16 @@ impl Grid {
             _ => None,
         };
         let initial = expression.clone().unwrap_or(initial);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
+        // Oracle stores an empty text as NULL: said where it is typed
+        // (D-163).
+        let empty_is_null = self.session.dialect().empty_string_is_null();
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx).default_value(initial.clone());
+            match empty_is_null {
+                true => input.placeholder(EMPTY_IS_NULL),
+                false => input,
+            }
+        });
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -2027,6 +2062,9 @@ impl Grid {
     /// first `pinned` of them kept in view (a remembered layout).
     pub fn arrange(&mut self, layout: Vec<usize>, pinned: usize) {
         let columns = self.store.columns().len();
+        let layout: Vec<usize> = (layout.into_iter())
+            .filter(|column| Some(*column) != self.locator)
+            .collect();
         if layout.is_empty() || layout.iter().any(|&column| column >= columns) {
             return;
         }
@@ -2227,14 +2265,17 @@ impl Grid {
 
     /// Shows every column again, in the result's order.
     pub fn show_all(&mut self) {
-        self.layout = (0..self.store.columns().len()).collect();
+        let locator = self.locator;
+        self.layout = (0..self.store.columns().len())
+            .filter(|column| Some(*column) != locator)
+            .collect();
         self.pinned = 0;
         self.layout_version += 1;
         self.clear_selection();
     }
 
     pub fn hidden_count(&self) -> usize {
-        self.store.columns().len() - self.layout.len()
+        self.store.columns().len() - self.layout.len() - usize::from(self.locator.is_some())
     }
 
     pub fn is_pinned(&self, column: usize) -> bool {

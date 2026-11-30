@@ -1548,3 +1548,153 @@ async fn a_schema_dropped_under_the_session_keeps_its_connection() {
     assert_eq!(sid(&session).await, before, "the connection was dropped");
     session.close().await;
 }
+
+/// The review of SQL Server's part (D-160), for Oracle (D-163): Kerno's own
+/// statements skip the check of typed text, so a hostile name must stay a
+/// name. A table and columns named with `'`, a line break, a `/` line, `;`,
+/// `--`, `/*`, `&`, `:x`, a q-quote opener, a reserved word, mixed case and
+/// 128 bytes go through the form's create and alter, the data tab's insert,
+/// update and delete, the generated SELECT, and the tree's drop with
+/// cascade, on the server; the catalog shows exactly those names and a
+/// sentinel table is untouched. A name Oracle cannot hold (`"`, empty, past
+/// 128 bytes) is refused in words before anything runs. Mutation:
+/// `quote_ident` leaving a lower-case or punctuated name bare (the
+/// statements fail).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_names_stay_names_in_kerno_s_statements() {
+    use kerno_core::sql::edits::{CellValue, RowChange, edit_statements};
+    use kerno_core::table_draft::{TableChange, TableDraft};
+    if !ready() {
+        return;
+    }
+    let long = "N".repeat(128);
+    let hostile = [
+        "it's",
+        "two\nlines",
+        "a\n/\nb",
+        "x; DELETE FROM kerno_test.kerno_test_sentinel",
+        "c -- d",
+        "e /* f",
+        "g & h",
+        ":x",
+        "q'[ ]'",
+        "SELECT",
+        "MixedCase",
+        long.as_str(),
+    ];
+    let table_name = "kerno_test_t'; DROP TABLE kerno_test.kerno_test_sentinel --";
+    let cleanup = format!(
+        "DROP TABLE IF EXISTS kerno_test.\"{}\" CASCADE CONSTRAINTS PURGE",
+        table_name.replace('"', "")
+    );
+    let _scratch = Scratch::new(
+        &[
+            &cleanup,
+            "DROP TABLE IF EXISTS kerno_test.kerno_test_sentinel PURGE",
+        ],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_sentinel (id NUMBER PRIMARY KEY)",
+            "INSERT INTO kerno_test.kerno_test_sentinel VALUES (1)",
+        ],
+    );
+    let session = open().await;
+    let dialect = session.dialect();
+    let table = TableRef::new("KERNO_TEST", table_name);
+    let mut draft = TableDraft::new(table.clone());
+    draft.columns = std::iter::once(kerno_core::table_draft::ColumnDraft {
+        nullable: false,
+        ..draft_column("ID", "NUMBER(10)")
+    })
+    .chain(
+        hostile
+            .iter()
+            .map(|name| draft_column(name, "VARCHAR2(200 BYTE)")),
+    )
+    .collect();
+    draft.primary_key = vec!["ID".into()];
+    run_all(&dialect.create_table_sql(&draft).unwrap());
+    let made = structure(&session, "KERNO_TEST", table_name).await;
+    let names: Vec<&str> = made
+        .columns
+        .iter()
+        .skip(1)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, hostile, "the names as typed");
+
+    // The data tab's statements, on the server.
+    let values: Vec<(String, CellValue)> =
+        std::iter::once(("ID".to_string(), CellValue::Text("1".into())))
+            .chain(
+                hostile
+                    .iter()
+                    .map(|name| (name.to_string(), CellValue::Text(format!("{name}!")))),
+            )
+            .collect();
+    let key = vec![("ID".to_string(), CellValue::Text("1".into()))];
+    let insert = edit_statements(
+        dialect,
+        &table,
+        &made.columns,
+        &[RowChange::Insert { values }],
+    )
+    .unwrap();
+    let update = edit_statements(
+        dialect,
+        &table,
+        &made.columns,
+        &[RowChange::Update {
+            key: key.clone(),
+            set: vec![(hostile[0].to_string(), CellValue::Text("&x :y".into()))],
+        }],
+    )
+    .unwrap();
+    for sql in insert.iter().chain(&update) {
+        collect(&session, sql).await;
+    }
+    let select = kerno_core::sql::generate::select_template(dialect, &table, &made.columns, 10);
+    let rows = rows(&session, select.trim_end().trim_end_matches(';')).await;
+    assert_eq!(rows.len(), 1, "{select}");
+    assert_eq!(rows[0][1].as_deref(), Some("&x :y"));
+    let delete =
+        edit_statements(dialect, &table, &made.columns, &[RowChange::Delete { key }]).unwrap();
+    collect(&session, &delete[0]).await;
+
+    // The form's alter: a rename and a comment, then the tree's drop.
+    let renamed = format!("{}2", hostile[1]);
+    let changes = vec![
+        TableChange::RenameColumn {
+            from: hostile[1].into(),
+            to: renamed.clone(),
+        },
+        TableChange::SetTableComment(Some("it's ' a /* comment".into())),
+    ];
+    run_all(&dialect.alter_table_sql(&table, &changes).unwrap());
+    let altered = structure(&session, "KERNO_TEST", table_name).await;
+    assert!(altered.columns.iter().any(|c| c.name == renamed));
+    assert_eq!(altered.comment.as_deref(), Some("it's ' a /* comment"));
+    let drop = dialect
+        .drop_cascade_sql(&kerno_core::schema::ObjectRef::Relation(
+            table.clone(),
+            kerno_core::schema::RelationKind::Table,
+        ))
+        .unwrap();
+    assert!(drop.ends_with(" CASCADE CONSTRAINTS"), "{drop}");
+    run_all(&[drop]);
+    assert_eq!(
+        seen("SELECT TO_CHAR(COUNT(*)) FROM kerno_test.kerno_test_sentinel").as_deref(),
+        Some("1"),
+        "the sentinel is untouched"
+    );
+    // What Oracle cannot hold is refused before anything runs.
+    for bad in ["has \"quote", "", &"N".repeat(129)] {
+        let mut draft = TableDraft::new(TableRef::new("KERNO_TEST", bad));
+        draft.columns = vec![draft_column("ID", "NUMBER")];
+        draft.primary_key.clear();
+        assert!(
+            matches!(dialect.create_table_sql(&draft), Err(Error::Config(_))),
+            "{bad:?}"
+        );
+    }
+    session.close().await;
+}

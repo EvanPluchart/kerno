@@ -1112,10 +1112,18 @@ fn compile_errors(conn: &Connection, sql: &str) -> Result<Vec<Notice>> {
     };
     let query = "SELECT line, position, attribute, text FROM sys.all_errors \
                  WHERE owner = NVL(:1, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AND name = :2 \
-                 AND type = :3 ORDER BY sequence";
+                 AND type IN (:3, :4) ORDER BY type, sequence";
     let error = |error| statement_error(error, query);
     let owner = owner.unwrap_or_default();
-    let rows = conn.query(query, &[&owner, &name, &kind]).map_err(error)?;
+    // A package or a type compiled again (`ALTER PACKAGE … COMPILE`) is
+    // its specification and its body: the errors of both (D-163).
+    let body = match is_alter(sql) && matches!(kind.as_str(), "PACKAGE" | "TYPE") {
+        true => format!("{kind} BODY"),
+        false => kind.clone(),
+    };
+    let rows = conn
+        .query(query, &[&owner, &name, &kind, &body])
+        .map_err(error)?;
     let mut notices = Vec::new();
     for row in rows {
         let row = row.map_err(error)?;

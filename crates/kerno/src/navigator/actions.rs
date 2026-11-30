@@ -4,7 +4,7 @@ use kerno_core::Dialect;
 use kerno_core::maintenance::Maintenance;
 use kerno_core::schema::{ObjectRef, RelationKind, RoutineKind, TableRef};
 
-use super::model::{Group, Node, NodeKind, filter_name};
+use super::model::{self, Group, Node, NodeKind, filter_name};
 use crate::settings::TableDoubleClick;
 
 /// A statement written for a table.
@@ -33,6 +33,9 @@ pub enum Action {
     OpenData,
     OpenStructure,
     NewQueryHere,
+    /// Oracle's `ALTER … COMPILE` of an object the catalog lists as invalid,
+    /// run in a query tab, where its errors show (D-163).
+    Compile,
     Generate(Template),
     ShowDdl,
     CopyName,
@@ -111,6 +114,7 @@ impl Action {
             Action::OpenData => "Open data",
             Action::OpenStructure => "Open structure",
             Action::NewQueryHere => "New query here",
+            Action::Compile => "Compile",
             Action::Generate(template) => template.label(),
             Action::ShowDdl => "Show DDL",
             Action::CopyName => "Copy name",
@@ -165,6 +169,7 @@ impl Action {
         matches!(
             self,
             Action::Rename
+                | Action::Compile
                 | Action::Truncate
                 | Action::Drop
                 | Action::CreateTable
@@ -276,6 +281,12 @@ pub fn actions(node: &Node, has_schemas: bool) -> Vec<Vec<Action>> {
             vec![ShowDdl, EditSource, CopyName, CopyQualifiedName],
             vec![Rename, Drop],
         ],
+        // An Oracle package (D-163): its source, no call of its own.
+        NodeKind::Object(object) if model::is_package(object) => vec![
+            vec![NewQueryHere],
+            vec![ShowDdl, EditSource, CopyName, CopyQualifiedName],
+            vec![Drop],
+        ],
         NodeKind::Object(ObjectRef::Routine {
             kind: RoutineKind::Function | RoutineKind::Procedure,
             ..
@@ -320,6 +331,13 @@ pub fn actions(node: &Node, has_schemas: bool) -> Vec<Vec<Action>> {
         NodeKind::ForeignKey { .. } => vec![vec![OpenStructure, RevealTable], vec![CopyName]],
         // What it stands for opens, when it is a table or view of its schema.
         NodeKind::Synonym { .. } => vec![vec![OpenData, OpenStructure], vec![CopyName]],
+        // Its package's source holds it.
+        NodeKind::PackageMember { .. } => vec![vec![CopyName]],
+    };
+    // What does not compile is compiled again from its menu (D-163).
+    let groups = match node.is_invalid() {
+        true => std::iter::once(vec![Compile]).chain(groups).collect(),
+        false => groups,
     };
     // PostgreSQL drops what depends on an object with CASCADE (DBeaver's
     // cascade option of its delete confirmation); a database has none.

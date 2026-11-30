@@ -478,3 +478,447 @@ fn a_stop_oracle_has_not_read_offers_to_disconnect_the_tab(cx: &mut TestAppConte
         "0"
     );
 }
+
+/// The tree (D-163), DBeaver's shape: the pluggable database, its schemas
+/// (KERNO's first), Oracle's own folded; under a schema Packages (each with
+/// its routines), Synonyms, no Extensions; an invalid package or view is
+/// marked and compiled again from its menu, in a query tab where the errors
+/// show with their line; a drop says Oracle's words (`CASCADE CONSTRAINTS`,
+/// the recycle bin); renames, cascades of other kinds and a new database are
+/// refused in Oracle's words. Mutations: the Packages folder not built, the
+/// mark not set (no Compile), `drop_cascade_sql` left at the default
+/// (` CASCADE` after a table), the compare's refusal naming SQL Server.
+#[gpui_kit::test]
+fn the_tree_shows_packages_marks_what_does_not_compile_and_speaks_oracle(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _objects = SystemScratch::new(
+        &[
+            "DROP PACKAGE kerno.kerno_test_pkg",
+            "DROP VIEW kerno.kerno_test_bad_v",
+            "DROP TABLE kerno_test.kerno_test_items PURGE",
+        ],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_items (id NUMBER PRIMARY KEY, name VARCHAR2(20))",
+            "CREATE PACKAGE kerno.kerno_test_pkg AS PROCEDURE ping; FUNCTION two RETURN NUMBER; END;",
+            "CREATE PACKAGE BODY kerno.kerno_test_pkg AS PROCEDURE ping IS BEGIN missing_thing; END; \
+             FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END; END;",
+            "CREATE FORCE VIEW kerno.kerno_test_bad_v AS SELECT * FROM kerno_test.kerno_test_nothing",
+        ],
+    );
+    let app = connected(cx, ORA);
+    let db = testing::ORACLE_SERVICE;
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "SHOP")
+    });
+    let tree = app.tree(cx);
+    assert_eq!(tree[1].trim(), "KERNO", "{tree:#?}");
+    assert!(
+        tree.iter()
+            .any(|row| row.trim().starts_with("System schemas")),
+        "{tree:#?}"
+    );
+    assert!(
+        app.why_not(cx, Action::CreateDatabase, &[db])
+            .is_some_and(|why| why.contains("administrator"))
+    );
+    app.toggle(cx, &[db, "SHOP"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Packages"))
+    });
+    let tree = app.tree(cx);
+    for folder in [
+        "Tables",
+        "Views",
+        "Materialized views",
+        "Packages",
+        "Synonyms",
+        "Types",
+    ] {
+        assert!(
+            tree.iter().any(|row| row.trim().starts_with(folder)),
+            "{folder}: {tree:#?}"
+        );
+    }
+    assert!(!tree.iter().any(|row| row.trim().starts_with("Extensions")));
+    app.toggle(cx, &[db, "SHOP", "Packages"]);
+    app.toggle(cx, &[db, "SHOP", "Packages", "ORDER_API"]);
+    let members = app
+        .tree(cx)
+        .iter()
+        .filter(|row| row.starts_with("        ") && row.contains('('))
+        .count();
+    assert!(members >= 1, "{:#?}", app.tree(cx));
+
+    app.toggle(cx, &[db, "KERNO"]);
+    app.wait_until(cx, "KERNO's folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .filter(|row| row.trim().starts_with("Packages"))
+            .count()
+            == 2
+    });
+    app.toggle(cx, &[db, "KERNO", "Packages"]);
+    app.toggle(cx, &[db, "KERNO", "Views"]);
+    app.toggle(cx, &[db, "KERNO_TEST"]);
+    app.wait_until(cx, "the scratch folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .filter(|row| row.trim().starts_with("Tables"))
+            .count()
+            == 3
+    });
+    app.toggle(cx, &[db, "KERNO_TEST", "Tables"]);
+    let package = [db, "KERNO", "Packages", "KERNO_TEST_PKG"];
+    let view = [db, "KERNO", "Views", "KERNO_TEST_BAD_V"];
+    let table = [db, "KERNO_TEST", "Tables", "KERNO_TEST_ITEMS"];
+    let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
+    for path in [&package, &view] {
+        let row = app.tree_row(cx, path);
+        let hint = cx.update(|cx| navigator.read(cx).hint_at(row, cx));
+        assert_eq!(hint.as_deref(), Some("invalid"), "{path:?}");
+    }
+    let row = app.tree_row(cx, &table);
+    assert_eq!(cx.update(|cx| navigator.read(cx).hint_at(row, cx)), None);
+    assert_eq!(app.why_not(cx, Action::Compile, &package), None);
+    app.act(cx, Action::Compile, &package);
+    app.wait_until(cx, "the compile", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    let tab = app.tab(cx);
+    let messages = cx.update(|cx| tab.read(cx).messages());
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("MISSING_THING")),
+        "{messages:?} {:?} {:?} {:?}",
+        app.outcomes(cx),
+        cx.update(|cx| tab.read(cx).failures()),
+        app.active_query(cx)
+    );
+    assert!(
+        messages.iter().any(|message| message.contains("line ")),
+        "{messages:?}"
+    );
+
+    // Oracle's words for what goes along, and what it cannot do.
+    assert_eq!(app.why_not(cx, Action::DropCascade, &table), None);
+    assert_eq!(
+        app.why_not(cx, Action::DropCascade, &view),
+        Some(kerno_oracle::NO_CASCADE)
+    );
+    assert_eq!(
+        app.why_not(cx, Action::Rename, &view),
+        Some(kerno_oracle::RENAME_BY_OWNER)
+    );
+    app.act(cx, Action::DropCascade, &table);
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, "CASCADE CONSTRAINTS"));
+    assert!(paints(&app, cx, "keeps the table in the recycle bin"));
+    app.press(cx, &["escape"]);
+    assert!(
+        app.why_not(cx, Action::CompareWith, &[db, "KERNO_TEST"])
+            .is_some_and(|why| why.contains("Oracle"))
+    );
+}
+
+/// The data tab (D-161, D-163): a table without a key is edited through
+/// its ROWID, said in the tab; the ROWID is read but never shown; the edit's
+/// `WHERE` names the ROWID and the values the row was read with; an empty
+/// text is written NULL. A table with a key is matched by its key alone.
+/// Mutations: `row_order` without `keyless_identity` (read-only, "no primary
+/// key"), `with_locator` not called (a third column shown), the identity
+/// note not drawn.
+#[gpui_kit::test]
+fn a_table_without_a_key_is_edited_through_its_rowid(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _table = SystemScratch::new(
+        &["DROP TABLE kerno_test.kerno_test_loose PURGE"],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_loose (a NUMBER, b VARCHAR2(10))",
+            "INSERT INTO kerno_test.kerno_test_loose VALUES (1, 'x')",
+            "INSERT INTO kerno_test.kerno_test_loose VALUES (2, 'y')",
+        ],
+    );
+    let app = connected(cx, ORA);
+    app.open_table(cx, "KERNO_TEST", "KERNO_TEST_LOOSE", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    assert!(!app.has(cx, "data-read-only"));
+    assert!(app.has(cx, "data-identity-note"));
+    let rows = app.data_rows(cx);
+    assert!(rows.iter().all(|row| row.len() <= 3), "{rows:?}");
+    assert!(
+        !rows.iter().flatten().any(|cell| cell.starts_with("AAA")),
+        "the ROWID is not shown: {rows:?}"
+    );
+    app.type_in_cell(cx, 0, 2, "z", "enter");
+    app.type_in_cell(cx, 1, 2, "", "enter");
+    assert_eq!(app.pending(cx), 2);
+    let tab = app.data(cx);
+    let (_, statements) = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap();
+    assert!(
+        statements[0].starts_with("UPDATE KERNO_TEST.KERNO_TEST_LOOSE SET B = 'z' WHERE ROWID = '"),
+        "{statements:?}"
+    );
+    assert!(
+        statements[0].ends_with("AND A = 1 AND B = 'x'"),
+        "{statements:?}"
+    );
+    assert!(statements[1].contains("SET B = NULL"), "{statements:?}");
+    app.click(cx, "data-apply");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the applied edits", |app, cx| app.pending(cx) == 0);
+    assert_eq!(
+        as_system("SELECT b FROM kerno_test.kerno_test_loose WHERE a = 1").unwrap(),
+        "z"
+    );
+    assert_eq!(
+        as_system("SELECT NVL(b, 'null') FROM kerno_test.kerno_test_loose WHERE a = 2").unwrap(),
+        "null"
+    );
+}
+
+/// The structure tab and its form (D-161, D-163): Oracle's DDL commits
+/// before and after itself, and the confirmation says so before the user
+/// confirms; a column is not moved (said); a new table starts with Oracle's
+/// own integer, not `bigint`. Mutations: the confirmation's explanation
+/// left to the generic words, the new table's `bigint` kept.
+#[gpui_kit::test]
+fn the_structure_form_says_a_change_cannot_be_undone(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _table = SystemScratch::new(
+        &["DROP TABLE kerno_test.kerno_test_form PURGE"],
+        &["CREATE TABLE kerno_test.kerno_test_form (id NUMBER PRIMARY KEY, qty NUMBER)"],
+    );
+    let app = connected(cx, ORA);
+    app.open_structure(cx, "KERNO_TEST", "KERNO_TEST_FORM", RelationKind::Table);
+    app.wait_for_structure(cx);
+    let ddl = app.structure_ddl(cx);
+    assert!(
+        ddl.contains("CREATE TABLE \"KERNO_TEST\".\"KERNO_TEST_FORM\""),
+        "{ddl}"
+    );
+    app.click(cx, "structure-edit");
+    app.wait_for_editor(cx);
+    let editor = app.editor(cx);
+    let refused = cx.update(|cx| editor.read(cx).reorder_refused(cx));
+    assert!(refused.is_some_and(|why| why.contains("cannot move a column")));
+    app.fill_in(cx, ("column-default", 1usize), "0");
+    let sql = app
+        .editor_sql(cx)
+        .unwrap_or_else(|problems| panic!("{problems:?}"));
+    assert!(sql.contains("MODIFY"), "{sql}");
+    app.click(cx, "editor-apply");
+    assert!(paints(&app, cx, "a structure change cannot be undone"));
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the default", |_, _| {
+        as_system(
+            "SELECT COUNT(*) FROM dba_tab_columns WHERE owner = 'KERNO_TEST' \
+             AND table_name = 'KERNO_TEST_FORM' AND column_name = 'QTY' \
+             AND data_default IS NOT NULL",
+        )
+        .is_ok_and(|n| n == "1")
+    });
+    // A new table's first column is Oracle's integer.
+    app.toggle(cx, &[testing::ORACLE_SERVICE, "KERNO_TEST"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Tables"))
+    });
+    app.act(
+        cx,
+        Action::CreateTable,
+        &[testing::ORACLE_SERVICE, "KERNO_TEST", "Tables"],
+    );
+    app.wait_for_editor(cx);
+    app.fill_in(cx, "editor-name", "KERNO_TEST_NEW");
+    let sql = app
+        .editor_sql(cx)
+        .unwrap_or_else(|problems| panic!("{problems:?}"));
+    assert!(sql.contains("ID NUMBER(19)"), "{sql}");
+    assert!(!sql.contains("bigint"), "{sql}");
+}
+
+/// The query tab (D-155, D-163): a script with a PL/SQL block ended by its
+/// `/` line, `DBMS_OUTPUT` in the messages, a `CREATE PROCEDURE` that does
+/// not compile said with its line, several results, an error marked; the
+/// schema picker enters a schema with `CURRENT_SCHEMA` (PostgreSQL's
+/// `search_path` was sent before). Mutation: Oracle's `working_schema_sql`
+/// removed (the default sends `SET search_path`, the tab fails).
+#[gpui_kit::test]
+fn the_query_tab_speaks_pl_sql(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _scratch = SystemScratch::new(&["DROP PROCEDURE kerno_test.kerno_test_broken"], &[]);
+    let app = connected(cx, ORA);
+    app.run_in_new_tab(
+        cx,
+        "BEGIN\n  DBMS_OUTPUT.PUT_LINE('hello from the block');\nEND;\n/\n\
+         CREATE OR REPLACE PROCEDURE kerno_test.kerno_test_broken IS\nBEGIN\n  nothing_here;\nEND;\n/\n\
+         SELECT 1 AS one FROM dual;\nSELECT 2 AS two FROM dual;\n",
+        "secondary-shift-enter",
+    );
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && app.outcomes(cx).len() == 4
+    });
+    let outcomes = app.outcomes(cx);
+    assert_eq!(&outcomes[2..], ["1 rows", "1 rows"], "{outcomes:?}");
+    let tab = app.tab(cx);
+    let messages = cx.update(|cx| tab.read(cx).messages());
+    assert!(
+        messages.iter().any(|m| m.contains("hello from the block")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("line 3") && m.contains("NOTHING_HERE")),
+        "{messages:?}"
+    );
+
+    // The schema picker: the tab's session works in SHOP.
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "SHOP")
+    });
+    app.act(cx, Action::SetDefault, &[testing::ORACLE_SERVICE, "SHOP"]);
+    app.click(cx, "query-editor");
+    app.press(cx, &["secondary-a"]);
+    app.type_text(cx, "SELECT COUNT(*) AS n FROM customers");
+    app.press(cx, &["secondary-enter"]);
+    app.wait_until(cx, "the run in SHOP", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert_eq!(app.outcomes(cx), ["1 rows"]);
+    assert_eq!(app.result(cx, 0, 1).1, vec![vec![Some("500".to_string())]]);
+
+    // An error is marked where the server says.
+    app.run_in_new_tab(cx, "SELECT no_such_column FROM dual", "secondary-enter");
+    app.wait_until(cx, "the failure", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert!(
+        app.outcomes(cx)[0].starts_with("failed"),
+        "{:?}",
+        app.outcomes(cx)
+    );
+}
+
+/// Plans (D-161, D-163): `EXPLAIN PLAN` writes `PLAN_TABLE`, so on a
+/// read-only connection it is refused as the write it is, and on production
+/// it is asked first; on a local connection the plan is a tree. The actual
+/// plan of a user without `SELECT_CATALOG_ROLE` is refused in words naming
+/// it. Mutation: Oracle's `estimated_plan_runs_nothing` true (the plan runs
+/// on the read-only connection).
+#[gpui_kit::test]
+fn explain_plan_is_the_write_it_is(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let read = "SELECT c.email FROM shop.customers c WHERE c.id < 10";
+    let plan = |app: &Fixture, cx: &mut TestAppContext, keys: &str| {
+        app.run_in_new_tab(cx, read, keys);
+        app.wait_until(cx, "the plan", |app, cx| {
+            app.has(cx, "sql-confirm") || (!app.outcomes(cx).is_empty() && !app.running(cx))
+        });
+        match app.has(cx, "sql-confirm") {
+            true => "asked".to_string(),
+            false => app.outcomes(cx).pop().unwrap(),
+        }
+    };
+    let local = connected(cx, ORA);
+    let outcome = plan(&local, cx, "secondary-e");
+    assert!(outcome.starts_with("plan, "), "local: {outcome}");
+    let read_only = connected_as(
+        cx,
+        ConnectionConfig {
+            read_only: true,
+            ..testing::config(ORA)
+        },
+    );
+    let outcome = plan(&read_only, cx, "secondary-e");
+    assert!(outcome.starts_with("failed"), "read-only: {outcome}");
+    let production = connected_as(
+        cx,
+        ConnectionConfig {
+            environment: "production".into(),
+            ..testing::config(ORA)
+        },
+    );
+    assert_eq!(plan(&production, cx, "secondary-e"), "asked");
+    production.press(cx, &["escape"]);
+    let (config, secrets) = as_user(READER.0, READER.1);
+    let reader = connected_with(cx, config, secrets);
+    let outcome = plan(&reader, cx, "secondary-shift-e");
+    assert!(outcome.starts_with("failed"), "reader: {outcome}");
+    let tab = reader.tab(cx);
+    let messages = format!("{:?}", cx.update(|cx| tab.read(cx).failures()));
+    assert!(messages.contains("SELECT_CATALOG_ROLE"), "{messages}");
+}
+
+/// The administration tab (D-161, D-163): sessions, locks, roles, sizes and
+/// settings read as KERNO (`SELECT_CATALOG_ROLE`); Terminate shows Oracle's
+/// `ALTER SYSTEM KILL SESSION` and asks; without `ALTER SYSTEM` the server's
+/// refusal is said; a user without the catalog role is refused in words
+/// naming it. Mutation: the admin refusal's words (the driver's
+/// `admin::refusal`) not applied.
+#[gpui_kit::test]
+fn the_admin_tab_reads_and_says_what_is_missing(cx: &mut TestAppContext) {
+    use crate::admin::tab::{LOCKS, Pane, ROLES, SETTINGS, SIZES, Signal};
+    if !testing::available(ORA) {
+        return;
+    }
+    let app = connected(cx, ORA);
+    app.dispatch(cx, actions::OpenAdmin);
+    app.wait_admin(cx, Pane::Sessions);
+    let (headers, rows) = app.admin_shown(cx, Pane::Sessions);
+    assert!(!rows.is_empty(), "{headers:?}");
+    assert!(app.has(cx, "admin-terminate"));
+    // Another of KERNO's sessions: the navigator's own is the tab's peer.
+    let id = rows
+        .iter()
+        .map(|row| row[0].clone())
+        .find(|id| id.contains(','))
+        .expect("a sid,serial");
+    app.on_admin(cx, |tab, window, cx| {
+        tab.ask(Signal::Terminate, id.clone(), window, cx)
+    });
+    if app.has(cx, "sql-confirm") {
+        assert!(
+            app.admin_asked(cx)
+                .is_some_and(|sql| sql.starts_with("ALTER SYSTEM KILL SESSION")),
+            "{:?}",
+            app.admin_asked(cx)
+        );
+        app.press(cx, &["escape"]);
+    }
+    for (section, panes) in [
+        (LOCKS, &[Pane::Locks][..]),
+        (ROLES, &[Pane::Roles, Pane::Grants]),
+        (SIZES, &[Pane::Databases, Pane::Tables]),
+        (SETTINGS, &[Pane::Settings]),
+    ] {
+        app.on_admin(cx, |tab, window, cx| tab.select(section, window, cx));
+        for pane in panes {
+            app.wait_admin(cx, *pane);
+        }
+    }
+    let (config, secrets) = as_user(READER.0, READER.1);
+    let reader = connected_with(cx, config, secrets);
+    reader.dispatch(cx, actions::OpenAdmin);
+    let tab = reader.admin(cx);
+    reader.wait_until(cx, "the refusal", |_, cx| {
+        cx.update(|cx| tab.read(cx).state(Pane::Sessions))
+            .starts_with("failed")
+    });
+    let state = cx.update(|cx| tab.read(cx).state(Pane::Sessions));
+    assert!(state.contains("SELECT_CATALOG_ROLE"), "{state}");
+}

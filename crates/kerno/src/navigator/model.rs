@@ -21,6 +21,8 @@ pub enum Group {
     MaterializedViews,
     Functions,
     Procedures,
+    /// Oracle's packages (D-163).
+    Packages,
     Routines,
     Sequences,
     /// SQL Server's synonyms (K88 S4).
@@ -47,6 +49,7 @@ impl Group {
             Group::MaterializedViews => "Materialized views",
             Group::Functions => "Functions",
             Group::Procedures => "Procedures",
+            Group::Packages => "Packages",
             Group::Routines => "Routines",
             Group::Sequences => "Sequences",
             Group::Synonyms => "Synonyms",
@@ -96,6 +99,29 @@ pub enum NodeKind {
         target: String,
         opens: Option<(TableRef, RelationKind)>,
     },
+    /// A procedure or function an Oracle package declares (D-163): its
+    /// package's source holds it.
+    PackageMember { package: TableRef, name: String },
+}
+
+/// The hint of an object that does not compile as it stands (Oracle's
+/// `INVALID`, D-163): its menu offers Compile.
+pub const INVALID: &str = "invalid";
+
+impl Node {
+    /// Whether the catalog lists the node as not compiling (D-163).
+    pub fn is_invalid(&self) -> bool {
+        self.hint.as_deref() == Some(INVALID)
+    }
+}
+
+/// Whether `object` is an Oracle package (`kerno_oracle::package_ref`): its
+/// specification and body, not a routine to call.
+pub fn is_package(object: &ObjectRef) -> bool {
+    matches!(
+        object,
+        ObjectRef::Routine { identity_arguments, .. } if identity_arguments == kerno_oracle::PACKAGE
+    )
 }
 
 /// The children of a node.
@@ -821,13 +847,24 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
         triggers,
         events,
         synonyms,
-        // Oracle's (K89): the tree shows them in O4.
-        packages: _,
-        invalid: _,
+        packages,
+        invalid,
     } = objects;
+    // What does not compile is marked where it is listed (D-163).
+    let invalid_as = |kinds: &[&str], name: &str| {
+        invalid
+            .iter()
+            .any(|object| object.name == name && kinds.contains(&object.kind.as_str()))
+    };
+    let mark = |mut node: Node, kinds: &[&str], name: &str| {
+        if invalid_as(kinds, name) {
+            node.hint = Some(INVALID.into());
+        }
+        node
+    };
 
     let relations_of = |kinds: &'static [RelationKind], group_kind: Group| {
-        let relations = &relations;
+        let (relations, mark) = (&relations, &mark);
         let schema = schema.clone();
         group(parent, group_kind, move |folder| {
             relations
@@ -846,7 +883,7 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                         (None, Some(bytes)) => Some(compact_bytes(bytes)),
                         (None, None) => None,
                     };
-                    Node {
+                    let node = Node {
                         hint,
                         children: Children::Unloaded,
                         ..child(
@@ -855,32 +892,41 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                             NodeKind::Object(ObjectRef::Relation(table, relation.kind)),
                             relation.name.clone(),
                         )
-                    }
+                    };
+                    let kinds: &[&str] = match relation.kind {
+                        RelationKind::View => &["VIEW"],
+                        RelationKind::MaterializedView => &["MATERIALIZED VIEW"],
+                        _ => &[],
+                    };
+                    mark(node, kinds, &relation.name)
                 })
                 .collect()
         })
     };
     let routines_of = |kinds: &'static [RoutineKind], group_kind: Group| {
-        let routines = &routines;
+        let (routines, mark) = (&routines, &mark);
         let schema = schema.clone();
         group(parent, group_kind, move |folder| {
             routines
                 .iter()
                 .filter(|routine| kinds.contains(&routine.kind))
-                .map(|routine| Node {
-                    hint: routine.returns.clone(),
-                    ..child(
-                        folder,
-                        // Overloads share a name: the argument types tell them apart.
-                        &format!("routine:{}({})", routine.name, routine.identity_arguments),
-                        NodeKind::Object(ObjectRef::Routine {
-                            schema: schema.clone(),
-                            name: routine.name.clone(),
-                            kind: routine.kind,
-                            identity_arguments: routine.identity_arguments.clone(),
-                        }),
-                        format!("{}({})", routine.name, routine.arguments),
-                    )
+                .map(|routine| {
+                    let node = Node {
+                        hint: routine.returns.clone(),
+                        ..child(
+                            folder,
+                            // Overloads share a name: the argument types tell them apart.
+                            &format!("routine:{}({})", routine.name, routine.identity_arguments),
+                            NodeKind::Object(ObjectRef::Routine {
+                                schema: schema.clone(),
+                                name: routine.name.clone(),
+                                kind: routine.kind,
+                                identity_arguments: routine.identity_arguments.clone(),
+                            }),
+                            format!("{}({})", routine.name, routine.arguments),
+                        )
+                    };
+                    mark(node, &["FUNCTION", "PROCEDURE"], &routine.name)
                 })
                 .collect()
         })
@@ -905,18 +951,21 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
     let triggers_group = group(parent, Group::Triggers, |folder| {
         triggers
             .iter()
-            .map(|trigger| Node {
-                hint: Some(format!("on {}", trigger.table)),
-                muted: !trigger.enabled,
-                ..child(
-                    folder,
-                    &format!("trigger:{}.{}", trigger.table, trigger.name),
-                    NodeKind::Object(ObjectRef::Trigger {
-                        table: TableRef::new(schema.clone(), trigger.table.clone()),
-                        name: trigger.name.clone(),
-                    }),
-                    trigger.name.clone(),
-                )
+            .map(|trigger| {
+                let node = Node {
+                    hint: Some(format!("on {}", trigger.table)),
+                    muted: !trigger.enabled,
+                    ..child(
+                        folder,
+                        &format!("trigger:{}.{}", trigger.table, trigger.name),
+                        NodeKind::Object(ObjectRef::Trigger {
+                            table: TableRef::new(schema.clone(), trigger.table.clone()),
+                            name: trigger.name.clone(),
+                        }),
+                        trigger.name.clone(),
+                    )
+                };
+                mark(node, &["TRIGGER"], &trigger.name)
             })
             .collect()
     });
@@ -944,6 +993,48 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
             Group::Functions,
         ));
         groups.push(routines_of(&[RoutineKind::Procedure], Group::Procedures));
+        // Oracle's packages, each with the routines its specification
+        // declares (DBeaver's `OraclePackage`); no folder where there are none.
+        if !packages.is_empty() {
+            groups.push(group(parent, Group::Packages, |folder| {
+                packages
+                    .iter()
+                    .map(|package| {
+                        let mut node = child(
+                            folder,
+                            &format!("package:{}", package.name),
+                            NodeKind::Object(kerno_oracle::package_ref(&schema, &package.name)),
+                            package.name.clone(),
+                        );
+                        node.hint = (!package.has_body).then(|| "no body".to_string());
+                        let members: Vec<Node> = (package.members.iter())
+                            .map(|member| Node {
+                                hint: member.returns.clone(),
+                                ..child(
+                                    &node,
+                                    &format!(
+                                        "member:{}({})",
+                                        member.name, member.identity_arguments
+                                    ),
+                                    NodeKind::PackageMember {
+                                        package: TableRef::new(
+                                            schema.clone(),
+                                            package.name.clone(),
+                                        ),
+                                        name: member.name.clone(),
+                                    },
+                                    format!("{}({})", member.name, member.arguments),
+                                )
+                            })
+                            .collect();
+                        if !members.is_empty() {
+                            node.children = Children::Loaded(members);
+                        }
+                        mark(node, &["PACKAGE", "PACKAGE BODY"], &package.name)
+                    })
+                    .collect()
+            }));
+        }
         groups.push(sequences_group);
         // Hidden by the tree where the engine has none (`Tree::hiding`).
         groups.push(group(parent, Group::Synonyms, |folder| {
@@ -956,7 +1047,7 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                         })?;
                         Some((table, relation.kind))
                     });
-                    Node {
+                    let node = Node {
                         hint: Some(format!("for {}", synonym.target)),
                         ..child(
                             folder,
@@ -968,7 +1059,8 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                             },
                             synonym.name.clone(),
                         )
-                    }
+                    };
+                    mark(node, &["SYNONYM"], &synonym.name)
                 })
                 .collect()
         }));
@@ -977,6 +1069,7 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                 .iter()
                 .map(|kind| {
                     let ty = TableRef::new(schema.clone(), kind.name.clone());
+                    let invalid_type = invalid_as(&["TYPE", "TYPE BODY"], &kind.name);
                     let mut node = Node {
                         hint: Some(
                             match &kind.shape {
@@ -1012,6 +1105,9 @@ fn object_groups(parent: &Node, objects: SchemaObjects, has_schemas: bool) -> Ve
                             })
                             .collect();
                         node.children = Children::Loaded(values);
+                    }
+                    if invalid_type {
+                        node.hint = Some(INVALID.into());
                     }
                     node
                 })
@@ -1502,7 +1598,8 @@ pub fn filter_name(node: &Node) -> Option<&str> {
         | NodeKind::Column { name, .. }
         | NodeKind::Constraint { name, .. }
         | NodeKind::ForeignKey { name, .. }
-        | NodeKind::Synonym { name, .. } => name,
+        | NodeKind::Synonym { name, .. }
+        | NodeKind::PackageMember { name, .. } => name,
         NodeKind::Group(_) | NodeKind::EnumValue { .. } => return None,
     })
 }

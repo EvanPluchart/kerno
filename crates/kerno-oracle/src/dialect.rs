@@ -32,6 +32,24 @@ pub const READ_ONLY_SESSION: &str = "ALTER SESSION SET READ_ONLY = TRUE";
 /// does not overload them). [`package_ref`] makes one.
 pub const PACKAGE: &str = "PACKAGE";
 
+/// Why a view or a sequence is not renamed from the tree (D-161).
+pub const RENAME_BY_OWNER: &str = "Oracle renames a view or a sequence only with RENAME old TO \
+                                   new, run by the user who owns it; or recreate it under the new \
+                                   name";
+
+/// Why the other kinds are not renamed (D-161).
+pub const NO_RENAME: &str = "Oracle cannot rename this kind of object: recreate it under the new \
+                             name";
+
+/// Why a drop of this kind takes nothing along (D-163).
+pub const NO_CASCADE: &str = "Oracle drops this kind of object alone: only a table (CASCADE \
+                              CONSTRAINTS), a user (CASCADE) and a type (FORCE) take more along";
+
+/// What a table's drop says (D-161, D-163).
+pub const RECYCLE_BIN: &str = "DROP TABLE keeps the table in the recycle bin: FLASHBACK TABLE … \
+                               TO BEFORE DROP brings it back, its indexes under their BIN$ names, \
+                               until the bin is purged. Its space is not freed until then.";
+
 /// The [`ObjectRef`] of the package `schema.name` (its specification and
 /// body): its DDL, its drop, its compile.
 pub fn package_ref(schema: &str, name: &str) -> ObjectRef {
@@ -606,12 +624,29 @@ impl Dialect for OracleDialect {
     }
 
     /// Oracle's drop takes `CASCADE CONSTRAINTS` for a table, `CASCADE` for
-    /// a user and `FORCE` for a type, never a plain `CASCADE` after any
-    /// object, which is what the app writes today: off until O4 writes
-    /// Oracle's words (D-161). The foreign keys in the way are listed by
-    /// `dependents`, and the server refuses the plain drop (ORA-02449).
+    /// a user and `FORCE` for a type ([`Dialect::drop_cascade_sql`], D-163).
     fn drops_with_cascade(&self) -> bool {
-        false
+        true
+    }
+
+    /// Oracle's own words, never a plain `CASCADE` after any object (D-161):
+    /// a table's foreign keys of other tables go with `CASCADE CONSTRAINTS`
+    /// (the tables stay), a user's objects with `CASCADE`, the tables and
+    /// types using a type become unusable with `FORCE`. The other kinds have
+    /// none.
+    fn drop_cascade_sql(&self, object: &ObjectRef) -> Result<String> {
+        let words = match object {
+            ObjectRef::Relation(_, kind) if kind.is_table() => " CASCADE CONSTRAINTS",
+            ObjectRef::Schema(_) => " CASCADE",
+            ObjectRef::Type(_) => " FORCE",
+            _ => return Err(Error::Unsupported(NO_CASCADE.into())),
+        };
+        Ok(self.drop_sql(object)? + words)
+    }
+
+    /// A dropped table goes to the recycle bin (no `PURGE`, the careful side).
+    fn drop_note(&self, object: &ObjectRef) -> Option<&'static str> {
+        matches!(object, ObjectRef::Relation(_, kind) if kind.is_table()).then_some(RECYCLE_BIN)
     }
 
     /// `TO_CHAR`: the column as text, for a pattern (its numbers with the
@@ -833,15 +868,9 @@ impl Dialect for OracleDialect {
                 self.qualified(&table.schema, name)?
             )),
             ObjectRef::Relation(_, RelationKind::View) | ObjectRef::Sequence(_) => {
-                Err(Error::Unsupported(
-                    "Oracle renames a view or a sequence only with RENAME old TO new, run by the \
-                     user who owns it; or recreate it under the new name"
-                        .into(),
-                ))
+                Err(Error::Unsupported(RENAME_BY_OWNER.into()))
             }
-            _ => Err(Error::Unsupported(
-                "Oracle cannot rename this kind of object: recreate it under the new name".into(),
-            )),
+            _ => Err(Error::Unsupported(NO_RENAME.into())),
         }
     }
 
@@ -1730,6 +1759,33 @@ mod tests {
             "SELECT A, B, JSON_SERIALIZE(C RETURNING CLOB) AS C, D, ROWID FROM S.T\n\
              ORDER BY ROWID\nOFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
         );
+    }
+
+    /// D-163: Oracle's words for what a drop takes along, never a bare
+    /// `CASCADE` after any object; a table's drop says the recycle bin.
+    /// Mutation: the default's ` CASCADE` kept for a table.
+    #[test]
+    fn drops_take_along_in_oracle_s_words() {
+        let d = OracleDialect::default();
+        let table = ObjectRef::Relation(TableRef::new("SHOP", "T"), RelationKind::Table);
+        assert_eq!(
+            d.drop_cascade_sql(&table).unwrap(),
+            "DROP TABLE SHOP.T CASCADE CONSTRAINTS"
+        );
+        assert_eq!(
+            d.drop_cascade_sql(&ObjectRef::Schema("KERNO_TEST_X".into()))
+                .unwrap(),
+            "DROP USER KERNO_TEST_X CASCADE"
+        );
+        assert_eq!(
+            d.drop_cascade_sql(&ObjectRef::Type(TableRef::new("SHOP", "ADDRESS")))
+                .unwrap(),
+            "DROP TYPE SHOP.ADDRESS FORCE"
+        );
+        let view = ObjectRef::Relation(TableRef::new("SHOP", "V"), RelationKind::View);
+        assert!(d.drop_cascade_sql(&view).is_err());
+        assert_eq!(d.drop_note(&table), Some(RECYCLE_BIN));
+        assert_eq!(d.drop_note(&view), None);
     }
 
     #[test]
