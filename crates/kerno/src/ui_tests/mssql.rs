@@ -456,6 +456,77 @@ fn an_estimated_plan_that_may_run_a_function_is_asked_on_production(cx: &mut Tes
     }
 }
 
+/// D-160: the data tab's raw `WHERE` stays one condition. T-SQL needs no
+/// `;` between statements, so a filter that closed Kerno's parenthesis
+/// (`1=1) INSERT … SELECT … WHERE (1=1`) made the page's read three
+/// statements, and a read-only connection (no read-only session on SQL
+/// Server) ran the `INSERT`. Mutation: the parenthesis check of
+/// `Filter::where_sql` removed (the row lands in `dbo.log`).
+#[gpui_kit::test]
+fn a_raw_filter_cannot_close_its_condition(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_d160_filter";
+    let _scratch = scratch_database(
+        database,
+        &[
+            "CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY)",
+            "INSERT INTO dbo.items VALUES (1), (2)",
+            "CREATE TABLE dbo.log (a int)",
+        ],
+    );
+    let app = connected_as(
+        cx,
+        ConnectionConfig {
+            read_only: true,
+            ..on_scratch(database)
+        },
+    );
+    app.open_table(cx, "dbo", "items", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    // Pasted (or taken from the filter history): typed, the editor would
+    // close each parenthesis it opens.
+    let filter = |app: &Fixture, cx: &mut TestAppContext, raw: &str| {
+        let tab = app.data(cx);
+        let raw = raw.to_string();
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| {
+                let filter = kerno_core::browse::Filter {
+                    conditions: Vec::new(),
+                    raw,
+                };
+                tab.set_filter(filter, window, cx)
+            })
+        });
+    };
+    filter(
+        &app,
+        cx,
+        "1=1) INSERT INTO dbo.log VALUES (1) SELECT * FROM dbo.items WHERE (1=1",
+    );
+    app.wait_until(cx, "the filter's end", |app, cx| {
+        let state = app.data_state(cx);
+        state != "loading" && state != "Rows 1–2 of 2"
+    });
+    let count = on_database(
+        Engine::SqlServer,
+        Some(database),
+        "SELECT COUNT(*) FROM dbo.log",
+    );
+    assert_eq!(count, "0", "{}", app.data_state(cx));
+    assert!(
+        app.data_state(cx).contains("one condition"),
+        "{}",
+        app.data_state(cx)
+    );
+    // A condition with its own parentheses is still one.
+    filter(&app, cx, "(id = 1) OR (id IN (SELECT 2))");
+    app.wait_until(cx, "the rows kept", |app, cx| {
+        app.data_state(cx) == "Rows 1–2 of 2"
+    });
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
