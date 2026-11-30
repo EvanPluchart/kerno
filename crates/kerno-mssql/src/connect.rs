@@ -120,10 +120,13 @@ pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
                 .into(),
         ));
     }
-    if options.entra_token && params.tls.mode == TlsMode::Disable {
+    // A bearer token goes only to a server whose certificate was checked:
+    // under prefer or require anyone in the path could present one and take
+    // it (D-158).
+    if options.entra_token && !matches!(params.tls.mode, TlsMode::VerifyCa | TlsMode::VerifyFull) {
         return Err(Error::Config(
-            "an Entra ID token is sent over TLS only: choose another mode than disable on the \
-             SSL / TLS tab"
+            "an Entra ID token is sent only to a server whose certificate is checked: choose \
+             verify-full (or verify-ca) on the SSL / TLS tab"
                 .into(),
         ));
     }
@@ -348,13 +351,21 @@ mod tests {
         params
             .options
             .insert(AUTHENTICATION_OPTION.into(), ENTRA_ID_TOKEN.into());
-        params.tls.mode = TlsMode::Require;
-        assert!(options(&params).unwrap().entra_token);
-        // A token is never sent in the clear.
-        params.tls.mode = TlsMode::Disable;
-        let refused = options(&params).unwrap_err().to_string();
-        assert!(refused.contains("over TLS only"), "{refused}");
-        params.tls.mode = TlsMode::Require;
+        for mode in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            params.tls.mode = mode;
+            assert!(options(&params).unwrap().entra_token, "{mode:?}");
+        }
+        // A token goes only to a server whose certificate was checked: never
+        // in the clear, never to whoever presents a certificate (D-158).
+        for mode in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+            params.tls.mode = mode;
+            let refused = options(&params).unwrap_err().to_string();
+            assert!(
+                refused.contains("choose verify-full"),
+                "{mode:?}: {refused}"
+            );
+        }
+        params.tls.mode = TlsMode::VerifyFull;
         params
             .options
             .insert(AUTHENTICATION_OPTION.into(), "windows".into());

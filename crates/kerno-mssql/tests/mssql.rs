@@ -1045,3 +1045,79 @@ impl futures_util::io::AsyncWrite for Compat {
         tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
     }
 }
+
+/// D-158: a stop asked before a statement starts sends nothing. Asked
+/// before the driver is called, `exec::run_until` sends nothing; asked
+/// while the statement waits for its session (here behind a running
+/// `WAITFOR`), the driver reads it once the session is its own, where its
+/// cancel would have found nothing running. The row the stopped `INSERT`
+/// would add is never there. Mutations: the check of `run_until` removed
+/// (the first `INSERT` runs), the driver's `stop_asked` check removed (the
+/// second runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_asked_before_the_statement_starts_sends_nothing() {
+    if !testing::available(MS) {
+        return;
+    }
+    let session = open().await;
+    let watcher = open().await;
+    // A global temporary table: it outlives the connection the session
+    // replaces after a cancel, as long as the watcher holds it.
+    let table = "##kerno_test_s4_stop";
+    exec::collect(watcher.clone(), format!("CREATE TABLE {table} (n int)"))
+        .await
+        .unwrap();
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let ended = async |mut execution: exec::Execution| {
+        let mut outcome = None;
+        while let Some(event) = execution.next().await {
+            if let ExecEvent::Finished(result) = event {
+                outcome = Some(result);
+            }
+        }
+        outcome.expect("an end")
+    };
+
+    let stop = exec::StopFlag::default();
+    stop.ask();
+    let outcome = ended(exec::run_until(
+        session.clone(),
+        insert.clone(),
+        RowLimit::All,
+        stop,
+    ))
+    .await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+
+    // Behind a statement that holds the session.
+    let spid = spid(&session).await;
+    let waiting = exec::run(
+        session.clone(),
+        "WAITFOR DELAY '00:00:03'".into(),
+        RowLimit::All,
+    );
+    until(
+        "the wait on the server",
+        Duration::from_secs(10),
+        async || request(&watcher, &spid).await.is_some(),
+    )
+    .await;
+    let stop = exec::StopFlag::default();
+    let queued = exec::run_until(session.clone(), insert.clone(), RowLimit::All, stop.clone());
+    // Past `run_until`'s own check: the driver waits for its session.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.ask();
+    assert!(ended(waiting).await.is_ok());
+    let outcome = ended(queued).await;
+    assert!(matches!(outcome, Err(Error::Cancelled)), "{outcome:?}");
+    assert_eq!(
+        one(&watcher, &format!("SELECT COUNT(*) FROM {table}"))
+            .await
+            .as_deref(),
+        Some("0")
+    );
+    // The session goes on.
+    assert_eq!(one(&session, "SELECT 3").await.as_deref(), Some("3"));
+    session.close().await;
+    watcher.close().await;
+}

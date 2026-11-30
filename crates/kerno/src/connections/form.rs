@@ -439,11 +439,12 @@ impl ConnectionForm {
         {
             self.tls_mode = TlsMode::Require;
         }
-        // An Entra ID token goes over TLS only (SQL Server's prefer is TLS
-        // already), and starts as the Azure CLI's command.
+        // An Entra ID token goes only to a server whose certificate is
+        // checked (Azure SQL's is public: verify-full holds), and starts as
+        // the Azure CLI's command (D-158).
         if choice == PasswordChoice::EntraToken {
-            if self.tls_mode == TlsMode::Disable {
-                self.tls_mode = TlsMode::Require;
+            if !matches!(self.tls_mode, TlsMode::VerifyCa | TlsMode::VerifyFull) {
+                self.tls_mode = TlsMode::VerifyFull;
             }
             if self.command_program.trim().is_empty() {
                 let (program, args) = ENTRA_TOKEN_COMMAND;
@@ -673,11 +674,11 @@ impl ConnectionForm {
                     kerno_mssql::AUTHENTICATION_OPTION.into(),
                     kerno_mssql::ENTRA_ID_TOKEN.into(),
                 );
-                if self.tls_mode == TlsMode::Disable {
+                if !matches!(self.tls_mode, TlsMode::VerifyCa | TlsMode::VerifyFull) {
                     errors.push(error(
                         Field::PasswordSource,
-                        "An Entra ID token is sent over TLS only: choose another mode than \
-                         disable on the SSL / TLS tab",
+                        "An Entra ID token is sent only to a server whose certificate is \
+                         checked: choose verify-full (or verify-ca) on the SSL / TLS tab",
                     ));
                 }
             }
@@ -1521,9 +1522,16 @@ mod tests {
         assert_eq!(fields(&form.build().unwrap_err()), [Field::Options]);
         form.options.clear();
 
-        form.tls_mode = TlsMode::Disable;
+        // The switch moves an unchecked mode to verify-full, keeps a
+        // checking one (D-158).
+        for mode in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+            form.tls_mode = mode;
+            form.set_password_choice(PasswordChoice::EntraToken);
+            assert_eq!(form.tls_mode, TlsMode::VerifyFull, "{mode:?}");
+        }
+        form.tls_mode = TlsMode::VerifyCa;
         form.set_password_choice(PasswordChoice::EntraToken);
-        assert_eq!(form.tls_mode, TlsMode::Require, "a token goes over TLS");
+        assert_eq!(form.tls_mode, TlsMode::VerifyCa);
         assert_eq!(form.command_program, "az");
         let (config, secrets) = form.build().unwrap();
         assert_eq!(
@@ -1538,7 +1546,13 @@ mod tests {
         let back = ConnectionForm::from_saved(&config, &secrets);
         assert_eq!(back.password_choice, PasswordChoice::EntraToken);
         assert_eq!(back.options, "");
-        form.tls_mode = TlsMode::Disable;
-        assert_eq!(fields(&form.build().unwrap_err()), [Field::PasswordSource]);
+        for mode in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+            form.tls_mode = mode;
+            assert_eq!(
+                fields(&form.build().unwrap_err()),
+                [Field::PasswordSource],
+                "{mode:?}"
+            );
+        }
     }
 }

@@ -286,6 +286,14 @@ impl Dialect for MssqlDialect {
         None
     }
 
+    /// tiberius-ng decodes a batch's `INFO` tokens and drops them (D-154).
+    fn unshown_messages(&self) -> Option<&'static str> {
+        Some(
+            "SQL Server's PRINT messages (and RAISERROR below severity 11) are not shown yet: \
+             the driver Kerno uses does not pass them on.",
+        )
+    }
+
     /// The login's rights in the session's database (D-158): a fixed server
     /// or database role that writes, a database permission that writes or
     /// runs code, or a grant on one of its objects to the user or one of its

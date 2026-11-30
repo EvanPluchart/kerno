@@ -507,6 +507,20 @@ enum Checked {
     Failed(Error),
 }
 
+/// The class of a statement run as `explain` asks: as it is without a plan
+/// or for the actual plan, which runs it; for the estimated plan, which
+/// runs nothing, a read (D-158).
+fn plan_class(class: StatementClass, explain: Option<bool>) -> StatementClass {
+    match explain {
+        Some(false) => StatementClass {
+            writes: false,
+            destructive: false,
+            ..class
+        },
+        _ => class,
+    }
+}
+
 /// [`Checked`] from what [`kerno_core::Session::one_statement`] said of
 /// `sent`: it runs when the server takes it as one statement, or cannot
 /// read this kind before it runs it (MySQL's `USE`, `BEGIN`…) and nothing
@@ -611,6 +625,10 @@ pub struct QueryTab {
     /// The user asked to cancel the running statement: however the server
     /// words its end, it was cancelled.
     cancel_requested: bool,
+    /// The stop of the statement being run, made before it is sent: a Stop
+    /// pressed before the statement reached the server keeps it from being
+    /// sent at all, on every engine (D-158).
+    stop_flag: Option<kerno_core::exec::StopFlag>,
     /// Statements run in a transaction that the user commits or rolls back.
     manual_commit: bool,
     /// The isolation level chosen for this tab's connection (the main
@@ -898,6 +916,7 @@ impl QueryTab {
             activity: Activity::Idle,
             run: None,
             cancel_requested: false,
+            stop_flag: None,
             manual_commit,
             chosen_isolation: None,
             isolation: None,
@@ -2270,6 +2289,13 @@ impl QueryTab {
             cx.notify();
             return;
         }
+        // Before the statement started (its session still opening, or the
+        // statement on its way), the server's cancel finds nothing to stop:
+        // the statement is then not sent (D-158).
+        if let Some(stop) = &self.stop_flag {
+            stop.ask();
+            self.cancel_requested = true;
+        }
         if let Some(session) = self.session.clone() {
             self.cancel_requested = true;
             bridge::spawn(cx, async move { session.cancel().await }).detach();
@@ -2607,19 +2633,19 @@ impl QueryTab {
             .target
             .as_ref()
             .and_then(|target| connections.meta_session(&target.connection));
-        let (Some(saved), Some(meta)) = (saved, meta) else {
+        let (Some(saved), Some(_)) = (saved, meta) else {
             // Nothing to run on: the run itself says so.
             self.start(statements, false, window, cx);
             return;
         };
-        // What will be sent decides: EXPLAIN ANALYZE runs the statement.
+        // What will run decides: the estimated plan runs nothing, the
+        // actual one runs the statement and is that statement's class. The
+        // statement is classed alone, never with Kerno's own plan prefix
+        // (D-158).
         let explain = self.explain_mode;
         let classes: Vec<StatementClass> = statements
             .iter()
-            .map(|statement| match explain {
-                Some(analyze) => classify(&meta.dialect().explain(&statement.sql, analyze), rules),
-                None => classify(&statement.sql, rules),
-            })
+            .map(|statement| plan_class(classify(&statement.sql, rules), explain))
             .collect();
         let name = saved.config.name.clone();
         let mut statements = statements;
@@ -2666,7 +2692,8 @@ impl QueryTab {
         let asks =
             &environment::environment(&settings.environments, &saved.config.environment).rules;
         let ask_destructive = settings.confirm_destructive;
-        let ask_all = from_editor && asks.confirm_execute;
+        // An estimated plan runs nothing: nothing to confirm (D-158).
+        let ask_all = from_editor && asks.confirm_execute && explain != Some(false);
         let to_confirm: Vec<(&Statement, &StatementClass)> = statements
             .iter()
             .zip(&classes)
@@ -3012,6 +3039,11 @@ impl QueryTab {
         let rules = self.lex_rules(cx);
         let session = self.session(cx);
         let careful = self.careful(cx);
+        // Made with the running state, before the session is even open, so
+        // that a Stop pressed from now on keeps the run's statements from
+        // being sent (D-158).
+        let stop = kerno_core::exec::StopFlag::default();
+        self.stop_flag = Some(stop.clone());
         // A target of a run on several connections (J14) may go on after an
         // error, and frees its session when its last result is paged.
         let script = self.scripting().map(|script| {
@@ -3037,6 +3069,17 @@ impl QueryTab {
                     return;
                 }
             };
+            // Stopped while its session was being opened: nothing is sent.
+            if stop.is_asked() {
+                let _ = this.update(cx, |this, cx| {
+                    this.cancel_requested = false;
+                    this.push_pane(String::new(), Outcome::Cancelled, None, None);
+                    this.activity = Activity::Idle;
+                    this.end_script(Stage::Cancelled, None, cx);
+                    cx.notify();
+                });
+                return;
+            }
             // In manual-commit mode the first statement opens a transaction.
             if manual && session.tx_state() == TxState::Idle {
                 let begin = session.dialect().begin_sql();
@@ -3133,9 +3176,16 @@ impl QueryTab {
                 // which the text protocol may still run) is not sent: the
                 // check's own error is the statement's.
                 let mut refused_by_check = None;
-                if careful {
+                // The server counts the statement itself, never Kerno's plan
+                // prefix (SQL Server's `SET SHOWPLAN_XML ON`, which no text a
+                // user types may carry): a plan is read of what it wraps.
+                let checked = match explain {
+                    Some(_) => statement.sql.clone(),
+                    None => sent.clone(),
+                };
+                if careful && !stop.is_asked() {
                     let check = {
-                        let (session, sql) = (session.clone(), sent.clone());
+                        let (session, sql) = (session.clone(), checked.clone());
                         cx.update(|_, cx| {
                             bridge::spawn(cx, async move { session.one_statement(&sql).await })
                         })
@@ -3144,7 +3194,7 @@ impl QueryTab {
                         Ok(check) => check.await,
                         Err(_) => return,
                     };
-                    let refusal = match after_check(verdict, &sent, rules) {
+                    let refusal = match after_check(verdict, &checked, rules) {
                         Checked::Run => None,
                         Checked::Refused(failure) => Some(failure),
                         Checked::Failed(error) => {
@@ -3177,8 +3227,9 @@ impl QueryTab {
                             cx.update(|_, cx| {
                                 crate::bench::sent(cx);
                                 // `exec::run` spawns the statement: it needs the runtime.
+                                let stop = stop.clone();
                                 bridge::spawn(cx, async move {
-                                    exec::run(session, sql, RowLimit::Rows(page))
+                                    exec::run_until(session, sql, RowLimit::Rows(page), stop)
                                 })
                             })
                         };
@@ -7140,6 +7191,10 @@ impl QueryTab {
     /// What the server said on the side during the last run.
     fn render_messages(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        // Where a user looks for them: what the driver does not pass on.
+        let unshown = (self.target.as_ref())
+            .and_then(|target| self.connections.read(cx).meta_session(&target.connection))
+            .and_then(|meta| meta.dialect().unshown_messages());
         v_flex()
             .id("result-messages")
             .test_support()
@@ -7148,6 +7203,14 @@ impl QueryTab {
             .p_3()
             .gap_2()
             .text_sm()
+            .children(unshown.map(|text| {
+                div()
+                    .id("messages-unshown")
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text)
+            }))
             .children(self.notices.iter().map(|notice| {
                 let warning = notice.severity.to_uppercase().contains("WARN");
                 v_flex()

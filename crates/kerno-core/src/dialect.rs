@@ -151,6 +151,12 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// What the server says on the side that the driver does not pass on,
+    /// in words for the messages panel; `None` when every message shows.
+    fn unshown_messages(&self) -> Option<&'static str> {
+        None
+    }
+
     /// `expr` as text, for matching a pattern against a column of any
     /// type. The default is the standard cast to a character string of no
     /// given length.

@@ -122,8 +122,9 @@ const SQL_SERVER_CA_FILE: &str = "For SQL Server the CA file holds one certifica
 /// What the Entra ID choice says: what the command must print and how the
 /// token travels.
 const ENTRA_NOTE: &str = "The command prints a Microsoft Entra ID access token (the Azure CLI's \
-                          below); it is sent over TLS in place of a SQL login, and the user \
-                          field is not used.";
+                          below), sent in place of a SQL login; the user field is not used. \
+                          TLS is set to verify-full: a token goes only to a server whose \
+                          certificate is checked, so that no one in between can take it.";
 
 /// What the URL field says under it: how it fills the form (K21: a first
 /// user did not see that Fill fills the fields below).
