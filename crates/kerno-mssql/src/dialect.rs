@@ -1355,7 +1355,8 @@ mod tests {
             },
         ];
         for change in refused {
-            let error = edit_statements(&d, &table, &columns, &[change.clone()]).unwrap_err();
+            let error =
+                edit_statements(&d, &table, &columns, std::slice::from_ref(&change)).unwrap_err();
             assert!(error.to_string().contains("sql_variant"), "{change:?}");
         }
         assert_eq!(

@@ -4934,7 +4934,8 @@ PostgreSQL 17 and MariaDB 11. Worst first; every fix has a test seen failing und
   refuse filters and edits on `sql_variant`. `N'é'` written to a `varchar` in a Japanese collation is stored as
   `e` by the server's best-fit mapping, silently (the row then shows `e`, a match on `N'é'` finds nothing);
   options: warn when a value does not survive the column's code page (`CONVERT` round trip before Apply), or say
-  it in the guide.
+  it in the guide. **Answered** (2026-11-30, under the owner's delegation, D-170): filters and edits on
+  `sql_variant` are refused; the code page is said in the guide.
 - **Left as it is (fails closed).** On a careful connection `one_statement` refuses unchecked any text with a
   word of a reading setting: `UPDATE STATISTICS`, and an unquoted object named `STATISTICS` or `NOEXEC`.
 
@@ -8062,3 +8063,32 @@ giving it. That spelling can only name a drive: it is accepted, in that exact fo
 drive's absolute path, the same checks on the rest: no `:`, no device name), and `\\?\UNC\…`, a volume, a
 device, `\\?\` twice and `//?/` stay refused. Unit-tested on every system; the Windows job of the CI is the
 proof of the twelve.
+
+## D-170 — SQL Server: a `sql_variant` value is never written or filtered as text (K88; 2026-11-30)
+
+D-160's open values, answered under the owner's delegation (he can veto): **refuse filters and edits on
+`sql_variant`; say the code-page fact in the guide.**
+
+- **One predicate, in the dialect.** `Dialect::opaque_values(type_name)` (None by default; SQL Server's
+  `sql_variant`) says why a column's values cannot be written back or compared as text. `edits::kept_type`
+  refuses a text or bytes value there (NULL, the default and an SQL expression go through) and is called by
+  every writer of a literal: pending edits' values and the values a row is found by (its key, or a keyless
+  row's), Generate SQL ▸ SELECT … IN, a filter condition with a value (every operator but `IS [NOT] NULL`),
+  and CSV import into an existing table. The grid asks the same predicate (`Grid::own_type`): Edit cell, Edit
+  in value panel, Paste, Copy from row above/below, Filter by this value, Exclude, the Filter ▸ operators,
+  Distinct values and Copy as ▸ SQL INSERT are greyed "(value keeps its own type)"; the cell editor does not
+  open (the value viewer shows the value, the value panel is read-only with the sentence); a paste skips
+  the column. Nothing is sent: the refusals come before any statement is written.
+- **Not greyed, refused when used**: Duplicate row and Generate SQL ▸ INSERT / UPDATE / DELETE / SELECT by
+  key, which go through `edit_statements` (the error names the column); a row whose `sql_variant` is NULL
+  still duplicates. Test data already makes nothing but NULL or the default for a type it does not know.
+- **Proved** on `kerno-mssql`: `ui_tests::mssql::a_sql_variant_value_is_never_written_or_filtered_as_text`
+  (an `int`, a `datetime2`, a `varbinary`, a `uniqueidentifier`; their `BaseType` unchanged after typing,
+  pasting, Copy as INSERT, Filter by this value; Set NULL applied; a `sql_variant` key's row never written)
+  — seen failing with `kept_type` never refusing (the filter was sent) and with `Grid::own_type` always
+  `None` (the entries not greyed); `kerno-mssql` `a_sql_variant_value_is_never_written_or_compared_as_text`;
+  `query::grid::tests::other_engines_values_still_filter_and_edit` (`jsonb`, `json`, Oracle `NUMBER`).
+- **Not done**: the copy to another connection is not checked; the query tab's "Filter by this value" on
+  a result, run from the palette (its menu entry is greyed), is refused by the core and then silently not
+  applied; the CSV import's refusal and Copy as INSERT from the palette (refused, logged, no notice) have no
+  test of their own.

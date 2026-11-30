@@ -4550,7 +4550,7 @@ mod tests {
             };
             assert!(
                 filter
-                    .where_sql(dialect, &[column.clone()])
+                    .where_sql(dialect, std::slice::from_ref(&column))
                     .unwrap()
                     .is_some()
             );

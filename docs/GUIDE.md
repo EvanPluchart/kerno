@@ -157,6 +157,16 @@ tab or the tree opened on another database, a `USE`) and, where it can write, sa
 database and in the status bar while a tab is there ("read-only, but the login can write"); a check that fails
 says it could not check. Saying nothing proves nothing.
 
+**Values that keep their own type.** A `sql_variant` cell keeps the type its value was stored with (an `int`
+stays an `int`), which Kerno would change to `nvarchar` by writing it as text: in the data tab such a cell takes
+no typed or pasted value, filters on no value and copies as no INSERT, and a row found by one is not changed;
+each entry is greyed with its reason, and Set NULL works (NULL has no type). Write such a value in a query
+with `CAST`, such as `CAST(42 AS int)`. Reading, ordering, copying the cell's text and exporting are as usual.
+
+**Text beyond the column's code page.** A character the collation of a `varchar` or `char` column cannot hold
+is stored as the nearest one the server picks (`é` as `e`), or as `?`, silently. Use `nvarchar`, or a UTF-8
+collation (`…_UTF8`), for text beyond that code page.
+
 **What works, and how it differs.**
 
 - The tree: databases (the login's first), schemas (the server's own, `sys`, `INFORMATION_SCHEMA`, `guest` and
