@@ -22,8 +22,10 @@ out of v1 follow in the sections below; IDs refer to `docs/DBEAVER-PARITY.md`.
    model has one kind per column).
 4. **Other engines**, one crate each, through the same layer: SQL Server (a preview since K88, D-154 to D-158:
    still to come its client tools and the copy to and from other engines, part S5 of `docs/plans/M13.md`, the
-   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle, ClickHouse,
-   DuckDB. Each
+   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle (a preview
+   since K89, D-155 to D-163: still to come its client tools, `sqlplus`, SQLcl and Data Pump, and the copy to and
+   from other engines, part O5, the compares, wallets and `tnsnames.ora`, a form for a user who logs in, an
+   expired password changed at connect, a container switched by `ALTER SESSION`), ClickHouse, DuckDB. Each
    brings its own `Dialect` (quoting, `LIMIT` or `TOP`/`FETCH`, `explain`, `parse_plan`), its introspection
    queries, a `TypeKind` mapping and a cancel mechanism. Where a feature has no equivalent, the provided
    `Dialect` defaults refuse and the UI hides the entry (as it does for engines without schemas). If a new

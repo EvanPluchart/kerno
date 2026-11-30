@@ -1350,13 +1350,13 @@ async fn every_text_the_app_runs_runs() {
     )
     .await;
     for (view, first) in [
-        (AdminView::Sessions, "ID"),
-        (AdminView::Roles, "ROLE"),
-        (AdminView::Grants, "GRANTEE"),
+        (AdminView::Sessions, "id"),
+        (AdminView::Roles, "role"),
+        (AdminView::Grants, "grantee"),
         (AdminView::DatabaseSizes, "database"),
         (AdminView::TableSizes, "schema"),
-        (AdminView::Settings, "NAME"),
-        (AdminView::Locks, "WAITING_ID"),
+        (AdminView::Settings, "name"),
+        (AdminView::Locks, "waiting_id"),
     ] {
         let sql = session.admin_query(view).unwrap();
         let collected = collect(&session, &sql).await;

@@ -5019,6 +5019,121 @@ mutation named.
   `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
   `browse::select_sql`, `''` matched `IS NULL` where `empty_string_is_null`.
 
+## D-163 — Oracle in the app, as a preview (K89 O4; 2026-11-30)
+
+The plan's O4 (M13 ▸ Oracle ▸ Parts) on the driver of D-155, D-159 and D-161: a user picks Oracle in the
+new-connection dialog, connects by service name or SID, browses, queries with PL/SQL, stops, explains, edits data
+and structure, and looks at sessions. The client tools and the copy to another connection (O5) are not here. Every
+test named below was seen failing under the mutation named, against `kerno-oracle` (Oracle AI Database Free
+23.26.4), unless said otherwise.
+
+- **Offered, as a preview.** `Engine::ALL` holds Oracle, after SQL Server; its card has the Preview tag and the
+  neutral glyph (Y8, the owner's yes of 2026-11-29; `THIRD_PARTY_NOTICES.md` says why). The driver is registered in
+  the app, the command line, `kerno-cli` and the tests' tables. `oracle://user@host:1521/service` URLs, JDBC thin
+  URLs (`@//host:port/service`, `@host:port/service`, `@host:port:SID`) and a connect descriptor are read by one
+  parser (`config::parse_oracle_connect_string`: the dialog's paste, `kerno <url>`, a second instance) into the
+  dialog's fields, **never handed to the driver as they are**: Kerno connects to one address itself, through its
+  relay (Stop) or an SSH tunnel, so a descriptor with several addresses, `FAILOVER`, `PROTOCOL=IPC` or a key Kerno
+  does not read, both a service and a SID, and a JDBC `user/password@` are refused in words (a password in the
+  string would also reach a second instance through the hand-off, `without_password`). Connections export and
+  import with their engine. (`config::tests::oracle_is_offered_and_its_connect_strings_open_it`, killed by the
+  descriptor parser not called.)
+- **The dialog.** A Service name / SID choice above the field (the SID is the `sid` option, the field's label
+  follows); **Role** none, SYSDBA or SYSOPER, a new `role` option of the driver mapped to oracledb's auth mode
+  (`tests/oracle.rs::sys_connects_with_the_sysdba_role`: SYS refused with ORA-28009 without it, `ISDBA` with it;
+  killed by not setting the mode). Both are refused among the free options. No **List…** of databases: Oracle's are
+  listed once connected to one service. The password row says wallets and `tnsnames.ora` aliases are not read
+  (the driver takes `TNS_ADMIN` and a wallet folder, but Kerno has no field for either: not done). AWS RDS IAM is
+  not offered for Oracle (RDS has no IAM login for it). The TLS tab says D-155's facts: prefer is plain TCP; the
+  three others are TCPS and all check the certificate and the name; a CA is added to the public authorities;
+  encrypted and RSA keys are refused; Stop over TCPS needs `ALTER SYSTEM`. The CA field's placeholder still says
+  "System trust store when empty" for every engine (on Oracle, the web's authorities): left. The dialog's notes
+  beside a control now wrap (they ran off the dialog). (`a_sid_connection_connects_and_its_options_are_the_form_s`,
+  killed by leaving the SID in the database field; `connections::form::tests::oracle_has_a_service_or_a_sid_and_a_role`,
+  killed by `apply_url` keeping `sid` among the options.)
+- **Read-only, honestly** (D-155, D-159). Where Read-only is ticked or the environment asks for care, the dialog
+  says in one sentence what a read-only Oracle connection is (Kerno's refusal plus, on 23ai, the read-only session;
+  a function of the database can still write, sequences still move, the network can still be reached; nothing
+  before 23ai) and that the guarantee is a read-only user (`an_oracle_connection_is_made_tested_and_opened`, killed
+  by the sentence not drawn). At connect the user's rights are read as SQL Server's login's (D-160). Found and
+  fixed: Oracle's `write_rights_sql` answered NULL for a 23ai read-only user and for a user with nothing to write,
+  which the app reads as "could not check" (D-160's careful side), so both were warned about; it now answers
+  `none`. Its rights were worded "holds the privilege", "owns tables", which the app's prefixes did not take: now
+  "has the privilege …", "has tables of its own" (`catalog::the_rights_check_answers_none_only_when_nothing_writes`;
+  `a_careful_connection_says_when_its_user_can_write`, killed by the `'none'` removed). The warning's words follow
+  the server: on 23ai they say the session stops less than it sounds, before 23ai and on SQL Server that there is
+  none (SQL Server's text unchanged byte for byte: `the_rights_warning_says_what_the_server_has`); Oracle says
+  "user", SQL Server "login", in the status bar too. **Decided** (against the task's wording, for the owner to
+  overrule): a user's rights are its own whatever `CURRENT_SCHEMA` (`SESSION_PRIVS`, grants and 23ai schema
+  privileges are read whole), so they are read per container, as SQL Server's per database, and not again after
+  `ALTER SESSION SET CURRENT_SCHEMA`. **Not done**: a container switched by `ALTER SESSION SET CONTAINER` (a
+  common user in a root) is not followed (the driver fixes the container at connect): the tab and the check stay
+  on the connection's.
+- **A tab's schema** (found, a D-160 kind of bug): the query tab (twice), its export and a connection's default
+  schema each wrote PostgreSQL's `SET search_path TO x, public` whenever the dialect had a session schema, and
+  sent it to Oracle (ORA-00922). `Dialect::working_schema_sql` (PostgreSQL's text by default, byte for byte:
+  `the_working_schema_is_postgresql_s_search_path_by_default`; Oracle's `CURRENT_SCHEMA`) is now the one place
+  (`the_query_tab_speaks_pl_sql`, killed by Oracle's override removed). A schema moved by `ALTER SESSION SET
+  CURRENT_SCHEMA` is said "(CURRENT_SCHEMA)".
+- **Stop.** The tab says **Stopping…** while a Stop was asked and the statement runs, shows the driver's refusal
+  (Oracle over TCPS without `ALTER SYSTEM`: it was dropped by a detached task), and after 3 s or on that refusal
+  offers **Disconnect this tab**, confirmed in words that say the statement may go on until Oracle reads the Stop
+  and the open transaction is rolled back. It closes the session at once (`QueryTab::disconnect_tab`, without the
+  `ROLLBACK` a closing tab sends, which would wait behind the statement). Every engine gets the same, after the
+  same delay (`a_stop_oracle_has_not_read_offers_to_disconnect_the_tab`: in a manual transaction a block that
+  sleeps 25 s; Oracle's notice shown while it runs; the tab free in under 10 s; nothing committed; killed by
+  `offers_disconnect` always false).
+- **Plans**: `EXPLAIN PLAN` is a write (D-161): refused on a read-only connection, asked on production; the actual
+  plan of a user without `SELECT_CATALOG_ROLE` refused naming it (`explain_plan_is_the_write_it_is`; held before
+  this part, so no mutation of mine).
+- **The tree.** Packages (only where a schema has some) with the routines their specification declares
+  (`NodeKind::PackageMember`, copy its name; the package's menu: source, DDL, drop, no call); what the catalog
+  lists invalid is hinted `invalid` and its menu has **Compile**, which runs `compile_sql`'s `ALTER … COMPILE` in a
+  query tab, through its checks; the driver now reads `ALL_ERRORS` after an `ALTER … COMPILE` too, the
+  specification's and the body's for a package or a type (it read them after a PL/SQL `CREATE` only).
+  `Dialect::drop_cascade_sql` (PostgreSQL's ` CASCADE` by default, unchanged) writes Oracle's `CASCADE
+  CONSTRAINTS`, `CASCADE` and `FORCE`, and refuses the other kinds in words; `Dialect::drop_note` says a dropped
+  table goes to the recycle bin. Refusals in Oracle's words, not SQL Server's or SQLite's: rename (D-161's two
+  sentences), Create database ("a pluggable database is created by the database's administrator"), the compares
+  ("comparing Oracle schemas…"). (`the_tree_shows_packages_marks_what_does_not_compile_and_speaks_oracle`, killed
+  by the mark not set; `dialect::tests::drops_take_along_in_oracle_s_words`.) **Not done**: "Create schema" is
+  `CREATE USER … NO AUTHENTICATION` (D-161: a schema nobody logs in as); the form for a user who logs in with a
+  password masked in the preview (`create_user_sql`) is not built.
+- **Data.** A table without a key is ordered, paged and edited through Oracle's `ROWID` and the values its rows
+  were read with (`Dialect::keyless_identity`; the order and paging read `row_identity` or that, never the edit's
+  row version, so SQL Server's `ORDER BY` is unchanged); the tab says so in the plan's words; the `ROWID` is read
+  last and never shown, counted as hidden or exported (`Grid::with_locator`; the export reads without it; Copy
+  was not tested).
+  The cell editor's placeholder says that Oracle stores an empty text as NULL, and an empty cell is written
+  `NULL`. What Kerno cannot write back is refused when the statements are written (`unwritable`, before anything
+  runs). (`a_table_without_a_key_is_edited_through_its_rowid`, killed by the locator kept in the grid.)
+- **Structure.** The confirmation of the form says, before the user confirms, that Oracle's DDL commits before
+  and after each statement and cannot be undone; a new table starts with `ID NUMBER(19)` (not a quoted lower-case
+  `"id" bigint`). (`the_structure_form_says_a_change_cannot_be_undone`, killed by the generic words.)
+- **Admin** (found): Oracle folds an unquoted alias to upper case, so the tab found none of the columns it reads by
+  name: this session was not marked (its Terminate not refused as one's own), Hide sleeping hid nothing, the locks'
+  blocker was not found. The driver's admin views now name their columns in quoted lower case, and a session
+  waiting without a transaction is `idle` (`the_admin_tab_reads_and_says_what_is_missing`, killed by the old
+  aliases).
+- **Hostile names** (D-160's list) go through the form's create and alter, the data tab's insert, update and
+  delete, the generated SELECT and the tree's drop with cascade on the server, a sentinel untouched; a name Oracle
+  cannot hold is refused before anything runs (`catalog::hostile_names_stay_names_in_kerno_s_statements`, killed
+  by `quote_ident` leaving names bare).
+- **Elsewhere.** Export to CSV, CSV import (into a table, and into a new one whose `CREATE TABLE` commits alone),
+  test data (23ai's multi-row `VALUES` under `SAVEPOINT`), the ER diagram and the schema document are offered;
+  the client tools are absent (no `ClientFamily` yet) and the copy with them, the compares refused
+  (`catalog::test_data_and_csv_import_write_what_oracle_takes`, killed by a `RELEASE SAVEPOINT`;
+  `the_other_surfaces_work_or_say_why`). The schema document and the AI assistant's context hold no password's
+  verifier: the document's DDL is the driver's `ddl` (D-161's `without_verifiers`), the assistant sends names and
+  columns only (read in the code, not run). The command line and `kerno mcp` list, describe and read on 23ai in
+  the read-only session; `NEXTVAL`, `EXPLAIN PLAN`, `UTL_INADDR` and `HTTPURITYPE` are refused by Kerno's guard
+  (`tests/cli.rs::oracle_is_listed_described_and_read_and_its_leaks_refused`,
+  `tests/mcp.rs::oracle_serves_its_schema_reads_and_refuses_its_leaks`: not seen failing under a mutation; the
+  guard's rules are unit-tested in `cli::guard::tests::oracle_reads_only_what_is_known`). The guard's shared table
+  of PostgreSQL texts now lets Oracle refuse those it does not know (`EXPLAIN SELECT`, `VALUES`), the careful side.
+- **Captures** (`docs/screenshots/final/m13-oracle-*`), headless: the administration one is cut before its
+  Client column, which names the computer that took it.
+
 ## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
 
 An adversarial review of D-154 on `kerno-mssql`. SQL Server has no read-only session, so Kerno's reading of a

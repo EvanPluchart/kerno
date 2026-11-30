@@ -53,6 +53,11 @@ Lucide `database` icon, ISC) in the theme's text colour wherever a logo would be
 where engines are named; nothing that looks like Microsoft's mark. SQL Server is a trademark of the Microsoft
 group of companies, named here only to say which server Kerno connects to.
 
+**Oracle has no logo** (M13 Y8, D-163, the owner's yes of 2026-11-29): Oracle allows its logo only with its
+written authorisation, and Simple Icons has none. Kerno draws the same neutral cylinder, with the name "Oracle"
+where engines are named; nothing that looks like Oracle's mark. Oracle is a registered trademark of Oracle and/or
+its affiliates, named here only to say which server Kerno connects to.
+
 The PostgreSQL and MySQL logos keep their official colours. The MariaDB and SQLite marks are single-colour and
 are drawn in one flat colour, dark on light surfaces and light on dark ones, as the vendors' own black and
 reversed variants are.

@@ -2564,3 +2564,18 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - After review: no password's verifier leaves a DDL; a schema dropped under the session no longer drops the
   connection; every admin, Properties, template and isolation text is run on the server (the isolation one was
   wrong); names Oracle reads as its own functions (`CURRENT_DATE`, `SYSTIMESTAMP`…) are always quoted.
+
+## 2026-11-30 — K89, O4: Oracle in the app, as a preview (D-163)
+
+- Oracle is in the engine picker with a Preview tag and the neutral glyph; `oracle://` URLs, JDBC thin URLs and
+  connect descriptors fill the dialog (what Kerno cannot reach as one address is refused in words); the dialog has
+  the service name or SID, the SYSDBA / SYSOPER role, Oracle's TLS words and the read-only sentence.
+- A careful connection says when its user can write, and never for a read-only user; the warning says what the
+  23ai read-only session stops. Stop says "Stopping…" and offers "Disconnect this tab".
+- The tree shows packages and their routines, marks what does not compile and compiles it with its errors, and
+  drops in Oracle's words. A table without a key is edited through its hidden ROWID; `''` is said as NULL; the
+  table form says a change cannot be undone.
+- Found and fixed on the way: PostgreSQL's `search_path` sent to Oracle by a tab, its export and a default
+  schema; the rights check reading a read-only user as "could not check"; the admin tab finding none of its
+  columns (Oracle folds unquoted aliases).
+- Tests: 11 UI tests, 3 server tests, a command-line and an MCP test, 6 unit tests; captures light and dark.
