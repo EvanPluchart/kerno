@@ -318,7 +318,7 @@ empaquetado, las comprobaciones locales y las bases de datos de prueba se descri
 
 ## Estado
 
-Versión 2026.11.6. Cubre PostgreSQL, MySQL, MariaDB, SQLite, SQL Server (vista previa), Oracle (vista previa), y Redis y Valkey (vista previa: claves exploradas y solo leídas) en macOS (Apple Silicon), Linux
+Versión 2026.11.7. Cubre PostgreSQL, MySQL, MariaDB, SQLite, SQL Server (vista previa), Oracle (vista previa), y Redis y Valkey (vista previa: claves exploradas y solo leídas) en macOS (Apple Silicon), Linux
 (x86_64 y arm64) y, como vista previa, Windows (x86_64). Otros motores, la comparación de datos y más están
 en la [hoja de ruta](docs/ROADMAP.md).
 

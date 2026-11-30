@@ -4479,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "kerno"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4509,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-core"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-mssql"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4562,7 +4562,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-mysql"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "kerno-core",
@@ -4576,7 +4576,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-oracle"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "kerno-core",
@@ -4588,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-postgres"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4604,7 +4604,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-redis"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "kerno-core",
@@ -4618,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "kerno-sqlite"
-version = "2026.11.6"
+version = "2026.11.7"
 dependencies = [
  "async-trait",
  "kerno-core",

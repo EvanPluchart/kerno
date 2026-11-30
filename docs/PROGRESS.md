@@ -2700,3 +2700,14 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   dialog's target list and the name's room in its row, each seen failing under a named mutation.
 - Not done: at the sidebar's 200 px minimum the Production pill is cut at the row's edge (captured,
   `m13-oracle-sysdba-narrow-*`); the tab toolbars' connection selectors carry no badge (the tab above them does).
+
+## 2026-11-30 — Version 2026.11.7 prepared
+
+- On `main` and pushed at the owner's word: K88 (SQL Server), K89 (Oracle) and K90 (Redis and Valkey) as
+  previews with their reviews (D-154 to D-170), and K91 (saved tasks as a file and on the command line, D-165).
+- GitHub's CI green on `78bfb253` (Linux with every test server, macOS, Windows) after three fixes found there
+  only: Oracle's relay kept the driver's socket open after `close` (a write waited for ever on Linux), a 100 ms
+  bound in a test, an unused `mut` on Windows; then two task tests whose paths Windows could not read.
+- Version 2026.11.7 in `Cargo.toml`, the four READMEs and `docs/release-notes/v2026.11.7.md`. The release is at
+  the owner's word ("lance la release", 2026-11-30). No pass by hand in the real window was made for it.
+
