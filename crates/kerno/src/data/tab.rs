@@ -264,6 +264,22 @@ const FETCH_ALL_AT_MOST: u64 = 100_000;
 /// What a further load stopped by Cancel says (K36).
 const LOAD_CANCELLED: &str = "Cancelled: no more rows were read.";
 
+/// What orders and pages the rows of `structure`: its key, or, for a table
+/// without one, what the dialect finds its rows by (Oracle's `ROWID`, read
+/// after the columns, D-161, D-163). Never the edit's row version: SQL
+/// Server's `ORDER BY` stays the key's.
+fn row_order(dialect: &dyn Dialect, structure: &TableStructure) -> Option<Vec<String>> {
+    structure
+        .row_identity()
+        .or_else(|| dialect.keyless_identity(structure))
+}
+
+/// What the tab says of a table whose rows are found by the engine's row
+/// locator (D-163), in the plan's words.
+pub const FOUND_BY_ROWID: &str = "This table has no primary key: its rows are found by their \
+     ROWID and the values they were read with. A move or a rebuild of the table changes the \
+     ROWID: read the rows again before editing after one.";
+
 /// The statement that reads `limit` rows of `table` (every one, with
 /// `None`) after the first `offset`, in the order the tab shows them. A
 /// remembered order on a column gone since is dropped.
@@ -276,7 +292,7 @@ fn rows_sql(
     limit: Option<u64>,
     offset: u64,
 ) -> kerno_core::Result<String> {
-    let identity = structure.row_identity().unwrap_or_default();
+    let identity = row_order(dialect, structure).unwrap_or_default();
     let sort = sort
         .filter(|(name, _)| structure.columns.iter().any(|column| column.name == *name))
         .map(|(column, down)| (column.as_str(), *down));
@@ -778,8 +794,22 @@ impl DataTab {
             Some(VIEW)
         } else {
             let structure = self.structure.as_ref()?;
-            structure.row_identity().is_none().then_some(NO_KEY)
+            let dialect = self.session.as_ref()?.dialect();
+            row_order(dialect, structure).is_none().then_some(NO_KEY)
         }
+    }
+
+    /// What the tab says of how it finds the rows, when it is not by a key
+    /// (Oracle's `ROWID`, D-163).
+    pub fn identity_note(&self) -> Option<&'static str> {
+        let structure = self.structure.as_ref()?;
+        let dialect = self.session.as_ref()?.dialect();
+        let locator = dialect.row_locator()?;
+        (structure.row_identity().is_none()
+            && dialect
+                .keyless_identity(structure)
+                .is_some_and(|identity| identity.iter().any(|name| name == locator)))
+        .then_some(FOUND_BY_ROWID)
     }
 
     /// Why the rows cannot be edited, when they cannot.
@@ -1123,7 +1153,10 @@ impl DataTab {
                 structure: structure.clone(),
                 // With its row version (SQL Server's `rowversion`): a row
                 // changed since it was read is changed by no edit (D-157).
-                identity: structure.edit_key().unwrap_or_default(),
+                // A table without a key: the dialect's (Oracle's ROWID with
+                // the values the row was read with, D-161).
+                identity: kerno_core::sql::edits::edit_identity(session.dialect(), &structure)
+                    .unwrap_or_default(),
                 names: store
                     .columns()
                     .iter()
@@ -1144,7 +1177,7 @@ impl DataTab {
                 let _ = view.update(cx, |this, cx| this.fetch_more(false, window, cx));
             }
         });
-        let keyless = structure.row_identity().is_none();
+        let keyless = row_order(session.dialect(), &structure).is_none();
         let described = structure.clone();
         let owner = Owner {
             act: Rc::new(move |action, row, column, window, cx| {
@@ -1161,6 +1194,7 @@ impl DataTab {
             keyless,
             structure: Some(described),
         };
+        let locator = self.identity_note().and(session.dialect().row_locator());
         let mut grid = Grid::table_rows(
             store,
             session,
@@ -1170,7 +1204,9 @@ impl DataTab {
             (sort_on_server, load_rows),
             complete,
         )
-        .with_owner(owner);
+        .with_owner(owner)
+        // Oracle's ROWID of a table without a key (D-163): read, never shown.
+        .with_locator(locator);
         // The columns as they were last left (J6).
         if let Some(layout) = &self.layout {
             let (columns, pinned) = {
@@ -1422,7 +1458,10 @@ impl DataTab {
         }
         table.update(cx, |table, _| table.delegate_mut().asked());
         let loaded = self.fetched(cx);
-        let keyed = structure.row_identity().is_some();
+        let keyed = self
+            .session
+            .as_ref()
+            .is_some_and(|session| row_order(session.dialect(), &structure).is_some());
         let size = if all {
             loaded.clamp(self.load_size, FETCH_ALL_AT_MOST.max(self.load_size))
         } else {
@@ -3611,6 +3650,24 @@ impl Render for DataTab {
             }))
             .child(self.render_toolbar(cx))
             .child(self.render_filter_bar(cx))
+            .children(
+                (read_only.is_none())
+                    .then(|| self.identity_note())
+                    .flatten()
+                    .map(|note| {
+                        div()
+                            .id("data-identity-note")
+                            .test_support()
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .border_b_1()
+                            .border_color(border)
+                            .child(note)
+                    }),
+            )
             .children(read_only.map(|reason| {
                 div()
                     .id("data-read-only")

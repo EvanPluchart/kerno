@@ -32,6 +32,24 @@ pub const READ_ONLY_SESSION: &str = "ALTER SESSION SET READ_ONLY = TRUE";
 /// does not overload them). [`package_ref`] makes one.
 pub const PACKAGE: &str = "PACKAGE";
 
+/// Why a view or a sequence is not renamed from the tree (D-161).
+pub const RENAME_BY_OWNER: &str = "Oracle renames a view or a sequence only with RENAME old TO \
+                                   new, run by the user who owns it; or recreate it under the new \
+                                   name";
+
+/// Why the other kinds are not renamed (D-161).
+pub const NO_RENAME: &str = "Oracle cannot rename this kind of object: recreate it under the new \
+                             name";
+
+/// Why a drop of this kind takes nothing along (D-163).
+pub const NO_CASCADE: &str = "Oracle drops this kind of object alone: only a table (CASCADE \
+                              CONSTRAINTS), a user (CASCADE) and a type (FORCE) take more along";
+
+/// What a table's drop says (D-161, D-163).
+pub const RECYCLE_BIN: &str = "DROP TABLE keeps the table in the recycle bin: FLASHBACK TABLE … \
+                               TO BEFORE DROP brings it back, its indexes under their BIN$ names, \
+                               until the bin is purged. Its space is not freed until then.";
+
 /// The [`ObjectRef`] of the package `schema.name` (its specification and
 /// body): its DDL, its drop, its compile.
 pub fn package_ref(schema: &str, name: &str) -> ObjectRef {
@@ -596,17 +614,39 @@ impl Dialect for OracleDialect {
         ))
     }
 
+    /// A tab's schema is the session's `CURRENT_SCHEMA` (D-163).
+    fn working_schema_sql(&self, schema: &str) -> Option<String> {
+        self.schema_path_sql(schema)
+    }
+
     fn has_synonyms(&self) -> bool {
         true
     }
 
     /// Oracle's drop takes `CASCADE CONSTRAINTS` for a table, `CASCADE` for
-    /// a user and `FORCE` for a type, never a plain `CASCADE` after any
-    /// object, which is what the app writes today: off until O4 writes
-    /// Oracle's words (D-161). The foreign keys in the way are listed by
-    /// `dependents`, and the server refuses the plain drop (ORA-02449).
+    /// a user and `FORCE` for a type ([`Dialect::drop_cascade_sql`], D-163).
     fn drops_with_cascade(&self) -> bool {
-        false
+        true
+    }
+
+    /// Oracle's own words, never a plain `CASCADE` after any object (D-161):
+    /// a table's foreign keys of other tables go with `CASCADE CONSTRAINTS`
+    /// (the tables stay), a user's objects with `CASCADE`, the tables and
+    /// types using a type become unusable with `FORCE`. The other kinds have
+    /// none.
+    fn drop_cascade_sql(&self, object: &ObjectRef) -> Result<String> {
+        let words = match object {
+            ObjectRef::Relation(_, kind) if kind.is_table() => " CASCADE CONSTRAINTS",
+            ObjectRef::Schema(_) => " CASCADE",
+            ObjectRef::Type(_) => " FORCE",
+            _ => return Err(Error::Unsupported(NO_CASCADE.into())),
+        };
+        Ok(self.drop_sql(object)? + words)
+    }
+
+    /// A dropped table goes to the recycle bin (no `PURGE`, the careful side).
+    fn drop_note(&self, object: &ObjectRef) -> Option<&'static str> {
+        matches!(object, ObjectRef::Relation(_, kind) if kind.is_table()).then_some(RECYCLE_BIN)
     }
 
     /// `TO_CHAR`: the column as text, for a pattern (its numbers with the
@@ -828,15 +868,9 @@ impl Dialect for OracleDialect {
                 self.qualified(&table.schema, name)?
             )),
             ObjectRef::Relation(_, RelationKind::View) | ObjectRef::Sequence(_) => {
-                Err(Error::Unsupported(
-                    "Oracle renames a view or a sequence only with RENAME old TO new, run by the \
-                     user who owns it; or recreate it under the new name"
-                        .into(),
-                ))
+                Err(Error::Unsupported(RENAME_BY_OWNER.into()))
             }
-            _ => Err(Error::Unsupported(
-                "Oracle cannot rename this kind of object: recreate it under the new name".into(),
-            )),
+            _ => Err(Error::Unsupported(NO_RENAME.into())),
         }
     }
 
@@ -1218,7 +1252,7 @@ WHERE u.username = {schema}"
 /// The system privileges that write, as `SESSION_PRIVS` names them.
 macro_rules! writing_privileges {
     () => {
-        "(SELECT MIN('holds the privilege ' || p.privilege) FROM SYS.SESSION_PRIVS p \
+        "(SELECT MIN('has the privilege ' || p.privilege) FROM SYS.SESSION_PRIVS p \
          WHERE (p.privilege LIKE 'CREATE %' OR p.privilege LIKE 'ALTER %' \
            OR p.privilege LIKE 'DROP %' OR p.privilege LIKE 'INSERT %' \
            OR p.privilege LIKE 'UPDATE %' OR p.privilege LIKE 'DELETE %' \
@@ -1240,31 +1274,34 @@ macro_rules! writing_grants {
              OR t.grantee IN (SELECT r.role FROM SYS.SESSION_ROLES r)) \
            AND t.table_schema NOT IN (SELECT u.username FROM SYS.ALL_USERS u \
              WHERE u.oracle_maintained = 'Y')), \
-         (SELECT 'owns tables' FROM SYS.ALL_TABLES a \
+         (SELECT 'has tables of its own' FROM SYS.ALL_TABLES a \
           WHERE a.owner = SYS_CONTEXT('USERENV', 'SESSION_USER') AND ROWNUM = 1)"
     };
 }
 
-/// `write_rights_sql` before 23ai.
+/// `write_rights_sql` before 23ai; `none` ([`kerno_core::dialect::NO_WRITE_RIGHTS`]) when no
+/// right is found, which the app reads as "nothing to say" (a NULL is "could
+/// not check", D-160).
 const RIGHTS: &str = concat!(
     "SELECT COALESCE(",
     writing_privileges!(),
     ", ",
     writing_grants!(),
-    ") FROM SYS.DUAL"
+    ", 'none') FROM SYS.DUAL"
 );
 
-/// `write_rights_sql` on 23ai: a read-only user first (`READ_ONLY`), and
-/// the schema privileges (`SESSION_SCHEMA_PRIVS`), both 23ai's.
+/// `write_rights_sql` on 23ai: a read-only user first (`READ_ONLY`: it can
+/// write nothing, `none`), and the schema privileges
+/// (`SESSION_SCHEMA_PRIVS`), both 23ai's.
 const RIGHTS_23: &str = concat!(
     "SELECT CASE WHEN (SELECT u.read_only FROM SYS.USER_USERS u ",
-    "WHERE u.username = SYS_CONTEXT('USERENV', 'SESSION_USER')) = 'YES' THEN NULL ELSE COALESCE(",
+    "WHERE u.username = SYS_CONTEXT('USERENV', 'SESSION_USER')) = 'YES' THEN 'none' ELSE COALESCE(",
     writing_privileges!(),
-    ", (SELECT MIN('holds the privilege ' || s.privilege || ' on schema ' || s.schema) ",
+    ", (SELECT MIN('has the privilege ' || s.privilege || ' on schema ' || s.schema) ",
     "FROM SYS.SESSION_SCHEMA_PRIVS s ",
     "WHERE s.privilege NOT LIKE 'SELECT %' AND s.privilege NOT LIKE 'READ %'), ",
     writing_grants!(),
-    ") END FROM SYS.DUAL"
+    ", 'none') END FROM SYS.DUAL"
 );
 
 /// A zone as `TZR` writes it: an offset `+02:00` or a region name.
@@ -1722,6 +1759,33 @@ mod tests {
             "SELECT A, B, JSON_SERIALIZE(C RETURNING CLOB) AS C, D, ROWID FROM S.T\n\
              ORDER BY ROWID\nOFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
         );
+    }
+
+    /// D-163: Oracle's words for what a drop takes along, never a bare
+    /// `CASCADE` after any object; a table's drop says the recycle bin.
+    /// Mutation: the default's ` CASCADE` kept for a table.
+    #[test]
+    fn drops_take_along_in_oracle_s_words() {
+        let d = OracleDialect::default();
+        let table = ObjectRef::Relation(TableRef::new("SHOP", "T"), RelationKind::Table);
+        assert_eq!(
+            d.drop_cascade_sql(&table).unwrap(),
+            "DROP TABLE SHOP.T CASCADE CONSTRAINTS"
+        );
+        assert_eq!(
+            d.drop_cascade_sql(&ObjectRef::Schema("KERNO_TEST_X".into()))
+                .unwrap(),
+            "DROP USER KERNO_TEST_X CASCADE"
+        );
+        assert_eq!(
+            d.drop_cascade_sql(&ObjectRef::Type(TableRef::new("SHOP", "ADDRESS")))
+                .unwrap(),
+            "DROP TYPE SHOP.ADDRESS FORCE"
+        );
+        let view = ObjectRef::Relation(TableRef::new("SHOP", "V"), RelationKind::View);
+        assert!(d.drop_cascade_sql(&view).is_err());
+        assert_eq!(d.drop_note(&table), Some(RECYCLE_BIN));
+        assert_eq!(d.drop_note(&view), None);
     }
 
     #[test]

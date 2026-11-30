@@ -10,6 +10,7 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 - [Supported servers](#supported-servers)
 - [SQLite](#sqlite)
 - [SQL Server (preview)](#sql-server-preview)
+- [Oracle (preview)](#oracle-preview)
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
@@ -40,7 +41,9 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 
 PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
 5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
-CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). There is one
+CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). Oracle, as a
+preview, is tested on Oracle AI Database Free 23.26 (23ai); its driver reads 12c and later, untested here
+([Oracle (preview)](#oracle-preview)). There is one
 MySQL engine to pick, whatever the
 release: Kerno reads the server's version when it connects ("Connected to MySQL 5.1.73") and uses what that
 release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
@@ -190,6 +193,90 @@ says it could not check. Saying nothing proves nothing.
 **Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu is absent),
 copying tables to or from another connection, the schema and data compares, the server's `PRINT` messages,
 importing SQL Server connections from DBeaver, and Windows authentication.
+
+## Oracle (preview)
+
+Oracle is in the engine picker with a **Preview** tag: connecting, browsing, querying with PL/SQL, Stop, plans,
+editing data and tables, and the administration tab work; the client tools and a few other parts are still to
+come, listed below. Kerno shows a plain database cylinder where other engines have their logo: Oracle allows its
+logo only with its written authorisation.
+
+**Connecting.** Host, port (1521), user, password, and a **Service name** (a pluggable database's, such as
+`FREEPDB1` or `ORCLPDB1`) or a **SID** (the choice above the field). **Role** connects `AS SYSDBA` or `AS
+SYSOPER`. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
+`jdbc:oracle:thin:@host:1521:SID`) and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`)
+fill the dialog and open from the shell. Kerno always connects to one address itself (through its own relay,
+for Stop, or an SSH tunnel), so a descriptor with several addresses, a failover list or a key Kerno does not read,
+and a JDBC URL holding a password, are refused in words. Wallets and `tnsnames.ora` aliases are not read: give
+the host, the port and the service name or SID. Nothing needs installing: Kerno speaks Oracle's protocol itself.
+
+**TLS.** disable and prefer are plain TCP: statements and rows travel unencrypted (Oracle's TLS, TCPS, listens on
+a port of its own, often 2484, so there is nothing to try first). require, verify-ca and verify-full are TCPS,
+and all three check the certificate and the host name. A CA file (PEM) is added to the public authorities, it
+does not replace them; a client certificate and its key (PEM, the key unencrypted PKCS #8) go together, and an
+encrypted or RSA key is refused. TCPS through an SSH tunnel is not available. TCPS is not tested here (the test
+server has no TCPS listener).
+
+**Read-only, and what it is worth.** A read-only Oracle connection is Kerno's refusal plus, on Oracle 23ai, the
+server's read-only session: a function already in the database can still write (an autonomous transaction),
+sequences still move and the network can still be reached (`UTL_HTTP`, `HTTPURITYPE`). Before 23ai there is no
+read-only session at all. **The guarantee is a read-only user** (`ALTER USER … READ ONLY` on 23ai) or one
+without write privileges. On a read-only connection, or one whose environment asks before writes (production),
+Kerno reads at connect what the user may write and, where it can, says so once in a notice and in the status bar
+("read-only, but the user can write"); a check that fails says it could not check. A user's rights are the
+same in every schema: `ALTER SESSION SET CURRENT_SCHEMA` does not read them again. Kerno's own guard (the
+command line, `kerno mcp`) refuses in a read what the read-only session lets through: `NEXTVAL`, `EXPLAIN PLAN`,
+Oracle's network and file packages, database links.
+
+**Stop.** A user with `ALTER SYSTEM` is stopped by `ALTER SYSTEM CANCEL SQL`, waits included. Without it, on
+plain TCP and through SSH, Kerno writes Oracle's interrupt into the connection: it stops running SQL and a
+fetch at once, but a statement that waits (a lock, `DBMS_SESSION.SLEEP`) reads it only when the wait ends. The
+tab then says **Stopping…**; after a few seconds, with nothing of yours open, Kerno closes that connection and
+opens a new one (the old session's settings are gone, said in the messages); with a transaction of yours open,
+Kerno keeps it and offers **Disconnect this tab**, which closes the connection at once after saying what is lost
+(the open transaction is rolled back by the server). Over TCPS without `ALTER SYSTEM`, Stop says it cannot stop
+the server and offers the same disconnect.
+
+**What works, and how it differs.**
+
+- The tree: the pluggable database, its schemas (Oracle's schemas are its users: yours first, Oracle's own under
+  "System schemas"), then Tables, Views, Materialized views, Functions, Procedures, **Packages** (each with the
+  procedures and functions it declares), Sequences, Synonyms, Types and Triggers; columns and indexes under each
+  table. What does not compile is marked **invalid** and its menu has **Compile**, which runs `ALTER … COMPILE` in
+  a query tab, where the errors show with their line and column. Drop with cascade is Oracle's: `CASCADE
+  CONSTRAINTS` for a table (the other tables' foreign keys go, the tables stay), `CASCADE` for a user, `FORCE` for
+  a type; a dropped table goes to the recycle bin (`FLASHBACK TABLE … TO BEFORE DROP` brings it back). Not
+  possible, and said: creating a database (a pluggable database is its administrator's), renaming a view or a
+  sequence (only `RENAME`, by its owner), a routine, a package or a type.
+- The editor: a PL/SQL block or a `CREATE PROCEDURE`, `FUNCTION`, `PACKAGE`, `TRIGGER` or `TYPE` runs to a line
+  holding only `/`; `DBMS_OUTPUT` lines show in the messages; a PL/SQL `CREATE` that does not compile is stored
+  and its errors are listed with their line. `:name` is Oracle's own bind: Kerno asks for its value. Oracle is
+  always in a transaction: auto-commit is Kerno committing after each statement, and DDL commits on its own. The
+  tab's schema is the session's `CURRENT_SCHEMA`.
+- Plans: Explain writes the plan into `PLAN_TABLE`, so Kerno treats it as the write it is: refused on a
+  read-only connection, asked on production. Explain Analyze runs the statement and needs `SELECT_CATALOG_ROLE`
+  (refused in words naming it).
+- Values: `''` is NULL in Oracle: the cell editor says so and an empty cell is written `NULL`. A `TIMESTAMP WITH
+  TIME ZONE` is shown in UTC in a query (Oracle's driver does not give the zone; `TO_CHAR(col, 'YYYY-MM-DD
+  HH24:MI:SS.FF9 TZR')` shows it), and with its zone in a table's data, which writes it back exactly. JSON keys
+  come in alphabetical order in a query (`JSON_SERIALIZE(col)` gives the server's text). A LOB is read up to
+  16 MiB. Objects and collections show as their constructors and take an SQL expression to change.
+- Table data: a table without a key is edited through its `ROWID` and the values its rows were read with, said
+  in the tab; a move or a rebuild of the table changes the `ROWID`. Identity and virtual columns take no value.
+- Structure: the form changes columns, defaults, keys, indexes, foreign keys and comments; Oracle's DDL commits
+  before and after each statement, so the confirmation says a change cannot be undone. A new table starts with
+  `ID NUMBER(19)`. Not possible, and said: moving a column, making an existing column an identity.
+- Administration: sessions, locks and who blocks whom, users and roles with their grants, sizes, parameters, with
+  `SELECT_CATALOG_ROLE` (refused in words naming it without); Cancel query is `ALTER SYSTEM CANCEL SQL` and
+  Terminate `ALTER SYSTEM KILL SESSION … IMMEDIATE`, shown and confirmed (both need `ALTER SYSTEM`).
+- Export, CSV import, test data (Oracle 23ai's multi-row `VALUES`), the ER diagram and the schema document work.
+  The command line (`kerno schema`, `kerno query`) and `kerno mcp` work, in a read-only session on 23ai.
+
+**Not there yet**: backup, restore and Execute script (`sqlplus`, SQLcl, Data Pump: the Tools ▸ menu is absent),
+copying tables to or from another connection, the schema and data compares, a form to create a user who logs in
+(Create schema makes a schema nobody logs in as, `CREATE USER … NO AUTHENTICATION`), wallets, `tnsnames.ora`,
+an expired password changed at connect, a container switched by `ALTER SESSION SET CONTAINER` (the tab and the
+rights check stay on the connection's).
 
 ## SSH
 

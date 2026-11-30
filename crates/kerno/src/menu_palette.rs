@@ -233,6 +233,7 @@ fn tree_entry(action: Action) -> Palette {
         Action::OpenData => Command("open_object_data"),
         Action::OpenStructure => Command("open_object_structure"),
         Action::NewQueryHere => Command("new_query_on_object"),
+        Action::Compile => Here("an Oracle object the catalog lists as invalid"),
         Action::Generate(Template::Select) => Command("generate_select"),
         Action::Generate(Template::Insert) => Command("generate_insert"),
         Action::Generate(Template::Update) => Command("generate_update"),

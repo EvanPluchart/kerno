@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::input;
 use gpui_kit::base::input::Diagnostic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -590,6 +591,17 @@ pub enum Activity {
     },
 }
 
+/// How long a statement may go on after Stop before the tab offers to
+/// disconnect it (D-163): Oracle reads a Stop only when a wait ends, and
+/// keeps an open transaction until then (D-161).
+const STOPPING_FOR: Duration = Duration::from_secs(3);
+
+/// What "Disconnect this tab" asks before it gives up the statement and the
+/// transaction (D-163).
+pub const DISCONNECT_WORDS: &str = "The tab's connection is closed now. The statement may go on \
+     on the server until it reads the Stop, and the open transaction is rolled back: its \
+     uncommitted changes are lost. The next statement opens a new connection.";
+
 /// How often a tab is drawn again while a statement runs: its time in the
 /// status bar goes up, its mark in the margin breathes (K37).
 const RUN_TICK: Duration = Duration::from_millis(250);
@@ -637,6 +649,12 @@ pub struct QueryTab {
     /// The user asked to cancel the running statement: however the server
     /// words its end, it was cancelled.
     cancel_requested: bool,
+    /// When Stop was first pressed for the run that goes on (D-163): past
+    /// [`STOPPING_FOR`] the tab offers to disconnect.
+    stop_asked: Option<Instant>,
+    /// Why the server cannot stop the statement, when its driver said so
+    /// (Oracle over TCPS without `ALTER SYSTEM`, D-163).
+    stop_refused: Option<String>,
     /// The stop of the statement being run, made before it is sent: a Stop
     /// pressed before the statement reached the server keeps it from being
     /// sent at all, on every engine (D-158).
@@ -928,6 +946,8 @@ impl QueryTab {
             activity: Activity::Idle,
             run: None,
             cancel_requested: false,
+            stop_asked: None,
+            stop_refused: None,
             stop_flag: None,
             manual_commit,
             chosen_isolation: None,
@@ -1787,13 +1807,10 @@ impl QueryTab {
             if session.dialect().has_schemas() {
                 // T-SQL has no session schema (D-158): the tab's orders
                 // completion only.
-                if let Some(schema) = (target.schema.as_ref())
-                    .filter(|schema| session.dialect().schema_path_sql(schema).is_some())
+                // Oracle's is its CURRENT_SCHEMA (D-163).
+                if let Some(sql) = (target.schema.as_ref())
+                    .and_then(|schema| session.dialect().working_schema_sql(schema))
                 {
-                    let sql = format!(
-                        "SET search_path TO {}, public",
-                        session.dialect().quote_ident(schema)
-                    );
                     let entering =
                         cx.update(|cx| bridge::spawn(cx, exec::collect(session.clone(), sql)));
                     entering.await?;
@@ -2314,8 +2331,114 @@ impl QueryTab {
         }
         if let Some(session) = self.session.clone() {
             self.cancel_requested = true;
-            bridge::spawn(cx, async move { session.cancel().await }).detach();
+            self.stop_asked.get_or_insert_with(Instant::now);
+            // A driver that cannot stop the statement says why (D-163):
+            // shown, with the disconnect that can.
+            let asked = bridge::spawn(cx, async move { session.cancel().await });
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = asked.await {
+                    let _ = this.update(cx, |this, cx| {
+                        let message = error.to_string();
+                        this.notices.push(Notice {
+                            severity: "WARNING".into(),
+                            message: message.clone(),
+                            code: None,
+                            detail: None,
+                        });
+                        this.stop_refused = Some(message);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
+    }
+
+    /// Whether a Stop was asked and the statement still runs: the tab says
+    /// "Stopping…" (D-163).
+    pub fn stopping(&self) -> bool {
+        matches!(self.activity, Activity::Running { .. }) && self.cancel_requested
+    }
+
+    /// Whether the tab offers "Disconnect this tab": a Stop was asked and
+    /// the statement goes on past [`STOPPING_FOR`], or the server cannot
+    /// stop it (D-163).
+    pub fn offers_disconnect(&self) -> bool {
+        matches!(self.activity, Activity::Running { .. })
+            && self.session.is_some()
+            && (self.stop_refused.is_some()
+                || self
+                    .stop_asked
+                    .is_some_and(|asked| asked.elapsed() >= STOPPING_FOR))
+    }
+
+    /// Asks before "Disconnect this tab", in words that say what is lost.
+    pub fn ask_disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (confirm, cancel) = (view.clone(), view.clone());
+            let _ = cancel;
+            dialog
+                .title("Disconnect this tab?")
+                .w(px(440.))
+                .content(move |content, _, _| {
+                    let confirm = confirm.clone();
+                    content.child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("disconnect-words")
+                                    .test_support()
+                                    .text_sm()
+                                    .child(DISCONNECT_WORDS)
+                                    .test_text(DISCONNECT_WORDS),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("disconnect-cancel")
+                                            .ghost()
+                                            .label("Keep waiting")
+                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        Button::new("disconnect-confirm")
+                                            .danger()
+                                            .label("Disconnect")
+                                            .on_click(move |_, window, cx| {
+                                                window.close_dialog(cx);
+                                                let _ = confirm
+                                                    .update(cx, |this, cx| this.disconnect_tab(cx));
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
+        });
+    }
+
+    /// Closes the tab's session under its running statement, without the
+    /// rollback [`QueryTab::close_session`] would wait behind it: the server
+    /// rolls the transaction back (D-161, D-163).
+    pub fn disconnect_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.isolation = None;
+        self.tx_started = None;
+        self.notices.push(Notice {
+            severity: "WARNING".into(),
+            message: "This tab was disconnected: its open transaction is rolled back by the \
+                      server, and the next statement opens a new connection."
+                .into(),
+            code: None,
+            detail: None,
+        });
+        bridge::spawn(cx, async move { session.close().await }).detach();
+        cx.notify();
     }
 
     /// Runs the statements of `scope`, one after the other, stopping at
@@ -3053,6 +3176,8 @@ impl QueryTab {
         self.active_result = self.results.len();
         self.panels = Panels::Both;
         self.cancel_requested = false;
+        self.stop_asked = None;
+        self.stop_refused = None;
         let total = statements.len();
         self.activity = Activity::Running {
             index: 0,
@@ -3099,6 +3224,8 @@ impl QueryTab {
             if stop.is_asked() {
                 let _ = this.update(cx, |this, cx| {
                     this.cancel_requested = false;
+                    this.stop_asked = None;
+                    this.stop_refused = None;
                     this.push_pane(String::new(), Outcome::Cancelled, None, None);
                     this.activity = Activity::Idle;
                     this.end_script(Stage::Cancelled, None, cx);
@@ -3657,7 +3784,12 @@ impl QueryTab {
             && before.1.as_ref() != Some(&schema)
             && target.schema.as_ref() != Some(&schema)
         {
-            moves.push(format!("Now in schema {schema} (search_path)."));
+            // Oracle's own word for it (D-163).
+            let how = match session.engine() {
+                kerno_core::Engine::Oracle => "CURRENT_SCHEMA",
+                _ => "search_path",
+            };
+            moves.push(format!("Now in schema {schema} ({how})."));
             target.schema = Some(schema);
         }
         if moves.is_empty() {
@@ -5155,6 +5287,8 @@ impl QueryTab {
         let started = Instant::now();
         let started_at_ms = kerno_core::storage::now_ms();
         self.cancel_requested = false;
+        self.stop_asked = None;
+        self.stop_refused = None;
         self.activity = Activity::Running {
             index: 0,
             total: 1,
@@ -5725,6 +5859,8 @@ impl QueryTab {
         };
         let session = self.session(cx);
         self.cancel_requested = false;
+        self.stop_asked = None;
+        self.stop_refused = None;
         self.activity = Activity::Running {
             index: 0,
             total: 1,
@@ -6145,12 +6281,8 @@ impl QueryTab {
             // the session has one (not T-SQL, D-158).
             if session.dialect().has_schemas()
                 && let Some(schema) = &target.schema
-                && session.dialect().schema_path_sql(schema).is_some()
+                && let Some(sql) = session.dialect().working_schema_sql(schema)
             {
-                let sql = format!(
-                    "SET search_path TO {}, public",
-                    session.dialect().quote_ident(schema)
-                );
                 cx.update(|cx| bridge::spawn(cx, exec::collect(session.clone(), sql)))
                     .await?;
             }
@@ -6242,6 +6374,8 @@ impl QueryTab {
             });
         } else {
             self.cancel_requested = false;
+            self.stop_asked = None;
+            self.stop_refused = None;
             self.activity = Activity::Running {
                 index: 0,
                 total: 1,
@@ -6649,7 +6783,7 @@ impl QueryTab {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         /// The width of Cancel (or Stop), and of its room while nothing runs.
-        const CANCEL_WIDTH: Pixels = px(72.);
+        const CANCEL_WIDTH: Pixels = px(84.);
         let theme = cx.theme();
         let connections = self.connections.read(cx);
         let saved = self
@@ -6853,13 +6987,30 @@ impl QueryTab {
             // Cancel's room is kept while nothing runs, and Cancel and Stop
             // are as wide: nothing in the bar moves when a run starts or
             // ends (K55).
+            // A Stop the server has not read yet, and what can end it now
+            // (D-163).
+            .when(self.offers_disconnect(), |this| {
+                this.child(
+                    Button::new("tab-disconnect")
+                        .outline()
+                        .small()
+                        .flex_none()
+                        .label("Disconnect this tab")
+                        .tooltip("Close this tab's connection: its open transaction is lost")
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_disconnect(window, cx))),
+                )
+            })
             .child(if waiting {
                 Button::new("tab-cancel")
                     .outline()
                     .small()
                     .flex_none()
                     .w(CANCEL_WIDTH)
-                    .label(if running { "Cancel" } else { "Stop" })
+                    .label(match (running, self.stopping()) {
+                        (true, true) => "Stopping…",
+                        (true, false) => "Cancel",
+                        (false, _) => "Stop",
+                    })
                     .tooltip("Cancel the running statement (Cmd+.)")
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
                     .into_any_element()

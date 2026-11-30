@@ -1414,6 +1414,22 @@ impl Navigator {
                 }
             }
             Action::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name_of(&node))),
+            // Run in a query tab, through its checks (read-only, production),
+            // where Oracle's compile errors show with their lines (D-163).
+            Action::Compile => match compile_statement(&node) {
+                Some(sql) => cx.emit(NavigatorEvent::RunQuery {
+                    title: format!("Compile {}", node.label),
+                    sql,
+                    target: Some(Self::target_of(connection, &node, false)),
+                }),
+                None => window.push_notification(
+                    crate::error_notification(format!(
+                        "{} cannot be compiled from here.",
+                        node.label
+                    )),
+                    cx,
+                ),
+            },
             Action::CopyQualifiedName => {
                 if let (NodeKind::Object(object), Some(meta)) =
                     (&node.kind, self.meta(connection, cx))
@@ -1841,11 +1857,29 @@ impl Navigator {
                     {
                         Some(kerno_mssql::SCHEMA_RENAME)
                     }
+                    // Oracle's (D-161, D-163).
+                    Err(kerno_core::Error::Unsupported(words))
+                        if words == kerno_oracle::RENAME_BY_OWNER =>
+                    {
+                        Some(kerno_oracle::RENAME_BY_OWNER)
+                    }
+                    Err(kerno_core::Error::Unsupported(words))
+                        if words == kerno_oracle::NO_RENAME =>
+                    {
+                        Some(kerno_oracle::NO_RENAME)
+                    }
                     _ => Some("not supported by this database"),
                 }
             }
             (Action::DropCascade, Some(_)) if !dialect.drops_with_cascade() => {
                 Some("this database drops nothing along with an object")
+            }
+            // Oracle takes more along for a few kinds only (D-163).
+            (Action::DropCascade, Some(object))
+                if dialect.drop_sql(object).is_ok()
+                    && dialect.drop_cascade_sql(object).is_err() =>
+            {
+                Some(kerno_oracle::NO_CASCADE)
             }
             (Action::CreateEnum, _)
                 if dialect
@@ -1883,7 +1917,13 @@ impl Navigator {
             }
             // SQLite: a database is a file, and has no schemas.
             (Action::CreateDatabase, _) if dialect.create_database_sql("name").is_err() => {
-                Some("a SQLite database is a file: use New file… in a new connection")
+                Some(match saved.config.engine {
+                    Engine::Oracle => {
+                        "a pluggable database is created by the database's administrator, not \
+                         from a connection to it"
+                    }
+                    _ => "a SQLite database is a file: use New file… in a new connection",
+                })
             }
             (Action::CreateSchema, _) if dialect.create_schema_sql("name").is_err() => {
                 Some("this database has no schemas")
@@ -1900,12 +1940,18 @@ impl Navigator {
             (Action::CompareWith, _)
                 if kerno_core::compare::Family::of(saved.config.engine).is_none() =>
             {
-                Some("comparing SQL Server schemas is not supported yet")
+                Some(match saved.config.engine {
+                    Engine::Oracle => "comparing Oracle schemas is not supported yet",
+                    _ => "comparing SQL Server schemas is not supported yet",
+                })
             }
             (Action::CompareData, _)
                 if kerno_core::compare::Family::of(saved.config.engine).is_none() =>
             {
-                Some("comparing the rows of SQL Server tables is not supported yet")
+                Some(match saved.config.engine {
+                    Engine::Oracle => "comparing the rows of Oracle tables is not supported yet",
+                    _ => "comparing the rows of SQL Server tables is not supported yet",
+                })
             }
             // PostgreSQL cannot drop the database a session is in.
             (Action::Drop, Some(ObjectRef::Database(name)))
@@ -2424,9 +2470,16 @@ impl Navigator {
                     (NodeKind::Extension { name, .. }, _) => {
                         dialect_of.dialect().drop_extension_sql(name)
                     }
+                    // Oracle's own words for what goes along (D-163).
+                    (_, Some(object)) if action == Action::DropCascade => {
+                        dialect_of.dialect().drop_cascade_sql(object)
+                    }
                     (_, Some(object)) => dialect_of.dialect().drop_sql(object),
                     _ => return,
                 };
+                let note = object
+                    .as_ref()
+                    .and_then(|object| dialect_of.dialect().drop_note(object));
                 let Ok(sql) = sql else {
                     return;
                 };
@@ -2438,16 +2491,19 @@ impl Navigator {
                     } else {
                         format!("Drop {kind} “{name}”?")
                     },
-                    if cascade {
-                        format!(
+                    match (cascade, note) {
+                        (true, None) => format!(
                             "The {kind}, what it holds and every object that depends on it (views, foreign keys, …) are removed for good. This cannot be undone."
-                        )
-                    } else {
-                        format!(
+                        ),
+                        (false, None) => format!(
                             "The {kind} and what it holds are removed for good. This cannot be undone."
-                        )
+                        ),
+                        (true, Some(note)) => format!(
+                            "The {kind} goes, and the foreign keys of other tables that point at it. {note}"
+                        ),
+                        (false, Some(note)) => note.to_string(),
                     },
-                    Statement::Fixed(if cascade { sql + " CASCADE" } else { sql }),
+                    Statement::Fixed(sql),
                     if cascade { "Drop with cascade" } else { "Drop" },
                     true,
                     if on_root {
@@ -3537,6 +3593,13 @@ impl Navigator {
             .collect()
     }
 
+    /// The dimmed words after the label of the row at `row`; for tests.
+    #[cfg(test)]
+    pub fn hint_at(&self, row: usize, cx: &App) -> Option<String> {
+        let id = self.id_at(row, cx);
+        self.object(&id).and_then(|(_, node)| node.hint)
+    }
+
     /// The rows now shown under the current connection; for tests.
     #[cfg(test)]
     pub fn outline(&self, cx: &App) -> Vec<String> {
@@ -4331,6 +4394,39 @@ fn hidden_folders(dialect: &dyn kerno_core::Dialect) -> Vec<model::Group> {
     hidden
 }
 
+/// Oracle's `ALTER … COMPILE` of an invalid node (`kerno_oracle::compile_sql`),
+/// ended by `;` for the query tab's splitter.
+fn compile_statement(node: &Node) -> Option<String> {
+    let schema = node.schema.clone()?;
+    let (kind, name) = match &node.kind {
+        NodeKind::Object(object) if model::is_package(object) => ("PACKAGE", plain_name(object)),
+        NodeKind::Object(ObjectRef::Relation(table, RelationKind::View)) => {
+            ("VIEW", table.name.clone())
+        }
+        NodeKind::Object(ObjectRef::Relation(table, RelationKind::MaterializedView)) => {
+            ("MATERIALIZED VIEW", table.name.clone())
+        }
+        NodeKind::Object(ObjectRef::Routine { name, kind, .. }) => (
+            match kind {
+                RoutineKind::Procedure => "PROCEDURE",
+                _ => "FUNCTION",
+            },
+            name.clone(),
+        ),
+        NodeKind::Object(ObjectRef::Trigger { name, .. }) => ("TRIGGER", name.clone()),
+        NodeKind::Object(ObjectRef::Type(ty)) => ("TYPE", ty.name.clone()),
+        NodeKind::Synonym { name, .. } => ("SYNONYM", name.clone()),
+        _ => return None,
+    };
+    let object = kerno_core::schema::InvalidObject {
+        kind: kind.into(),
+        name,
+    };
+    kerno_oracle::compile_sql(&schema, &object)
+        .ok()
+        .map(|sql| format!("{sql};\n"))
+}
+
 /// The glyph of a kind of node.
 fn glyph(kind: &NodeKind) -> Glyph {
     match kind {
@@ -4340,6 +4436,8 @@ fn glyph(kind: &NodeKind) -> Glyph {
             ObjectRef::Relation(_, RelationKind::View) => Glyph::Eye,
             ObjectRef::Relation(_, RelationKind::MaterializedView) => Glyph::Layers,
             ObjectRef::Relation(..) => Glyph::Table,
+            // An Oracle package: a box of routines (D-163).
+            object if model::is_package(object) => Glyph::Briefcase,
             ObjectRef::Routine {
                 kind: RoutineKind::Procedure,
                 ..
@@ -4357,6 +4455,7 @@ fn glyph(kind: &NodeKind) -> Glyph {
         NodeKind::Column { .. } => Glyph::Columns3,
         NodeKind::Constraint { .. } => Glyph::ShieldCheck,
         NodeKind::ForeignKey { .. } | NodeKind::Synonym { .. } => Glyph::Link2,
+        NodeKind::PackageMember { .. } => Glyph::SquareFunction,
     }
 }
 
@@ -4370,7 +4469,8 @@ fn name_of(node: &Node) -> String {
         | NodeKind::Constraint { name, .. }
         | NodeKind::ForeignKey { name, .. }
         | NodeKind::EnumValue { value: name, .. }
-        | NodeKind::Synonym { name, .. } => name.clone(),
+        | NodeKind::Synonym { name, .. }
+        | NodeKind::PackageMember { name, .. } => name.clone(),
         NodeKind::Group(group) => group.label().to_string(),
     }
 }

@@ -23,8 +23,8 @@ use kerno_core::config::ConnectParams;
 use kerno_core::{Driver, Engine, Result, Session};
 
 pub use dialect::{
-    CreateUser, OracleDialect, PACKAGE, READ_ONLY_SESSION, compile_sql, create_user_sql,
-    package_ref,
+    CreateUser, NO_CASCADE, NO_RENAME, OracleDialect, PACKAGE, READ_ONLY_SESSION, RECYCLE_BIN,
+    RENAME_BY_OWNER, compile_sql, create_user_sql, package_ref,
 };
 pub use session::{OracleSession, WAIT_GRACE};
 pub use types::CELL_LIMIT;

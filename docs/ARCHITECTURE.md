@@ -55,6 +55,19 @@ lacks is said by dialect methods with defaults that keep the other engines as th
 named instance and its way of logging in are connection options (`instance`, `authentication`) the dialog
 edits in fields of their own.
 
+Oracle (`kerno-oracle`, a preview, D-155 to D-163) has schemas (its users) and, on 23ai, a read-only session that
+stops less than it sounds: a careful connection reads the user's rights at connect too (`write_rights_sql`
+answers `none` for a user that can write nothing). Its SID and administrative role are connection options
+(`sid`, `role`); Oracle connect strings (JDBC thin URLs, descriptors) are read by
+`config::parse_oracle_connect_string` into the same fields, never handed to the driver, which connects through
+Kerno's relay or a tunnel. A tab, its export and a default schema enter a schema through
+`Dialect::working_schema_sql` (PostgreSQL's `search_path` by default, `CURRENT_SCHEMA` on Oracle). A drop with
+cascade is `Dialect::drop_cascade_sql` (` CASCADE` by default, Oracle's own words) and `drop_note` says what a
+drop keeps (Oracle's recycle bin). A table without a key is ordered and edited through
+`Dialect::keyless_identity` (Oracle's `ROWID`), which the grid reads but never shows (`Grid::with_locator`).
+A Stop the server has not read leaves the tab "Stopping…" and offers to disconnect it (`QueryTab::disconnect_tab`
+closes the session without the rollback a closing tab sends first).
+
 A database file (SQLite, `Engine::is_file`) is a `ConnectionConfig::file` and `ConnectParams::file` instead of
 a host, port and user; nothing of it goes through the secret store, a tunnel or a password source. Its driver is
 blocking: each session's connection lives on a thread of its own, the sink moves to that thread while a
@@ -351,7 +364,8 @@ for a second driver; the PostgreSQL crate is the model for an engine with schema
 5. **Engine logo.** Put the vendor's unmodified SVG in `crates/kerno/assets/engines/<engine>.svg`, register it
    in `crates/kerno/src/engine_logo.rs` (path constant and the `include_bytes!` arm), and record its source URL
    and the vendor's trademark notice in `THIRD_PARTY_NOTICES.md`. Follow the vendor's usage guidelines and
-   never use the logo as part of Kerno's own branding (CLAUDE.md §1). A vendor that allows no logo (SQL Server)
+   never use the logo as part of Kerno's own branding (CLAUDE.md §1). A vendor that allows no logo (SQL Server,
+   Oracle)
    gets `engine_logo::neutral_glyph` and the reason in the notices; an engine offered before all of its parts
    are there is marked by `engine_logo::is_preview`.
 6. **Notices and docs.** If logic is ported from DBeaver, say so in a comment naming the source file and list it

@@ -21,6 +21,8 @@ pub enum Field {
     Port,
     Instance,
     User,
+    /// Oracle's service name or SID (D-163).
+    Database,
     PasswordSource,
     PasswordProgram,
     PasswordTimeout,
@@ -141,10 +143,11 @@ impl PasswordChoice {
     ];
 
     /// The choices a connection to `engine` has: AWS RDS IAM is
-    /// PostgreSQL's and MySQL's, the Entra ID token SQL Server's.
+    /// PostgreSQL's, MySQL's and MariaDB's, the Entra ID token SQL Server's.
     pub fn choices(engine: Engine) -> impl Iterator<Item = PasswordChoice> {
         Self::ALL.into_iter().filter(move |choice| match choice {
-            Self::RdsIam => engine != Engine::SqlServer,
+            // RDS's IAM login is PostgreSQL's, MySQL's and MariaDB's only.
+            Self::RdsIam => !matches!(engine, Engine::SqlServer | Engine::Oracle),
             Self::EntraToken => engine == Engine::SqlServer,
             _ => true,
         })
@@ -205,6 +208,11 @@ pub struct ConnectionForm {
     /// The command came from an imported file and is not confirmed yet.
     pub command_unconfirmed: bool,
     pub database: String,
+    /// Oracle: the Database field holds a SID (the `sid` option) rather
+    /// than a service name (D-163).
+    pub oracle_sid: bool,
+    /// Oracle: `SYSDBA` or `SYSOPER` (the `role` option), empty for none.
+    pub role: String,
     /// PostgreSQL: which databases the tree shows (K62).
     pub databases_shown: DatabasesShown,
     /// SQLite: the database file.
@@ -242,6 +250,15 @@ pub struct ConnectionForm {
     /// tab).
     pub client_dir: Option<std::path::PathBuf>,
 }
+
+/// Oracle's option for a SID in place of the service name (the driver's).
+pub const ORACLE_SID: &str = "sid";
+
+/// Oracle's option for an administrative connection (the driver's).
+pub const ORACLE_ROLE: &str = "role";
+
+/// The roles Oracle's form offers: none, then the driver's two.
+pub const ORACLE_ROLES: [&str; 3] = ["", "SYSDBA", "SYSOPER"];
 
 /// The commit modes the dialog offers, with their labels.
 pub const COMMIT_MODES: [(Option<bool>, &str); 3] = [
@@ -302,6 +319,21 @@ impl ConnectionForm {
         } else {
             (String::new(), false)
         };
+        // Oracle's SID and role have fields of their own too (D-163).
+        let (mut database, mut oracle_sid, mut role) = (
+            config.database.clone().unwrap_or_default(),
+            false,
+            String::new(),
+        );
+        if config.engine == Engine::Oracle {
+            if let Some(sid) = options.remove(ORACLE_SID) {
+                (database, oracle_sid) = (sid, true);
+            }
+            role = options
+                .remove(ORACLE_ROLE)
+                .unwrap_or_default()
+                .to_uppercase();
+        }
         let password_choice = match &config.password_source {
             PasswordSource::Stored if config.save_password => PasswordChoice::Keychain,
             PasswordSource::Stored => PasswordChoice::Ask,
@@ -347,7 +379,9 @@ impl ConnectionForm {
             rds_region,
             op_reference,
             command_unconfirmed: config.password_command_unconfirmed,
-            database: config.database.clone().unwrap_or_default(),
+            database,
+            oracle_sid,
+            role,
             databases_shown: config.databases_shown,
             file: text(&config.file),
             options: options
@@ -540,6 +574,15 @@ impl ConnectionForm {
         {
             self.instance = instance;
         }
+        if parsed.engine == Engine::Oracle {
+            self.oracle_sid = false;
+            if let Some(sid) = options.remove(ORACLE_SID) {
+                (self.database, self.oracle_sid) = (sid, true);
+            }
+            if let Some(role) = options.remove(ORACLE_ROLE) {
+                self.role = role.to_uppercase();
+            }
+        }
         if !options.is_empty() {
             self.options = options
                 .iter()
@@ -643,6 +686,35 @@ impl ConnectionForm {
                     Field::Options,
                     format!("\"{line}\" is not an option: write one key=value per line"),
                 )),
+            }
+        }
+        let mut database = self.database.trim().to_string();
+        if self.engine == Engine::Oracle {
+            for (key, field) in [
+                (ORACLE_SID, "the Service name / SID choice"),
+                (ORACLE_ROLE, "the Role menu"),
+            ] {
+                if options.remove(key).is_some() {
+                    errors.push(error(
+                        Field::Options,
+                        format!("\"{key}\" is set with {field} on the General tab"),
+                    ));
+                }
+            }
+            if database.is_empty() {
+                errors.push(error(
+                    Field::Database,
+                    match self.oracle_sid {
+                        true => "The SID is required",
+                        false => "The service name is required (FREEPDB1, ORCLPDB1, …)",
+                    },
+                ));
+            }
+            if self.oracle_sid {
+                options.insert(ORACLE_SID.into(), std::mem::take(&mut database));
+            }
+            if !self.role.trim().is_empty() {
+                options.insert(ORACLE_ROLE.into(), self.role.trim().to_lowercase());
             }
         }
         if self.engine == Engine::SqlServer {
@@ -888,7 +960,7 @@ impl ConnectionForm {
             host: self.host.trim().to_string(),
             port: db_port,
             user: self.user.trim().to_string(),
-            database: non_empty(&self.database),
+            database: non_empty(&database),
             file: None,
             tls,
             ssh,
@@ -1554,5 +1626,57 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// D-163: Oracle's service name or SID and its role have fields of
+    /// their own; a JDBC URL with a SID fills them, a service clears the
+    /// SID; AWS RDS IAM is not offered (RDS has no IAM login for Oracle).
+    /// Mutations: `apply_url` leaving the `sid` option among the free ones,
+    /// `build` writing the SID as the database.
+    #[test]
+    fn oracle_has_a_service_or_a_sid_and_a_role() {
+        let option = |config: &ConnectionConfig, key: &str| config.options.get(key).cloned();
+        assert!(!PasswordChoice::choices(Engine::Oracle).any(|c| c == PasswordChoice::RdsIam));
+        assert!(PasswordChoice::choices(Engine::MariaDb).any(|c| c == PasswordChoice::RdsIam));
+        let mut form = ConnectionForm::new(Engine::Postgres);
+        form.apply_url("jdbc:oracle:thin:@db.example:1522:ORCL")
+            .unwrap();
+        assert_eq!(form.engine, Engine::Oracle);
+        assert_eq!(
+            (
+                form.host.as_str(),
+                form.port.as_str(),
+                form.database.as_str()
+            ),
+            ("db.example", "1522", "ORCL")
+        );
+        assert!(
+            form.oracle_sid && form.options.is_empty(),
+            "{}",
+            form.options
+        );
+        form.user = "app".into();
+        let (config, _) = form.build().unwrap();
+        assert_eq!(
+            (config.database.clone(), option(&config, "sid")),
+            (None, Some("ORCL".into()))
+        );
+        form.apply_url("jdbc:oracle:thin:@//db.example/PDB1")
+            .unwrap();
+        assert!(!form.oracle_sid);
+        assert_eq!(
+            (form.database.as_str(), form.port.as_str()),
+            ("PDB1", "1521")
+        );
+        form.role = "SYSOPER".into();
+        let (config, _) = form.build().unwrap();
+        assert_eq!(config.database.as_deref(), Some("PDB1"));
+        assert_eq!(option(&config, "role").as_deref(), Some("sysoper"));
+        assert_eq!(option(&config, "sid"), None);
+        form.options = "role=sysdba".into();
+        assert_eq!(fields(&form.build().unwrap_err()), [Field::Options]);
+        form.options.clear();
+        form.database.clear();
+        assert_eq!(fields(&form.build().unwrap_err()), [Field::Database]);
     }
 }

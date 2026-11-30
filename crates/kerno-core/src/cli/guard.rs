@@ -1093,7 +1093,17 @@ mod tests {
     fn every_engine_reads_and_writes_only_what_is_known() {
         for engine in Engine::ALL {
             for (sql, expected) in ALL {
-                assert_eq!(&gets(sql, engine), expected, "{engine:?}: {sql}");
+                let got = gets(sql, engine);
+                // Oracle reads some of these texts (PostgreSQL's `EXPLAIN
+                // SELECT`, `VALUES (1)`) as nothing it knows: refused, the
+                // careful side (D-163); its own rules are the test below.
+                if engine == Engine::Oracle
+                    && matches!(got, No(NotUnderstood))
+                    && matches!(expected, Read | Write)
+                {
+                    continue;
+                }
+                assert_eq!(&got, expected, "{engine:?}: {sql}");
             }
         }
     }
