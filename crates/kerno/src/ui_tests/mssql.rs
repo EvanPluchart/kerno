@@ -527,6 +527,43 @@ fn a_raw_filter_cannot_close_its_condition(cx: &mut TestAppContext) {
     });
 }
 
+/// D-160: SQL Server's dozen system schemas of every database (`sys`,
+/// `INFORMATION_SCHEMA`, `guest`, the fixed roles') are folded under one
+/// "System schemas" node after the user's, and open from there. Mutation:
+/// `schema_nodes` listing them beside the user's (as before).
+#[gpui_kit::test]
+fn the_system_schemas_are_folded_under_one_node(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let app = connected(cx, Engine::SqlServer);
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "shop")
+    });
+    let rows: Vec<String> = app.tree(cx).iter().map(|r| r.trim().to_string()).collect();
+    assert!(
+        !rows.iter().any(|row| row == "sys" || row == "db_owner"),
+        "{rows:?}"
+    );
+    let system = rows
+        .iter()
+        .find(|row| row.starts_with("System schemas"))
+        .unwrap_or_else(|| panic!("{rows:?}"))
+        .clone();
+    let at = |name: &str| rows.iter().position(|row| row.starts_with(name));
+    assert!(at("shop") < at("System schemas"), "{rows:?}");
+    app.toggle(cx, &["kerno", &system]);
+    app.wait_until(cx, "the system schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "sys")
+    });
+    app.toggle(cx, &["kerno", &system, "sys"]);
+    app.wait_until(cx, "the objects of sys", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Views"))
+    });
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {

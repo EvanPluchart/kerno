@@ -34,6 +34,9 @@ pub enum Group {
     ForeignKeys,
     Indexes,
     References,
+    /// The server's own schemas of a database (`sys`, `pg_catalog`, SQL
+    /// Server's fixed roles' …), folded under one node (D-160).
+    SystemSchemas,
 }
 
 impl Group {
@@ -56,6 +59,7 @@ impl Group {
             Group::ForeignKeys => "Foreign keys",
             Group::Indexes => "Indexes",
             Group::References => "References",
+            Group::SystemSchemas => "System schemas",
         }
     }
 
@@ -645,23 +649,43 @@ fn child(parent: &Node, segment: &str, kind: NodeKind, label: impl Into<String>)
     }
 }
 
+/// The user's schemas, then the server's own folded under "System schemas"
+/// (SQL Server has a dozen in every database: `sys`, `INFORMATION_SCHEMA`,
+/// `guest` and the fixed roles'), as DBeaver keeps them apart (D-160).
 fn schema_nodes(database: &Node, schemas: Vec<SchemaInfo>) -> Vec<Node> {
     let (system, user): (Vec<_>, Vec<_>) = schemas.into_iter().partition(|schema| schema.is_system);
+    let schema_node = |parent: &Node, schema: SchemaInfo| Node {
+        muted: schema.is_system,
+        schema: Some(schema.name.clone()),
+        children: Children::Unloaded,
+        ..child(
+            parent,
+            &format!("schema:{}", schema.name),
+            NodeKind::Object(ObjectRef::Schema(schema.name.clone())),
+            schema.name,
+        )
+    };
     let mut nodes: Vec<Node> = user
         .into_iter()
-        .chain(system)
-        .map(|schema| Node {
-            muted: schema.is_system,
-            schema: Some(schema.name.clone()),
-            children: Children::Unloaded,
+        .map(|schema| schema_node(database, schema))
+        .collect();
+    if !system.is_empty() {
+        let mut group = Node {
+            muted: true,
+            hint: Some(system.len().to_string()),
             ..child(
                 database,
-                &format!("schema:{}", schema.name),
-                NodeKind::Object(ObjectRef::Schema(schema.name.clone())),
-                schema.name,
+                &Group::SystemSchemas.segment(),
+                NodeKind::Group(Group::SystemSchemas),
+                Group::SystemSchemas.label(),
             )
-        })
-        .collect();
+        };
+        let children = (system.into_iter())
+            .map(|schema| schema_node(&group, schema))
+            .collect();
+        group.children = Children::Loaded(children);
+        nodes.push(group);
+    }
     nodes.push(Node {
         children: Children::Unloaded,
         ..child(
@@ -1404,7 +1428,8 @@ fn matches(node: &Node, filter: &str) -> bool {
 /// name (`tables`, `views`, `functions`…).
 pub fn children_key(id: &str) -> String {
     let last = id.rsplit(SEP).next().unwrap_or(id);
-    if last.starts_with("db:") {
+    // The system schemas' folder holds schemas too (D-160).
+    if last.starts_with("db:") || last == Group::SystemSchemas.segment() {
         "schemas".into()
     } else {
         last.to_string()
@@ -1776,7 +1801,7 @@ mod tests {
                 "    > Types",
                 "    Triggers",
                 // System objects come last.
-                "  > pg_catalog",
+                "  > System schemas",
                 "  > Extensions",
                 "> template1",
             ]
@@ -2171,13 +2196,17 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines.last().unwrap(), "1 database hidden by a filter");
-        assert_eq!(tree.hidden_below(Some("db:kerno")), Some(1));
+        // A system schema is counted in its folder (D-160).
+        let system = format!("db:kerno{SEP}system-schemas");
+        assert_eq!(tree.hidden_below(Some("db:kerno")), Some(0));
+        assert_eq!(tree.hidden_below(Some(&system)), Some(1));
 
         // Off, the filter hides nothing and is not counted.
         let mut off = filter(&["nothing"], &[]);
         off.enabled = false;
         tree.set_object_filters(BTreeMap::from([("schemas".to_string(), off)]));
         assert_eq!(tree.hidden_below(Some("db:kerno")), None);
+        tree.expand(&system);
         assert!(
             outline(&tree.items())
                 .iter()
