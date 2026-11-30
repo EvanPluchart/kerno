@@ -353,6 +353,9 @@ impl PrivateFolder {
             ))
         };
         let mut folder = std::fs::DirBuilder::new();
+        // Its default, said so that `folder` is changed on Windows too,
+        // where the mode below does not exist.
+        folder.recursive(false);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
         folder.create(&path).map_err(failed)?;
