@@ -1878,3 +1878,47 @@ fn sql_server_serves_its_schema_and_runs_no_query() {
     assert!(text.contains("has no read-only sessions"), "{text}");
     assert_eq!(mcp.close(Duration::from_secs(10)), 0);
 }
+
+/// K89 O4 (D-155, D-159, D-163): `kerno mcp` with an Oracle 23ai
+/// connection serves its schema and runs reads in a read-only session; what
+/// that session lets through (`NEXTVAL`, `EXPLAIN PLAN`, a network package)
+/// is refused by Kerno's guard. Mutation: the guard's Oracle rules not
+/// applied (`NEXTVAL` answers a number).
+#[test]
+fn oracle_serves_its_schema_reads_and_refuses_its_leaks() {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let home = Home::new();
+    let name = "Shop on Oracle";
+    let config = ConnectionConfig {
+        name: name.into(),
+        ..testing::config(Engine::Oracle)
+    };
+    home.save(&config, Some(DB_PASSWORD));
+    let mut mcp = home.mcp(&["--connection", name]);
+    mcp.initialize();
+    let listed = mcp.ok("connections", json!({}));
+    assert_eq!(listed["connections"][0]["engine"], "Oracle", "{listed}");
+    let relations = mcp.ok("schema", json!({ "connection": name, "schema": "SHOP" }));
+    assert!(
+        (relations["relations"].as_array().unwrap().iter())
+            .any(|relation| relation["name"] == "CUSTOMERS"),
+        "{relations}"
+    );
+    let read = mcp.call(
+        "query",
+        json!({ "connection": name, "sql": "SELECT COUNT(*) AS n FROM shop.customers" }),
+    );
+    assert_ne!(read["isError"], json!(true), "{read}");
+    assert!(read.to_string().contains("500"), "{read}");
+    for leak in [
+        "SELECT shop.invoice_number_seq.NEXTVAL FROM dual",
+        "EXPLAIN PLAN FOR SELECT 1 FROM dual",
+        "SELECT UTL_INADDR.GET_HOST_ADDRESS('localhost') FROM dual",
+    ] {
+        let result = mcp.call("query", json!({ "connection": name, "sql": leak }));
+        assert_eq!(result["isError"], json!(true), "{leak}: {result}");
+    }
+    assert_eq!(mcp.close(Duration::from_secs(10)), 0);
+}

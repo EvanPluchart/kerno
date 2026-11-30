@@ -1685,3 +1685,84 @@ fn sql_server_is_listed_described_and_read() {
     ]);
     assert_eq!(into.code, 1, "{into:?}");
 }
+
+/// K89 O4 (D-155, D-159, D-163): an Oracle connection through the command
+/// line. It is listed with its engine; its schema is read level by level;
+/// on 23ai the session is read-only on the server and a read runs; what that
+/// session lets through (a sequence's `NEXTVAL`, `EXPLAIN PLAN`, Oracle's
+/// network packages) and a write without `--write` are refused by Kerno's
+/// own guard, nothing reaching the server. Mutation: the guard's Oracle
+/// rules not applied (`NEXTVAL` runs and the sequence moves).
+#[test]
+fn oracle_is_listed_described_and_read_and_its_leaks_refused() {
+    let ora = Engine::Oracle;
+    if !testing::available(ora) {
+        return;
+    }
+    let home = Home::new();
+    let name = "Shop on Oracle";
+    home.server(ora, name);
+    let listed = home.run(&["connections", "--json"]).ok().json();
+    assert_eq!(listed[0]["engine"], "oracle", "{listed}");
+    let databases = home.run(&["schema", name, "--json"]).ok().json();
+    assert_eq!(
+        databases["databases"][0]["name"],
+        testing::ORACLE_SERVICE,
+        "{databases}"
+    );
+    let schemas = home
+        .run(&[
+            "schema",
+            name,
+            "--database",
+            testing::ORACLE_SERVICE,
+            "--json",
+        ])
+        .ok()
+        .json();
+    assert!(
+        (schemas["schemas"].as_array().unwrap().iter()).any(|schema| schema["name"] == "SHOP"),
+        "{schemas}"
+    );
+    let relations = home
+        .run(&["schema", name, "--schema", "SHOP", "--json"])
+        .ok()
+        .json();
+    assert!(
+        (relations["relations"].as_array().unwrap().iter())
+            .any(|relation| relation["name"] == "CUSTOMERS"),
+        "{relations}"
+    );
+    let read = home
+        .run(&[
+            "query",
+            name,
+            "SELECT email FROM shop.customers WHERE id <= 2 ORDER BY id",
+            "--format",
+            "csv",
+        ])
+        .ok();
+    assert_eq!(
+        read.stdout, "EMAIL\r\ncustomer1@example.com\r\ncustomer2@example.com\r\n",
+        "{read:?}"
+    );
+    let sequence = || {
+        on_server(
+            ora,
+            "SELECT last_number FROM all_sequences WHERE sequence_owner = 'SHOP' \
+             AND sequence_name = 'INVOICE_NUMBER_SEQ'",
+        )
+    };
+    let before = sequence();
+    for leak in [
+        "SELECT shop.invoice_number_seq.NEXTVAL FROM dual",
+        "EXPLAIN PLAN FOR SELECT 1 FROM dual",
+        "SELECT UTL_INADDR.GET_HOST_ADDRESS('localhost') FROM dual",
+        "SELECT HTTPURITYPE('http://127.0.0.1:9/').GETCLOB() FROM dual",
+        "DELETE FROM shop.reviews WHERE id = -1",
+    ] {
+        let run = home.run(&["query", name, leak]);
+        assert_ne!(run.code, 0, "{leak}: {run:?}");
+    }
+    assert_eq!(sequence(), before, "the sequence did not move");
+}

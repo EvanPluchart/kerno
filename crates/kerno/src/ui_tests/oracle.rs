@@ -922,3 +922,93 @@ fn the_admin_tab_reads_and_says_what_is_missing(cx: &mut TestAppContext) {
     let state = cx.update(|cx| tab.read(cx).state(Pane::Sessions));
     assert!(state.contains("SELECT_CATALOG_ROLE"), "{state}");
 }
+
+/// What the other surfaces do with Oracle (D-163): a table is exported to
+/// CSV (a keyless one without its ROWID); test data, the schema document and
+/// the ER diagram are offered; the client tools (O5), the copy to another
+/// connection and the compares are absent or refused in Oracle's words.
+/// Mutation: the export reading the keyless table with its locator (a third
+/// column in the file).
+#[gpui_kit::test]
+fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _tables = SystemScratch::new(
+        &[
+            "DROP TABLE kerno_test.kerno_test_people PURGE",
+            "DROP TABLE kerno_test.kerno_test_bare PURGE",
+        ],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_people (id NUMBER PRIMARY KEY, name VARCHAR2(40))",
+            "INSERT INTO kerno_test.kerno_test_people VALUES (1, 'Ada')",
+            "INSERT INTO kerno_test.kerno_test_people VALUES (2, 'a, \"quoted\" one')",
+            "CREATE TABLE kerno_test.kerno_test_bare (a NUMBER, b VARCHAR2(5))",
+            "INSERT INTO kerno_test.kerno_test_bare VALUES (1, 'x')",
+        ],
+    );
+    let app = connected(cx, ORA);
+    let dir = tempfile::tempdir().unwrap();
+    for (table, file, expected) in [
+        (
+            "KERNO_TEST_PEOPLE",
+            "people.csv",
+            "ID,NAME\r\n1,Ada\r\n2,\"a, \"\"quoted\"\" one\"\r\n",
+        ),
+        ("KERNO_TEST_BARE", "bare.csv", "A,B\r\n1,x\r\n"),
+    ] {
+        app.open_table(cx, "KERNO_TEST", table, RelationKind::Table);
+        app.wait_until(cx, "the rows", |app, cx| {
+            app.data_state(cx).starts_with("Rows 1")
+        });
+        let tab = app.data(cx);
+        let dialog = app
+            .step(cx, |window, cx| {
+                tab.update(cx, |tab, cx| tab.export(window, cx))
+            })
+            .expect("the export dialog");
+        let path = dir.path().join(file);
+        app.export_to(cx, &path);
+        assert!(
+            cx.update(|cx| dialog.read(cx).state()).starts_with("done"),
+            "{table}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{table}");
+        app.click(cx, "export-close");
+    }
+
+    let db = testing::ORACLE_SERVICE;
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "KERNO_TEST")
+    });
+    app.toggle(cx, &[db, "KERNO_TEST"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Tables"))
+    });
+    app.toggle(cx, &[db, "KERNO_TEST", "Tables"]);
+    let people = [db, "KERNO_TEST", "Tables", "KERNO_TEST_PEOPLE"];
+    let row = app.tree_row(cx, &people);
+    let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
+    let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    assert!(tools.is_empty(), "no client tools yet (O5): {tools:?}");
+    for (action, path) in [
+        (Action::GenerateTestData, &people[..]),
+        (Action::ViewDiagram, &[db, "KERNO_TEST"][..]),
+        (Action::ExportSchema, &[db, "KERNO_TEST"][..]),
+        (Action::ImportCsv, &people[..]),
+    ] {
+        assert_eq!(app.why_not(cx, action, path), None, "{action:?}");
+    }
+    for (action, path) in [
+        (Action::CompareData, &people[..]),
+        (Action::CompareWith, &[db, "KERNO_TEST"][..]),
+    ] {
+        let why = app.why_not(cx, action, path);
+        assert!(
+            why.is_some_and(|why| why.contains("Oracle")),
+            "{action:?}: {why:?}"
+        );
+    }
+}
