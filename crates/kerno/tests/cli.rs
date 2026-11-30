@@ -1900,8 +1900,11 @@ fn tasks_are_imported_listed_and_exported_without_a_window() {
     let my = home.server(Engine::MySql, "Shop");
     let dir = tempfile::tempdir().unwrap();
     home.run(&["tasks"]).ok();
+    // A full path of this computer: `/tmp/…` is none on Windows, where the
+    // import adds a note saying so.
+    let input = dir.path().join("kerno_test_k91.sql");
     let script = serde_json::json!({"kind": "execute_script",
-        "settings": {"database": "kerno", "input": "/tmp/kerno_test_k91.sql"}});
+        "settings": {"database": "kerno", "input": input.to_str().unwrap()}});
     let file = tasks_file(
         dir.path(),
         &[
@@ -1911,8 +1914,10 @@ fn tasks_are_imported_listed_and_exported_without_a_window() {
     );
     let run = home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
     assert!(
-        run.stdout
-            .contains("added task “Seed” (Runs /tmp/kerno_test_k91.sql in “kerno”.)"),
+        run.stdout.contains(&format!(
+            "added task “Seed” (Runs {} in “kerno”.)",
+            input.display()
+        )),
         "{run:?}"
     );
     let again = home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
@@ -2346,9 +2351,12 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
         // The files a project names, here under the test's home.
         let home_dir = home.dir.path().join("home");
         let text = std::fs::read_to_string(root.join(file)).unwrap();
+        // With `/` on Windows too: its `\` would be an escape inside the
+        // file's JSON text, and Windows reads `C:/…` as the same path.
+        let base = home_dir.display().to_string().replace('\\', "/");
         let text = text
-            .replace("/var/backups/", &format!("{}/backups/", home_dir.display()))
-            .replace("/srv/", &format!("{}/srv/", home_dir.display()));
+            .replace("/var/backups/", &format!("{base}/backups/"))
+            .replace("/srv/", &format!("{base}/srv/"));
         let mut json: Value = serde_json::from_str(&text).unwrap();
         let config = testing::config(engine);
         let connection = &mut json["connections"][0];
