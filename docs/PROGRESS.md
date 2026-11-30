@@ -2464,5 +2464,5 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   import and test data through the dialect's savepoints; the schema document and a tab given a schema without
   `search_path`; a procedure's call as `EXEC` and T-SQL CREATE templates; `PRINT` said in the run's messages.
 - Tests: 14 UI tests against `kerno-mssql` (twelve in `ui_tests/mssql.rs`, one of them on four engines, one each
-  in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, a driver test and unit tests; 31 mutations,
-  each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).
+  in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, two driver tests (a Stop before
+  the start, test data inserted) and unit tests; 41 mutations, each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).

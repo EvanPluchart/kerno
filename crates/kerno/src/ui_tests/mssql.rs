@@ -972,9 +972,10 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
 /// D-158: what the tree's statements to complete open on SQL Server is
 /// T-SQL the server compiles (`one_statement` reads it without running
 /// it): the generated SELECT, INSERT, UPDATE and DELETE of a table, the call
-/// of a procedure, and the CREATE templates of the folders. Mutations: the
-/// dialect's routine call as `CALL`, the T-SQL templates not used (PL/pgSQL);
-/// the server refuses both.
+/// of a procedure and of a scalar function, and the CREATE templates of the
+/// folders. Mutations: the dialect's routine call as `CALL`, a function's
+/// as `SELECT * FROM`, the T-SQL templates not used (PL/pgSQL); the server
+/// refuses each.
 #[gpui_kit::test]
 fn the_tree_s_statements_are_t_sql_the_server_reads(cx: &mut TestAppContext) {
     use kerno_core::Driver as _;
@@ -1035,6 +1036,25 @@ fn the_tree_s_statements_are_t_sql_the_server_reads(cx: &mut TestAppContext) {
         cx,
         Action::GenerateCall,
         &["kerno", "shop", "Procedures", &procedure],
+    );
+    // A scalar function's call, as a value.
+    app.toggle(cx, &["kerno", "shop", "Functions"]);
+    app.wait_until(cx, "the functions", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("customer_lifetime_value"))
+    });
+    let function = app
+        .tree(cx)
+        .iter()
+        .map(|row| row.trim().to_string())
+        .find(|row| row.starts_with("customer_lifetime_value"))
+        .unwrap();
+    open(
+        &app,
+        cx,
+        Action::GenerateCall,
+        &["kerno", "shop", "Functions", &function],
     );
     for (action, folder) in [
         (Action::CreateView, "Views"),
