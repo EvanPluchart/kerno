@@ -5203,6 +5203,76 @@ mutation named.
   `Dialect::keyless_identity`, `edits::edit_identity`, the locator in `edits::where_clause` and
   `browse::select_sql`, `''` matched `IS NULL` where `empty_string_is_null`.
 
+## D-166 — Review of K89 O4: Oracle in the app, attacked on `kerno-oracle` (2026-11-30)
+
+An adversarial review of D-163 through the app's own paths (GPUI test contexts, the command line's core, the
+driver) on `kerno-oracle` (23ai Free), PostgreSQL 17, MySQL 8.4 and MariaDB 11. Worst first; every fix has a test
+seen failing under the mutation named.
+
+- **SYSDBA reached the command line, MCP and `kerno <url>`.** `kerno mcp` and the command line opened a saved
+  connection AS SYSDBA or SYSOPER like any other, and `kerno oracle://sys@h/svc?role=sysdba` connected as SYSDBA
+  with no dialog. Now `cli::run::connect` (both open there) refuses a connection with a role, in words
+  (`an_administrative_oracle_connection_is_refused`, killed by the check's engine changed), and
+  `instance::unsaved_connection` drops a URL's `role` (the dialog's paste still shows it in the Role menu).
+  `same_target` also compares `sid`, `role` and SQL Server's `instance`: a URL to SID `TWO` opened the saved
+  connection to SID `ONE`, and a role-less URL the saved SYSDBA one (`a_saved_connection_matches_on_…`, killed by
+  the comparison removed).
+- **The rights check failed open twice** (both written on the server). A user granted `EXECUTE` on another
+  user's definer's-rights procedure that writes, and a user granted a role that is not on at login (`SET ROLE`,
+  then `INSERT`), were both answered `none`. Oracle's check now says "may run S.P" and "may turn on the role R"
+  (`catalog::the_rights_check_answers_none_only_when_nothing_writes`, killed by both subqueries removed). Held: a
+  23ai `READ ONLY` user's short-circuit to `none` is right (its `EXECUTE` of the same writer fails, ORA-28194).
+  "Per container" (D-163) left as decided: no counter-example found. Not tried: a password-protected role, proxy
+  users, `INHERIT PRIVILEGES`, `ALTER SESSION SET CONTAINER`.
+- **The data tab's raw filter reached the network, a database link and the server's files** on a read-only
+  connection: `Filter::where_sql` checked its `;` and parentheses only, never the classifier the query tab uses.
+  It now refuses what `classify` reads as acting (`UTL_INADDR`, `HTTPURITYPE`, `t@link`, an external table…), on
+  every connection (`browse::tests::what_cannot_be_a_filter_is_refused`, killed by the check disabled). Held on the
+  server: `NEXTVAL` in a filter's subquery (ORA-02287), `WITH FUNCTION` and blocks (need a `;`), q-quotes of every
+  form (unit cases already there).
+- **External tables acted as reads.** `SELECT * FROM EXTERNAL ((…) TYPE oracle_loader …)` wrote its log file in
+  the directory (seen; a `PREPROCESSOR` would run a program there), and `… EXTERNAL MODIFY (DEFAULT DIRECTORY d
+  LOCATION (…))` was accepted and wrote its log; only 23ai's read-only session stopped the first (ORA-28193),
+  servers before 23ai have none. `classify::oracle_acts` (the app's classifier and the command line's guard) now
+  names both (`oracle_statements_are_read_as_the_server_runs_them`, killed by each rule renamed).
+- **A view's data tab failed** (not a guard, but every non-trivial view): rows were ordered and paged by `ROWID`
+  for every keyless relation, and Oracle refuses a view's `ROWID` under `GROUP BY`, `DISTINCT`, a `UNION` or a
+  join without a key-preserved table (ORA-01445, ORA-01446). Only a table is read through its `ROWID` now
+  (`ui_tests::oracle::a_view_without_a_rowid_shows_its_rows`, killed by the kind check removed). Held: an external
+  table's `ROWID` reads; an IOT always has a key; `"ROWID"` cannot name a column (ORA-03050) and `"rowid"` is an
+  ordinary one, not hidden.
+- **Cosmetic** (asked by the brief): Oracle's CA field says a file is added to the public authorities; the empty
+  sidebar no longer names three engines of seven (`the_ca_placeholder_and_the_empty_hint_say_what_is_true`).
+  Not done: long notices not wrapping in the Messages tab.
+- **Tests that were flaky in parallel runs**, test isolation, not the app: the keyless edit test assumed insert
+  order (rows come in `ROWID` order, which differs under load: consistent between reads); the Stop test's table
+  stayed locked up to 25 s by the session a run just before had disconnected (waits out ORA-00054 now).
+- **Held, run.** Disconnect this tab on PostgreSQL, MySQL and MariaDB, called under a running statement in a
+  manual transaction: the tab is free at once, nothing is committed, the server's statement ends, another tab's
+  transaction is kept and commits, the tab runs again
+  (`disconnecting_a_tab_commits_nothing_and_leaves_nothing_running`; the offer's delay itself was not driven there, nor on SQLite; SQL Server down). 23ai's read-only
+  session holds for SYS AS SYSDBA (ORA-28193 on DDL and DML). The guard refuses `NEXTVAL` with spaces, comments and
+  line breaks between the dot and the name, `UTL_HTTP`, `UTL_INADDR`, `HTTPURITYPE`, `DBMS_PIPE`,
+  `DBMS_XSLPROCESSOR`, `EXPLAIN PLAN SET STATEMENT_ID`. Compile writes `ALTER <kind from a fixed list>
+  <quoted name> COMPILE` (read in the code).
+- **Open, for the owner.**
+  - *SYSDBA is shown only in the dialog.* The sidebar, the tab and the status bar say nothing, and an imported
+    connection file sets it unseen. Options: a "SYSDBA" badge beside the name in the three places; a SYSDBA
+    connection treated as production (its confirmations and tint) whatever its environment; both.
+  - *A plain `SELECT` on an existing external table writes a log file on the server* (seen, `EXT_<pid>.log`).
+    Kerno cannot tell an external table from the text. Options: accept it and say it in the guide with D-159's
+    list; or read the catalog's external tables before a careful run and refuse them.
+  - *The raw filter is refused on every connection*, not only read-only ones, when it calls what acts. Options:
+    keep (a filter is a read); or refuse on careful connections only.
+  - *Any user function in the command line or MCP* (`SELECT f(1) FROM dual`) is a read: an autonomous-transaction
+    function writes, on 23ai too (D-159's accepted class). `BFILENAME` reads a server file. Left as D-159 says.
+- **Not tried.** Part 3's values one by one (D-161's round-trips stand; no new type tried), the AI assistant's
+  context against a fake endpoint, Copy of a keyless table's rows (read in the code: Copy as INSERT has no
+  `ROWID`, Copy as `SELECT … IN` refuses "no column ROWID"), multi-run with an Oracle target, reconnect after
+  `ALTER SYSTEM KILL SESSION`, the create-schema form, the three tests no mutation killed, hostile names through
+  Compile on the server, the connect-string parser beyond reading (it never reaches the driver: Kerno writes the
+  descriptor from the fields and `connect::plain` refuses brackets, `=`, quotes and spaces).
+
 ## D-163 — Oracle in the app, as a preview (K89 O4; 2026-11-30)
 
 The plan's O4 (M13 ▸ Oracle ▸ Parts) on the driver of D-155, D-159 and D-161: a user picks Oracle in the
