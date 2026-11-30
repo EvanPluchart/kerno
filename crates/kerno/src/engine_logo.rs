@@ -68,6 +68,12 @@ gpui_kit::assets::icon_assets!(
         Workflow,
         Wrench,
         Zap,
+        // Redis's keys by type (K90, D-164).
+        Activity,
+        Braces,
+        Hash,
+        List,
+        Type,
     ]
 );
 
@@ -150,8 +156,9 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         // O4: Oracle allows none either (Y8); the same glyph. The engine is
         // not offered yet (K89).
         Engine::Oracle => neutral_glyph(size, cx),
-        // R2 (K90): the engine is not offered yet; its logo comes with its
-        // surface.
+        // R2 (K90, D-164): Redis's trademark policy says nothing that allows
+        // its logo on a compatible tool (M13 "Logos", not verified): the
+        // same glyph, for Redis and Valkey alike.
         Engine::Redis => neutral_glyph(size, cx),
     }
 }
@@ -170,7 +177,7 @@ pub fn neutral_glyph(size: Pixels, cx: &App) -> AnyElement {
 /// Whether `engine` is offered as a preview: part of what a user expects
 /// of it is still to come, and the engine picker says so (D-158).
 pub fn is_preview(engine: Engine) -> bool {
-    matches!(engine, Engine::SqlServer)
+    matches!(engine, Engine::SqlServer | Engine::Redis)
 }
 
 fn mark(path: &'static str, size: Pixels, cx: &App) -> AnyElement {

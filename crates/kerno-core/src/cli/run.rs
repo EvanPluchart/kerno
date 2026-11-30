@@ -488,10 +488,7 @@ impl Kerno {
         }
         // The command line and `kerno mcp` read SQL (K90).
         if !target.saved.config.engine.is_sql() {
-            return Err(Failure::Failed(format!(
-                "The command line and kerno mcp run SQL only: open {} connections in the app.",
-                target.saved.config.engine.label()
-            )));
+            return Err(not_sql(target.saved.config.engine));
         }
         let mut config = target.saved.config.clone();
         config.read_only |= !write;
@@ -752,6 +749,15 @@ impl ConnectionSummary {
     }
 }
 
+/// What the command line and `kerno mcp` say of an engine that speaks no
+/// SQL (Redis, K90).
+fn not_sql(engine: Engine) -> Failure {
+    Failure::Failed(format!(
+        "The command line and kerno mcp run SQL only: open {} connections in the app.",
+        engine.label()
+    ))
+}
+
 /// The single statement of `sql`, when the command line may run it:
 /// refused when it holds several, when it can lose data at once (whatever
 /// the flags), when it is not known to be a read without `write`, and when
@@ -760,6 +766,10 @@ impl ConnectionSummary {
 /// it, and with each of [`LexRules::readings`]: it runs only when every
 /// reading lets it.
 pub fn statement(sql: &str, engine: Engine, write: bool) -> Result<Checked, Failure> {
+    // Said before the text is read: a Redis command is no statement (D-164).
+    if !engine.is_sql() {
+        return Err(not_sql(engine));
+    }
     let spans = split_statements(sql, LexRules::of(engine));
     let span = match spans.as_slice() {
         [] => return Err(Failure::Usage("the SQL holds no statement".into())),
@@ -1623,10 +1633,12 @@ mod tests {
         );
     }
 
-    /// A saved Oracle or Redis connection (neither is offered yet, K89,
-    /// K90) is refused in words by the command line and the MCP server,
-    /// which both open their sessions here; a URL never makes one. Redis
-    /// reads no SQL: the guard refuses every text for it too.
+    /// A saved Oracle connection (not offered yet, K89) is refused in words
+    /// by the command line and the MCP server, which both open their
+    /// sessions here; a URL never makes one. Redis is offered in the app
+    /// (K90, D-164) but reads no SQL: a saved one and one of its URLs are
+    /// refused in words before anything connects, and the guard refuses
+    /// every text for it too.
     #[tokio::test]
     async fn an_engine_not_offered_yet_is_refused_in_words() {
         for (engine, url) in [
@@ -1643,22 +1655,29 @@ mod tests {
                 },
             };
             let kerno = kerno(vec![saved]);
-            let target = kerno.find("Saved").unwrap();
-            match kerno
-                .connect(&[], &target, Secrets::default(), false, None)
-                .await
-            {
-                Err(Failure::Failed(text)) => {
-                    let words = format!("{} connections are not available", engine.label());
-                    assert!(text.contains(&words), "{text}");
+            let words = match engine {
+                Engine::Redis => "run SQL only: open Redis connections in the app".to_string(),
+                _ => format!("{} connections are not available", engine.label()),
+            };
+            let mut targets = vec![kerno.find("Saved").unwrap()];
+            match kerno.find(url) {
+                // A Redis URL names a connection; connecting it is refused.
+                Ok(target) if engine == Engine::Redis => targets.push(target),
+                Err(Failure::Usage(text)) if engine == Engine::Oracle => {
+                    assert!(text.contains("not available"), "{text}")
                 }
-                Err(other) => panic!("{other:?}"),
-                Ok(_) => panic!("opened"),
+                other => panic!("{url}: {:?}", other.err()),
             }
-            assert!(matches!(
-                kerno.find(url),
-                Err(Failure::Usage(text)) if text.contains("not available")
-            ));
+            for target in targets {
+                match kerno
+                    .connect(&[], &target, Secrets::default(), false, None)
+                    .await
+                {
+                    Err(Failure::Failed(text)) => assert!(text.contains(&words), "{text}"),
+                    Err(other) => panic!("{other:?}"),
+                    Ok(_) => panic!("opened"),
+                }
+            }
         }
         let rules = LexRules::of(Engine::Redis);
         for (text, write) in [("select 1", false), ("GET k", false), ("SET k v", true)] {
@@ -1861,8 +1880,8 @@ mod tests {
             Refusal::Several(2)
         );
         assert!(statement("select 1\t+\r\n1", pg, false).is_ok());
-        // Windows line ends, comments included, run everywhere.
-        for engine in Engine::ALL {
+        // Windows line ends, comments included, run on every SQL engine.
+        for engine in Engine::ALL.into_iter().filter(|engine| engine.is_sql()) {
             let windows = "select 1 -- one\r\n  + 2 # two\r\n";
             let windows = match engine {
                 Engine::MySql | Engine::MariaDb => windows,

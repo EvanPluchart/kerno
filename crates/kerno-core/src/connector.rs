@@ -262,6 +262,11 @@ impl Connector {
     /// statements, on a session that just opened. A failing statement fails
     /// the session, naming it, unless the connection ignores such errors.
     async fn bootstrap(&self, session: &Arc<dyn Session>) -> Result<()> {
+        // Redis runs no SQL (K90, D-164): its read-only state is its
+        // driver's (the command table), set when it connected.
+        if !self.config.engine.is_sql() {
+            return Ok(());
+        }
         let schema = self
             .config
             .default_schema

@@ -31,8 +31,8 @@ pub enum Engine {
     /// [`Engine::ALL`] until the app shows it (K89, D-155).
     Oracle,
     /// Redis, and Valkey (its fork, the same protocol): a key-value server,
-    /// not SQL ([`Engine::is_sql`]). Not offered yet: it is not in
-    /// [`Engine::ALL`] until the app has its surface (K90, D-162).
+    /// not SQL ([`Engine::is_sql`]). Offered as a preview that browses keys
+    /// and reads values only (K90, D-162, D-164).
     Redis,
 }
 
@@ -40,12 +40,13 @@ impl Engine {
     /// Every engine offered to the user, in the order the engine picker
     /// shows them. An engine left out exists for its driver and tests only:
     /// no connection URL or imported file opens one ([`Engine::is_offered`]).
-    pub const ALL: [Engine; 5] = [
+    pub const ALL: [Engine; 6] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
         Engine::Sqlite,
         Engine::SqlServer,
+        Engine::Redis,
     ];
 
     /// Name shown to the user.
@@ -77,7 +78,7 @@ impl Engine {
     }
 
     /// Whether the user can make a connection of this engine: it is in
-    /// [`Engine::ALL`]. Oracle and Redis are not yet (K89, D-155; K90, D-162).
+    /// [`Engine::ALL`]. Oracle is not yet (K89, D-155).
     pub fn is_offered(self) -> bool {
         Self::ALL.contains(&self)
     }
@@ -992,6 +993,11 @@ pub fn bootstrap_refusal(sql: &str, engine: Engine) -> Option<&'static str> {
     const READ_ONLY: &str =
         "would change the transaction or its read-only state, which the connection decides";
 
+    // Redis reads no SQL (K90, D-164): a statement kept from an import or a
+    // hand-edited store never reaches its server.
+    if !engine.is_sql() {
+        return Some("is SQL, and a Redis connection runs no bootstrap statement");
+    }
     let secret = sql
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
         .any(|word| is_secret_option(word) || word.eq_ignore_ascii_case("identified"));
@@ -1655,13 +1661,14 @@ fn scheme_tls(scheme: &str) -> Option<TlsMode> {
 }
 
 /// Parses `postgres://`, `postgresql://`, `mysql://`, `mariadb://`,
-/// `sqlserver://` and `mssql://` URLs.
+/// `sqlserver://`, `mssql://`, and Redis's `redis://`, `rediss://`,
+/// `valkey://` and `valkeys://` URLs.
 pub fn parse_connection_url(input: &str) -> Result<ParsedUrl> {
     let bad = |why: &str| Error::Config(format!("not a connection URL: {why}"));
     let url = url::Url::parse(input.trim()).map_err(|e| bad(&e.to_string()))?;
     let engine = Engine::from_url_scheme(url.scheme()).ok_or_else(|| {
         bad(&format!(
-            "unknown scheme \"{}\" (expected postgres, postgresql, mysql, mariadb, sqlserver or mssql)",
+            "unknown scheme \"{}\" (expected postgres, postgresql, mysql, mariadb, sqlserver, mssql, redis, rediss, valkey or valkeys)",
             url.scheme()
         ))
     })?;
@@ -1768,51 +1775,59 @@ mod tests {
         assert!(refused.to_string().contains("not available"), "{refused}");
     }
 
-    /// Redis and Valkey (K90, D-162): one engine, known to the core and its
-    /// driver, not SQL, offered by no door: the picker, a URL of any of its
-    /// four schemes, a connection's check (form, export, import). The
-    /// command line and MCP refuse a saved one (`cli::run`'s test).
+    /// Redis and Valkey (K90, D-162, D-164): one engine, not SQL, offered
+    /// as a preview: the picker, a URL of any of its four schemes (the TLS
+    /// ones ask for a checked certificate), a connection's check with an
+    /// empty user (Redis's `default`), the export and the import. The
+    /// command line and MCP refuse a saved one in words (`cli::run`'s test).
     #[test]
-    fn redis_is_known_but_not_offered_yet() {
+    fn redis_is_offered_and_its_urls_open_it() {
         let redis = Engine::Redis;
         assert_eq!(serde_json::to_string(&redis).unwrap(), "\"redis\"");
         assert_eq!(serde_json::from_str::<Engine>("\"redis\"").unwrap(), redis);
         assert_eq!(redis.label(), "Redis");
         assert_eq!((redis.default_port(), redis.default_user()), (6379, ""));
         assert!(!redis.is_file() && !redis.has_comments() && !redis.is_sql());
-        assert!(Engine::ALL.iter().all(|engine| engine.is_sql()));
+        // Redis is the one engine offered that speaks no SQL.
+        assert!(
+            Engine::ALL
+                .iter()
+                .all(|engine| engine.is_sql() != (*engine == redis))
+        );
         assert!(Engine::Oracle.is_sql());
-        assert!(!Engine::ALL.contains(&redis) && !redis.is_offered());
-        for scheme in ["redis", "valkey", "rediss", "valkeys"] {
+        assert!(Engine::ALL.contains(&redis) && redis.is_offered());
+        for (scheme, tls) in [
+            ("redis", None),
+            ("valkey", None),
+            ("rediss", Some(TlsMode::VerifyFull)),
+            ("valkeys", Some(TlsMode::VerifyFull)),
+        ] {
             assert_eq!(Engine::from_url_scheme(scheme), Some(redis), "{scheme}");
-            let url = format!("{scheme}://kerno:secret@cache.example:6379/2");
-            let refused = parse_connection_url(&url).unwrap_err().to_string();
-            assert!(
-                refused.contains("Redis connections are not available"),
-                "{refused}"
-            );
-            assert!(!refused.contains("secret"), "{refused}");
+            let url = format!("{scheme}://kerno:secret@cache.example:6380/2");
+            let parsed = parse_connection_url(&url).unwrap();
+            assert_eq!(parsed.engine, redis, "{scheme}");
+            assert_eq!(parsed.host.as_deref(), Some("cache.example"));
+            assert_eq!(parsed.port, Some(6380));
+            assert_eq!(parsed.user.as_deref(), Some("kerno"));
+            assert_eq!(parsed.password.as_ref().map(Secret::expose), Some("secret"));
+            assert_eq!(parsed.database.as_deref(), Some("2"), "{scheme}");
+            assert_eq!(parsed.tls_mode, tls, "{scheme}");
         }
-        // The TLS a scheme asks for by itself, once Redis is offered.
-        assert_eq!(scheme_tls("rediss"), Some(TlsMode::VerifyFull));
-        assert_eq!(scheme_tls("valkeys"), Some(TlsMode::VerifyFull));
+        // A password alone: the `default` user.
+        let parsed = parse_connection_url("redis://:secret@cache.example").unwrap();
+        assert_eq!((parsed.user, parsed.port), (None, None));
         assert_eq!(scheme_tls("redis"), None);
         assert_eq!(scheme_tls("postgres"), None);
         let config = ConnectionConfig {
             host: "cache.example".into(),
-            user: "kerno".into(),
             ..ConnectionConfig::new(redis)
         };
-        assert!(config.validate().is_err());
-        assert!(export_connections(std::slice::from_ref(&config)).is_err());
-        let offered = ConnectionConfig {
-            engine: Engine::Postgres,
-            ..config
-        };
-        let file = export_connections(&[offered]).unwrap();
-        let file = file.replace("\"engine\": \"postgres\"", "\"engine\": \"redis\"");
-        let refused = import_connections(&file).unwrap_err();
-        assert!(refused.to_string().contains("not available"), "{refused}");
+        assert_eq!(config.user, "");
+        config.validate().unwrap();
+        let file = export_connections(std::slice::from_ref(&config)).unwrap();
+        assert!(file.contains("\"engine\": \"redis\""), "{file}");
+        let imported = import_connections(&file).unwrap();
+        assert_eq!(imported[0].engine, redis);
     }
 
     #[test]

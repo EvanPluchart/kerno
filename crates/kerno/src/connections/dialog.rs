@@ -89,8 +89,16 @@ fn database_placeholder(engine: Engine) -> &'static str {
         Engine::SqlServer => "the login's default (often master)",
         // O4: Oracle's form (K89): a service name; the engine is not offered.
         Engine::Oracle => "Service name",
-        // R2 (K90): a Redis database is a number; the engine is not offered.
-        Engine::Redis => "Database number (0 by default)",
+        // A Redis database is a number (K90, D-164).
+        Engine::Redis => "the server's default (0)",
+    }
+}
+
+/// The User field's placeholder: Redis's is optional (K90, D-164).
+fn user_placeholder(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Redis => "the server's default user when empty",
+        _ => "",
     }
 }
 
@@ -106,8 +114,8 @@ fn url_placeholder(engine: Engine) -> &'static str {
         Engine::SqlServer => "sqlserver://user:password@host:1433/database",
         // O4: no URL opens Oracle yet (K89).
         Engine::Oracle => "",
-        // No URL opens Redis yet (K90).
-        Engine::Redis => "",
+        // rediss:// (or valkeys://) for TLS (K90, D-164).
+        Engine::Redis => "redis://user:password@host:6379/0",
     }
 }
 
@@ -122,6 +130,13 @@ pub const SQL_SERVER_READ_ONLY: &str = "SQL Server has no read-only session: Ker
                                         it reads as a write, but a function or procedure of the \
                                         database can still write. The real limit is the login's \
                                         rights: use a login that may only read.";
+
+/// What a Redis connection says under Read-only (D-164): R4's sentence, and
+/// what this preview is.
+pub const REDIS_READ_ONLY: &str = "Kerno refuses writes; for the server to refuse them too, \
+                                   connect as a user without write permission. This preview of \
+                                   Redis only browses: nothing in this version of Kerno writes to \
+                                   a Redis server, whatever this switch says.";
 
 /// What SQL Server's TLS tab says of the CA file (D-154).
 const SQL_SERVER_CA_FILE: &str = "For SQL Server the CA file holds one certificate (.pem, .crt \
@@ -357,7 +372,7 @@ impl ConnectionDialog {
         let host = text(&form.host, "localhost");
         let port = text(&form.port, "");
         let instance = text(&form.instance, "default instance");
-        let user = text(&form.user, "");
+        let user = text(&form.user, user_placeholder(form.engine));
         let database = text(&form.database, database_placeholder(form.engine));
         let file = text(&form.file, "~/data/shop.db");
         let ca_file = text(&form.ca_file, "System trust store when empty");
@@ -671,6 +686,10 @@ impl ConnectionDialog {
         });
         let placeholder = url_placeholder(form.engine);
         i.url.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+        let placeholder = user_placeholder(form.engine);
+        i.user.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)
         });
         if i.options.read(cx).value().as_ref() != form.options {
@@ -1219,7 +1238,14 @@ impl ConnectionDialog {
         let filter = self.inputs.engine_filter.read(cx).value().to_lowercase();
         let engines: Vec<Engine> = Engine::ALL
             .into_iter()
-            .filter(|engine| engine.label().to_lowercase().contains(filter.trim()))
+            .filter(|engine| {
+                let words = format!(
+                    "{} {}",
+                    engine.label(),
+                    card_subtitle(*engine).unwrap_or_default()
+                );
+                words.to_lowercase().contains(filter.trim())
+            })
             .collect();
         let theme = cx.theme();
         v_flex()
@@ -1230,12 +1256,10 @@ impl ConnectionDialog {
                     .small(),
             )
             .when(engines.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("No engine matches. Kerno speaks PostgreSQL, MySQL and MariaDB."),
-                )
+                this.child(div().text_sm().text_color(theme.muted_foreground).child(
+                    "No engine matches. Kerno speaks PostgreSQL, MySQL, MariaDB, SQLite, \
+                             SQL Server, and Redis and Valkey.",
+                ))
             })
             .child(
                 h_flex()
@@ -1271,7 +1295,22 @@ impl ConnectionDialog {
                                     .p_1()
                                     .child(engine_logo(engine, px(24.), cx)),
                             )
-                            .child(div().text_sm().child(engine.label()))
+                            .child(
+                                v_flex()
+                                    .child(div().text_sm().child(engine.label()))
+                                    .children(card_subtitle(engine).map(|line| {
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "engine-subtitle-{}",
+                                                engine_key(engine)
+                                            )))
+                                            .test_support()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(line)
+                                            .test_text(line)
+                                    })),
+                            )
                             .when(crate::engine_logo::is_preview(engine), |this| {
                                 this.child(preview_tag(engine, cx))
                             })
@@ -1450,7 +1489,7 @@ impl ConnectionDialog {
                 .child(
                     self.field(
                         "Database",
-                        None,
+                        Some(Field::Database),
                         v_flex()
                             .gap_1()
                             .child(
@@ -1459,7 +1498,10 @@ impl ConnectionDialog {
                                     .child(div().flex_1().child(
                                         Input::new(&self.inputs.database).id("conn-database"),
                                     ))
-                                    .child(self.database_picker(cx))
+                                    // A Redis database is a number: no list.
+                                    .when(self.form.engine.is_sql(), |this| {
+                                        this.child(self.database_picker(cx))
+                                    })
                                     // Beside the field, not under it: the
                                     // tab grows no taller (K56).
                                     .when(self.form.engine == Engine::Postgres, |this| {
@@ -1475,8 +1517,9 @@ impl ConnectionDialog {
                 Switch::new("conn-read-only")
                     .label(if file_engine {
                         "Read-only: block writes here and open the file for reading only"
-                    } else if self.form.engine == Engine::SqlServer {
-                        // No read-only session on SQL Server (D-154).
+                    } else if matches!(self.form.engine, Engine::SqlServer | Engine::Redis) {
+                        // No read-only session on SQL Server (D-154) or Redis
+                        // (D-162).
                         "Read-only: Kerno refuses here what it reads as a write"
                     } else {
                         "Read-only: block writes here and open sessions read-only on the server"
@@ -1487,6 +1530,18 @@ impl ConnectionDialog {
                         cx.notify();
                     })),
             )
+            // What a browse-only preview means, said where read-only is.
+            .when(self.form.engine == Engine::Redis, |this| {
+                this.child(
+                    div()
+                        .id("conn-redis-read-only")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(REDIS_READ_ONLY)
+                        .test_text(REDIS_READ_ONLY),
+                )
+            })
             .when(self.careful_sql_server(cx), |this| {
                 this.child(
                     div()
@@ -1815,7 +1870,25 @@ impl ConnectionDialog {
             .iter()
             .position(|mode| *mode == self.form.tls_mode);
         let sql_server = self.form.engine == Engine::SqlServer;
+        let redis = self.form.engine == Engine::Redis;
         let explanation = match (self.form.tls_mode, sql_server) {
+            // What Redis's driver does with each level (D-162): TLS has a
+            // port of its own, and a plain connection never turns to TLS.
+            (TlsMode::Disable, _) if redis => {
+                "Never use TLS: the password and every key and value travel unencrypted."
+            }
+            (TlsMode::Prefer, _) if redis => {
+                "No TLS, as disable: a Redis server cannot turn a plain connection into TLS. \
+                 Choose require (or a verifying mode) for TLS."
+            }
+            (TlsMode::Require, _) if redis => {
+                "TLS, on the port the server gives it (its own, not the plain one: set it on the \
+                 General tab). The certificate is not checked."
+            }
+            (TlsMode::VerifyCa, _) if redis => {
+                "TLS on the server's TLS port, and a certificate signed by the CA file below or a \
+                 trusted authority. The host name is not checked."
+            }
             // What SQL Server's driver does with each level (D-154).
             (TlsMode::Disable, true) => {
                 "Never use TLS: the login, its password included, is sent unencrypted (unless \
@@ -2111,9 +2184,12 @@ impl ConnectionDialog {
         let commit_mode = COMMIT_MODES
             .iter()
             .position(|(mode, _)| *mode == self.form.auto_commit);
+        // Redis runs no SQL: no query tabs, bootstrap statements or client
+        // tools (D-164); its options only.
+        let sql = self.form.engine.is_sql();
         v_flex()
             .gap_3()
-            .child(
+            .when(sql, |this| this.child(
                 self.field(
                     "New query tabs start in",
                     None,
@@ -2128,7 +2204,7 @@ impl ConnectionDialog {
                         })),
                     cx,
                 ),
-            )
+            ))
             .when(self.form.engine == Engine::Postgres, |this| {
                 this.child(self.field(
                     "Default schema (search_path of every session)",
@@ -2139,7 +2215,7 @@ impl ConnectionDialog {
             })
             // A database file: the commit mode only. No bootstrap, client
             // tools or driver options (D-102).
-            .when(!self.form.engine.is_file(), |this| this.child(self.field(
+            .when(!self.form.engine.is_file() && sql, |this| this.child(self.field(
                 "Bootstrap statements, run in every new session (separate them with ;)",
                 Some(Field::InitSql),
                 Textarea::new(&self.inputs.init_sql),
@@ -2159,8 +2235,8 @@ impl ConnectionDialog {
                 None,
                 self.render_local_client(cx),
                 cx,
-            ))
-            .child(self.field(
+            )))
+            .when(!self.form.engine.is_file(), |this| this.child(self.field(
                 "Driver options, one key=value per line",
                 Some(Field::Options),
                 Textarea::new(&self.inputs.options),
@@ -2366,6 +2442,7 @@ fn section_of(field: Field) -> Section {
         | Field::Port
         | Field::Instance
         | Field::User
+        | Field::Database
         | Field::PasswordSource
         | Field::PasswordProgram
         | Field::PasswordTimeout
@@ -2396,6 +2473,12 @@ fn ssh_user_placeholder(client: SshClient) -> &'static str {
         SshClient::OpenSsh => "From your SSH configuration when empty",
         SshClient::Builtin => "User on the SSH server",
     }
+}
+
+/// What an engine's card says under its name: one Redis card serves
+/// Valkey too (K90, D-164).
+fn card_subtitle(engine: Engine) -> Option<&'static str> {
+    (engine == Engine::Redis).then_some("Redis and Valkey")
 }
 
 /// The small "Preview" tag of an engine card: the engine works, and part of

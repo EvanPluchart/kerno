@@ -261,6 +261,31 @@ pub fn menu(
     }
 }
 
+/// A Redis connection's menu: `entries` without what runs SQL (the SQL
+/// editor, its scripts, the tools, the MCP block), no separator doubled.
+fn without_sql(entries: Vec<Entry>) -> Vec<Entry> {
+    let sql = |entry: &Entry| match entry {
+        Entry::Item(action, _) => matches!(
+            action,
+            SidebarAction::NewSqlEditor | SidebarAction::CopyMcpConfig | SidebarAction::Tool(_)
+        ),
+        Entry::Submenu(label, _) => label.as_ref() == SCRIPTS || label.as_ref() == TOOLS,
+        Entry::Note(_) | Entry::Separator => false,
+    };
+    let mut kept: Vec<Entry> = Vec::new();
+    for entry in entries.into_iter().filter(|entry| !sql(entry)) {
+        let doubled = matches!(entry, Entry::Separator)
+            && matches!(kept.last(), None | Some(Entry::Separator));
+        if !doubled {
+            kept.push(entry);
+        }
+    }
+    if matches!(kept.last(), Some(Entry::Separator)) {
+        kept.pop();
+    }
+    kept
+}
+
 /// The label of a connection's Tools ▸.
 pub const TOOLS: &str = "Tools";
 
@@ -537,6 +562,11 @@ impl Sidebar {
         let Some(engine) = connections.get(id).map(|saved| saved.config.engine) else {
             return entries;
         };
+        // Redis speaks no SQL (K90, D-164): no SQL editor, scripts, tools or
+        // MCP block; its keys are in the tree.
+        if !engine.is_sql() {
+            return without_sql(entries);
+        }
         let connected = matches!(status, Status::Connected { .. });
         let tools = crate::navigator::actions::tool_entries(None, engine, &[]);
         let entries = with_tools(

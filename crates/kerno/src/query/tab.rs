@@ -6599,6 +6599,8 @@ impl QueryTab {
         let mut choices: Vec<(String, String, bool)> = connections
             .saved()
             .iter()
+            // A query tab runs SQL: never on a Redis connection (D-164).
+            .filter(|saved| saved.config.engine.is_sql())
             .map(|saved| {
                 (
                     saved.id.clone(),

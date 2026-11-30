@@ -502,6 +502,28 @@ fn unknown_and_ambiguous_names_and_usage_errors() {
     assert!(top.stdout.contains("kerno connections"), "{top:?}");
 }
 
+/// K90 (D-164): Redis is offered in the app, but the command line speaks
+/// SQL: a saved Redis connection is listed, and refused in words by
+/// `schema` and `query`, by its name and by its URL, before anything
+/// connects (the host does not exist).
+#[test]
+fn a_redis_connection_is_refused_in_words() {
+    let home = Home::new();
+    let config = ConnectionConfig {
+        name: "Cache".into(),
+        host: "cache.invalid".into(),
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    home.save(&config, None);
+    let listed = home.run(&["connections"]).ok();
+    assert!(listed.stdout.contains("Cache"), "{listed:?}");
+    let words = "run SQL only: open Redis connections in the app";
+    home.run(&["query", "Cache", "GET k"]).failed(1, words);
+    home.run(&["schema", "Cache"]).failed(1, words);
+    home.run(&["query", "redis://cache.invalid:6379/0", "GET k"])
+        .failed(1, words);
+}
+
 #[test]
 fn schema_shows_each_level() {
     let home = Home::new();

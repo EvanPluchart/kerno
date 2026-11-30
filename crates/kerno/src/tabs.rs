@@ -699,6 +699,8 @@ pub enum StatusItem {
     Summary,
     Connection,
     Database,
+    /// The server and its version, for a Redis tab (`Valkey 9.2.1`, D-164).
+    Server,
     ReadOnly,
     Transaction,
     Running,
@@ -721,6 +723,7 @@ impl StatusItem {
             Self::Summary => "status-summary",
             Self::Connection => "status-connection",
             Self::Database => "status-database",
+            Self::Server => "status-server",
             Self::ReadOnly => "status-read-only",
             Self::Transaction => "status-transaction",
             Self::Running => "status-running",
@@ -750,6 +753,8 @@ pub struct StatusFacts {
     pub running: bool,
     /// How many connections are open (the summary, without a tab on one).
     pub open_connections: usize,
+    /// The tab's connection is a Redis one: no SQL administration (D-164).
+    pub redis: bool,
 }
 
 /// The actions of a status bar item showing `text`; none when it has none.
@@ -770,6 +775,12 @@ pub fn status_menu(item: StatusItem, text: &str, facts: &StatusFacts) -> Vec<Ent
         StatusItem::Messages => vec![
             enabled(TabAction::ShowMessages),
             enabled(TabAction::CopyText(text.into())),
+        ],
+        StatusItem::Connection if facts.redis => vec![
+            Item(TabAction::Disconnect, not_connected),
+            Item(TabAction::Reconnect, not_connected),
+            Separator,
+            enabled(TabAction::EditConnection),
         ],
         StatusItem::Connection => vec![
             Item(TabAction::Disconnect, not_connected),
@@ -822,7 +833,7 @@ pub fn status_menu(item: StatusItem, text: &str, facts: &StatusFacts) -> Vec<Ent
             enabled(TabAction::ReviewChanges),
             enabled(TabAction::DiscardChanges),
         ],
-        StatusItem::Rows | StatusItem::Timing | StatusItem::RunTrace => {
+        StatusItem::Rows | StatusItem::Timing | StatusItem::RunTrace | StatusItem::Server => {
             vec![enabled(TabAction::CopyText(text.into()))]
         }
         StatusItem::MemoryOnly => vec![enabled(TabAction::AboutMemoryOnly)],

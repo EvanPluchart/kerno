@@ -56,6 +56,7 @@ use crate::engine_logo::{engine_logo, folder_glyph};
 use crate::export_dialog::{self, Source};
 use crate::folder_dialog::is_icon_name;
 use crate::maintenance_dialog::{self, MaintenanceDialog};
+use crate::redis::tree::RedisTree;
 use crate::sidebar::{DraggedConnection, Sidebar, Subject, set_collapsed};
 use crate::sql_confirm::{self, Confirmation, Reach, Statement};
 use crate::state::AppState;
@@ -154,6 +155,13 @@ pub enum NavigatorEvent {
         entry: ToolEntry,
         tables: Vec<TableRef>,
     },
+    /// Open a Redis key in its tab (K90, D-164): `target`'s database is the
+    /// key's database number; `kind` as the scan saw it.
+    OpenKey {
+        target: Target,
+        name: Vec<u8>,
+        kind: Option<kerno_core::keyvalue::KeyKind>,
+    },
 }
 
 /// The databases of a connection being browsed: the root of its tree.
@@ -196,6 +204,8 @@ struct Browse {
     /// Where the user was before the connection was opened again, put back
     /// as the reads come in (K77).
     restoring: Option<Restore>,
+    /// A Redis connection's key browser, in place of `tree` (K90, D-164).
+    redis: Option<RedisTree>,
 }
 
 /// A listing of the databases that failed keeps where the user was for the
@@ -489,6 +499,52 @@ impl Navigator {
         self.browse.get(connection).map(|browse| &browse.tree)
     }
 
+    /// The session that lists the databases of `connection`, when it is
+    /// open: the Redis key browser's reader reads on it (D-164).
+    pub(crate) fn meta_session(&self, connection: &str, cx: &App) -> Option<Arc<dyn Session>> {
+        self.meta(connection, cx)
+    }
+
+    /// The key browser of a Redis `connection`, when it is browsed.
+    pub(crate) fn redis_tree(&self, connection: &str) -> Option<&RedisTree> {
+        self.browse.get(connection)?.redis.as_ref()
+    }
+
+    pub(crate) fn redis_tree_mut(&mut self, connection: &str) -> Option<&mut RedisTree> {
+        self.browse.get_mut(connection)?.redis.as_mut()
+    }
+
+    /// The key browser of `connection` when it is still the browse started
+    /// at `generation`: an answer to an older one is dropped.
+    pub(crate) fn redis_live(
+        &mut self,
+        connection: &str,
+        generation: u64,
+    ) -> Option<&mut RedisTree> {
+        self.live(connection, generation)?.redis.as_mut()
+    }
+
+    /// The generation of the browse of `connection`.
+    pub(crate) fn browse_generation(&self, connection: &str) -> Option<u64> {
+        self.browse.get(connection).map(|browse| browse.generation)
+    }
+
+    /// The databases of a Redis connection were read.
+    pub(crate) fn set_redis_loaded(&mut self, connection: &str) {
+        if let Some(browse) = self.browse.get_mut(connection)
+            && browse.root == Root::Loading
+        {
+            browse.root = Root::Loaded;
+        }
+    }
+
+    /// The databases of a Redis connection could not be read: why.
+    pub(crate) fn set_redis_failed(&mut self, connection: &str, why: String) {
+        if let Some(browse) = self.browse.get_mut(connection) {
+            browse.root = Root::Failed(why);
+        }
+    }
+
     /// The browse of `connection` the answer to a load started at
     /// `generation` belongs to, when it is still the one shown.
     fn live(&mut self, connection: &str, generation: u64) -> Option<&mut Browse> {
@@ -644,6 +700,16 @@ impl Navigator {
         let revealing = self
             .forget(connection, cx)
             .and_then(|browse| browse.revealing);
+        // A Redis connection browses its keys (K90, D-164): no SQL catalog.
+        let engine = (self.connections.read(cx).get(connection)).map(|saved| saved.config.engine);
+        let redis = engine.filter(|engine| !engine.is_sql()).map(|_| {
+            let db = (current.as_deref().unwrap_or_default())
+                .trim_start_matches("db ")
+                .parse()
+                .unwrap_or(0);
+            RedisTree::new(db, &crate::redis::browse::separator(cx))
+        });
+        let is_redis = redis.is_some();
         self.browse.insert(
             connection.to_string(),
             Browse {
@@ -658,8 +724,13 @@ impl Navigator {
                 generation,
                 revealing,
                 restoring: self.restore.remove(connection),
+                redis,
             },
         );
+        if is_redis {
+            self.load_redis(connection, generation, cx);
+            return;
+        }
         // On the tree's session of the connection's own database.
         let database = current.clone().unwrap_or_default();
         self.track(connection, ROOT_LOAD, &database, "the databases".into(), cx);
@@ -723,6 +794,10 @@ impl Navigator {
             Some(RowId::Connection(connection)) if open => self.open_connection(connection, cx),
             Some(RowId::Connection(connection)) => {
                 self.expanded.remove(connection);
+            }
+            Some(RowId::Object { connection, local }) if self.redis_tree(connection).is_some() => {
+                let (connection, local) = (connection.to_string(), local.to_string());
+                self.redis_set_open(&connection, &local, open, cx)
             }
             Some(RowId::Object { connection, local }) if open => self.expand(connection, local, cx),
             Some(RowId::Object { connection, local }) => {
@@ -3020,7 +3095,7 @@ impl Navigator {
 
     /// Shows the folders, the connections and what each open one holds in
     /// the tree widget, keeping the selection.
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
         let connections = self.connections.read(cx);
         let filter = self.filter_text.as_str();
         // Each tree through its connection's object filters and the
@@ -3038,6 +3113,10 @@ impl Navigator {
                 let matched =
                     !filter.is_empty() && saved.config.name.to_lowercase().contains(filter);
                 browse.tree.set_filter(if matched { "" } else { filter });
+                if let Some(redis) = &mut browse.redis {
+                    redis.set_filter(if matched { "" } else { filter });
+                    redis.set_separator(&AppState::get(cx).settings.redis_separator);
+                }
             }
         }
         let saved: Vec<Listed> = connections
@@ -3127,7 +3206,10 @@ impl Navigator {
                     line(LINE_RETRY, "Try again"),
                 ],
                 Root::Loaded => {
-                    let items = browse.tree.items();
+                    let items = match &browse.redis {
+                        Some(redis) => redis.items(),
+                        None => browse.tree.items(),
+                    };
                     if items.is_empty() {
                         vec![line(LINE_STATUS, "No databases")]
                     } else {
@@ -3212,6 +3294,13 @@ impl Navigator {
             Some(RowId::Object { connection, local }) if local == model::HIDDEN_NOTE => {
                 Sidebar::edit(self.connections.clone(), connection.to_string(), window, cx)
             }
+            // A Redis key opens in its tab; its groups open and close.
+            Some(RowId::Object { connection, local }) if self.redis_tree(connection).is_some() => {
+                let (connection, local) = (connection.to_string(), local.to_string());
+                if !self.redis_open_row(&connection, &local, cx) {
+                    self.toggle_row(index, cx);
+                }
+            }
             Some(RowId::Object { .. }) => {
                 let Some((connection, node)) = self.object(&id) else {
                     return;
@@ -3234,6 +3323,12 @@ impl Navigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let selected = (self.tree_state.read(cx).selected_item()).map(|item| item.id.to_string());
+        if let Some(row) = selected
+            && self.redis_perform(action, &row, window, cx)
+        {
+            return;
+        }
         match self.selected_node(window, cx) {
             // Any node of a database leads to its extensions (K27); not one
             // this account may not open (K62).
@@ -3660,6 +3755,10 @@ impl Navigator {
                 };
                 self.render_connection(view, row(("connection", at).into()), index, entry, at, cx)
             }
+            Some(RowId::Object { connection, .. }) if self.redis_tree(connection).is_some() => {
+                let base = row(("node", index).into());
+                self.render_redis_row(view, base, index, entry, cx)
+            }
             Some(RowId::Object { connection, local }) => {
                 let base = row(("node", index).into());
                 match self.tree(connection).and_then(|tree| tree.node(local)) {
@@ -3677,7 +3776,7 @@ impl Navigator {
 
     /// The chevron of a row that has children: opens and closes it, and
     /// nothing else.
-    fn chevron(
+    pub(crate) fn chevron(
         view: &Entity<Self>,
         id: ElementId,
         index: usize,
@@ -3733,7 +3832,7 @@ impl Navigator {
 
     /// Clicks are the navigator's: the tree's own would open or close the
     /// row on a single click. One selects, two open (see [`Self::open_row`]).
-    fn clicks(view: &Entity<Self>, row: ListItem, index: usize) -> ListItem {
+    pub(crate) fn clicks(view: &Entity<Self>, row: ListItem, index: usize) -> ListItem {
         let view = view.clone();
         row.on_click(move |event, window, cx| {
             cx.stop_propagation();
@@ -4449,7 +4548,7 @@ fn tree_item(item: Item) -> TreeItem {
 }
 
 /// A line of text in a row.
-fn line_text(text: SharedString, color: gpui_kit::Hsla) -> impl IntoElement {
+pub(crate) fn line_text(text: SharedString, color: gpui_kit::Hsla) -> impl IntoElement {
     div()
         .pl(px(20.))
         .min_w_0()
@@ -4651,6 +4750,13 @@ impl Render for Navigator {
             let id = entry.item().id.to_string();
             let subject = match model::parse_row(&id) {
                 None => return menu,
+                // A row of a Redis key browser, its own lines included (K90).
+                Some(RowId::Object { connection, local })
+                    if menu_view.read(cx).redis_tree(connection).is_some()
+                        && (!local.starts_with("line:") || local.contains('\u{1f}')) =>
+                {
+                    return Navigator::redis_menu(&menu_view, &id, menu, window, cx);
+                }
                 Some(RowId::Object { local, .. }) if !local.starts_with("line:") => {
                     return object_menu(&menu_view, &id, menu, window, cx);
                 }

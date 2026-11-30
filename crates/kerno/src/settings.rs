@@ -175,6 +175,9 @@ pub struct Settings {
     /// Where saved passwords are kept (K33, D-106): Kerno's file by default
     /// on macOS, the Secret Service elsewhere.
     pub secret_store: StoreChoice,
+    /// What separates the prefixes of a Redis key in the key browser's
+    /// groups (K90, D-164): `:` by default.
+    pub redis_separator: String,
 }
 
 /// How the open tabs are laid out above (or beside) the tab on screen.
@@ -283,6 +286,7 @@ impl Default for Settings {
             ai_panel: false,
             ai_panel_width: 400.0,
             secret_store: StoreChoice::default(),
+            redis_separator: ":".to_string(),
         }
     }
 }
@@ -516,6 +520,7 @@ mod tests {
             ai_panel: true,
             ai_panel_width: 333.0,
             secret_store: StoreChoice::Keychain,
+            redis_separator: "/".to_string(),
         };
         changed.save(&storage).unwrap();
         assert_eq!(Settings::load(&storage), changed);

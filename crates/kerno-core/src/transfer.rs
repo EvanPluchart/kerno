@@ -1471,7 +1471,7 @@ mod tests {
         // SQL Server's copies are refused until part S5 (the test above).
         for engine in Engine::ALL
             .into_iter()
-            .filter(|engine| *engine != Engine::SqlServer)
+            .filter(|engine| *engine != Engine::SqlServer && engine.is_sql())
         {
             assert_eq!(
                 map(engine, engine, "text[]", TypeKind::Array),

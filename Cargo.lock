@@ -4489,6 +4489,7 @@ dependencies = [
  "kerno-mssql",
  "kerno-mysql",
  "kerno-postgres",
+ "kerno-redis",
  "kerno-sqlite",
  "lsp-types",
  "objc2 0.6.5",
