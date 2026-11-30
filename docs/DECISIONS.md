@@ -4602,6 +4602,103 @@ repository), and a request for the command line.
   saved connection with other settings (its saved password could go to another server: the window asks), saves
   no password, and leaves environments and folder colours to the window. `kerno mcp` gets no task tool.
 
+## D-167 — Review of K90 R1 and R2: Redis and Valkey attacked on `kerno-redis` and `kerno-redis8` (2026-11-30)
+
+An adversarial pass on the preview's promise, "nothing in this version of Kerno writes to a Redis server,
+whatever the switch says", and on secrets and hostile data, on Valkey 9.2.1 and Redis 8.12.0. About fifty
+minutes: what was not reached is listed by name at the end.
+
+**What broke, fixed, each with a test that fails without the fix:**
+
+- **`FT.CURSOR DEL` and `FT.CURSOR GC` passed the read-only classifier** on Redis 8 (the search module flags
+  them `readonly`, `@read`, no key). They delete search cursors, by the module's behaviour any client's that
+  knows the id. Refused on a read-only connection beside `TOUCH` (`CommandTable::classify`); `FT.CURSOR READ`
+  stays a read. Not measured on the server: the module creates an index only in database 0, whose seed is
+  never changed. Test `the_search_module_s_cursor_deletes_are_no_reads` (mutation: the rule's condition made
+  false).
+- **`rediss://h/0?sslmode=disable` gave a plain-text connection.** The query parameter overrode the scheme a
+  user reads; `kerno <url>` connects at once. A `rediss://` or `valkeys://` URL whose `sslmode` is `disable`
+  or `prefer` (plain TCP for Redis) is refused in words; `require` and stronger are kept. Test in
+  `redis_is_offered_and_its_urls_open_it` (mutation: the check made false).
+- **Keys a user may not read vanished without a word.** An ACL limited to a key pattern (`~app:*`) still
+  scans every key, and `TYPE` answers `NOPERM` for the others (verified on both servers with a scratch user):
+  the tree looked complete. `ScanPage::refused` lists them, the tree's progress line says "N more that this
+  user may not read (NOPERM), not listed". Tests `a_key_the_user_may_not_read_is_said_not_dropped` (driver,
+  both servers, scratch ACL user removed whatever happens; mutation: the `NOPERM` code compared to another
+  word) and `keys_the_user_may_not_read_are_said` (tree).
+- **A logged URL kept `sslpassword`, `token` and the other secret options** (`instance::redact_url`, logged at
+  info for `kerno <url>` and for a URL handed over): only `password` was masked. It now masks what
+  `is_secret_option` takes for a secret, as `without_password` did. Test `a_url_s_password_never_shows`
+  (mutation: the old `password` comparison).
+
+**What held** (by test where one exists, else by reading the code):
+
+- The admin exception: `allowed_admin` matches `INFO keyspace` and `CONFIG GET databases` exactly, one
+  argument each, no glob; `CONFIG GET` as a command is `@admin` and refused by the classifier. No path reads
+  `requirepass`, `masterauth`, `masteruser` or `tls-key-file-pass`.
+- The classifier's list of reads on both servers (293 commands with an argument line of the arity): besides
+  `FT.CURSOR`, nothing changes keys, config or clients by its documentation. Redis 8.12's `AR*` and Valkey
+  9.2's `PH*` and `CLUSTERSCAN` are flagged reads and stateless by `COMMAND DOCS`, but `read_sweep` makes no
+  key of their types: unmeasured. `PFCOUNT` (key spec `RW`) is refused; `SORT_RO`, `GEORADIUS_RO`, `XREAD`
+  have no storing form; `GETEX`, `GETDEL`, `XREADGROUP`, `XAUTOCLAIM`, `LMPOP` are writes; module commands
+  without key specifications get `RW … variable_flags` from the server and are refused. A name in odd case
+  folds by ASCII only; a look-alike, a NUL, an empty or `A|B` name is in no table: refused.
+- The one door: no file of the app but `redis/mod.rs` names `key_value()` or `KeyValue` (guard test
+  `only_the_reader_reaches_the_key_value_side`). Every SQL method of `RedisSession` answers `not_sql()` with
+  no I/O; `bootstrap` returns first for Redis; keep-alive and Test connection send `PING` only.
+- **Two locks or one.** The connect path forces `read_only` on a copy of the config (`Connections::connect`):
+  never stored (`Connector::config()` has no caller in the app), so edit, duplicate and export keep the
+  user's switch. The dialog's Test connection and its database list open a session with the user's switch,
+  one lock only, and send the driver's setup and `PING`: no `Reader` there, and nothing a user typed.
+- The command line and `kerno mcp`: refused in words before the driver is looked up, for a saved connection
+  and a URL; all three callers of `Kerno::connect` pass there. (The test passes no driver; the order of the
+  checks is what makes a byte impossible, not asserted with a fake server.)
+- `kerno redis://…` matching a saved connection: `same_target` needs the same host, port, user and database
+  and no SSH, then connects the SAVED configuration with its own secrets and TLS mode, so a link cannot send
+  a saved password to another port, user or TLS mode. No URL scheme handler is registered: a web link cannot
+  start it. An unsaved URL without a password asks for one first; one with a password connects at once (J4).
+- A URL's password: kept in memory for an unsaved connection (`save_password = false`), never in its name,
+  the dialog's URL field is emptied once filled, parser errors never echo it.
+- TLS through a tunnel names the server's host, not `127.0.0.1` (read in `connect::open_now`).
+- A JSON value nested 100,000 deep: `pretty_json` keeps its own stack and stops at 256 levels (text shown
+  instead); "Copy as JSON" relies on `serde_json`'s 128-level limit. No stack overflow.
+- The scan: a page with no new key goes on until the scan ends or Stop, which shows while it reads; a cursor
+  that is not a number is a protocol error in words.
+
+**Open product questions** (described, not decided):
+
+1. *A fixed deny-list behind the server's table.* Kerno trusts the server's `COMMAND` flags; a server (or a
+   module) that flags a writer `readonly @read` passes, as `FT.CURSOR DEL` did. Options: (a) keep trusting the
+   table and add exceptions as found (today's `TOUCH`, `FT.CURSOR`); (b) a fixed list of well-known writers
+   (`SET`, `DEL`, `FLUSH*`, `CONFIG SET`, `*STORE`, …) refused on a read-only connection whatever the table
+   says, cheap and never wrong but never complete; (c) for the preview only, a fixed allow-list of the
+   commands the views send (the app sends a known, small set), the table still checked. The
+   connection-local list and the always-refused list are checked before the table and cannot be widened by it.
+2. *A page's size.* A hostile server may answer one `SCAN` with any number of names; Kerno asks `TYPE` and
+   `PTTL` for each in one pipeline. Options: refuse a page far above its `COUNT` (10×), or accept it (the
+   redis crate buffers any whole reply anyway, so no cap is complete).
+3. *`rediss://…?sslmode=require`* skips the certificate check the scheme implies by default; kept, since a
+   self-signed test server needs it. Options: keep, or ask in the dialog.
+
+**Not tried, by name:** the hostile fake-RESP server (a cursor that never ends, the same page forever, a
+10 MiB page, a table that lies, `COMMAND` refused, `MODULE LOAD` or failover after connect); the GPUI test with
+a 2 s server (UI thread, Stop, closing the tab); the 512 MB string, the 1,000,000-field hash, the
+10,000,000-item list memory proofs; "Copy as redis-cli commands" read back with `cli_split` and compared by
+`DUMP`; hostile key names on screen (bidi, zero-width, 1 MiB, 500-deep groups); a key whose type changes
+between `TYPE` and the read; `AUTH` and `HELLO … AUTH` in `tracing` at trace level; plain text on the TLS port
+and the reverse; cluster, sentinel, Redis 6, a RESP2-only fork; TLS through SSH and SQL Server's regression
+(servers down); the shared UI suites for PostgreSQL, MySQL and SQLite (part 4).
+
+**What R3 (console) and R4 (edits) must not undo:** every command through `Reader` (or its successor with
+the same check before any byte), the door test kept and widened rather than deleted; the forced read-only on
+a copy, never saved; `TOUCH` and `FT.CURSOR DEL|GC` refused on a read-only connection; the admin reads by exact
+words; `ScanPage::refused` said in the tree; a console's `classify` the same table and rules.
+
+**For a person trying the preview by hand:** log in as a user limited to a key pattern and read the scan's
+line; paste `rediss://…?sslmode=disable` (refused in words); check the log after `kerno 'redis://h/0?token=x'`
+(`token=***`); open a large JSON string and a key whose name holds a newline or `\xff`; press Stop during a
+filter that matches nothing in database 0.
+
 ## D-162 — Redis and Valkey, part R1: the core's engine, the key-value trait, the classifier, the driver (K90; 2026-11-30)
 
 The owner's yes of 2026-11-29 covers the `redis` crate, `BSL-1.0` in `deny.toml` (for `xxhash-rust`) and both test
