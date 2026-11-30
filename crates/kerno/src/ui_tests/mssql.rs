@@ -6,6 +6,7 @@
 
 use super::tool_wizards::paints;
 use super::*;
+use crate::connections::manager::LoginRights;
 
 /// The test server's login that may only read `kerno` (01_setup.sql).
 const READER: &str = "kerno_reader";
@@ -112,7 +113,10 @@ fn writes_because(app: &Fixture, cx: &mut TestAppContext) -> Option<String> {
     cx.update(|cx| {
         let connections = app.connections.read(cx);
         let id = &connections.saved()[0].id;
-        connections.writes_because(id).map(str::to_string)
+        match connections.login_rights(id, None)? {
+            LoginRights::Writes(right) => Some(right.clone()),
+            LoginRights::Unknown => Some("unknown".into()),
+        }
     })
 }
 
@@ -656,6 +660,77 @@ fn a_login_that_may_impersonate_a_writer_is_said_to_write(cx: &mut TestAppContex
     assert_eq!(
         writes_because(&app, cx).as_deref(),
         Some("may act as another user (IMPERSONATE)")
+    );
+}
+
+/// D-160: on a careful connection the login's rights are read in every
+/// database a session opens on, not only the connection's. The reader may
+/// only read `kerno` (nothing said) and may write in a scratch database:
+/// opening that database in the tree says so, naming it, and the status bar
+/// follows the active tab's database. Mutations: `open_session` not reading
+/// the rights (no warning), the status bar reading the connection's own
+/// database (a tab on the scratch database says plain "read-only").
+#[gpui_kit::test]
+fn the_login_s_rights_are_read_in_each_database(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_d160_writes";
+    let _scratch = scratch_database(
+        database,
+        &[
+            &format!("CREATE USER {READER} FOR LOGIN {READER}"),
+            &format!("ALTER ROLE db_datawriter ADD MEMBER {READER}"),
+        ],
+    );
+    let app = connected_as(
+        cx,
+        ConnectionConfig {
+            user: READER.into(),
+            read_only: true,
+            ..testing::config(Engine::SqlServer)
+        },
+    );
+    app.wait_until(cx, "the databases", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == database)
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    cx.run_until_parked();
+    assert_eq!(notification_count(&app, cx), 0, "kerno is read only");
+    app.toggle(cx, &[database]);
+    app.wait_until(cx, "the warning about the other database", |app, cx| {
+        notification_count(app, cx) == 1
+    });
+    let rights = |database: Option<&str>| {
+        cx.update(|cx| {
+            let connections = app.connections.read(cx);
+            let id = connections.saved()[0].id.clone();
+            connections.login_rights(&id, database).cloned()
+        })
+    };
+    assert_eq!(
+        rights(Some(database)),
+        Some(LoginRights::Writes("is a member of db_datawriter".into()))
+    );
+    assert_eq!(rights(None), None);
+    // The status bar says what the active tab's database allows.
+    app.act(cx, Action::NewQueryHere, &[database]);
+    app.wait_until(cx, "the tab on the other database", |app, cx| {
+        app.status_says(cx, database)
+    });
+    assert!(
+        app.status_says(cx, "read-only, but the login can write"),
+        "{:?}",
+        app.status_bar(cx)
+    );
+    app.act(cx, Action::NewQueryHere, &["kerno"]);
+    app.wait_until(cx, "the tab on kerno", |app, cx| {
+        app.status_says(cx, "kerno")
+    });
+    assert!(
+        app.status_bar(cx).contains(&"read-only".to_string()),
+        "{:?}",
+        app.status_bar(cx)
     );
 }
 

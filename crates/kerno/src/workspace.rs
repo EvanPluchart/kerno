@@ -60,7 +60,7 @@ use crate::bridge;
 use crate::compare_tab::{CompareTab, CompareTabEvent, Sides};
 use crate::connections::dialog::ConnectionDialog;
 use crate::connections::manager::{
-    Connections, ConnectionsEvent, InputAnswer, InputRequest, Status,
+    Connections, ConnectionsEvent, InputAnswer, InputRequest, LoginRights, Status,
 };
 use crate::data::tab::{DataTab, DataTabEvent};
 use crate::data_compare_tab::{self, DataCompareTab, DataCompareTabEvent};
@@ -5901,20 +5901,27 @@ impl Workspace {
                 None,
             )];
         };
+        // SQL Server has no read-only session: what its login may do in the
+        // active tab's database stays said here after its notice is gone
+        // (D-158, D-160).
+        let rights = (self.active_open())
+            .and_then(|tab| tab.connection(cx))
+            .and_then(|id| {
+                (self.connections.read(cx))
+                    .login_rights(&id, database.as_deref())
+                    .cloned()
+            });
         let mut items = vec![(StatusItem::Connection, connection, None)];
         items.extend(database.map(|database| (StatusItem::Database, database, None)));
         if read_only {
-            // SQL Server has no read-only session: a login that can write
-            // stays said here after its notice is gone (D-158).
-            let login_writes = (self.active_open())
-                .and_then(|tab| tab.connection(cx))
-                .is_some_and(|id| self.connections.read(cx).writes_because(&id).is_some());
             items.push((
                 StatusItem::ReadOnly,
-                if login_writes {
-                    "read-only, but the login can write".into()
-                } else {
-                    "read-only".into()
+                match rights {
+                    Some(LoginRights::Writes(_)) => "read-only, but the login can write".into(),
+                    Some(LoginRights::Unknown) => {
+                        "read-only, the login's rights not checked here".into()
+                    }
+                    None => "read-only".into(),
                 },
                 Some(theme.warning),
             ));
