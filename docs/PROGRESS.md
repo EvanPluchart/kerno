@@ -2446,3 +2446,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Tests: 28 unit tests in the driver (15 new), 25 integration tests (14 new), 1 new core unit test, each new one
   seen failing under a named mutation; the suites of `kerno-core`, `kerno-mssql`, `kerno-postgres` and
   `kerno-mysql` pass.
+
+## 2026-11-30 — K88, S4: SQL Server in the app, as a preview (D-158)
+
+- SQL Server is in the engine picker with a Preview tag and a neutral glyph (Microsoft allows no logo); its
+  driver is registered in the app, the command line and `kerno mcp`; `sqlserver://` and `mssql://` open it.
+- The dialog: an Instance field (`host\INSTANCE` split; SQL Browser on port 1433 only, never through a tunnel,
+  and no instance name sent with a port of its own), "Entra ID token from a command" (verify-full, refused by
+  the driver under weaker TLS, after the review of the first commit), the TLS levels in SQL Server's terms,
+  Windows authentication said as not available, the read-only limit in one sentence; at connect a careful
+  connection reads the login's rights and says once when it can write. A login that may only read is in the
+  test server's seed.
+- The query tab: plans on careful connections (the estimated one runs nothing, the statement classed without
+  Kerno's prefix), a Stop that comes before the statement starts on every engine (`exec::StopFlag`), the `PRINT`
+  note, `GO`, `@variables`, savepoints. The tree with Synonyms and without Materialized views or Extensions;
+  edits checked by the row version; the form's DDL in one transaction; the admin tab without Cancel query. CSV
+  import and test data through the dialect's savepoints; the schema document without `search_path`.
+- Tests: 13 UI tests against `kerno-mssql` (eleven in `ui_tests/mssql.rs`, one of them on four engines, one each
+  in `erd.rs` and `schema_export.rs`), the command line's and MCP's end to end, a driver test and unit tests; 31 mutations,
+  each seen failing. Captures light and dark of nine screens (`docs/screenshots/final/m13-mssql-*`).

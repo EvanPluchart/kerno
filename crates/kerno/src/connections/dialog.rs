@@ -1238,8 +1238,9 @@ impl ConnectionDialog {
                         h_flex()
                             .id(SharedString::from(format!("engine-{}", engine_key(engine))))
                             .test_support()
-                            // Four engines on one row of the 720 px dialog.
-                            .w(px(152.))
+                            // Four engines on one row of the 720 px dialog;
+                            // a card with its Preview tag grows to hold it.
+                            .min_w(px(152.))
                             .p_2()
                             .gap_2()
                             .rounded(theme.radius)

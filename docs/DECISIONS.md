@@ -4457,6 +4457,112 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-158 — SQL Server in the app, as a preview (K88 S4; 2026-11-30)
+
+The plan's S4 (M13 ▸ SQL Server ▸ Parts) on the driver of D-154 and D-157: a user picks SQL Server in the
+new-connection dialog, connects, browses, queries, cancels, explains, edits data and structure, and looks at
+sessions. The client tools (S5) and the copy to another connection are not here.
+
+- **Offered, as a preview.** `Engine::ALL` holds SQL Server, after SQLite; its card in the picker has a small
+  "Preview" tag (`engine_logo::is_preview`). The driver is registered in the app, the command line, `kerno-cli`
+  and the test harnesses. `sqlserver://` and `mssql://` open it (dialog paste, `kerno <url>`, a second instance:
+  one parser), an `instance` query parameter filling the instance's field. Connections export and import with
+  their engine. DBeaver's SQL Server connections are still not imported ("not an engine Kerno has"): DBeaver
+  keeps them with other drivers' properties, more than a few lines.
+- **No logo** (M13 Y8, the owner's yes): the kit's plain database cylinder in the theme's text colour
+  (`engine_logo::neutral_glyph`), wherever a logo shows. The engine's name is beside it where engines are named
+  (the picker's card); elsewhere the connection's own name is, as beside a logo. `THIRD_PARTY_NOTICES.md` says
+  why there is no artwork.
+- **Instance and port.** A named instance is kept as the connection's `instance` option, edited in a field of
+  its own (`host\INSTANCE` typed or pasted in Host is split into the two fields); `instance` and
+  `authentication` are refused among the free options. SQL Browser (UDP 1434) is asked for the instance's port
+  only when the port is 1433 and there is no tunnel: another port is the instance's own and skips it, as
+  ADO.NET does, and the instance's name is then not sent at all (seen: the default instance closes a
+  connection whose pre-login names another). Through an SSH tunnel on port 1433 the form and the driver refuse
+  it in words (UDP crosses no tunnel). SQL Browser's one-second wait (tiberius-ng's) ends in plain words. Not
+  tried against a real SQL Browser: the Linux container has none.
+- **Logging in.** SQL logins. "Entra ID token from a command" is a password choice of SQL Server's (tiberius-ng
+  takes `AuthMethod::aad_token` with the features compiled): J3's command (no shell, a timeout, never stored),
+  starting as the Azure CLI's `az account get-access-token --resource https://database.windows.net/ …`, its
+  output sent in place of a login; the connection's `authentication = entra-id-token` option says so. **A token
+  goes only to a server whose certificate is checked** (the review of this part): choosing it sets verify-full
+  when the mode was below verify-ca, the dialog says why, the form refuses it under disable, prefer and require,
+  and so does the driver, so that an imported or hand-written connection, a URL, the command line and MCP cannot
+  send it to whoever presents a certificate. Not tried against Azure SQL (no network here): the local server
+  refuses a token. Windows authentication and Kerberos are said as not available in the password row and its
+  menu (M13 Y11). AWS RDS IAM is not offered for SQL Server (RDS has no IAM login for it).
+- **The password under prefer and require** (asked by the same review; behaviour unchanged): as for the other
+  engines' `require`, a SQL login's password goes to a server whose certificate is not checked, so whoever sits
+  in the path and presents one gets it. The TLS tab says "The certificate is not checked" for both modes, and
+  verify-ca and verify-full are offered beside them; it does not say in so many words that the password then
+  travels to an unverified server. A sentence there, for every engine, is the owner's to decide.
+- **TLS words** (D-154): disable sends the login unencrypted (unless the server forces encryption), prefer and
+  require are TLS without a certificate check, verify-ca checks the host name too, the CA file holds one
+  certificate.
+- **Read-only, honestly** (a decision taken for the owner, D-156's options). SQL Server has no read-only session.
+  Where Read-only is ticked or the environment asks for care (read-only or asking twice before a write), the
+  dialog says in one sentence that Kerno refuses what it reads as a write, that a function or procedure of the
+  database can still write, and that the login's rights are the real limit. At connect such a connection runs
+  `Dialect::write_rights_sql` on its first session: sysadmin, `CONTROL SERVER`, db_owner, db_datawriter,
+  db_ddladmin, a database permission that writes or runs code (`sys.fn_my_permissions`), or a grant that writes
+  on one of the database's objects to the user or one of its roles (`sys.database_permissions`, `major_id > 0`:
+  `public`'s grants on system objects are reads). A login that can is warned about once a run (a notice, and the
+  status bar's "read-only, but the login can write"); one that cannot gets nothing, which proves nothing (not
+  seen: rights through a certificate or impersonation, what another owner's procedure does). The check that fails
+  warns too. The test server gains `kerno_reader`, which may only read (`01_setup.sql`, run twice as sa).
+- **Plans on a careful connection.** The statement is classed and counted alone, never with Kerno's plan prefix:
+  the estimated plan runs nothing, so it is a read for the classifier and has nothing to confirm (production's
+  "confirm every statement" included); the actual plan runs the statement and takes its class (a write refused on
+  a read-only connection, asked twice on production); the server's check reads the bare statement. A user who
+  types `SET SHOWPLAN_XML ON` gets the usual refusal (the server's check refuses such a text unchecked), as a
+  script, as one statement or under Explain.
+- **A Stop before the statement starts** (D-156, D-157), every engine. The query tab makes a `StopFlag` with the
+  run, before its session is even open, and Stop asks it; `exec::run_until` sends nothing once it is asked; SQL
+  Server's driver reads it again once it holds its connection and has armed its own cancel, so its window is
+  closed. Seen before: a Stop during the tab's first session's opening was lost entirely, the statement ran its
+  four seconds. Left on the other engines: between the driver's start and the statement reaching the server
+  (their cancel, sent then, finds nothing to stop).
+- **The query tab.** `GO` batches, a failure marked on its line, `@n` a variable never asked for (T-SQL's batch
+  is one statement for Kerno: `DECLARE @n …; SELECT @n` split on `;` loses the variable, written without `;` it
+  holds), manual commit with `@@TRANCOUNT` and `SAVE TRANSACTION`, completion from the catalog, formatting that
+  keeps `GO` lines, brackets and `N'…'`. The messages panel says that `PRINT` (and `RAISERROR` below 11) are not
+  shown yet (`Dialect::unshown_messages`). A cancel shows what went with the replaced connection (D-154).
+- **The tree.** Databases (the login's first), schemas (system ones apart), Tables, Views, Functions,
+  Procedures, Sequences, Synonyms, Types, Triggers: Kerno's order for every engine, not DBeaver's (procedures
+  before functions there). No Materialized views folder (`Dialect::has_materialized_views`: an indexed view is a
+  view) and no Extensions folder (PostgreSQL's, hidden where `drop_extension_sql` refuses); Synonyms only where
+  the dialect has them (`has_synonyms`). A synonym opens the data or the structure of
+  the table or view of its schema it stands for; one of another schema, database or server says so. Refused in
+  SQL Server's words: renaming a view, routine or trigger (the old name stays in its source) or a schema; Drop
+  with cascade (`drops_with_cascade`); enums. Compare and data compare say SQL Server is not supported yet. The
+  Tools submenu is absent (no client tools until S5), and with it backup, restore, execute script and the copy to
+  another connection.
+- **Data.** Edits are keyed by `edit_key()`: the row version is in every update's and delete's `WHERE`, so a row
+  another session changed is changed by no statement and the apply says so (tested). Identity, computed and
+  row-version cells take no value. A table without a key says, besides why it is read-only, that nothing orders
+  its rows: a read may show them in another order, a row twice or not at all (true of every engine). The
+  rounded-money refusal is D-157's, before anything runs.
+- **Structure.** The form's explanation follows `transactional_ddl` (SQL Server's DDL runs in one transaction;
+  SQLite's too, which said otherwise); columns are not moved (said); D-157's refusals come back as the form's
+  problems. **Kerno's own DDL and the careful check**: the form's statements (a dropped default is `DECLARE @drop
+  … EXEC (@drop)`, two statements for the server) are generated, shown and confirmed (twice on production), and
+  run by the editor's own path, which never had the check of typed text; the same text typed in a query tab is
+  checked and refused as several statements (tested). No marker in the SQL decides.
+- **Admin.** Sessions, locks, roles and grants, sizes, settings; Terminate shows `KILL <id>` and asks; Cancel
+  query is not drawn where the dialect has no such statement; "Hide sleeping" knows SQL Server's `sleeping`; a
+  `KILL` the server refuses shows its words ("Only user processes can be killed."); grantees are named as logins,
+  not `'user'@'host'`.
+- **Elsewhere.** CSV import uses the dialect's savepoints (it wrote `SAVEPOINT`, which T-SQL lacks) and creates a
+  new table inside the rows' transaction where DDL is transactional (its explanation says so); test data uses
+  them too and knows `tinyint` is 0 to 255; the ER diagram and the schema document read SQL Server's catalog (the
+  document sent PostgreSQL's `SET search_path` to any engine with schemas: `Dialect::schema_path_sql`, `None`
+  for T-SQL); the export writes its rows. `CREATE DATABASE` runs on the navigator's session outside any transaction; typed in a
+  manual-commit tab it is the server's refusal (226). The command line reads (and says only Kerno's checks keep a
+  read from writing), refuses writes without `--write`; `kerno mcp` serves the schema and runs no query.
+- **Captures** (`docs/screenshots/final/m13-mssql-*`), headless: the picker's card grew to hold its Preview
+  tag (it was cut at 152 px); the administration capture is cut before its Client column, which names the
+  computer that took it.
+
 ## D-156 — Review of K88: Kerno ends T-SQL's tokens where SQL Server does (2026-11-29)
 
 An adversarial review of D-154 on `kerno-mssql`. SQL Server has no read-only session, so Kerno's reading of a

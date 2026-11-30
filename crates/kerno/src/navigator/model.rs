@@ -404,7 +404,14 @@ impl Tree {
         };
         node.children = match outcome {
             Err(message) => Children::Failed(message),
-            Ok(Loaded::Schemas(schemas)) => Children::Loaded(schema_nodes(node, schemas)),
+            Ok(Loaded::Schemas(schemas)) => Children::Loaded(
+                schema_nodes(node, schemas)
+                    .into_iter()
+                    .filter(|child| {
+                        !matches!(child.kind, NodeKind::Group(kind) if hidden.contains(&kind))
+                    })
+                    .collect(),
+            ),
             Ok(Loaded::Objects(objects)) => {
                 let mut groups = object_groups(node, *objects, has_schemas);
                 if !routines {

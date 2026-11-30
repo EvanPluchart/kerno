@@ -2470,6 +2470,9 @@ mod tests {
             ("integer", Engine::Postgres, (-2147483648, 2147483647)),
             ("tinyint(4)", Engine::MySql, (-128, 127)),
             ("tinyint unsigned", Engine::MySql, (0, 255)),
+            // SQL Server's tinyint has no sign (D-158).
+            ("tinyint", Engine::SqlServer, (0, 255)),
+            ("smallint", Engine::SqlServer, (-32768, 32767)),
             ("mediumint", Engine::MariaDb, (-8388608, 8388607)),
             ("bigint unsigned", Engine::MySql, (0, 18446744073709551615)),
             ("year", Engine::MySql, (1901, 2155)),

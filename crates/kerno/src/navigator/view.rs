@@ -4318,6 +4318,10 @@ fn hidden_folders(dialect: &dyn kerno_core::Dialect) -> Vec<model::Group> {
     if !dialect.has_synonyms() {
         hidden.push(model::Group::Synonyms);
     }
+    // PostgreSQL's extensions: no folder where the dialect has none.
+    if dialect.drop_extension_sql("extension").is_err() {
+        hidden.push(model::Group::Extensions);
+    }
     hidden
 }
 

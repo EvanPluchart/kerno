@@ -42,6 +42,19 @@ There are no transaction methods. A transaction is ordinary SQL sent through `ex
 `Dialect::begin_sql`); `tx_state` reports what the server says. Cancelling works through a side channel of the
 engine (PostgreSQL cancel request, `KILL QUERY` on a second connection for MySQL, SQLite's interrupt).
 
+A Stop can come before the statement reaches the driver, or before the driver has armed its own cancel. The
+query tab makes an `exec::StopFlag` with each run, before its session is open, and asks it on Stop;
+`exec::run_until` sends nothing once it is asked, and a driver whose cancel only reaches a running statement
+reads it again through `ExecSink::stop_asked` once its session is its own (SQL Server's does, D-158).
+
+SQL Server (`kerno-mssql`, a preview, D-154 to D-158) has schemas and no read-only session: a careful
+connection relies on Kerno's reading of the text and on the server's count of its statements
+(`Session::one_statement`), and reads the login's rights at connect (`Dialect::write_rights_sql`). What it
+lacks is said by dialect methods with defaults that keep the other engines as they were
+(`has_materialized_views`, `has_synonyms`, `drops_with_cascade`, `schema_path_sql`, `unshown_messages`). Its
+named instance and its way of logging in are connection options (`instance`, `authentication`) the dialog
+edits in fields of their own.
+
 A database file (SQLite, `Engine::is_file`) is a `ConnectionConfig::file` and `ConnectParams::file` instead of
 a host, port and user; nothing of it goes through the secret store, a tunnel or a password source. Its driver is
 blocking: each session's connection lives on a thread of its own, the sink moves to that thread while a
@@ -338,7 +351,9 @@ for a second driver; the PostgreSQL crate is the model for an engine with schema
 5. **Engine logo.** Put the vendor's unmodified SVG in `crates/kerno/assets/engines/<engine>.svg`, register it
    in `crates/kerno/src/engine_logo.rs` (path constant and the `include_bytes!` arm), and record its source URL
    and the vendor's trademark notice in `THIRD_PARTY_NOTICES.md`. Follow the vendor's usage guidelines and
-   never use the logo as part of Kerno's own branding (CLAUDE.md §1).
+   never use the logo as part of Kerno's own branding (CLAUDE.md §1). A vendor that allows no logo (SQL Server)
+   gets `engine_logo::neutral_glyph` and the reason in the notices; an engine offered before all of its parts
+   are there is marked by `engine_logo::is_preview`.
 6. **Notices and docs.** If logic is ported from DBeaver, say so in a comment naming the source file and list it
    in `THIRD_PARTY_NOTICES.md`. Add the engine's rows to [FEATURES.md](FEATURES.md) as it passes tests.
    Check `cargo deny check` for new dependency licences.

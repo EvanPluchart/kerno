@@ -507,6 +507,8 @@ fn the_fixture_is_browsed_queried_and_edited(cx: &mut TestAppContext) {
         assert!(folders.iter().any(|f| f == folder), "{folder}: {folders:?}");
     }
     assert!(!app.tree(cx).iter().any(|row| row.contains("Materialized")));
+    // No PostgreSQL extensions either.
+    assert!(!app.tree(cx).iter().any(|row| row.trim() == "Extensions"));
 
     app.toggle(cx, &["kerno", "shop", "Synonyms"]);
     let synonym = ["kerno", "shop", "Synonyms", "clients"];

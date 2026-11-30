@@ -20,7 +20,10 @@ out of v1 follow in the sections below; IDs refer to `docs/DBEAVER-PARITY.md`.
    editing the rows of a query result (column origins, `column_metadata`); loadable extensions; check
    constraints in the structure tabs; a column whose rows mix storage classes shown cell by cell (the result
    model has one kind per column).
-4. **Other engines**, one crate each, through the same layer: SQL Server, Oracle, ClickHouse, DuckDB. Each
+4. **Other engines**, one crate each, through the same layer: SQL Server (a preview since K88, D-154 to D-158:
+   still to come its client tools and the copy to and from other engines, part S5 of `docs/plans/M13.md`, the
+   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle, ClickHouse,
+   DuckDB. Each
    brings its own `Dialect` (quoting, `LIMIT` or `TOP`/`FETCH`, `explain`, `parse_plan`), its introspection
    queries, a `TypeKind` mapping and a cancel mechanism. Where a feature has no equivalent, the provided
    `Dialect` defaults refuse and the UI hides the entry (as it does for engines without schemas). If a new
