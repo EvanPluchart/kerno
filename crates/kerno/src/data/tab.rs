@@ -267,11 +267,20 @@ const LOAD_CANCELLED: &str = "Cancelled: no more rows were read.";
 /// What orders and pages the rows of `structure`: its key, or, for a table
 /// without one, what the dialect finds its rows by (Oracle's `ROWID`, read
 /// after the columns, D-161, D-163). Never the edit's row version: SQL
-/// Server's `ORDER BY` stays the key's.
-fn row_order(dialect: &dyn Dialect, structure: &TableStructure) -> Option<Vec<String>> {
-    structure
-        .row_identity()
-        .or_else(|| dialect.keyless_identity(structure))
+/// Server's `ORDER BY` stays the key's. A view has no locator of its own:
+/// Oracle refuses the `ROWID` of a view with `GROUP BY`, `DISTINCT`, a
+/// `UNION` or a join without a key-preserved table (ORA-01445, ORA-01446),
+/// so its rows are read as they come (review of K89 O4, D-166).
+fn row_order(
+    dialect: &dyn Dialect,
+    structure: &TableStructure,
+    kind: RelationKind,
+) -> Option<Vec<String>> {
+    structure.row_identity().or_else(|| {
+        kind.is_table()
+            .then(|| dialect.keyless_identity(structure))
+            .flatten()
+    })
 }
 
 /// What the tab says of a table whose rows are found by the engine's row
@@ -286,13 +295,13 @@ pub const FOUND_BY_ROWID: &str = "This table has no primary key: its rows are fo
 fn rows_sql(
     dialect: &dyn Dialect,
     structure: &TableStructure,
-    table: &TableRef,
+    (table, kind): (&TableRef, RelationKind),
     filter: &Filter,
     sort: Option<&(String, bool)>,
     limit: Option<u64>,
     offset: u64,
 ) -> kerno_core::Result<String> {
-    let identity = row_order(dialect, structure).unwrap_or_default();
+    let identity = row_order(dialect, structure, kind).unwrap_or_default();
     let sort = sort
         .filter(|(name, _)| structure.columns.iter().any(|column| column.name == *name))
         .map(|(column, down)| (column.as_str(), *down));
@@ -795,7 +804,9 @@ impl DataTab {
         } else {
             let structure = self.structure.as_ref()?;
             let dialect = self.session.as_ref()?.dialect();
-            row_order(dialect, structure).is_none().then_some(NO_KEY)
+            row_order(dialect, structure, self.kind)
+                .is_none()
+                .then_some(NO_KEY)
         }
     }
 
@@ -806,8 +817,7 @@ impl DataTab {
         let dialect = self.session.as_ref()?.dialect();
         let locator = dialect.row_locator()?;
         (structure.row_identity().is_none()
-            && dialect
-                .keyless_identity(structure)
+            && row_order(dialect, structure, self.kind)
                 .is_some_and(|identity| identity.iter().any(|name| name == locator)))
         .then_some(FOUND_BY_ROWID)
     }
@@ -942,6 +952,7 @@ impl DataTab {
         let known = self.structure.clone();
         let filter = self.applied.clone();
         let sort = self.sort.clone();
+        let kind = self.kind;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             // One statement at a time on the session, in the order asked.
             if let Some(previous) = previous {
@@ -993,7 +1004,7 @@ impl DataTab {
                         let sql = rows_sql(
                             session.dialect(),
                             &structure,
-                            &table,
+                            (&table, kind),
                             &filter,
                             sort.as_ref(),
                             Some(rows),
@@ -1177,7 +1188,7 @@ impl DataTab {
                 let _ = view.update(cx, |this, cx| this.fetch_more(false, window, cx));
             }
         });
-        let keyless = row_order(session.dialect(), &structure).is_none();
+        let keyless = row_order(session.dialect(), &structure, self.kind).is_none();
         let described = structure.clone();
         let owner = Owner {
             act: Rc::new(move |action, row, column, window, cx| {
@@ -1461,7 +1472,7 @@ impl DataTab {
         let keyed = self
             .session
             .as_ref()
-            .is_some_and(|session| row_order(session.dialect(), &structure).is_some());
+            .is_some_and(|session| row_order(session.dialect(), &structure, self.kind).is_some());
         let size = if all {
             loaded.clamp(self.load_size, FETCH_ALL_AT_MOST.max(self.load_size))
         } else {
@@ -1480,6 +1491,7 @@ impl DataTab {
         let generation = self.generation;
         let previous = self.load.take();
         let (name, filter, sort) = (self.table.clone(), self.applied.clone(), self.sort.clone());
+        let kind = self.kind;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             // One statement at a time on the session, in the order asked.
             if let Some(previous) = previous {
@@ -1490,7 +1502,7 @@ impl DataTab {
                     let sql = rows_sql(
                         session.dialect(),
                         &structure,
-                        &name,
+                        (&name, kind),
                         &filter,
                         sort.as_ref(),
                         limit,
@@ -2198,7 +2210,15 @@ impl DataTab {
         // with a `?` in place of each, whatever is ticked. The rows
         // themselves go only with their own tick.
         let dialect = session.dialect();
-        let statement = rows_sql(dialect, structure, table, filter, sort, None, 0);
+        let statement = rows_sql(
+            dialect,
+            structure,
+            (table, self.kind),
+            filter,
+            sort,
+            None,
+            0,
+        );
         let statement =
             kerno_core::sql::without_literals(&statement.unwrap_or_default(), dialect.lex_rules());
         let grid = self.grid.as_ref().map(|grid| (grid, statement.as_str()));

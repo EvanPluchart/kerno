@@ -700,6 +700,38 @@ fn a_table_without_a_key_is_edited_through_its_rowid(cx: &mut TestAppContext) {
     );
 }
 
+/// A view's rows are read as they come, never by a `ROWID` Oracle refuses
+/// to give for a view with `GROUP BY` (ORA-01446) or a join without a
+/// key-preserved table (ORA-01445): the tab showed the server's error
+/// instead of the rows (review of K89 O4, D-166). Mutation: `row_order`
+/// taking the dialect's keyless identity whatever the kind.
+#[gpui_kit::test]
+fn a_view_without_a_rowid_shows_its_rows(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let _objects = SystemScratch::new(
+        &[
+            "DROP VIEW kerno_test.kerno_test_grouped",
+            "DROP TABLE kerno_test.kerno_test_grouping PURGE",
+        ],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_grouping (a NUMBER)",
+            "INSERT INTO kerno_test.kerno_test_grouping VALUES (1)",
+            "INSERT INTO kerno_test.kerno_test_grouping VALUES (1)",
+            "INSERT INTO kerno_test.kerno_test_grouping VALUES (2)",
+            "CREATE VIEW kerno_test.kerno_test_grouped AS \
+             SELECT a, COUNT(*) n FROM kerno_test.kerno_test_grouping GROUP BY a",
+        ],
+    );
+    let app = connected(cx, ORA);
+    app.open_table(cx, "KERNO_TEST", "KERNO_TEST_GROUPED", RelationKind::View);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    assert!(!app.has(cx, "data-identity-note"));
+    let rows = app.data_rows(cx);
+    assert!(rows.iter().all(|row| row.len() <= 3), "{rows:?}");
+}
+
 /// The structure tab and its form (D-161, D-163): Oracle's DDL commits
 /// before and after itself, and the confirmation says so before the user
 /// confirms; a column is not moved (said); a new table starts with Oracle's
