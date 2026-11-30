@@ -146,14 +146,18 @@ holds one certificate (`.pem`, `.crt` or `.der`).
 **Read-only, and what it is worth.** SQL Server has no read-only session. On a read-only connection, or one
 whose environment asks before writes (production), Kerno refuses what it reads as a write, but a function or a
 procedure of the database can still write: **the real limit is the login's rights.** Use a login that may only
-read (`db_datareader`). At connect such a connection reads what the login may do and, when it can write, says so
-once in a notice and in the status bar ("read-only, but the login can write"). Saying nothing proves nothing.
+read (`db_datareader`). Such a connection reads what the login may do in each database it opens (at connect, a
+tab or the tree opened on another database, a `USE`) and, where it can write, says so once in a notice naming the
+database and in the status bar while a tab is there ("read-only, but the login can write"); a check that fails
+says it could not check. Saying nothing proves nothing.
 
 **What works, and how it differs.**
 
-- The tree: databases (the login's first), schemas, then Tables, Views, Functions, Procedures, Sequences,
+- The tree: databases (the login's first), schemas (the server's own, `sys`, `INFORMATION_SCHEMA`, `guest` and
+  the fixed roles', under one "System schemas" node), then Tables, Views, Functions, Procedures, Sequences,
   Synonyms, Types and Triggers; columns and indexes under each table. A synonym opens the table or view of its
-  schema it stands for. An indexed view is a view: there is no Materialized views folder.
+  schema it stands for. An indexed view is a view: there is no Materialized views folder. A table-valued
+  function's Generate CALL reads its rows (`SELECT * FROM f(:a)`).
 - The editor: `GO` on a line of its own ends a batch, and each batch is run and shown on its own; `@name` is a
   T-SQL variable, never a parameter Kerno asks for (it lives as long as its batch: write `DECLARE @n int = 4`
   and the `SELECT` that uses it without a `;` between them). `:name` and `?` are Kerno's parameters, as on the
@@ -163,7 +167,9 @@ once in a notice and in the status bar ("read-only, but the login can write"). S
   login's default schema (often `dbo`). A cancelled statement ends the connection under it (Kerno's driver
   cannot reuse it): Kerno opens another in the same database and says what went with the first (temporary tables, session settings, an open
   transaction, which was rolled back).
-- Plans: Explain shows the estimated plan (it runs nothing, also on a read-only or production connection);
+- Plans: Explain shows the estimated plan (SQL Server's runs nothing, so it is shown on a read-only or production
+  connection without asking; PostgreSQL's and MariaDB's planners can run a function the statement calls, so
+  there an Explain is asked as its statement is);
   Explain Analyze runs the statement and is treated as the statement is (refused on a read-only connection when
   it writes, asked twice on production).
 - Table data: an edit's `WHERE` carries the row's `rowversion`, so a row someone else changed since it was read

@@ -2516,3 +2516,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   wrong text; JSON infinities as the server writes them; 1 BC as `-0001`. `HTTPURITYPE` counts as acting.
 - Tests: 19 unit tests in the driver (3 new, 1 removed), 26 integration tests (6 new, 2 rewritten), 1 new core
   unit test; each seen failing under its mutation.
+
+## 2026-11-30 — K88 review of S2 to S4: SQL Server in the app, attacked (D-160)
+
+- Broke and fixed: a raw filter `1=1) INSERT … WHERE (1=1` wrote on a read-only SQL Server connection (T-SQL needs
+  no `;`): parentheses must now pair up. D-158's estimated plan without confirmation held for SQL Server only:
+  PostgreSQL's `EXPLAIN` ran an `IMMUTABLE` function (a sequence moved), MariaDB's ran stored functions (rows
+  inserted); those engines confirm and check the text sent again. A table-valued function's generated call was
+  refused by the server: now `SELECT * FROM`.
+- The login's rights (the owner's decision under delegation): read in every database a session opens on and after
+  a `USE`, `IMPERSONATE` warned about, an unproved answer said as not checked; the status bar follows the active
+  tab's database. The system schemas are folded under "System schemas", and still revealed through it.
+- Held, tried on the server: `SHOWPLAN_XML` runs none of 28 statements (`KILL`, `BACKUP`, `DBCC`, dynamic SQL …);
+  NUL inside a string literal; `GO` inside a bracketed name; every write surface refuses on read-only by itself;
+  the Entra token below verify-ca refused in the one function every connection goes through; a `KILL` of the
+  tab's session said and recovered.
+- Tests: 8 new UI tests in `ui_tests/mssql.rs` and one extended (one on PostgreSQL and MariaDB, one on
+  PostgreSQL and SQL Server), 3 unit tests (core filter, rights reading, tree path); every one seen failing under a
+  named mutation.
+

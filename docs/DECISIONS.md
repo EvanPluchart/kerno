@@ -4457,6 +4457,54 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-160 — Review of K88 S2 to S4: SQL Server in the app, attacked on `kerno-mssql` (2026-11-30)
+
+An adversarial review of D-158 through the app's own paths (GPUI test contexts, the driver), on `kerno-mssql`,
+PostgreSQL 17 and MariaDB 11. Worst first; every fix has a test seen failing under the mutation it names.
+
+- **A raw filter wrote on a read-only SQL Server connection.** The data tab's raw `WHERE` refused a `;` only, and
+  T-SQL needs none: `1=1) INSERT INTO dbo.log VALUES (1) SELECT * FROM dbo.items WHERE (1=1` made each page read
+  and its count three statements, and the `INSERT` ran twice (no read-only session to stop it). `Filter::where_sql`
+  now refuses a filter whose parentheses do not pair up under any reading of the session's settings (a `)` closing
+  Kerno's own is a statement boundary in T-SQL); the page, the count, the distinct values, the export and a
+  result's filter all go through it. Parenthesis look-alikes (U+FF08, U+207D, U+FE59) are syntax errors to SQL
+  Server (tried); the full-width pair is counted too, for Oracle's reading.
+- **An estimated plan ran a function on production without the confirmation.** D-158 made every engine's
+  estimated plan a read with nothing to confirm. Tried: PostgreSQL's plain `EXPLAIN` runs an `IMMUTABLE` function
+  it folds (`nextval` moved), MariaDB 11's `EXPLAIN` runs the stored functions of a `WHERE`, a derived table and a
+  scalar subquery (their `INSERT`s landed); MySQL 8.4's did not; a read-only session stops both. SQL Server's
+  `SHOWPLAN_XML` ran none of 28 statements tried (`EXEC`, dynamic SQL, a procedure, `KILL` of another session,
+  `BACKUP`, `DBCC CHECKIDENT`, `TRUNCATE`, DDL, `CREATE DATABASE`, `SELECT INTO`, `SET CONTEXT_INFO` …).
+  `Dialect::estimated_plan_runs_nothing` (SQL Server only) now gates D-158's exemption; the other engines class,
+  confirm and check the text they send, as before D-158.
+- **The login's rights** (the owner's decision, taken by the coordinator under his delegation): on a careful
+  connection the check is read for every database a session is opened on (`Connections::open_session`: a tab's
+  other database, the navigator's sessions), and again when a `USE` moves a tab's session (`follow_session`),
+  once a run per database, one query on that session; the warning names the database and the status bar's
+  read-only item follows the active tab's database. It also warns for `IMPERSONATE` (on a database user,
+  `IMPERSONATE ANY LOGIN`, on a login): a reader granted `IMPERSONATE` on a `db_owner` user got no warning and
+  `EXECUTE AS USER` then wrote. The query answers `none` (`NO_WRITE_RIGHTS`) when it finds no right; an error, no
+  row, a NULL or a text it does not know are said as "could not check what this login may write" (and "the
+  login's rights not checked here" in the status bar), never as "cannot write". Still not seen: a right through a
+  certificate, what another owner's procedure does, a Windows group (no Windows here), sysadmin and CONTROL
+  SERVER (no `sa` used).
+- **The tree.** A table-valued function's generated call was `SELECT f(:a)`, which the server refuses (4121): it
+  is `SELECT * FROM f(:a)` when the catalog says it returns `TABLE` (`function_call_sql` takes the return type).
+  A database's system schemas (a dozen on SQL Server) are folded under one muted "System schemas" node, on every
+  engine with schemas; `relation_path` goes through it, so link with editor, Show table in tree and a foreign key's
+  table still reveal a table of `pg_catalog` or of SQL Server's `guest`; an id from before the fold is mapped
+  (`Tree::current_id`) in the put-back after a reconnect (the tree's open state is kept in memory only). SQL
+  Server's own views of `sys` are not in the tree (D-157 leaves out `is_ms_shipped` objects).
+- **Held, tried.** `SHOWPLAN_XML` as above; a NUL in a string literal is a character of the string (`LEN(N'a\0b')`
+  is 3, `N'x\0''; SELECT 2 --'` one value), a NUL in a name is refused (1055); a `GO` line inside a bracketed
+  name splits nothing (`split.rs` tests); the drop of a default quotes the table twice correctly; the structure
+  editor, data edits, test data, CSV import, the tree's writes and the admin tab's signals each refuse on a
+  read-only connection themselves; the Entra ID token is refused below verify-ca by `connect::options`, which every
+  connection goes through (the reopen after a cancel too), and tiberius-ng's `Debug` hides it; a `KILL` of a
+  tab's session by the server is said in plain words and the next run opens a new session.
+- **Left as it is (fails closed).** On a careful connection `one_statement` refuses unchecked any text with a
+  word of a reading setting: `UPDATE STATISTICS`, and an unquoted object named `STATISTICS` or `NOEXEC`.
+
 ## D-158 — SQL Server in the app, as a preview (K88 S4; 2026-11-30)
 
 The plan's S4 (M13 ▸ SQL Server ▸ Parts) on the driver of D-154 and D-157: a user picks SQL Server in the

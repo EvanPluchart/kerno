@@ -1468,8 +1468,8 @@ fn the_schema_tree_opens_level_by_level(cx: &mut TestAppContext) {
     assert_eq!(position("kerno"), 0);
     // The user's schemas, then the system's, then the extensions; the
     // other databases stay closed.
-    assert!(position("  shop") < position("  pg_catalog"));
-    assert!(position("  pg_catalog") < position("  Extensions"));
+    assert!(position("  shop") < position("  System schemas"));
+    assert!(position("  System schemas") < position("  Extensions"));
     assert!(position("  Extensions") < position("kerno_other"));
 
     app.toggle(cx, &["kerno", "shop"]);
