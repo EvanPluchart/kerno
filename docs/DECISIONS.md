@@ -4457,6 +4457,79 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-164 — Redis and Valkey in the app, part R2: a preview that browses keys and reads values (K90; 2026-11-30)
+
+The plan's R2 (M13 ▸ Redis ▸ Parts), on D-162's driver: a user picks Redis in the picker, connects to Redis or
+Valkey, browses keys and reads values, and nothing writes. The console (R3), edits and their asks (R4), the
+administration (R5) are later parts. Every fact below was asked of `kerno-redis` (Valkey 9.2.1) and
+`kerno-redis8` (Redis 8.12.0) by `ui_tests/redis.rs`, each test on both.
+
+- **Offered as a preview.** `Engine::ALL` holds Redis after SQL Server; its card says "Redis", "Redis and
+  Valkey" under it (typing "valkey" in the picker finds it) and Preview, with the neutral glyph: Redis's
+  trademark policy says nothing that allows its logo (M13 "Logos"), `THIRD_PARTY_NOTICES.md` says so. Its four
+  URL schemes open it (dialog, `kerno <url>`, a second instance: one parser); export and import carry it. The
+  driver is registered in the app, `kerno-cli` and the UI tests. The command line and `kerno mcp` refuse it in
+  words before reading any text ("run SQL only: open Redis connections in the app"; `cli::run::statement`
+  refused a `GET k` as an unreadable statement first, seen).
+- **The dialog.** User optional (the server's `default`), the Database field a number (said in the form, "0 by
+  default", no "List…"), no bootstrap statements, commit mode or local client on Advanced; TLS words of D-162
+  (prefer is plain TCP, TLS has a port of its own, verify-ca does not check the name); the read-only sentence of
+  R4 and "nothing in this version of Kerno writes to a Redis server, whatever this switch says". No AWS RDS IAM
+  for Redis (ElastiCache's IAM token is another one).
+- **Reads only, by construction (a decision the owner could change at R4).** Two locks. (1) Every session of a
+  Redis connection is opened read-only whatever its switch says (`Connections::connect` sets `read_only` on the
+  connector's copy: the driver then classifies on the read-only allow-list and sends `CLIENT NO-TOUCH on`). (2)
+  The app's Redis surface sends through one door, `redis::Reader`, which checks each command against the server's
+  table on a read-only connection before the driver does. `Connector::bootstrap` runs nothing for a non-SQL engine
+  (it sent `SET SESSION TRANSACTION READ ONLY`, which Redis's session refused, failing every read-only connect:
+  seen). **One exception, named:** `CONFIG GET databases` (`@admin`, refused by the read-only table) goes as one
+  of D-162's fixed admin reads, beside `INFO keyspace`; `Reader::admin` allows only those two
+  (`redis::allowed_admin`). It reads a number; a user refused it gets 16 listed. Proof: every command the tests
+  send is recorded with the server it went to, and `the_preview_sends_nothing_but_reads` judges each with that
+  server's table on a read-only connection (seen failing when the reader checked nothing and the forced session
+  was off, a `TOUCH` added to the key tab; with the session still forced, that `TOUCH` was refused by the driver).
+- **The tree** (`redis/tree.rs`, `redis/browse.rs`, hooked into the navigator where its SQL tree would run: the
+  browse holds a `RedisTree` in place of `Tree`). Databases from `INFO keyspace` (`keys=` only: the rest differs
+  between the servers) and the count from `CONFIG GET` (else 16, and any database `INFO` names beyond); empty
+  ones muted and closed; the connection's own marked default and opened. Keys by `SCAN … COUNT 1000` with
+  `TYPE`/`PTTL` per page, merged by name, "Load more" until 1,000 new keys or the end (through empty pages),
+  Stop between pages; groups built as pages land on a separator that is a setting (Settings ▸ Grid, `:`; a new
+  one regroups what was read, nothing read again); counts "seen so far", "Scan complete: N keys seen", the
+  database's own count the server's. Rows hold key names in hex: a name that is not printable UTF-8 is shown
+  escaped and opened by its bytes. The filter: a text found as written (`* ? [ ] \` escaped, inside `*…*`),
+  or with "Pattern" a glob as typed; a new filter starts a new scan (ponytail: the unfiltered scan is not kept
+  beside it; it is read again when the filter is cleared). Menus write nothing; the database's says "New
+  console (the command console comes in a later version)", greyed, and the key's "Edit, rename or delete: in a
+  later version", greyed: where a user looks for them.
+- **The key tab** (`redis/key_tab.rs`, `OpenTab::RedisKey`, not restored after a restart). Header from one
+  pipelined read: `TYPE`, `PTTL`, `OBJECT ENCODING`, `MEMORY USAGE … SAMPLES 0` (all reads by both tables), then
+  the length. Pages as M13's "What it shows", with three changes: hash field TTLs (`HTTL`) and `XPENDING` on
+  demand are not read (the groups' pending counts come from `XINFO GROUPS`); a JSON document is read whole only
+  up to 1 MiB of `MEMORY USAGE`; a module read is tried only when the table counts it a read (a vector set's
+  `VCARD` is not, and says so). A set dedups members across `SSCAN` pages (memory grows with what was shown); a
+  hash keeps only its page. The TTL counts down on a 1 s timer; an expired or deleted key says so in plain
+  words, never an error. Copy as text, as JSON, as the `redis-cli` commands that recreate the key, offered only
+  when the whole key is on the page (`keyvalue::cli_quote` and `cli_split`, the server's own reading, tested with
+  the odd key and every byte). The string page uses the value viewer's editor and views; "Open in the value
+  viewer" and a double click on a row reuse the viewer itself. The kit paints the editor's text above a dialog's
+  overlay: the tab hides it while a dialog is open (seen in the captures).
+- **SQL surfaces hidden**, each through `Engine::is_sql()`: the sidebar's connection menu (New SQL editor, SQL
+  scripts, Tools, the MCP block; no doubled separator), the toolbar (New SQL editor, Commit, Rollback, mode, log,
+  the database/schema picker, dashboard, Tools, Open table), the palette (its Navigator entries but Refresh, Copy
+  name and Collapse, its Server entries but the Tasks view, Open table, New SQL editor, a connection's scripts,
+  the AI's table entries) while the commands act on a Redis connection, the status bar's Administration. Still
+  reachable and saying why: Cmd+T and New SQL editor ("A Redis connection has no SQL editor…"), Open table, the
+  administration. A query tab never takes a Redis connection (its picker leaves Redis out, `push_query_tab` drops
+  such a target). The status bar of a key tab: the connection, `db0`, "Valkey 9.2.1" / "Redis 8.12.0" from
+  `HELLO`, "read-only preview".
+- **Held, for the SQL engines.** The shared paths changed (navigator, workspace, toolbar, palette, status bar,
+  connector, CLI) keep their behaviour: `sql_surfaces_are_hidden_for_a_redis_connection` checks PostgreSQL's menu,
+  toolbar and Cmd+T are as before, and the UI suites of the shared surfaces pass (counts in PROGRESS).
+- **Not done or not verified.** A lost connection is said with the way back (reconnect, then Refresh) and tested
+  by closing the connection; a network cut was not simulated. A slow `SCAN` is stoppable between pages; one long
+  page cannot be (Redis runs one command at a time). Where the user was in a Redis tree (open groups) is not put
+  back after a reconnect (the SQL tree's K77). The tree's own sidebar filter looks at keys read only.
+
 ## D-162 — Redis and Valkey, part R1: the core's engine, the key-value trait, the classifier, the driver (K90; 2026-11-30)
 
 The owner's yes of 2026-11-29 covers the `redis` crate, `BSL-1.0` in `deny.toml` (for `xxhash-rust`) and both test

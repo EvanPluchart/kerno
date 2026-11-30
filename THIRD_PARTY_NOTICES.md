@@ -53,6 +53,12 @@ Lucide `database` icon, ISC) in the theme's text colour wherever a logo would be
 where engines are named; nothing that looks like Microsoft's mark. SQL Server is a trademark of the Microsoft
 group of companies, named here only to say which server Kerno connects to.
 
+**Redis has no logo either** (M13 "Logos", D-164): Redis's trademark policy allows the name to say that a tool
+works with Redis but says nothing that allows its logo, and its brand page could not be read to settle it. The
+same neutral cylinder stands for Redis and Valkey alike, with the names "Redis" and "Redis and Valkey" on the
+engine's card. Redis is a registered trademark of Redis Ltd.; Valkey is a trademark of the Linux Foundation;
+both are named here only to say which servers Kerno connects to.
+
 The PostgreSQL and MySQL logos keep their official colours. The MariaDB and SQLite marks are single-colour and
 are drawn in one flat colour, dark on light surfaces and light on dark ones, as the vendors' own black and
 reversed variants are.

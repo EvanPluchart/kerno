@@ -22,7 +22,10 @@ out of v1 follow in the sections below; IDs refer to `docs/DBEAVER-PARITY.md`.
    model has one kind per column).
 4. **Other engines**, one crate each, through the same layer: SQL Server (a preview since K88, D-154 to D-158:
    still to come its client tools and the copy to and from other engines, part S5 of `docs/plans/M13.md`, the
-   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle, ClickHouse,
+   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Redis and Valkey (a
+   preview that browses and reads since K90 R2, D-162 and D-164: still to come the command console (R3), edits
+   with their confirmations (R4), the administration (R5), publish/subscribe, Cluster and Sentinel, the `redis`
+   crate's 2.0 once released), Oracle, ClickHouse,
    DuckDB. Each
    brings its own `Dialect` (quoting, `LIMIT` or `TOP`/`FETCH`, `explain`, `parse_plan`), its introspection
    queries, a `TypeKind` mapping and a cancel mechanism. Where a feature has no equivalent, the provided
