@@ -654,7 +654,8 @@ impl AdminTab {
 
     /// Shows the grants of the role selected, or none.
     fn follow_role(&mut self, cx: &mut Context<Self>) {
-        let mysql = self.engine(cx) != Some(Engine::Postgres);
+        // MySQL and MariaDB name an account with its host.
+        let mysql = matches!(self.engine(cx), Some(Engine::MySql | Engine::MariaDb));
         let grantee = {
             let roles = self.view(Pane::Roles).grid.read(cx);
             selected(roles).and_then(|(row, _)| {
@@ -1118,11 +1119,16 @@ impl AdminTab {
                 }))
         };
         let sessions = self.section == SESSIONS;
+        // SQL Server cannot stop another session's statement alone: no
+        // Cancel button where the dialect has no such statement (D-158).
+        let cancels = (self.session.as_ref())
+            .is_none_or(|session| session.dialect().cancel_session_sql("0").is_ok());
         let buttons = (sessions || locks).then(|| {
-            [
-                signal_button(Signal::Cancel, "admin-cancel", cx),
-                signal_button(Signal::Terminate, "admin-terminate", cx),
-            ]
+            let mut buttons = vec![signal_button(Signal::Terminate, "admin-terminate", cx)];
+            if cancels {
+                buttons.insert(0, signal_button(Signal::Cancel, "admin-cancel", cx));
+            }
+            buttons
         });
         // DBeaver's "Show idle" (PostgreSQL) and "Hide sleeping" (MySQL).
         let hide_idle = sessions.then(|| {
@@ -1497,8 +1503,9 @@ impl AdminGrid {
             self.column_named(name)
                 .and_then(|column| self.rows[row][column].as_deref())
         };
+        // SQL Server: a session without a request is `sleeping`.
         match self.column_named("command") {
-            Some(_) => cell("command") == Some("Sleep"),
+            Some(_) => cell("command") == Some("Sleep") || cell("state") == Some("sleeping"),
             None => cell("state") == Some("idle"),
         }
     }

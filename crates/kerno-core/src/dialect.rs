@@ -151,6 +151,24 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// Whether the engine has materialized views (SQL Server's indexed
+    /// views are views): the tree shows their folder.
+    fn has_materialized_views(&self) -> bool {
+        true
+    }
+
+    /// Whether the engine has synonyms (SQL Server): the tree shows their
+    /// folder ([`crate::schema::SchemaObjects::synonyms`]).
+    fn has_synonyms(&self) -> bool {
+        false
+    }
+
+    /// Whether a drop can take what depends on the object along
+    /// (`CASCADE`): T-SQL has no such clause.
+    fn drops_with_cascade(&self) -> bool {
+        true
+    }
+
     /// What the server says on the side that the driver does not pass on,
     /// in words for the messages panel; `None` when every message shows.
     fn unshown_messages(&self) -> Option<&'static str> {

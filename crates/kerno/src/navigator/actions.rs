@@ -318,6 +318,8 @@ pub fn actions(node: &Node, has_schemas: bool) -> Vec<Vec<Action>> {
         NodeKind::Constraint { .. } => vec![vec![CopyName]],
         // The structure of the table at the other end.
         NodeKind::ForeignKey { .. } => vec![vec![OpenStructure, RevealTable], vec![CopyName]],
+        // What it stands for opens, when it is a table or view of its schema.
+        NodeKind::Synonym { .. } => vec![vec![OpenData, OpenStructure], vec![CopyName]],
     };
     // PostgreSQL drops what depends on an object with CASCADE (DBeaver's
     // cascade option of its delete confirmation); a database has none.

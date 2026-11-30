@@ -649,7 +649,8 @@ impl Navigator {
             Browse {
                 root: Root::Loading,
                 tree: Tree::new(meta.dialect().has_schemas())
-                    .with_routines(meta.dialect().has_routines()),
+                    .with_routines(meta.dialect().has_routines())
+                    .hiding(hidden_folders(meta.dialect())),
                 meta: meta.clone(),
                 sessions: HashMap::new(),
                 stops: HashMap::new(),
@@ -1380,6 +1381,8 @@ impl Navigator {
                     NodeKind::ForeignKey { other, .. } => {
                         Some((other.clone(), RelationKind::Table))
                     }
+                    // A synonym opens the table or view it stands for.
+                    NodeKind::Synonym { opens, .. } => opens.clone(),
                     NodeKind::Column { .. } => self
                         .relation_above(connection, &node.id)
                         .map(|(table, kind, _)| (table, kind)),
@@ -1814,9 +1817,38 @@ impl Navigator {
             NodeKind::Object(object) => Some(object),
             _ => None,
         };
+        if let NodeKind::Synonym { opens: None, .. } = &node.kind
+            && matches!(action, Action::OpenData | Action::OpenStructure)
+        {
+            return Some("it stands for an object of another schema, database or server");
+        }
         match (action, object) {
+            // SQL Server's own words: renaming leaves the old name in the
+            // source (D-157).
             (Action::Rename, Some(object)) if dialect.rename_sql(object, "name").is_err() => {
-                Some("not supported by this database")
+                match dialect.rename_sql(object, "name") {
+                    Err(kerno_core::Error::Unsupported(words))
+                        if words == kerno_mssql::MODULE_RENAME =>
+                    {
+                        Some(kerno_mssql::MODULE_RENAME)
+                    }
+                    Err(kerno_core::Error::Unsupported(words))
+                        if words == kerno_mssql::SCHEMA_RENAME =>
+                    {
+                        Some(kerno_mssql::SCHEMA_RENAME)
+                    }
+                    _ => Some("not supported by this database"),
+                }
+            }
+            (Action::DropCascade, Some(_)) if !dialect.drops_with_cascade() => {
+                Some("this database drops nothing along with an object")
+            }
+            (Action::CreateEnum, _)
+                if dialect
+                    .create_enum_sql(&TableRef::new("s", "e"), &["a".to_string()])
+                    .is_err() =>
+            {
+                Some("this database has no enum types")
             }
             (Action::Drop | Action::DropCascade, Some(object))
                 if dialect.drop_sql(object).is_err() =>
@@ -4266,6 +4298,18 @@ fn plain_name(object: &ObjectRef) -> String {
     object.name().to_string()
 }
 
+/// The folders of kinds of object the engine has none of.
+fn hidden_folders(dialect: &dyn kerno_core::Dialect) -> Vec<model::Group> {
+    let mut hidden = Vec::new();
+    if !dialect.has_materialized_views() {
+        hidden.push(model::Group::MaterializedViews);
+    }
+    if !dialect.has_synonyms() {
+        hidden.push(model::Group::Synonyms);
+    }
+    hidden
+}
+
 /// The glyph of a kind of node.
 fn glyph(kind: &NodeKind) -> Glyph {
     match kind {
@@ -4291,7 +4335,7 @@ fn glyph(kind: &NodeKind) -> Glyph {
         NodeKind::Group(_) => Glyph::Folder,
         NodeKind::Column { .. } => Glyph::Columns3,
         NodeKind::Constraint { .. } => Glyph::ShieldCheck,
-        NodeKind::ForeignKey { .. } => Glyph::Link2,
+        NodeKind::ForeignKey { .. } | NodeKind::Synonym { .. } => Glyph::Link2,
     }
 }
 
@@ -4304,7 +4348,8 @@ fn name_of(node: &Node) -> String {
         | NodeKind::Extension { name, .. }
         | NodeKind::Constraint { name, .. }
         | NodeKind::ForeignKey { name, .. }
-        | NodeKind::EnumValue { value: name, .. } => name.clone(),
+        | NodeKind::EnumValue { value: name, .. }
+        | NodeKind::Synonym { name, .. } => name.clone(),
         NodeKind::Group(group) => group.label().to_string(),
     }
 }

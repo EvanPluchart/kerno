@@ -990,9 +990,14 @@ impl TableEditor {
             .map(|saved| saved.config.environment.clone())
             .unwrap_or_default();
         let engine = saved.map_or(Engine::Postgres, |saved| saved.config.engine);
+        // What `run_statements` does: one transaction where DDL is
+        // transactional (PostgreSQL, SQLite, SQL Server).
+        let transactional = (self.connections.read(cx))
+            .meta_session(&self.target.connection)
+            .is_some_and(|meta| meta.dialect().transactional_ddl());
         let explanation = match engine {
-            Engine::Postgres => "These statements run in one transaction: all of them take \
-                                 effect, or none does."
+            _ if transactional => "These statements run in one transaction: all of them take \
+                                   effect, or none does."
                 .to_string(),
             _ if statements.len() > 1 => format!(
                 "{} applies each statement at once; a failure leaves the earlier ones applied.",

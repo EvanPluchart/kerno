@@ -464,3 +464,337 @@ fn the_query_tab_speaks_t_sql(cx: &mut TestAppContext) {
     let found = super::labels(super::proposals(&app, cx, "SELECT * FROM dbo.|"));
     assert!(found.iter().any(|label| label == "entries"), "{found:?}");
 }
+
+/// The plan's acceptance 2, first half: the tree has DBeaver's shape (the
+/// login's database first, its schemas, the folders of SQL Server's kinds
+/// and no materialized views), a synonym opens what it stands for, the
+/// menu's entries that do not apply are refused in words, and a query
+/// returns rows. Mutations: `hidden_folders` hiding nothing (a
+/// "Materialized views" folder), the synonyms group not built (no
+/// "Synonyms"), `drops_with_cascade` true (Drop with cascade offered).
+#[gpui_kit::test]
+fn the_fixture_is_browsed_queried_and_edited(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let app = connected(cx, Engine::SqlServer);
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "shop")
+    });
+    assert_eq!(app.tree(cx)[0].trim(), "kerno", "{:#?}", app.tree(cx));
+    app.toggle(cx, &["kerno", "shop"]);
+    app.wait_until(cx, "the folders", |app, cx| {
+        app.tree(cx)
+            .iter()
+            .any(|row| row.trim().starts_with("Synonyms"))
+    });
+    let folders: Vec<String> = app
+        .tree(cx)
+        .iter()
+        .filter(|row| row.starts_with("    ") && !row.starts_with("      "))
+        .map(|row| row.trim().split(' ').next().unwrap_or_default().to_string())
+        .collect();
+    for folder in [
+        "Tables",
+        "Views",
+        "Functions",
+        "Procedures",
+        "Sequences",
+        "Synonyms",
+        "Types",
+        "Triggers",
+    ] {
+        assert!(folders.iter().any(|f| f == folder), "{folder}: {folders:?}");
+    }
+    assert!(!app.tree(cx).iter().any(|row| row.contains("Materialized")));
+
+    app.toggle(cx, &["kerno", "shop", "Synonyms"]);
+    let synonym = ["kerno", "shop", "Synonyms", "clients"];
+    assert_eq!(app.why_not(cx, Action::OpenData, &synonym), None);
+    app.act(cx, Action::OpenData, &synonym);
+    app.wait_until(cx, "the customers", |app, cx| {
+        app.titles(cx)
+            .iter()
+            .any(|title| title.contains("customers"))
+    });
+
+    app.toggle(cx, &["kerno", "shop", "Tables"]);
+    app.toggle(cx, &["kerno", "shop", "Views"]);
+    let customers = ["kerno", "shop", "Tables", "customers"];
+    assert!(app.why_not(cx, Action::DropCascade, &customers).is_some());
+    assert_eq!(app.why_not(cx, Action::Drop, &customers), None);
+    assert_eq!(
+        app.why_not(
+            cx,
+            Action::Rename,
+            &["kerno", "shop", "Views", "product_sales"]
+        ),
+        Some(kerno_mssql::MODULE_RENAME)
+    );
+    assert_eq!(app.why_not(cx, Action::Rename, &customers), None);
+    assert!(
+        app.why_not(cx, Action::CreateEnum, &["kerno", "shop", "Types"])
+            .is_some()
+    );
+    assert!(
+        app.why_not(cx, Action::Rename, &["kerno", "shop"])
+            .is_some()
+    );
+
+    app.run_in_new_tab(
+        cx,
+        "SELECT TOP (3) email FROM shop.customers ORDER BY id",
+        "secondary-enter",
+    );
+    app.wait_until(cx, "the rows", |app, cx| app.outcomes(cx) == ["3 rows"]);
+}
+
+/// The plan's acceptance 2, second half (D-158), in a database of the
+/// test's own: an edit's `WHERE` carries the row version, so a row another
+/// session changed since it was read is changed by no statement and the
+/// apply says so; identity, computed and row-version cells take no value;
+/// a table without a key is read-only and says that nothing orders its
+/// rows. Mutations: `row_identity` in place of `edit_key` (the stale edit
+/// applies), the sentence about the order removed.
+#[gpui_kit::test]
+fn the_data_tab_edits_with_the_row_version(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_s4_edit";
+    let _scratch = scratch_database(
+        database,
+        &[
+            "CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY, name nvarchar(20) NOT NULL, \
+             price money NULL, n int IDENTITY(1, 1), doubled AS (id * 2), rv rowversion)",
+            "INSERT INTO dbo.items (id, name, price) VALUES (1, N'one', 1.5), (2, N'two', 2.25)",
+            "CREATE TABLE dbo.loose (a int, b nvarchar(10))",
+            "INSERT INTO dbo.loose VALUES (1, N'x'), (1, N'x')",
+        ],
+    );
+    let on = |sql: &str| on_database(Engine::SqlServer, Some(database), sql);
+    let app = connected_as(cx, on_scratch(database));
+    app.open_table(cx, "dbo", "items", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    assert!(!app.has(cx, "data-read-only"));
+
+    // Identity, computed and row-version cells take nothing.
+    for column in [4, 5, 6] {
+        app.type_in_cell(cx, 0, column, "7", "enter");
+        assert_eq!(app.pending(cx), 0, "column {column}");
+    }
+    app.type_in_cell(cx, 0, 2, "uno", "enter");
+    assert_eq!(app.pending(cx), 1);
+    let tab = app.data(cx);
+    let (_, statements) = cx.update(|cx| tab.read(cx).pending_sql(cx)).unwrap();
+    assert!(
+        statements[0]
+            .starts_with("UPDATE [dbo].[items] SET [name] = N'uno' WHERE [id] = 1 AND [rv] = 0x"),
+        "{statements:?}"
+    );
+    app.click(cx, "data-apply");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the applied edit", |app, cx| app.pending(cx) == 0);
+    assert_eq!(on("SELECT name FROM dbo.items WHERE id = 1"), "uno");
+
+    // Another session changes row 2: the edit of what was read changes
+    // nothing, and says why.
+    on("UPDATE dbo.items SET price = 9 WHERE id = 2");
+    app.type_in_cell(cx, 1, 2, "dos", "enter");
+    app.click(cx, "data-apply");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the refused edit", |app, cx| {
+        let tab = app.data(cx);
+        cx.update(|cx| tab.read(cx).apply_error().is_some())
+    });
+    let error = cx.update(|cx| tab.read(cx).apply_error().map(str::to_string));
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("modified or deleted by someone else")),
+        "{error:?}"
+    );
+    assert_eq!(on("SELECT name FROM dbo.items WHERE id = 2"), "two");
+
+    app.open_table(cx, "dbo", "loose", RelationKind::Table);
+    app.wait_for_rows(cx, "Rows 1–2 of 2");
+    let tab = app.data(cx);
+    let reason = cx.update(|cx| tab.read(cx).read_only_reason(cx)).unwrap();
+    assert!(reason.contains("no primary key"), "{reason}");
+    assert!(reason.contains("Nothing orders its rows"), "{reason}");
+    assert!(app.has(cx, "data-read-only"));
+}
+
+/// D-158: the structure tab of a SQL Server table (columns, DDL), and its
+/// form on production: a column is not moved (said in words), and a
+/// dropped default, two statements for the server (`DECLARE @drop …
+/// EXEC (@drop)`), is applied once confirmed twice: the form's statements
+/// are Kerno's own, shown and confirmed, and never go through the check of
+/// typed text. The same text typed in a query tab on production gets that
+/// check, which refuses it. Mutation: the explanation chosen by engine
+/// again (SQL Server said to apply each statement at once).
+#[gpui_kit::test]
+fn the_structure_tab_and_its_form_alter_a_table(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_s4_form";
+    let _scratch = scratch_database(
+        database,
+        &["CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY, \
+           name nvarchar(20) NULL CONSTRAINT items_name_df DEFAULT N'x', qty int NULL)"],
+    );
+    let default = || {
+        on_database(
+            Engine::SqlServer,
+            Some(database),
+            "SELECT COUNT(*) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.items')",
+        )
+    };
+    let app = connected_as(
+        cx,
+        ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..on_scratch(database)
+        },
+    );
+    app.open_structure(cx, "dbo", "items", RelationKind::Table);
+    app.wait_for_structure(cx);
+    let names = app.structure_column(cx, List::Columns, 1);
+    assert!(names.iter().any(|name| name == "name"), "{names:?}");
+    let ddl = app.structure_ddl(cx);
+    assert!(ddl.contains("CREATE TABLE [dbo].[items]"), "{ddl}");
+    assert!(ddl.contains("items_name_df"), "{ddl}");
+
+    app.click(cx, "structure-edit");
+    app.wait_for_editor(cx);
+    let editor = app.editor(cx);
+    let refused = cx.update(|cx| editor.read(cx).reorder_refused(cx));
+    assert!(refused.is_some_and(|why| why.contains("cannot move a column")));
+    app.fill_in(cx, ("column-default", 1usize), "");
+    let sql = app
+        .editor_sql(cx)
+        .unwrap_or_else(|problems| panic!("{problems:?}"));
+    assert!(
+        sql.contains("DECLARE @drop") && sql.contains("EXEC (@drop)"),
+        "{sql}"
+    );
+    app.click(cx, "editor-apply");
+    assert!(app.has(cx, "sql-production"));
+    assert!(paints(&app, cx, "These statements run in one transaction"));
+    app.click(cx, "sql-confirm");
+    assert_eq!(default(), "1", "one click runs nothing");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the default dropped", |_, _| default() == "0");
+
+    // Typed, the same text is checked as any other.
+    on_database(
+        Engine::SqlServer,
+        Some(database),
+        "ALTER TABLE dbo.items ADD CONSTRAINT items_qty_df DEFAULT 0 FOR qty",
+    );
+    let typed = "DECLARE @drop nvarchar(max) = (SELECT N'ALTER TABLE dbo.items DROP CONSTRAINT ' \
+                 + QUOTENAME(name) FROM sys.default_constraints WHERE name = N'items_qty_df') \
+                 EXEC (@drop)";
+    app.run_in_new_tab(cx, typed, "secondary-enter");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    for _ in 0..3 {
+        if app.has(cx, "sql-confirm") {
+            app.click(cx, "sql-confirm");
+        }
+    }
+    app.wait_until(cx, "the refusal", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert!(
+        app.outcomes(cx)[0].starts_with("failed"),
+        "{:?}",
+        app.outcomes(cx)
+    );
+    assert_eq!(default(), "1");
+}
+
+/// D-158: the administration tab of SQL Server: sessions (a sleeping one
+/// hidden with "Hide sleeping"), locks, roles, sizes and settings read; no
+/// "Cancel query" (T-SQL cannot stop another session's statement alone);
+/// "Terminate" shows `KILL <id>`, confirmed, and ends the session; a `KILL`
+/// the server refuses says the server's words. Mutations: the Cancel
+/// button kept (`cancels` true), `is_idle` without SQL Server's `sleeping`.
+#[gpui_kit::test]
+fn the_admin_tab_lists_and_terminates_sessions(cx: &mut TestAppContext) {
+    use crate::admin::tab::{LOCKS, Pane, ROLES, SETTINGS, SIZES, Signal};
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let mut sleeper = Sleeper::start(Engine::SqlServer, "kerno_ui_mssql_admin");
+    let app = connected(cx, Engine::SqlServer);
+    app.dispatch(cx, actions::OpenAdmin);
+    app.wait_admin(cx, Pane::Sessions);
+    assert!(app.has(cx, "admin-terminate"));
+    assert!(
+        !app.has(cx, "admin-cancel"),
+        "no cancel of another's statement"
+    );
+    let rows = app.admin_rows_until(cx, Pane::Sessions, "the sleeper", |rows| {
+        rows.iter().any(|row| row[0] == sleeper.id)
+    });
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|cell| cell == "sleeping")),
+        "{rows:?}"
+    );
+    app.on_admin(cx, |tab, _, cx| tab.set_hide_idle(true, cx));
+    let (headers, shown) = app.admin_shown(cx, Pane::Sessions);
+    let state = headers.iter().position(|header| header == "State").unwrap();
+    assert!(
+        shown.iter().all(|row| row[state] != "sleeping"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|row| row[0] == sleeper.id),
+        "the sleeper runs"
+    );
+    app.on_admin(cx, |tab, _, cx| tab.set_hide_idle(false, cx));
+
+    let (_, rows) = app.admin_shown(cx, Pane::Sessions);
+    let row = rows.iter().position(|row| row[0] == sleeper.id).unwrap();
+    app.click(cx, ("admin-sessions-cell", row << 12));
+    app.click(cx, "admin-terminate");
+    assert_eq!(app.admin_asked(cx), Some(format!("KILL {}", sleeper.id)));
+    app.click(cx, "sql-confirm");
+    let ended = super::sleeper_ended(&app, cx, &mut sleeper);
+    assert!(ended.is_err(), "{ended:?}");
+
+    // A session the server will not end: its words.
+    app.on_admin(cx, |tab, window, cx| {
+        tab.ask(Signal::Terminate, "1".into(), window, cx)
+    });
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the refusal", |app, cx| {
+        app.admin_message(cx).is_some_and(|(_, text)| text.contains("Session 1:"))
+    });
+    let (failed, text) = app.admin_message(cx).unwrap();
+    assert!(failed && text.contains("Session 1:"), "{text}");
+    assert!(text.contains("user processes"), "{text}");
+
+    for (section, panes) in [
+        (LOCKS, &[Pane::Locks][..]),
+        (ROLES, &[Pane::Roles, Pane::Grants]),
+        (SIZES, &[Pane::Databases, Pane::Tables]),
+        (SETTINGS, &[Pane::Settings]),
+    ] {
+        app.on_admin(cx, |tab, window, cx| tab.select(section, window, cx));
+        for pane in panes {
+            app.wait_admin(cx, *pane);
+        }
+    }
+    let (_, roles) = app.admin_shown(cx, Pane::Roles);
+    assert!(roles.iter().any(|role| role[0] == "kerno"), "{roles:?}");
+    let (_, settings) = app.admin_shown(cx, Pane::Settings);
+    assert!(
+        settings
+            .iter()
+            .any(|row| row.iter().any(|cell| cell.contains("max server memory"))),
+        "{settings:?}"
+    );
+}

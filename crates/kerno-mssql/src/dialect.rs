@@ -28,8 +28,12 @@ pub struct MssqlDialect;
 /// create the old name again (Microsoft: "Renaming a stored procedure,
 /// function, view, or trigger won't change the name of the corresponding
 /// object in the definition column").
-const MODULE_RENAME: &str = "SQL Server does not rename a view, routine or trigger in its own \
+pub const MODULE_RENAME: &str = "SQL Server does not rename a view, routine or trigger in its own \
      source: drop it and create it again under the new name.";
+
+/// Why a schema is not renamed: T-SQL has no statement for it.
+pub const SCHEMA_RENAME: &str = "SQL Server cannot rename a schema: create the new one and move \
+     the objects with ALTER SCHEMA … TRANSFER";
 
 /// The date and time types T-SQL converts text to with a style.
 const TEMPORAL: [&str; 6] = [
@@ -286,6 +290,20 @@ impl Dialect for MssqlDialect {
         None
     }
 
+    /// An indexed view stays a view (D-157).
+    fn has_materialized_views(&self) -> bool {
+        false
+    }
+
+    fn has_synonyms(&self) -> bool {
+        true
+    }
+
+    /// T-SQL drops one object at a time (D-157).
+    fn drops_with_cascade(&self) -> bool {
+        false
+    }
+
     /// tiberius-ng decodes a batch's `INFO` tokens and drops them (D-154).
     fn unshown_messages(&self) -> Option<&'static str> {
         Some(
@@ -423,11 +441,7 @@ impl Dialect for MssqlDialect {
                 self.quote_ident(name),
                 self.quote_ident(new_name)
             )),
-            ObjectRef::Schema(_) => Err(Error::Unsupported(
-                "SQL Server cannot rename a schema: create the new one and move the objects \
-                 with ALTER SCHEMA … TRANSFER"
-                    .into(),
-            )),
+            ObjectRef::Schema(_) => Err(Error::Unsupported(SCHEMA_RENAME.into())),
             ObjectRef::Event(_) => Err(Error::Unsupported("scheduled events".into())),
         }
     }

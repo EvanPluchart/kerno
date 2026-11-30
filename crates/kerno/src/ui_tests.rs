@@ -7512,8 +7512,12 @@ impl Sleeper {
                 "SELECT CONNECTION_ID()",
                 format!("SELECT '{marker}', COUNT(*) FROM kerno.orders WHERE SLEEP(0.02) = 0"),
             ),
-            kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-                unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+            Engine::SqlServer => (
+                "SELECT CAST(@@SPID AS varchar(10))",
+                format!("SELECT '{marker}' WAITFOR DELAY '00:01:00'"),
+            ),
+            kerno_core::Engine::Sqlite => {
+                unreachable!("these tests run on servers")
             }
         };
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -7529,8 +7533,9 @@ impl Sleeper {
                     Engine::MySql | Engine::MariaDb => {
                         kerno_mysql::MysqlDriver.connect(&params).await
                     }
-                    kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-                        unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+                    Engine::SqlServer => kerno_mssql::MssqlDriver.connect(&params).await,
+                    kerno_core::Engine::Sqlite => {
+                        unreachable!("these tests run on servers")
                     }
                 }
                 .expect("the test server");
@@ -7578,8 +7583,9 @@ impl Drop for Sleeper {
             let sql = match self.engine {
                 Engine::Postgres => format!("SELECT pg_terminate_backend({})", self.id),
                 Engine::MySql | Engine::MariaDb => format!("KILL CONNECTION {}", self.id),
-                kerno_core::Engine::Sqlite | kerno_core::Engine::SqlServer => {
-                    unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+                Engine::SqlServer => format!("KILL {}", self.id),
+                kerno_core::Engine::Sqlite => {
+                    unreachable!("these tests run on servers")
                 }
             };
             let engine = self.engine;
