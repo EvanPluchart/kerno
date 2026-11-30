@@ -75,10 +75,20 @@ impl Drop for SystemScratch {
     fn drop(&mut self) {
         for sql in &self.0 {
             let owned = sql.clone();
-            if std::thread::spawn(move || as_system(&owned))
-                .join()
-                .is_err()
-            {
+            // A killed session goes a moment after the kill returns: the
+            // drop of its user is tried again (ORA-01940 meanwhile).
+            let done = std::thread::spawn(move || {
+                (0..20).any(|_| {
+                    let dropped = as_system(&owned);
+                    if dropped.as_ref().is_err_and(|e| e.contains("01940")) {
+                        std::thread::sleep(Duration::from_millis(300));
+                        return false;
+                    }
+                    true
+                })
+            })
+            .join();
+            if !matches!(done, Ok(true)) {
                 eprintln!("cleanup did not run: {sql}");
             }
         }
@@ -87,7 +97,14 @@ impl Drop for SystemScratch {
 
 /// A scratch user named `KERNO_TEST_*` that may log in, with `grants`.
 fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
-    let drop = format!("DROP USER {name} CASCADE");
+    // Its sessions end first: the app's close their connections on their
+    // own time, and a user with a session is not dropped (ORA-01940).
+    let drop = format!(
+        "BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session \
+         WHERE username = UPPER('{name}')) LOOP EXECUTE IMMEDIATE \
+         'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial || ''' IMMEDIATE'; \
+         END LOOP; EXECUTE IMMEDIATE 'DROP USER {name} CASCADE'; END;"
+    );
     let mut setup = vec![
         format!("CREATE USER {name} IDENTIFIED BY \"kerno_test_pw\""),
         format!("GRANT CREATE SESSION TO {name}"),
@@ -882,6 +899,20 @@ fn the_admin_tab_reads_and_says_what_is_missing(cx: &mut TestAppContext) {
     let (headers, rows) = app.admin_shown(cx, Pane::Sessions);
     assert!(!rows.is_empty(), "{headers:?}");
     assert!(app.has(cx, "admin-terminate"));
+    // Oracle folds an unquoted alias to upper case: the tab found none of
+    // its own columns (this session's mark, the state) before D-163.
+    let state = headers
+        .iter()
+        .position(|h| h == "State")
+        .expect("{headers:?}");
+    assert!(
+        rows.iter().any(|row| row[state] == "idle"),
+        "the tab's idle peers: {rows:?}"
+    );
+    app.on_admin(cx, |tab, _, cx| tab.set_hide_idle(true, cx));
+    let (_, shown) = app.admin_shown(cx, Pane::Sessions);
+    assert!(shown.iter().all(|row| row[state] != "idle"), "{shown:?}");
+    app.on_admin(cx, |tab, _, cx| tab.set_hide_idle(false, cx));
     // Another of KERNO's sessions: the navigator's own is the tab's peer.
     let id = rows
         .iter()
