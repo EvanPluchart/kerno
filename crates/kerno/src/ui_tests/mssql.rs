@@ -397,6 +397,65 @@ fn plans_on_a_careful_connection_follow_what_they_run(cx: &mut TestAppContext) {
     production.press(cx, &["escape"]);
 }
 
+/// D-160: only SQL Server's estimated plan runs nothing. PostgreSQL's
+/// planner runs an `IMMUTABLE` function it folds (here `nextval`), MariaDB's
+/// `EXPLAIN` the stored function of a `WHERE` (here an `INSERT`): on
+/// production their estimated plan is asked before it is sent, as the
+/// statement would be, and declined it writes nothing. Mutation: the tab
+/// ignoring `estimated_plan_runs_nothing` (D-158's exemption on every engine:
+/// no confirmation, the function runs).
+#[gpui_kit::test]
+fn an_estimated_plan_that_may_run_a_function_is_asked_on_production(cx: &mut TestAppContext) {
+    let cases = [
+        (
+            Engine::Postgres,
+            [
+                "DROP SCHEMA IF EXISTS kerno_test_d160 CASCADE",
+                "CREATE SCHEMA kerno_test_d160",
+                "CREATE SEQUENCE kerno_test_d160.s",
+                "CREATE FUNCTION kerno_test_d160.f() RETURNS int IMMUTABLE LANGUAGE plpgsql \
+                 AS $$ BEGIN PERFORM nextval('kerno_test_d160.s'); RETURN 1; END $$",
+            ],
+            "DROP SCHEMA IF EXISTS kerno_test_d160 CASCADE",
+            "SELECT kerno_test_d160.f()",
+            "SELECT is_called::text FROM kerno_test_d160.s",
+        ),
+        (
+            Engine::MariaDb,
+            [
+                "DROP DATABASE IF EXISTS kerno_test_d160",
+                "CREATE DATABASE kerno_test_d160",
+                "CREATE TABLE kerno_test_d160.log (a int)",
+                "CREATE FUNCTION kerno_test_d160.f() RETURNS int DETERMINISTIC \
+                 BEGIN INSERT INTO kerno_test_d160.log VALUES (1); RETURN 1; END",
+            ],
+            "DROP DATABASE IF EXISTS kerno_test_d160",
+            "SELECT * FROM kerno_test_d160.log WHERE a = kerno_test_d160.f()",
+            "SELECT COUNT(*) FROM kerno_test_d160.log",
+        ),
+    ];
+    for (engine, setup, drop, explained, count) in cases {
+        if !testing::available(engine) {
+            continue;
+        }
+        let _scratch = Scratch::new(engine, &[drop], &setup);
+        let before = on_server(engine, count);
+        let production = connected_as(
+            cx,
+            ConnectionConfig {
+                environment: "production".into(),
+                ..testing::config(engine)
+            },
+        );
+        production.run_in_new_tab(cx, explained, "secondary-e");
+        production.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+        production.press(cx, &["escape"]);
+        cx.run_until_parked();
+        assert!(!production.has(cx, "sql-confirm"), "{engine:?}");
+        assert_eq!(on_server(engine, count), before, "{engine:?}: declined");
+    }
+}
+
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
 fn scratch_database(name: &str, setup: &[&str]) -> Scratch {

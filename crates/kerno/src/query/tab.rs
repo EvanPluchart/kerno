@@ -2649,19 +2649,26 @@ impl QueryTab {
             .target
             .as_ref()
             .and_then(|target| connections.meta_session(&target.connection));
-        let (Some(saved), Some(_)) = (saved, meta) else {
+        let (Some(saved), Some(meta)) = (saved, meta) else {
             // Nothing to run on: the run itself says so.
             self.start(statements, false, window, cx);
             return;
         };
-        // What will run decides: the estimated plan runs nothing, the
-        // actual one runs the statement and is that statement's class. The
-        // statement is classed alone, never with Kerno's own plan prefix
-        // (D-158).
+        // What will run decides. Where the estimated plan runs nothing (SQL
+        // Server), it is a read and the actual one is the statement's class:
+        // the statement is classed alone, never with Kerno's own plan prefix
+        // (D-158). Elsewhere the planner may run a function the statement
+        // calls: the text sent is classed, as any other (D-160).
         let explain = self.explain_mode;
+        let runs_nothing = meta.dialect().estimated_plan_runs_nothing();
         let classes: Vec<StatementClass> = statements
             .iter()
-            .map(|statement| plan_class(classify(&statement.sql, rules), explain))
+            .map(|statement| match explain {
+                Some(analyze) if !runs_nothing => {
+                    classify(&meta.dialect().explain(&statement.sql, analyze), rules)
+                }
+                _ => plan_class(classify(&statement.sql, rules), explain),
+            })
             .collect();
         let name = saved.config.name.clone();
         let mut statements = statements;
@@ -2708,8 +2715,11 @@ impl QueryTab {
         let asks =
             &environment::environment(&settings.environments, &saved.config.environment).rules;
         let ask_destructive = settings.confirm_destructive;
-        // An estimated plan runs nothing: nothing to confirm (D-158).
-        let ask_all = from_editor && asks.confirm_execute && explain != Some(false);
+        // An estimated plan that runs nothing has nothing to confirm (D-158);
+        // one that may run a function is asked as the statement would be
+        // (D-160).
+        let ask_all =
+            from_editor && asks.confirm_execute && !(explain == Some(false) && runs_nothing);
         let to_confirm: Vec<(&Statement, &StatementClass)> = statements
             .iter()
             .zip(&classes)
@@ -3212,9 +3222,12 @@ impl QueryTab {
                 // The server counts the statement itself, never Kerno's plan
                 // prefix (SQL Server's `SET SHOWPLAN_XML ON`, which no text a
                 // user types may carry): a plan is read of what it wraps.
+                // Other engines' check reads the text sent (D-160).
                 let checked = match explain {
-                    Some(_) => statement.sql.clone(),
-                    None => sent.clone(),
+                    Some(_) if session.dialect().estimated_plan_runs_nothing() => {
+                        statement.sql.clone()
+                    }
+                    _ => sent.clone(),
                 };
                 if careful && !stop.is_asked() {
                     let check = {

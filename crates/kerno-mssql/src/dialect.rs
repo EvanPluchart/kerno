@@ -358,6 +358,12 @@ impl Dialect for MssqlDialect {
         false
     }
 
+    /// `SHOWPLAN_XML` compiles and runs nothing: tried with `EXEC`, dynamic
+    /// SQL, `KILL`, `BACKUP`, `DBCC`, `TRUNCATE`, DDL (D-160).
+    fn estimated_plan_runs_nothing(&self) -> bool {
+        true
+    }
+
     /// tiberius-ng decodes a batch's `INFO` tokens and drops them (D-154).
     fn unshown_messages(&self) -> Option<&'static str> {
         Some(

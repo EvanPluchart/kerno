@@ -198,6 +198,16 @@ pub trait Dialect: Send + Sync {
         true
     }
 
+    /// Whether the estimated plan ([`Dialect::explain`] without `analyze`)
+    /// runs no code at all, whatever the statement calls: then it is a read
+    /// with nothing to confirm (D-158). False by default: PostgreSQL's
+    /// planner runs an `IMMUTABLE` function it folds and MariaDB's `EXPLAIN`
+    /// runs the stored functions of a `WHERE` or a derived table (D-160),
+    /// so their plans are classed and confirmed as the text sent.
+    fn estimated_plan_runs_nothing(&self) -> bool {
+        false
+    }
+
     /// What the server says on the side that the driver does not pass on,
     /// in words for the messages panel; `None` when every message shows.
     fn unshown_messages(&self) -> Option<&'static str> {
