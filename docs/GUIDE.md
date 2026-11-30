@@ -11,6 +11,7 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 - [SQLite](#sqlite)
 - [SQL Server (preview)](#sql-server-preview)
 - [Oracle (preview)](#oracle-preview)
+- [Redis and Valkey (preview)](#redis-and-valkey-preview)
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
@@ -43,7 +44,9 @@ PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MyS
 5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
 CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). Oracle, as a
 preview, is tested on Oracle AI Database Free 23.26 (23ai); its driver reads 12c and later, untested here
-([Oracle (preview)](#oracle-preview)). There is one
+([Oracle (preview)](#oracle-preview)). Redis and Valkey, as a preview that only reads, are tested on Redis 8.12
+and Valkey 9.2 and need Redis 7 or later (or any Valkey)
+([Redis and Valkey (preview)](#redis-and-valkey-preview)). There is one
 MySQL engine to pick, whatever the
 release: Kerno reads the server's version when it connects ("Connected to MySQL 5.1.73") and uses what that
 release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
@@ -277,6 +280,81 @@ copying tables to or from another connection, the schema and data compares, a fo
 (Create schema makes a schema nobody logs in as, `CREATE USER … NO AUTHENTICATION`), wallets, `tnsnames.ora`,
 an expired password changed at connect, a container switched by `ALTER SESSION SET CONTAINER` (the tab and the
 rights check stay on the connection's).
+
+## Redis and Valkey (preview)
+
+One card in the engine picker, **Redis** ("Redis and Valkey", tagged **Preview**), connects to both servers:
+they speak the same protocol, and Kerno reads which one answers (the status bar says "Valkey 9.2.1" or "Redis
+8.12.0"). This version **browses keys and reads values; it writes nothing**: no edit, no delete, no TTL change,
+no command typed. Editing keys and a command console come in a later version, and the app says so where you
+would look for them (a key's menu and its tab, a database's menu).
+
+**Connecting.** Host, port (6379 by default), user and password. Leave the user empty for the server's
+`default` user (a server with only `requirepass` takes the password alone). The database is a number, 0 by
+default. A URL fills the fields: `redis://user:password@host:6379/0`, `valkey://…`, and `rediss://` or
+`valkeys://` for TLS (they ask for verify-full). On the SSL / TLS tab: disable and prefer are plain TCP (a Redis
+server cannot turn a plain connection into TLS); require and above are TLS on the port the server gives TLS,
+which is not its plain port; verify-ca checks the certificate's authority, verify-full the host name too. The
+SSH tunnel works as for the other engines. There are no bootstrap statements, query tabs or client tools for a
+Redis connection. Redis Cluster and Sentinel are refused in words: connect to one server.
+
+**Read-only, whatever the switch says.** Every session of a Redis connection is opened read-only: Kerno sends a
+command only when the server's own command table (`COMMAND`) counts it as a read (flagged `readonly`, in `@read`,
+in neither `@admin` nor `@dangerous`, and every key it names only read), or when it is about the connection
+(`PING`, `INFO`, `DBSIZE`). It also keeps `CLIENT NO-TOUCH` on, so that reading a key leaves its last-access time
+alone. For the server to refuse writes too, connect as a user without write permission (an ACL user with
+`+@read -@write`): Kerno's refusal is then not the only guard.
+
+**The tree.** Under the connection, its databases: as many as the server has (`CONFIG GET databases`; 16 when
+your user may not run `CONFIG`), each with its number of keys from `INFO keyspace`; empty ones are muted and
+closed; your connection's database is marked "default" and opens by itself. Under a database, its keys grouped
+by prefix: `cache:session:9f2c` is under `cache:` then `session:` (the separator is a setting: Settings ▸ Grid ▸
+"Redis keys are grouped on"; empty, no groups). Each key shows its type and the time left before it expires.
+
+Keys are read with `SCAN`, 1,000 found at a time (never `KEYS`, which holds the server): **Load more** under a
+database reads on until 1,000 more keys are found or the scan ends. A scan may give a key twice and keys added
+meanwhile may or may not show, so the counts say what was **seen so far** ("12,000 keys seen so far", "Scan
+complete: 100,029 keys seen"); a group's count is what was seen below it; the database's own count is the
+server's. While a scan reads, its line says how many keys it found and offers **Stop** (after the page in
+flight). The sidebar's filter looks at the keys already read. To search the server, a database's menu has
+**Filter keys…**: what you type is found as written in key names (`*`, `?`, `[` and `]` are characters there),
+or, with **Pattern**, read as Redis's glob (`cache:*:9f2?`). A filter that matches few keys of a large database
+reads many pages, each shown as it comes.
+
+Key names are bytes: a name that is not printable text is shown escaped (`odd\nname \xff`) and opened by its
+exact bytes. A key's menu: Open, Copy name, Copy name for redis-cli (quoted so that `redis-cli` reads the same
+bytes back), Copy value (a string up to 1 MiB), Refresh. A database's: Refresh, Filter keys…, Load more keys,
+Copy name; a group's: Refresh, Load more keys, Copy prefix.
+
+**A key's tab** (double click or Enter) shows its type, length, encoding (`OBJECT ENCODING`), memory
+(`MEMORY USAGE`) and TTL, counting down; once it expires, or if the key was deleted, the tab says so. The value
+is read a page at a time, never whole when it is large:
+
+- a string by 64 KiB (`GETRANGE`): Text, JSON (laid out, when the page holds a whole document) or Hex, First,
+  Previous, Next, Last, and **Open in the value viewer**; a number that looks like a Unix time says its date;
+- a hash by `HSCAN` pages of about 1,000 fields (Next, Previous, First);
+- a list by 1,000 items by index (`LRANGE`), a sorted set by 1,000 by rank with its scores (`inf` and `-inf` as
+  the server writes them);
+- a set by `SSCAN` pages, a member seen on an earlier page shown once;
+- a stream newest first, 1,000 entries a page, Older back to the first, with its consumer groups and their
+  pending counts;
+- Redis 8's module types by their own read when the server counts it as one (JSON documents up to 1 MiB,
+  Bloom filters' `BF.INFO`, the first 1,000 samples of a time series); a vector set is not read (its reads update
+  it); any other type is shown as `TYPE` names it, not read;
+- a HyperLogLog (a string to the server) says what it is, and its count is **not** read: `PFCOUNT` stores the
+  count it computes in the key, so it writes.
+
+A double click on a row opens its value whole in the value viewer. **Copy** copies the page as text, as JSON, or
+as the `redis-cli` commands that would recreate the key (its TTL included): a text to copy, never run, offered
+only when the whole key is on the page.
+
+**When things go wrong.** A lost connection is said in the tree and the tab, with the way back (reconnect from
+the sidebar, then Refresh); the tab never errors on a key that is gone. A command the server refuses your user
+(`NOPERM`) is said with its name.
+
+**Not there yet**: editing keys, TTLs and deletes (with the command shown and a confirmation), the command
+console, the server's administration (clients, slow log, configuration), publish/subscribe, Redis Cluster and
+Sentinel. The command line and `kerno mcp` speak SQL and refuse a Redis connection in words.
 
 ## SSH
 

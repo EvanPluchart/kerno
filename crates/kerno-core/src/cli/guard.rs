@@ -1091,7 +1091,8 @@ mod tests {
 
     #[test]
     fn every_engine_reads_and_writes_only_what_is_known() {
-        for engine in Engine::ALL {
+        // Redis is refused any text (its own test).
+        for engine in Engine::ALL.into_iter().filter(|engine| engine.is_sql()) {
             for (sql, expected) in ALL {
                 let got = gets(sql, engine);
                 // Oracle reads some of these texts (PostgreSQL's `EXPLAIN

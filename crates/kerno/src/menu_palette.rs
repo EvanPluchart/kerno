@@ -526,6 +526,7 @@ fn every_entry() -> Vec<Found> {
             manual_commit: open_connections == 0,
             running: false,
             open_connections,
+            redis: false,
         };
         for item in items {
             walk_tabs(

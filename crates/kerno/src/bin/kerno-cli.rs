@@ -17,12 +17,15 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "kerno {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let drivers: [Arc<dyn kerno_core::Driver>; 5] = [
+    // Redis's connections are refused in words before a driver is looked
+    // for (the command line speaks SQL); its driver is here as everywhere.
+    let drivers: [Arc<dyn kerno_core::Driver>; 6] = [
         Arc::new(kerno_postgres::PostgresDriver),
         Arc::new(kerno_mysql::MysqlDriver),
         Arc::new(kerno_sqlite::SqliteDriver),
         Arc::new(kerno_mssql::MssqlDriver),
         Arc::new(kerno_oracle::OracleDriver),
+        Arc::new(kerno_redis::RedisDriver),
     ];
     std::process::exit(kerno_core::cli::main(&args, &drivers));
 }

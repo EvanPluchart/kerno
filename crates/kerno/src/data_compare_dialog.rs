@@ -589,49 +589,56 @@ impl DataCompareDialog {
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.border)
-            .children(manager.saved().iter().enumerate().map(|(row, saved)| {
-                let config = &saved.config;
-                let status = match manager.status(&saved.id) {
-                    Status::Connected { .. } => "connected",
-                    Status::Connecting | Status::WaitingForInput => "connecting…",
-                    Status::Failed { .. } => "failed to connect",
-                    Status::Disconnected => "not connected",
-                };
-                let mut details = vec![config.engine.label(), status];
-                if config.read_only {
-                    details.push("read-only");
-                }
-                let picked = picker.connection.as_deref() == Some(saved.id.as_str());
-                let id = saved.id.clone();
-                h_flex()
-                    .id(("data-compare-connection", index * 1000 + row))
-                    .test_support()
-                    .test_text(config.name.clone())
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
-                    .when(picked, |this| this.bg(theme.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(SharedString::from(config.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(details.join(" · "))),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose(index, id.clone(), window, cx)
-                    }))
-            }));
+            .children(
+                manager
+                    .saved()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, saved)| saved.config.engine.is_sql())
+                    .map(|(row, saved)| {
+                        let config = &saved.config;
+                        let status = match manager.status(&saved.id) {
+                            Status::Connected { .. } => "connected",
+                            Status::Connecting | Status::WaitingForInput => "connecting…",
+                            Status::Failed { .. } => "failed to connect",
+                            Status::Disconnected => "not connected",
+                        };
+                        let mut details = vec![config.engine.label(), status];
+                        if config.read_only {
+                            details.push("read-only");
+                        }
+                        let picked = picker.connection.as_deref() == Some(saved.id.as_str());
+                        let id = saved.id.clone();
+                        h_flex()
+                            .id(("data-compare-connection", index * 1000 + row))
+                            .test_support()
+                            .test_text(config.name.clone())
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .when(picked, |this| this.bg(theme.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(SharedString::from(config.name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(details.join(" · "))),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose(index, id.clone(), window, cx)
+                            }))
+                    }),
+            );
         let label = |text: &'static str| {
             div()
                 .w(px(70.))

@@ -1,0 +1,1265 @@
+//! Redis and Valkey in the app, as a preview that browses (K90, part R2,
+//! D-164): the dialog, the key browser of the tree, a tab per key, and the
+//! SQL surfaces a Redis connection hides. Every test runs on both test
+//! servers, `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0),
+//! each named in what it asserts; a server that is down is skipped with its
+//! `SKIPPED` line. Scratch keys are named `kerno_test:*`, in database 3, and
+//! removed by the test that made them, also when it fails.
+
+use kerno_core::config::{TlsConfig, TlsMode};
+use kerno_core::keyvalue::{CommandClass, KeyKind, RespValue, cli_split};
+use kerno_core::testing::{
+    REDIS_READONLY_PASSWORD, REDIS_READONLY_USER, REDIS_SCRATCH_DB, RedisTarget,
+};
+
+use super::tool_wizards::paints;
+use super::*;
+use crate::navigator::view::Navigator;
+use crate::redis::key_tab::{Body, KeyTab, Move, State};
+use crate::redis::tree::{KeyFilter, RedisTree};
+
+/// The Redis connection of `target` as `user`, on database 0.
+fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
+    ConnectionConfig {
+        name: target.name.into(),
+        host: "127.0.0.1".into(),
+        port: target.params.port,
+        user: user.into(),
+        database: Some("0".into()),
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        ..ConnectionConfig::new(Engine::Redis)
+    }
+}
+
+/// The app with `config` saved with `password`, connected, its tree read.
+fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: &str) -> Fixture {
+    let storage = memory_storage();
+    let id = storage.save_connection(None, &config).unwrap();
+    let app = open(cx, storage);
+    let secrets = cx.update(|cx| AppState::get(cx).secrets.clone());
+    let typed = Secrets {
+        password: Some(Secret::new(password)),
+        ..Secrets::default()
+    };
+    kerno_core::secrets::save_secrets(secrets.as_ref(), &id, &typed).unwrap();
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the connection", |app, cx| {
+        assert!(
+            !matches!(app.status(cx, 0), Status::Failed { .. }),
+            "{}: {:?}",
+            config.name,
+            app.status(cx, 0)
+        );
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+    app.wait_until(cx, "the databases", |app, cx| {
+        with_tree(app, cx, |tree| !tree.databases().is_empty())
+    });
+    app
+}
+
+fn id_of(app: &Fixture, cx: &mut TestAppContext) -> String {
+    cx.update(|cx| app.connections.read(cx).saved()[0].id.clone())
+}
+
+fn navigator_of(app: &Fixture, cx: &mut TestAppContext) -> Entity<Navigator> {
+    cx.update(|cx| app.workspace.read(cx).navigator(cx))
+}
+
+/// Reads the key browser of the first connection.
+fn with_tree<R>(app: &Fixture, cx: &mut TestAppContext, read: impl FnOnce(&RedisTree) -> R) -> R {
+    let id = id_of(app, cx);
+    let navigator = navigator_of(app, cx);
+    cx.update(|cx| read(navigator.read(cx).redis_tree(&id).expect("a key browser")))
+}
+
+/// Every label the key browser shows, its lines included (the sidebar's
+/// outline leaves lines out).
+fn labels(app: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    fn walk(items: &[crate::navigator::model::Item], out: &mut Vec<String>) {
+        for item in items {
+            out.push(item.label.clone());
+            if item.expanded {
+                walk(&item.children, out);
+            }
+        }
+    }
+    with_tree(app, cx, |tree| {
+        let mut out = Vec::new();
+        walk(&tree.items(), &mut out);
+        out
+    })
+}
+
+/// Does something to the navigator, as a click does.
+fn on_navigator(
+    app: &Fixture,
+    cx: &mut TestAppContext,
+    act: impl FnOnce(&mut Navigator, &str, &mut gpui_kit::Window, &mut gpui_kit::Context<Navigator>),
+) {
+    let id = id_of(app, cx);
+    let navigator = navigator_of(app, cx);
+    app.step(cx, |window, cx| {
+        navigator.update(cx, |navigator, cx| act(navigator, &id, window, cx))
+    });
+}
+
+/// Waits for database `db`'s scan to read its pages and stop.
+fn wait_scan(app: &Fixture, cx: &mut TestAppContext, db: u32, what: &str) {
+    app.wait_until(cx, what, |app, cx| {
+        with_tree(app, cx, |tree| {
+            let scan = &tree.database(db).expect("the database").scan;
+            assert!(scan.error.is_none(), "{what}: {:?}", scan.error);
+            scan.pages > 0 && scan.running.is_none()
+        })
+    });
+}
+
+/// Runs `commands` on `target` directly as `kerno` (read-write), past the
+/// app: the tests' own setup and checks.
+fn on_redis(target: &RedisTarget, db: u32, commands: Vec<Vec<&[u8]>>) -> Vec<RespValue> {
+    use kerno_core::Driver as _;
+    let mut params = target.params.clone();
+    params.database = Some(db.to_string());
+    let commands: Vec<Vec<Vec<u8>>> = commands
+        .into_iter()
+        .map(|args| args.into_iter().map(<[u8]>::to_vec).collect())
+        .collect();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let session = kerno_redis::RedisDriver.connect(&params).await.unwrap();
+            let kv = session.key_value().unwrap();
+            let mut replies = Vec::new();
+            for args in &commands {
+                replies.push(kv.run(db, args, true).await.unwrap());
+            }
+            session.close().await;
+            replies
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+/// Removes the scratch keys `names` when dropped: also when the test fails.
+struct Scratch<'a> {
+    target: &'a RedisTarget,
+    names: Vec<&'static [u8]>,
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        let mut del: Vec<&[u8]> = vec![b"DEL"];
+        del.extend(self.names.iter().copied());
+        on_redis(self.target, REDIS_SCRATCH_DB, vec![del]);
+    }
+}
+
+/// The key tab showing `name` of `db`, opened as the tree opens it.
+fn open_key(app: &Fixture, cx: &mut TestAppContext, db: u32, name: &[u8]) -> Entity<KeyTab> {
+    let target = Target {
+        connection: id_of(app, cx),
+        database: Some(db.to_string()),
+        schema: None,
+    };
+    let name = name.to_vec();
+    let tab = app.step(cx, |window, cx| {
+        app.workspace.update(cx, |workspace, cx| {
+            workspace.open_redis_key(target, name, window, cx)
+        })
+    });
+    wait_key(app, cx, &tab, "the key");
+    tab
+}
+
+fn wait_key(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>, what: &str) {
+    app.wait_until(cx, what, |_, cx| {
+        let state = cx.update(|cx| tab.read(cx).state.clone());
+        assert!(!matches!(state, State::Failed(_)), "{what}: {state:?}");
+        matches!(state, State::Ready | State::Gone)
+    });
+}
+
+fn go(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>, to: Move) {
+    app.step(cx, |window, cx| {
+        tab.update(cx, |tab, cx| tab.go(to, window, cx))
+    });
+    wait_key(app, cx, tab, "the page");
+}
+
+fn body(cx: &mut TestAppContext, tab: &Entity<KeyTab>) -> Body {
+    cx.update(|cx| tab.read(cx).body.clone())
+}
+
+fn items(body: &Body) -> Vec<Vec<u8>> {
+    match body {
+        Body::Items(items) => items.clone(),
+        other => panic!("not items: {other:?}"),
+    }
+}
+
+fn pairs(body: &Body) -> Vec<(Vec<u8>, Vec<u8>)> {
+    match body {
+        Body::Pairs(pairs) => pairs.clone(),
+        other => panic!("not pairs: {other:?}"),
+    }
+}
+
+/// The plan's R2 list: a connection opens on its databases, 16 of them
+/// with the servers' default count, 0, 1 and 2 holding keys and the
+/// others muted and closed; its own database (0) open and read. As
+/// `kerno_readonly`, who may not run `CONFIG GET`, the same 16. Seen
+/// failing: before `Connector::bootstrap` skipped SQL for Redis (every
+/// connect refused), and with a `TOUCH` added to the key tab (refused by
+/// the session's own read-only table).
+#[gpui_kit::test]
+fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        for (user, password) in [
+            ("kerno", testing::DB_PASSWORD),
+            (REDIS_READONLY_USER, REDIS_READONLY_PASSWORD),
+        ] {
+            let name = format!("{} as {user}", target.name);
+            let app = connected_redis(cx, redis_config(&target, user), password);
+            wait_scan(&app, cx, 0, &name);
+            with_tree(&app, cx, |tree| {
+                assert_eq!(tree.databases().len(), 16, "{name}");
+                for db in [0, 1, 2] {
+                    assert!(!tree.database(db).unwrap().is_empty(), "{name}: db{db}");
+                }
+                assert!(tree.database(5).unwrap().is_empty(), "{name}");
+                assert!(tree.is_open("rdb:0") && !tree.is_open("rdb:1"), "{name}");
+                assert!(tree.database(0).unwrap().seen() >= 1000, "{name}");
+                assert_eq!(tree.database(2).unwrap().keys, Some(1001), "{name}");
+            });
+            let rows = app.tree(cx);
+            assert!(
+                rows.iter().any(|row| row.trim() == "db15"),
+                "{name}: {rows:?}"
+            );
+            // The default database is marked as the SQL tree marks it.
+            assert!(app.has(cx, ("node-default", 1usize)), "{name}: {rows:?}");
+            // The status bar of a key tab names the server from HELLO.
+            let tab = open_key(&app, cx, 0, b"kerno:seed_done");
+            let server = if target.name == "kerno-redis" {
+                "Valkey 9.2.1"
+            } else {
+                "Redis 8.12.0"
+            };
+            let status = app.status_bar(cx);
+            for said in ["db0", server, "read-only preview"] {
+                assert!(status.contains(&said.to_string()), "{name}: {status:?}");
+            }
+            drop(tab);
+        }
+    }
+}
+
+/// The plan's R2 list: database 0's keys grouped by prefix (`cache:`,
+/// `user:`, `app:`, `queue:`, `kerno:`, `big:`), read by `SCAN` pages of
+/// 1,000 found keys with "Load more", until every key is seen once: as many
+/// as `DBSIZE` says. Seen failing: each page read at the same cursor (the
+/// scan never ends); "Load more" stopping after one page (a pattern few
+/// keys match: 1 seen, not done).
+#[gpui_kit::test]
+fn keys_are_grouped_by_prefix_and_loaded_by_pages(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        wait_scan(&app, cx, 0, name);
+        let rows = labels(&app, cx);
+        assert!(
+            rows.iter().any(|row| row.ends_with("keys seen so far")),
+            "{name}: {rows:?}"
+        );
+        let total = match &on_redis(&target, 0, vec![vec![b"DBSIZE"]])[0] {
+            RespValue::Int(total) => *total as usize,
+            other => panic!("{other:?}"),
+        };
+        let mut rounds = 1;
+        while !with_tree(&app, cx, |tree| tree.database(0).unwrap().scan.done) {
+            assert!(rounds <= 101, "{name}: more rounds than 1,000-key pages");
+            let before = with_tree(&app, cx, |tree| tree.database(0).unwrap().seen());
+            on_navigator(&app, cx, |navigator, id, _, cx| {
+                navigator.redis_load_more(id, 0, cx)
+            });
+            wait_scan(&app, cx, 0, name);
+            let after = with_tree(&app, cx, |tree| tree.database(0).unwrap().seen());
+            let done = with_tree(&app, cx, |tree| tree.database(0).unwrap().scan.done);
+            assert!(
+                after - before >= 1000 || done,
+                "{name}: {before} then {after}"
+            );
+            rounds += 1;
+        }
+        let seen = with_tree(&app, cx, |tree| tree.database(0).unwrap().seen());
+        assert_eq!(seen, total, "{name}: every key once");
+        let complete = format!(
+            "Scan complete: {} keys seen",
+            crate::redis::tree::thousands(total as u64)
+        );
+        assert!(labels(&app, cx).contains(&complete), "{name}");
+        let rows = app.tree(cx);
+        for group in ["cache:", "user:", "app:", "queue:", "kerno:", "big:"] {
+            assert!(
+                with_tree(&app, cx, |tree| tree
+                    .group_count(0, group.as_bytes())
+                    .is_some()),
+                "{name}: {group} in {rows:?}"
+            );
+            assert!(rows.contains(&format!("  {group}")), "{name}: {rows:?}");
+        }
+        assert_eq!(
+            with_tree(&app, cx, |tree| tree.group_count(0, b"big:")),
+            Some(5),
+            "{name}: big:string, :list, :hash, :set, :zset"
+        );
+        let cache = with_tree(&app, cx, |tree| tree.group_count(0, b"cache:session:"));
+        assert!(
+            cache.is_some_and(|count| count >= 20_000),
+            "{name}: {cache:?}"
+        );
+        // Another separator in Settings groups the same keys again.
+        app.step(cx, |_, cx| {
+            AppState::update_settings(cx, |settings| settings.redis_separator = "_".into())
+        });
+        let regrouped = with_tree(&app, cx, |tree| {
+            (
+                tree.group_count(0, b"cache:"),
+                tree.database(0).unwrap().seen(),
+            )
+        });
+        assert_eq!(regrouped, (None, total), "{name}");
+        // A pattern few keys match: one "Load more" reads on through the
+        // pages it leaves empty, to the scan's end.
+        on_navigator(&app, cx, |navigator, id, _, cx| {
+            let filter = KeyFilter {
+                text: "kerno:*".into(),
+                pattern: true,
+            };
+            navigator.redis_set_key_filter(id, 0, Some(filter), cx)
+        });
+        wait_scan(&app, cx, 0, name);
+        let (done, seen) = with_tree(&app, cx, |tree| {
+            let db = tree.database(0).unwrap();
+            (db.scan.done, db.seen())
+        });
+        assert!(
+            done && (23..1000).contains(&seen),
+            "{name}: {seen} seen, done {done}"
+        );
+    }
+}
+
+/// The plan's R2 list: the filter finds a key whose name holds glob
+/// characters as written (escaped), the "pattern" toggle reads them as a
+/// glob. Seen failing: the text sent unescaped (both keys found).
+#[gpui_kit::test]
+fn the_filter_finds_a_key_with_glob_characters(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let starred: &'static [u8] = b"kerno_test:star*[x]?";
+        let other: &'static [u8] = b"kerno_test:starXXxY";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![starred, other],
+        };
+        on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![vec![b"SET", starred, b"1"], vec![b"SET", other, b"2"]],
+        );
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let db = REDIS_SCRATCH_DB;
+        for (text, pattern, found) in [
+            ("star*[x]?", false, vec![starred]),
+            ("kerno_test:star*", true, vec![starred, other]),
+        ] {
+            on_navigator(&app, cx, |navigator, id, _, cx| {
+                let filter = KeyFilter {
+                    text: text.into(),
+                    pattern,
+                };
+                navigator.redis_set_key_filter(id, db, Some(filter), cx)
+            });
+            wait_scan(&app, cx, db, name);
+            while !with_tree(&app, cx, |tree| tree.database(db).unwrap().scan.done) {
+                on_navigator(&app, cx, |navigator, id, _, cx| {
+                    navigator.redis_load_more(id, db, cx)
+                });
+                wait_scan(&app, cx, db, name);
+            }
+            for key in [starred, other] {
+                assert_eq!(
+                    with_tree(&app, cx, |tree| tree.key(db, key).is_some()),
+                    found.contains(&key),
+                    "{name}: {text} (pattern {pattern}): {}",
+                    String::from_utf8_lossy(key)
+                );
+            }
+            let rows = labels(&app, cx);
+            let line = if pattern {
+                format!("Keys matching the pattern {text}")
+            } else {
+                format!("Keys containing “{text}”")
+            };
+            assert!(rows.contains(&line), "{name}: {rows:?}");
+        }
+    }
+}
+
+/// The plan's R2 list: the seed's key whose name holds spaces, a line feed
+/// and two bytes that are not UTF-8 is shown escaped, opened by its exact
+/// bytes, and its value shows; "Copy name for redis-cli" is read back by
+/// `redis-cli`'s splitting as the same bytes. Seen failing: the key's name
+/// shown lossily (a replacement character in the title).
+#[gpui_kit::test]
+fn the_odd_key_opens_and_its_value_shows(cx: &mut TestAppContext) {
+    let odd: &[u8] = b"kerno:odd name with spaces\nand a newline \xff\xfe";
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        on_navigator(&app, cx, |navigator, id, _, cx| {
+            let filter = KeyFilter {
+                text: "odd name".into(),
+                pattern: false,
+            };
+            navigator.redis_set_key_filter(id, 0, Some(filter), cx)
+        });
+        app.wait_until(cx, "the odd key", |app, cx| {
+            with_tree(app, cx, |tree| tree.key(0, odd).is_some())
+        });
+        app.toggle(cx, &["db0", "kerno:"]);
+        let shown = "odd name with spaces\\nand a newline \\xff\\xfe";
+        let row = app.tree_row(cx, &["db0", "kerno:", shown]);
+        // A double click opens it, by its bytes.
+        app.step(cx, |window, cx| {
+            window.within("navigator").double_click(("node", row), cx)
+        });
+        let tab = app.wait_tab(cx);
+        wait_key(&app, cx, &tab, name);
+        let title = cx.update(|cx| tab.read(cx).title().to_string());
+        assert_eq!(title, KeyName(odd.to_vec()).display(), "{name}");
+        assert!(!title.contains('\u{fffd}'), "{name}: {title}");
+        match body(cx, &tab) {
+            Body::String { bytes, .. } => {
+                assert_eq!(bytes, b"a key whose name is not UTF-8", "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let shown = cx.update(|cx| tab.read(cx).shown_text(cx));
+        assert_eq!(shown, "a key whose name is not UTF-8", "{name}");
+        // Its redis-cli name reads back as its bytes.
+        let quoted = kerno_core::keyvalue::cli_quote(odd);
+        assert_eq!(
+            cli_split(&format!("GET {quoted}")).unwrap()[1],
+            odd,
+            "{name}"
+        );
+    }
+}
+
+impl Fixture {
+    /// The key tab that became active.
+    fn wait_tab(&self, cx: &mut TestAppContext) -> Entity<KeyTab> {
+        self.wait_until(cx, "a key tab", |app, cx| {
+            cx.update(|cx| !app.workspace.read(cx).redis_key_tabs().is_empty())
+        });
+        cx.update(|cx| {
+            self.workspace
+                .read(cx)
+                .redis_key_tabs()
+                .last()
+                .cloned()
+                .unwrap()
+        })
+    }
+}
+
+use kerno_core::keyvalue::KeyName;
+
+/// A string of 1 MiB read 64 KiB at a time: its first and its last page,
+/// never the whole value. Seen failing: `STRING_PAGE` doubled (a first page
+/// of 131,072 bytes).
+#[gpui_kit::test]
+fn a_long_string_is_read_by_pages(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, 0, b"big:string");
+        let header = cx.update(|cx| tab.read(cx).header.clone().unwrap());
+        assert_eq!(
+            (header.kind.clone(), header.length),
+            (KeyKind::String, Some(1_048_576))
+        );
+        let Body::String { offset, bytes } = body(cx, &tab) else {
+            panic!("{name}: not a string");
+        };
+        assert_eq!((offset, bytes.len()), (0, 65_536), "{name}");
+        assert!(bytes.starts_with(b"0123456789abcdef"), "{name}");
+        go(&app, cx, &tab, Move::Last);
+        let Body::String { offset, bytes } = body(cx, &tab) else {
+            panic!("{name}: not a string");
+        };
+        assert_eq!((offset, bytes.len()), (983_040, 65_536), "{name}");
+        let place = cx.update(|cx| tab.read(cx).place.clone());
+        assert_eq!(place.start, 983_040, "{name}");
+        assert!(
+            paints(&app, cx, "Bytes 983,041–1,048,576 of 1,048,576"),
+            "{name}"
+        );
+        // The page goes to the value viewer, whole.
+        assert!(!cx.update(|cx| tab.read(cx).can(Move::Next)), "{name}");
+        let commands = cx.update(|cx| tab.read(cx).why_no_commands());
+        assert!(
+            commands.is_some_and(|why| why.contains("only part")),
+            "{name}"
+        );
+    }
+}
+
+/// A hash by `HSCAN` pages of about 1,000 fields: the first page, then
+/// every page to the end, a million fields in all, never held at once. Seen
+/// failing: Next read at the page's own cursor (the same page again).
+#[gpui_kit::test]
+fn a_large_hash_is_read_by_cursor_pages(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, 0, b"big:hash");
+        let first = pairs(&body(cx, &tab));
+        assert!(
+            (900..=1100).contains(&first.len()),
+            "{name}: {}",
+            first.len()
+        );
+        assert!(first.iter().all(|(field, value)| {
+            field.strip_prefix(b"field-") == value.strip_prefix(b"value-")
+        }));
+        let mut fields: std::collections::HashSet<Vec<u8>> =
+            first.into_iter().map(|(field, _)| field).collect();
+        let mut pages = 1;
+        while cx.update(|cx| tab.read(cx).can(Move::Next)) {
+            go(&app, cx, &tab, Move::Next);
+            let page = pairs(&body(cx, &tab));
+            assert!(page.len() <= 1100, "{name}: {}", page.len());
+            fields.extend(page.into_iter().map(|(field, _)| field));
+            pages += 1;
+            assert!(pages <= 1100, "{name}: no end");
+        }
+        assert_eq!(fields.len(), 1_000_000, "{name}");
+        // Previous goes back by the cursors kept.
+        go(&app, cx, &tab, Move::Previous);
+        assert!(cx.update(|cx| tab.read(cx).can(Move::Next)), "{name}");
+    }
+}
+
+/// The plan's R2 list: `big:list` by index pages of 1,000 (sketch C): its
+/// first page from `item-1`, its last ending with element 1,000,000 =
+/// `item-1000000`. Seen failing: Last read from the length itself (an empty
+/// page).
+#[gpui_kit::test]
+fn a_large_list_is_read_by_index_pages(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, 0, b"big:list");
+        let first = items(&body(cx, &tab));
+        assert_eq!(
+            (first.len(), first[0].as_slice()),
+            (1000, &b"item-1"[..]),
+            "{name}"
+        );
+        go(&app, cx, &tab, Move::Last);
+        let last = items(&body(cx, &tab));
+        assert_eq!(last.len(), 1000, "{name}");
+        assert_eq!(last.last().unwrap(), b"item-1000000", "{name}");
+        assert!(
+            paints(&app, cx, "Items 999,001–1,000,000 of 1,000,000"),
+            "{name}"
+        );
+        go(&app, cx, &tab, Move::Previous);
+        assert_eq!(items(&body(cx, &tab))[0], b"item-998001", "{name}");
+    }
+}
+
+/// A set by `SSCAN` pages, a member seen on an earlier page shown once; a
+/// sorted set by rank with its scores (`inf` as the server writes it). Seen
+/// failing (hanging, ended by the run's bound): Next read at the page's own
+/// cursor; the sorted set's Last from the length was in the same run and
+/// not seen alone.
+#[gpui_kit::test]
+fn sets_and_sorted_sets_are_read_by_pages(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let set = open_key(&app, cx, 0, b"big:set");
+        let mut members = items(&body(cx, &set)).len();
+        while cx.update(|cx| set.read(cx).can(Move::Next)) {
+            go(&app, cx, &set, Move::Next);
+            members += items(&body(cx, &set)).len();
+        }
+        assert_eq!(members, 100_000, "{name}: each member once");
+        let zset = open_key(&app, cx, 0, b"big:zset");
+        let first = pairs(&body(cx, &zset));
+        assert_eq!(first[0], (b"player-1".to_vec(), b"0.5".to_vec()), "{name}");
+        go(&app, cx, &zset, Move::Last);
+        let last = pairs(&body(cx, &zset));
+        assert_eq!(
+            last.last().unwrap(),
+            &(b"player-100000".to_vec(), b"50000".to_vec()),
+            "{name}"
+        );
+        let leaders = open_key(&app, cx, 0, b"kerno:zset:leaderboard");
+        let ranks = pairs(&body(cx, &leaders));
+        assert_eq!(ranks[0], (b"floor".to_vec(), b"-inf".to_vec()), "{name}");
+        assert_eq!(
+            ranks.last().unwrap(),
+            &(b"ceiling".to_vec(), b"inf".to_vec()),
+            "{name}"
+        );
+    }
+}
+
+/// The plan's R2 list: a stream newest first (sketch C): its newest id
+/// `1764369010000-0`, older pages back to the first entry, and its
+/// consumer groups with their pending counts, read only. Seen failing: Next
+/// allowed until a short page (an empty eleventh page).
+#[gpui_kit::test]
+fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, 0, b"kerno:stream:orders");
+        let Body::Entries { entries, groups } = body(cx, &tab) else {
+            panic!("{name}: not a stream");
+        };
+        assert_eq!(entries[0].0, "1764369010000-0", "{name}");
+        assert_eq!(entries.len(), 1000, "{name}");
+        let pending: Vec<(String, i64)> =
+            groups.iter().map(|g| (g.name.clone(), g.pending)).collect();
+        assert_eq!(
+            pending,
+            [("billing".to_string(), 3), ("mailer".to_string(), 3)],
+            "{name}"
+        );
+        let line = cx.update(|cx| tab.read(cx).groups_line()).unwrap();
+        assert!(
+            line.starts_with("Consumer groups: billing (pending 3"),
+            "{name}: {line}"
+        );
+        let mut oldest = entries.last().unwrap().0.clone();
+        let mut pages = 1;
+        while cx.update(|cx| tab.read(cx).can(Move::Next)) {
+            go(&app, cx, &tab, Move::Next);
+            let Body::Entries { entries, .. } = body(cx, &tab) else {
+                panic!("{name}");
+            };
+            assert!(
+                entries[0].0 < oldest,
+                "{name}: {} after {oldest}",
+                entries[0].0
+            );
+            oldest = entries.last().unwrap().0.clone();
+            pages += 1;
+        }
+        assert_eq!((pages, oldest.as_str()), (10, "1764369000001-0"), "{name}");
+    }
+}
+
+/// Redis 8's module types shown as the server's `TYPE` says, each read when
+/// its read is one by the server's table (JSON, Bloom, TimeSeries), the
+/// vector set not (its reads update it); a HyperLogLog's count is not read
+/// (`PFCOUNT` writes). Seen failing: the module reads not checked against
+/// the table first (VCARD refused by the reader: the tab fails).
+#[gpui_kit::test]
+fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let hll = open_key(&app, cx, 0, b"kerno:hll:visitors");
+        assert_eq!(body(cx, &hll), Body::Hll, "{name}");
+        assert!(paints(&app, cx, "Its count is not read"), "{name}");
+        if target.name != "kerno-redis8" {
+            continue;
+        }
+        let json = open_key(&app, cx, 0, b"kerno:json:user");
+        match body(cx, &json) {
+            Body::Other(Ok(text)) => assert!(text.contains("\"city\": \"Paris\""), "{text}"),
+            other => panic!("{name}: {other:?}"),
+        }
+        let bloom = open_key(&app, cx, 0, b"kerno:bloom:seen");
+        assert!(matches!(body(cx, &bloom), Body::Other(Ok(text)) if text.contains("Capacity")));
+        let ts = open_key(&app, cx, 0, b"kerno:ts:temperature");
+        assert!(
+            matches!(body(cx, &ts), Body::Other(Ok(text)) if text.contains("1764369000000\t21.5"))
+        );
+        let vset = open_key(&app, cx, 0, b"kerno:vset:items");
+        match body(cx, &vset) {
+            Body::Other(Err(why)) => assert!(why.contains("updates the key"), "{why}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// A key's TTL counts down in its tab; once it expired the tab says so in
+/// plain words, and a key deleted under it says the same at Refresh.
+/// Seen failing: the countdown not ticking (no "gone").
+#[gpui_kit::test]
+fn a_key_that_expires_says_it_is_gone(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let short: &'static [u8] = b"kerno_test:short";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![short],
+        };
+        on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![vec![b"SET", short, b"soon", b"PX", b"2500"]],
+        );
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, short);
+        assert!(paints(&app, cx, "expires in"), "{name}");
+        // The key expires on the server; the tab's ticker runs on the test
+        // clock, moved by hand.
+        std::thread::sleep(Duration::from_millis(2600));
+        app.wait_until(cx, "the expiry", |_, cx| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.update(|cx| tab.read(cx).state == State::Gone)
+        });
+        assert!(paints(&app, cx, "no longer exists"), "{name}");
+        // Deleted, then refreshed.
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"SET", short, b"x"]]);
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| tab.refresh(window, cx))
+        });
+        wait_key(&app, cx, &tab, name);
+        assert_eq!(cx.update(|cx| tab.read(cx).state.clone()), State::Ready);
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"DEL", short]]);
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| tab.refresh(window, cx))
+        });
+        wait_key(&app, cx, &tab, name);
+        assert_eq!(cx.update(|cx| tab.read(cx).state.clone()), State::Gone);
+    }
+}
+
+/// Copy as text, JSON, and the redis-cli commands that recreate a key (only
+/// when the whole key is on its page): a small hash with an odd field is
+/// read back by redis-cli's splitting as `HSET` and its fields. Seen
+/// failing: the commands built from the shown text (the odd field's bytes
+/// lost).
+#[gpui_kit::test]
+fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let small: &'static [u8] = b"kerno_test:copy";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![small],
+        };
+        on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![vec![b"HSET", small, b"a b", b"1", b"odd\xff", b"say \"x\""]],
+        );
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, small);
+        let (text, json, commands) = cx.update(|cx| {
+            let tab = tab.read(cx);
+            (tab.page_text(), tab.page_json(), tab.page_commands())
+        });
+        assert!(text.contains("a b\t1"), "{name}: {text}");
+        assert!(json.contains("\"a b\": \"1\""), "{name}: {json}");
+        let commands = commands.expect("a key on one page");
+        let mut args = cli_split(&commands).unwrap();
+        assert_eq!(args.remove(0), b"HSET", "{name}");
+        assert_eq!(args.remove(0), small, "{name}");
+        let mut fields: Vec<(Vec<u8>, Vec<u8>)> = args
+            .chunks(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                (b"a b".to_vec(), b"1".to_vec()),
+                (b"odd\xff".to_vec(), b"say \"x\"".to_vec())
+            ],
+            "{name}"
+        );
+    }
+}
+
+/// Reads only, by construction: every command the preview sent in the
+/// tests of this file, on both servers (a whole browsing session: the
+/// databases, scans with and without a filter, every type's pages, the
+/// module reads), is a read or a connection-local command by each server's
+/// own table on a read-only connection, and its fixed reads are the two
+/// it allows. This test browses too, so that it holds alone. Seen failing:
+/// `Reader::check` letting every command pass and the forced read-only
+/// session off, with a `TOUCH` added to the key tab ("TOUCH big:string is
+/// Refused").
+#[gpui_kit::test]
+fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
+    use crate::redis::record::{self, Sent};
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        wait_scan(&app, cx, 0, name);
+        on_navigator(&app, cx, |navigator, id, _, cx| {
+            navigator.redis_load_more(id, 0, cx)
+        });
+        wait_scan(&app, cx, 0, name);
+        on_navigator(&app, cx, |navigator, id, _, cx| {
+            let filter = KeyFilter {
+                text: "kerno:*".into(),
+                pattern: true,
+            };
+            navigator.redis_set_key_filter(id, 0, Some(filter), cx)
+        });
+        wait_scan(&app, cx, 0, name);
+        for key in [
+            &b"big:string"[..],
+            b"big:hash",
+            b"big:list",
+            b"big:set",
+            b"big:zset",
+            b"kerno:stream:orders",
+            b"kerno:hll:visitors",
+            b"kerno:json:user",
+            b"kerno:vset:items",
+        ] {
+            let tab = open_key(&app, cx, 0, key);
+            for to in [Move::Next, Move::Last, Move::Previous, Move::First] {
+                if cx.update(|cx| tab.read(cx).can(to)) {
+                    go(&app, cx, &tab, to);
+                }
+            }
+        }
+        // Each server's own table judges what was sent to it.
+        let server = if name == "kerno-redis" {
+            "Valkey"
+        } else {
+            "Redis"
+        };
+        let table = {
+            use kerno_core::Driver as _;
+            let params = target.params.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let session = kerno_redis::RedisDriver.connect(&params).await.unwrap();
+                        let table = session.key_value().unwrap().commands().clone();
+                        session.close().await;
+                        table
+                    })
+            })
+            .join()
+            .unwrap()
+        };
+        let sent = record::all();
+        assert!(sent.len() > 50, "{name}: {} sent", sent.len());
+        for sent in sent {
+            match sent {
+                Sent::Command(to, _) | Sent::Admin(to, _) if to != server => {}
+                Sent::Command(_, args) => {
+                    let class = table.classify(&args, true);
+                    assert!(
+                        matches!(class, CommandClass::Read | CommandClass::ConnectionLocal),
+                        "{name}: {} is {class:?}",
+                        kerno_core::keyvalue::cli_line(&args)
+                    );
+                }
+                Sent::Admin(_, read) => {
+                    assert!(crate::redis::allowed_admin(&read), "{name}: {read:?}")
+                }
+            }
+        }
+    }
+}
+
+/// Every SQL surface is hidden for a Redis connection, and each still
+/// shows for a PostgreSQL one (the regression a shared path would cause):
+/// the connection's menu (SQL editor, scripts, tools, MCP block), the
+/// toolbar, the palette, the status bar's Administration; Cmd+T opens no
+/// query tab and says why; Open table and the administration refuse in
+/// words; a query tab cannot be switched onto it. Seen failing:
+/// `without_sql` returning the entries as they are.
+#[gpui_kit::test]
+fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
+    use crate::sidebar::{Entry, SidebarAction};
+    use crate::workspace::toolbar::{Item, hidden_for};
+    fn has_sql(entries: &[Entry]) -> bool {
+        entries.iter().any(|entry| match entry {
+            Entry::Item(action, _) => matches!(
+                action,
+                SidebarAction::NewSqlEditor | SidebarAction::CopyMcpConfig | SidebarAction::Tool(_)
+            ),
+            Entry::Submenu(label, items) => {
+                label.as_ref() == crate::sidebar::TOOLS
+                    || label.as_ref() == crate::sidebar::SCRIPTS
+                    || has_sql(items)
+            }
+            _ => false,
+        })
+    }
+    let palette = |redis: bool| -> Vec<&'static str> {
+        crate::workspace::palette_groups_for("", &[], redis)
+            .into_iter()
+            .flat_map(|(_, commands)| commands)
+            .map(|command| command.id)
+            .collect()
+    };
+    for id in [
+        "new_query_tab",
+        "quick_open",
+        "open_admin",
+        "backup_database",
+        "view_diagram",
+    ] {
+        assert!(palette(false).contains(&id), "{id}");
+        assert!(!palette(true).contains(&id), "{id}");
+    }
+    assert!(palette(true).contains(&"refresh_object") && palette(true).contains(&"new_connection"));
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let id = id_of(&app, cx);
+        let sidebar = cx.update(|cx| app.workspace.read(cx).sidebar());
+        let menu = cx.update(|cx| {
+            sidebar
+                .read(cx)
+                .menu_of(&Subject::Connection(id.clone()), cx)
+        });
+        assert!(!has_sql(&menu), "{name}: {menu:?}");
+        assert!(
+            !menu
+                .windows(2)
+                .any(|pair| matches!(pair, [Entry::Separator, Entry::Separator])),
+            "{name}"
+        );
+        app.click(cx, ("connection", 0usize));
+        let facts = cx.update(|cx| app.workspace.read(cx).toolbar_facts(cx));
+        assert!(facts.redis, "{name}");
+        for item in [
+            Item::NewEditor,
+            Item::Commit,
+            Item::Dashboard,
+            Item::Tools,
+            Item::Search,
+        ] {
+            assert!(hidden_for(item, facts), "{name}: {item:?}");
+            assert!(!app.has(cx, item.element_id()), "{name}: {item:?} drawn");
+        }
+        assert!(app.has(cx, Item::Connect.element_id()), "{name}");
+        let tabs = app.titles(cx).len();
+        let said = notification_count(&app, cx);
+        app.press(cx, &["secondary-t"]);
+        assert_eq!(app.titles(cx).len(), tabs, "{name}: a query tab opened");
+        assert_eq!(
+            notification_count(&app, cx),
+            said + 1,
+            "{name}: no SQL editor, said"
+        );
+        app.press(cx, &["secondary-p"]);
+        assert_eq!(
+            notification_count(&app, cx),
+            said + 2,
+            "{name}: no tables, said"
+        );
+        // A key tab's status bar has no SQL administration.
+        let _tab = open_key(&app, cx, 0, b"kerno:seed_done");
+        let facts = cx.update(|cx| app.workspace.read(cx).status_facts_for_tests(cx));
+        let entries = crate::tabs::status_menu(crate::tabs::StatusItem::Connection, "", &facts);
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry,
+                crate::tabs::Entry::Item(crate::tabs::TabAction::Administration, _)
+            )),
+            "{name}"
+        );
+        // A query tab cannot be moved onto it.
+        app.step(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.open_query("Query".into(), "", None, window, cx)
+            })
+        });
+        let choices = cx.update(|cx| {
+            app.workspace
+                .read(cx)
+                .active_query_tab()
+                .map(|tab| tab.read(cx).choices(cx).connections)
+        });
+        assert!(
+            choices.is_some_and(|choices| choices.iter().all(|(choice, _, _)| *choice != id)),
+            "{name}"
+        );
+    }
+    // PostgreSQL keeps them all.
+    if testing::available(Engine::Postgres) {
+        let app = connected(cx, Engine::Postgres);
+        let id = id_of(&app, cx);
+        let sidebar = cx.update(|cx| app.workspace.read(cx).sidebar());
+        let menu = cx.update(|cx| sidebar.read(cx).menu_of(&Subject::Connection(id), cx));
+        assert!(has_sql(&menu), "{menu:?}");
+        app.click(cx, ("connection", 0usize));
+        let facts = cx.update(|cx| app.workspace.read(cx).toolbar_facts(cx));
+        assert!(!facts.redis && !hidden_for(Item::NewEditor, facts));
+        let tabs = app.titles(cx).len();
+        app.press(cx, &["secondary-t"]);
+        assert_eq!(app.titles(cx).len(), tabs + 1);
+    }
+}
+
+/// The dialog: the Redis card says Preview and "Redis and Valkey" (and is
+/// found by typing "valkey"); a URL fills the fields; the user may be left
+/// empty; the read-only and TLS words say what this preview and Redis's
+/// TLS are; the test names the server; saving connects it. Seen failing:
+/// the card's subtitle left out of the engine filter (no card for
+/// "valkey").
+#[gpui_kit::test]
+fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = open(cx, memory_storage());
+        app.press(cx, &["secondary-n"]);
+        assert!(app.has(cx, "engine-preview-redis"), "{name}");
+        app.click(cx, "engine-filter");
+        app.type_text(cx, "valkey");
+        assert!(
+            app.has(cx, "engine-redis"),
+            "{name}: the card found by Valkey"
+        );
+        assert!(
+            !app.has(cx, "engine-postgres"),
+            "{name}: the filter applies"
+        );
+        app.click(cx, "engine-redis");
+        assert!(app.has(cx, "engine-subtitle-redis"), "{name}");
+        assert!(paints(&app, cx, "Redis and Valkey"), "{name}");
+        assert!(
+            !app.has(cx, "conn-database-load"),
+            "{name}: no database list"
+        );
+        app.click(cx, "conn-url");
+        let url = format!(
+            "redis://:{}@127.0.0.1:{}/2",
+            testing::DB_PASSWORD,
+            target.params.port
+        );
+        app.type_text(cx, &url);
+        app.click(cx, "conn-url-apply");
+        assert!(app.has(cx, "conn-redis-read-only"), "{name}");
+        assert!(
+            paints(&app, cx, "nothing in this version of Kerno writes"),
+            "{name}"
+        );
+        app.click_label(cx, "SSL / TLS");
+        app.click_label(cx, "prefer");
+        assert!(
+            paints(&app, cx, "cannot turn a plain connection into TLS"),
+            "{name}"
+        );
+        app.click_label(cx, "disable");
+        app.click_label(cx, "General");
+        // The `default` user, logged in by its password alone.
+        app.click(cx, "conn-test");
+        app.wait_until(cx, "the test", |app, cx| {
+            assert!(!app.has(cx, "conn-test-failed"), "{name}: the test failed");
+            app.has(cx, "conn-test-passed")
+        });
+        let server = if name == "kerno-redis" {
+            "Valkey 9.2.1"
+        } else {
+            "Redis 8.12.0"
+        };
+        assert!(paints(&app, cx, server), "{name}");
+        app.click(cx, "conn-save-connect");
+        app.wait_until(cx, "the connection", |app, cx| {
+            let listed = cx.update(|cx| !app.connections.read(cx).saved().is_empty());
+            listed && matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        let stored = app.first_stored();
+        assert_eq!(
+            (
+                stored.engine,
+                stored.user.as_str(),
+                stored.database.as_deref()
+            ),
+            (Engine::Redis, "", Some("2")),
+            "{name}"
+        );
+        app.wait_until(cx, "db2 read", |app, cx| {
+            with_tree(app, cx, |tree| {
+                tree.database(2).is_some_and(|db| db.seen() > 0)
+            })
+        });
+    }
+}
+
+/// A key tab whose connection was closed says so in plain words, with the
+/// way back; reconnected, Refresh reads it again. Seen failing: with a
+/// `TOUCH` added to the key tab (refused); no mutation of its own.
+#[gpui_kit::test]
+fn a_closed_connection_is_said_with_the_way_back(cx: &mut TestAppContext) {
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, 0, b"kerno:seed_done");
+        let id = id_of(&app, cx);
+        app.step(cx, |_, cx| {
+            app.connections
+                .update(cx, |connections, cx| connections.disconnect(&id, cx))
+        });
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| tab.refresh(window, cx))
+        });
+        let state = cx.update(|cx| tab.read(cx).state.clone());
+        assert!(
+            matches!(&state, State::Failed(why) if why.contains("connect it")),
+            "{name}: {state:?}"
+        );
+        app.step(cx, |_, cx| {
+            app.connections
+                .update(cx, |connections, cx| connections.connect(&id, cx))
+        });
+        app.wait_until(cx, "the connection", |app, cx| {
+            matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| tab.refresh(window, cx))
+        });
+        wait_key(&app, cx, &tab, name);
+    }
+}
+
+/// `kerno <url>` with Redis's schemes: a `valkeys://` URL opens an unsaved
+/// connection with an empty user (the server's `default`) and a checked
+/// certificate; a `redis://` URL handed to a running instance through its
+/// socket opens there, connects with the password alone, and its database
+/// is browsed. Unix only: on Windows the password does not cross the pipe.
+/// Seen failing: `rediss://` and `valkeys://` asking for no TLS.
+#[gpui_kit::test]
+fn a_redis_url_opens_in_kerno_and_in_a_running_instance(cx: &mut TestAppContext) {
+    if cfg!(windows) {
+        return;
+    }
+    use kerno_core::instance;
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = open(cx, memory_storage());
+        let tls = format!("valkeys://127.0.0.1:{}/0", target.params.port);
+        let parsed = kerno_core::config::parse_connection_url(&tls).unwrap();
+        let (workspace, connections) = (app.workspace.clone(), app.connections.clone());
+        app.step(cx, |window, cx| {
+            crate::open_url::open(&workspace, &connections, &parsed, window, cx)
+        });
+        let first = cx.update(|cx| app.connections.read(cx).saved()[0].clone());
+        assert_eq!(first.config.engine, Engine::Redis, "{name}");
+        assert_eq!(first.config.user, "", "{name}");
+        assert_eq!(first.config.tls.mode, TlsMode::VerifyFull, "{name}");
+        assert!(cx.update(|cx| app.connections.read(cx).is_unsaved(&first.id)));
+
+        let socket = instance::socket_path(app._data_dir.path()).unwrap();
+        let listener = instance::listen(&socket).unwrap().expect("nobody listens");
+        app.step(cx, |window, cx| {
+            crate::open_url::listen(listener, &workspace, &connections, window, cx)
+        });
+        let plain = format!(
+            "redis://:{}@127.0.0.1:{}/2",
+            testing::DB_PASSWORD,
+            target.params.port
+        );
+        let windows = cx.update(|cx| cx.windows().len());
+        instance::send(&socket, &plain).unwrap();
+        app.wait_until(cx, "the second URL", |app, cx| {
+            cx.update(|cx| app.connections.read(cx).saved().len() == 2)
+        });
+        app.wait_until(cx, "its connection", |app, cx| {
+            let status = app.status(cx, 1);
+            assert!(
+                !matches!(status, Status::Failed { .. }),
+                "{name}: {status:?}"
+            );
+            matches!(status, Status::Connected { .. })
+        });
+        let (id, navigator) = (
+            cx.update(|cx| app.connections.read(cx).saved()[1].id.clone()),
+            navigator_of(&app, cx),
+        );
+        app.wait_until(cx, "db2 read", |_, cx| {
+            cx.update(|cx| {
+                navigator
+                    .read(cx)
+                    .redis_tree(&id)
+                    .and_then(|tree| tree.database(2))
+                    .is_some_and(|db| db.seen() > 0)
+            })
+        });
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            windows,
+            "{name}: the same window"
+        );
+    }
+}
+
+/// The pickers of a SQL connection (a schema or data compare's two sides, a
+/// script run on several connections) never offer a Redis one, and still
+/// offer a SQL one: no server needed, they list what is saved. Seen
+/// failing: the compare's list without its `is_sql` filter.
+#[gpui_kit::test]
+fn the_sql_pickers_never_offer_a_redis_connection(cx: &mut TestAppContext) {
+    let storage = memory_storage();
+    storage
+        .save_connection(None, &testing::config(Engine::Postgres))
+        .unwrap();
+    let redis = ConnectionConfig {
+        name: "cache".into(),
+        host: "127.0.0.1".into(),
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    storage.save_connection(None, &redis).unwrap();
+    let app = open(cx, storage);
+    let (connections, workspace) = (app.connections.clone(), app.workspace.downgrade());
+    app.step(cx, |window, cx| {
+        crate::compare_dialog::open(connections.clone(), workspace.clone(), None, window, cx)
+    });
+    // Rows are numbered side * 1000 + the connection's place in the list.
+    for side in [0usize, 1000] {
+        assert!(app.has(cx, ("compare-connection", side)), "PostgreSQL");
+        assert!(!app.has(cx, ("compare-connection", side + 1)), "Redis");
+    }
+    app.press(cx, &["escape"]);
+    app.step(cx, |window, cx| {
+        crate::data_compare_dialog::open(connections.clone(), workspace.clone(), None, window, cx)
+    });
+    for side in [0usize, 1000] {
+        assert!(app.has(cx, ("data-compare-connection", side)), "PostgreSQL");
+        assert!(!app.has(cx, ("data-compare-connection", side + 1)), "Redis");
+    }
+    app.press(cx, &["escape"]);
+    app.press(cx, &["secondary-t"]);
+    let tab = app.tab(cx);
+    let workspace = app.workspace.clone();
+    app.step(cx, |window, cx| {
+        crate::multi_run::open(&workspace, &tab, connections.clone(), window, cx)
+    });
+    assert!(app.has(cx, ("multi-connection", 0usize)), "PostgreSQL");
+    assert!(!app.has(cx, ("multi-connection", 1usize)), "Redis");
+}

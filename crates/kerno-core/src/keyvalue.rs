@@ -835,9 +835,170 @@ impl AdminRead {
     }
 }
 
+/// One argument as `redis-cli` reads it back as the same bytes: as it is
+/// when it is a plain word (letters, digits, `_ : . - / @ +`), else in
+/// double quotes with `\\`, `\"`, `\n`, `\r`, `\t`, `\a`, `\b` and `\xHH`
+/// for any other byte that is not printable ASCII (as the server's own
+/// `sdscatrepr`). For a text to copy, never to send: Kerno sends arguments.
+pub fn cli_quote(arg: &[u8]) -> String {
+    let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"_:.-/@+".contains(byte);
+    if !arg.is_empty() && arg.iter().all(plain) {
+        return String::from_utf8_lossy(arg).into_owned();
+    }
+    let mut quoted = String::from("\"");
+    for &byte in arg {
+        match byte {
+            b'\\' => quoted.push_str("\\\\"),
+            b'"' => quoted.push_str("\\\""),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b'\t' => quoted.push_str("\\t"),
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x20..=0x7e => quoted.push(char::from(byte)),
+            _ => quoted.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// A command as one `redis-cli` line, each argument [`cli_quote`]d.
+pub fn cli_line(args: &[Vec<u8>]) -> String {
+    args.iter()
+        .map(|arg| cli_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Splits one `redis-cli` line into its arguments as the server's
+/// `sdssplitargs` does: `"…"` with `\xHH` and the escapes of
+/// [`cli_quote`], `'…'` with `\'`, a quote that opens inside a word, and a
+/// closing quote that must end the argument. The reading of [`cli_quote`]
+/// (and of R3's console).
+pub fn cli_split(line: &str) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let bytes = line.as_bytes();
+    let mut args = Vec::new();
+    let mut at = 0;
+    loop {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at == bytes.len() {
+            return Ok(args);
+        }
+        let mut arg = Vec::new();
+        // 0: a plain word, b'"' or b'\'': inside those quotes.
+        let mut quote = 0u8;
+        loop {
+            let Some(&byte) = bytes.get(at) else {
+                if quote != 0 {
+                    return Err("a quote is not closed".into());
+                }
+                break;
+            };
+            match quote {
+                0 if byte.is_ascii_whitespace() => break,
+                0 if byte == b'"' || byte == b'\'' => quote = byte,
+                0 => arg.push(byte),
+                b'"' if byte == b'\\' && bytes.get(at + 1) == Some(&b'x') => {
+                    let hex = bytes.get(at + 2..at + 4).and_then(|hex| {
+                        u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+                    });
+                    match hex {
+                        Some(value) => {
+                            arg.push(value);
+                            at += 3;
+                        }
+                        // As the server: a `\x` without two hex digits is `x`.
+                        None => {
+                            arg.push(b'x');
+                            at += 1;
+                        }
+                    }
+                }
+                b'"' if byte == b'\\' && at + 1 < bytes.len() => {
+                    at += 1;
+                    arg.push(match bytes[at] {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'a' => 0x07,
+                        other => other,
+                    });
+                }
+                b'\'' if byte == b'\\' && bytes.get(at + 1) == Some(&b'\'') => {
+                    arg.push(b'\'');
+                    at += 1;
+                }
+                _ if byte == quote => {
+                    // The closing quote ends the argument.
+                    if bytes
+                        .get(at + 1)
+                        .is_some_and(|next| !next.is_ascii_whitespace())
+                    {
+                        return Err("a closing quote is followed by more than a space".into());
+                    }
+                    at += 1;
+                    break;
+                }
+                _ => arg.push(byte),
+            }
+            at += 1;
+        }
+        args.push(arg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The seed's odd key and every byte value, quoted for `redis-cli` and
+    /// read back as the server reads a line: the same bytes.
+    #[test]
+    fn a_quoted_argument_is_read_back_as_its_bytes() {
+        let odd = b"kerno:odd name with spaces\nand a newline \xff\xfe".to_vec();
+        let every: Vec<u8> = (0..=255).collect();
+        let words = [
+            odd.clone(),
+            every,
+            b"cache:session:9f2c".to_vec(),
+            Vec::new(),
+            b"say \"hi\" \\ 'x'".to_vec(),
+            "clé été".as_bytes().to_vec(),
+        ];
+        let line = cli_line(&[b"SET".to_vec(), odd.clone(), b"v".to_vec()]);
+        assert_eq!(
+            line,
+            "SET \"kerno:odd name with spaces\\nand a newline \\xff\\xfe\" v"
+        );
+        for word in &words {
+            let line = cli_line(&[b"GET".to_vec(), word.clone()]);
+            assert_eq!(
+                cli_split(&line).unwrap(),
+                vec![b"GET".to_vec(), word.clone()],
+                "{line}"
+            );
+        }
+        // The server's other ways of writing an argument.
+        assert_eq!(
+            cli_split("a'b c'd").unwrap_err(),
+            "a closing quote is followed by more than a space"
+        );
+        assert_eq!(
+            cli_split("x 'it\\'s' \"\\x4b\\xZZ\" a\"b c\"").unwrap(),
+            vec![
+                b"x".to_vec(),
+                b"it's".to_vec(),
+                b"KxZZ".to_vec(),
+                b"ab c".to_vec()
+            ]
+        );
+        assert!(cli_split("GET \"open").is_err());
+        assert_eq!(cli_split("  ").unwrap(), Vec::<Vec<u8>>::new());
+    }
 
     fn args(words: &[&str]) -> Vec<Vec<u8>> {
         words.iter().map(|w| w.as_bytes().to_vec()).collect()

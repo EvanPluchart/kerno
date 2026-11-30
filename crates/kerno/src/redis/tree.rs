@@ -1,0 +1,929 @@
+//! The key browser of a Redis or Valkey connection in the sidebar's tree
+//! (M13 sketch A), as plain data: the server's databases with their key
+//! counts, and under each the keys read so far by `SCAN` pages, grouped by
+//! prefix on a separator. The navigator runs the reads ([`super::Reader`])
+//! and gives the pages back; nothing here touches a server or the UI.
+//!
+//! A `SCAN` guarantees neither order nor uniqueness: keys are merged by
+//! name, and a count is always "seen so far", never a total the scan does
+//! not know. Key names are bytes: a row's id holds them in hex, its label
+//! shows them escaped when they are not printable UTF-8.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+
+use kerno_core::keyvalue::{KeyInfo, KeyKind, KeyName, RespValue};
+
+use crate::navigator::model::Item;
+
+/// Separates the segments of a row's local id (as the SQL tree's).
+const SEP: char = '\u{1f}';
+
+/// The number of databases listed when the server does not say (`CONFIG
+/// GET databases` needs `@admin`): the servers' default.
+pub const DEFAULT_DATABASES: u32 = 16;
+
+/// What the user asked the keys of a database to match.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyFilter {
+    /// As typed.
+    pub text: String,
+    /// The text is a glob (`*`, `?`, `[…]`) as `SCAN MATCH` reads it; else
+    /// a part of the name, found as written.
+    pub pattern: bool,
+}
+
+impl KeyFilter {
+    /// The `MATCH` pattern it sends: the text escaped and in `*…*` unless
+    /// it is a pattern.
+    pub fn pattern(&self) -> Vec<u8> {
+        if self.pattern {
+            return self.text.as_bytes().to_vec();
+        }
+        let mut pattern = b"*".to_vec();
+        pattern.extend(super::literal_pattern(self.text.as_bytes()));
+        pattern.push(b'*');
+        pattern
+    }
+
+    /// How the database's line says it.
+    pub fn shown(&self) -> String {
+        if self.pattern {
+            format!("Keys matching the pattern {}", self.text)
+        } else {
+            format!("Keys containing “{}”", self.text)
+        }
+    }
+}
+
+/// A key as the tree knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub kind: KeyKind,
+    /// Milliseconds left when it was read; `None`: it does not expire.
+    pub ttl_ms: Option<i64>,
+    /// When its TTL was read.
+    pub read: Instant,
+}
+
+/// A prefix group: what is below it.
+#[derive(Debug, Default)]
+struct Group {
+    groups: BTreeMap<Vec<u8>, Group>,
+    /// Full names of the keys directly in it.
+    keys: BTreeSet<Vec<u8>>,
+    /// Keys seen below it, at every depth.
+    count: usize,
+}
+
+/// A database's `SCAN` as far as it got.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// The next page's cursor.
+    pub cursor: u64,
+    /// The server said the scan is over (cursor 0 after a page).
+    pub done: bool,
+    /// Every key seen, by name.
+    keys: HashMap<Vec<u8>, Key>,
+    root: Group,
+    /// A "Load more" in flight: its pages until it found enough.
+    pub running: Option<Running>,
+    /// Why the last page failed.
+    pub error: Option<String>,
+    /// Pages read.
+    pub pages: u64,
+    /// Given when the scan starts: a late page of an older scan is dropped.
+    pub generation: u64,
+}
+
+/// A "Load more" while it reads pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Running {
+    /// New keys it found so far.
+    pub found: usize,
+    /// Pages it read so far.
+    pub pages: u64,
+    /// The user asked it to stop: no page after the one in flight.
+    pub stop: bool,
+}
+
+/// One database of the server.
+#[derive(Debug)]
+pub struct Database {
+    pub index: u32,
+    /// `INFO keyspace`'s count when it was read; `None`: the server lists
+    /// no keys there (an empty database).
+    pub keys: Option<u64>,
+    pub scan: Scan,
+    pub filter: Option<KeyFilter>,
+}
+
+impl Database {
+    fn new(index: u32, keys: Option<u64>) -> Self {
+        Self {
+            index,
+            keys,
+            scan: Scan::default(),
+            filter: None,
+        }
+    }
+
+    /// Whether `INFO keyspace` lists no key here.
+    pub fn is_empty(&self) -> bool {
+        self.keys.unwrap_or(0) == 0
+    }
+
+    /// The scan has not read a page yet.
+    pub fn unread(&self) -> bool {
+        self.scan.pages == 0 && self.scan.running.is_none() && self.scan.error.is_none()
+    }
+
+    /// Keys seen so far.
+    pub fn seen(&self) -> usize {
+        self.scan.keys.len()
+    }
+}
+
+/// What a row of the key browser stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Database(u32),
+    /// A prefix group: its full prefix, separators included.
+    Group {
+        db: u32,
+        prefix: Vec<u8>,
+    },
+    Key {
+        db: u32,
+        name: Vec<u8>,
+    },
+    /// "Load more" under a database.
+    More(u32),
+    /// A line of text: what the scan found, its filter, its error.
+    Line(u32),
+}
+
+/// The key browser of one connection.
+#[derive(Debug)]
+pub struct RedisTree {
+    databases: Vec<Database>,
+    /// The connection's own database, shown first open.
+    pub default: u32,
+    /// What separates a key's prefixes (a setting, `:` by default).
+    separator: Vec<u8>,
+    /// The open databases and groups, by local id.
+    open: HashSet<String>,
+    /// The sidebar's filter, lowercase.
+    filter: String,
+    /// The last generation given to a scan.
+    generation: u64,
+}
+
+impl RedisTree {
+    pub fn new(default: u32, separator: &str) -> Self {
+        Self {
+            databases: Vec::new(),
+            default,
+            separator: separator.as_bytes().to_vec(),
+            open: HashSet::new(),
+            filter: String::new(),
+            generation: 0,
+        }
+    }
+
+    /// The databases from `INFO keyspace` (`db0:keys=…,expires=…`) and the
+    /// server's count of databases (`None`: not said, [`DEFAULT_DATABASES`]
+    /// listed, and any database `INFO` names beyond them). The connection's
+    /// own database opens, unless it is empty.
+    pub fn set_databases(&mut self, keyspace: &str, count: Option<u32>) {
+        let keys = parse_keyspace(keyspace);
+        let listed = keys
+            .keys()
+            .map(|db| db + 1)
+            .chain([count.unwrap_or(DEFAULT_DATABASES), self.default + 1])
+            .max()
+            .unwrap_or(DEFAULT_DATABASES);
+        self.databases = (0..listed)
+            .map(|index| Database::new(index, keys.get(&index).copied()))
+            .collect();
+        if self.database(self.default).is_some_and(|db| !db.is_empty()) {
+            self.open.insert(database_id(self.default));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn databases(&self) -> &[Database] {
+        &self.databases
+    }
+
+    pub fn database(&self, index: u32) -> Option<&Database> {
+        self.databases.iter().find(|db| db.index == index)
+    }
+
+    pub fn database_mut(&mut self, index: u32) -> Option<&mut Database> {
+        self.databases.iter_mut().find(|db| db.index == index)
+    }
+
+    /// Whether the keys are grouped on `separator`.
+    pub fn separator_is(&self, separator: &str) -> bool {
+        self.separator == separator.as_bytes()
+    }
+
+    /// Groups the keys again on another separator; what was read stays.
+    pub fn set_separator(&mut self, separator: &str) {
+        if separator.as_bytes() == self.separator {
+            return;
+        }
+        self.separator = separator.as_bytes().to_vec();
+        let separator = self.separator.clone();
+        for db in &mut self.databases {
+            let mut root = Group::default();
+            for name in db.scan.keys.keys() {
+                insert(&mut root, name, &separator);
+            }
+            db.scan.root = root;
+        }
+        self.open.retain(|id| !id.contains(SEP));
+    }
+
+    pub fn set_filter(&mut self, filter: &str) {
+        self.filter = filter.to_string();
+    }
+
+    pub fn is_open(&self, local: &str) -> bool {
+        self.open.contains(local)
+    }
+
+    /// Opens or closes a database or a group. Returns the database whose
+    /// first page should be read now: one opened before any was.
+    pub fn set_open(&mut self, local: &str, open: bool) -> Option<u32> {
+        if !open {
+            self.open.remove(local);
+            return None;
+        }
+        self.open.insert(local.to_string());
+        match parse(local)? {
+            Row::Database(db) => self
+                .database(db)
+                .filter(|db| db.unread())
+                .map(|db| db.index),
+            _ => None,
+        }
+    }
+
+    /// Starts a new scan of `db` (a refresh, a filter): what was read goes.
+    /// Returns its generation.
+    pub fn restart(&mut self, db: u32) -> u64 {
+        self.generation += 1;
+        let generation = self.generation;
+        let prefix = format!("{}{SEP}", database_id(db));
+        self.open.retain(|id| !id.starts_with(&prefix));
+        if let Some(database) = self.database_mut(db) {
+            database.scan = Scan {
+                generation,
+                ..Scan::default()
+            };
+        }
+        generation
+    }
+
+    /// Starts a "Load more" on `db`: its scan's generation, `None` when one
+    /// runs already or the scan is over.
+    pub fn begin(&mut self, db: u32) -> Option<u64> {
+        let scan = &mut self.database_mut(db)?.scan;
+        if scan.running.is_some() || scan.done {
+            return None;
+        }
+        scan.error = None;
+        scan.running = Some(Running {
+            found: 0,
+            pages: 0,
+            stop: false,
+        });
+        Some(scan.generation)
+    }
+
+    /// Asks the "Load more" of `db` to stop after the page in flight.
+    pub fn stop(&mut self, db: u32) -> bool {
+        match self
+            .database_mut(db)
+            .and_then(|db| db.scan.running.as_mut())
+        {
+            Some(running) => {
+                running.stop = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A page of `db`'s scan `generation` arrived: its keys merged by name.
+    /// Returns whether to read the next page: the "Load more" has not found
+    /// `wanted` new keys yet, was not stopped, and the scan goes on.
+    pub fn page(
+        &mut self,
+        db: u32,
+        generation: u64,
+        next: u64,
+        keys: Vec<KeyInfo>,
+        wanted: usize,
+    ) -> bool {
+        let separator = self.separator.clone();
+        let Some(database) = self.database_mut(db) else {
+            return false;
+        };
+        let scan = &mut database.scan;
+        if scan.generation != generation {
+            return false;
+        }
+        let read = Instant::now();
+        let mut found = 0;
+        for key in keys {
+            let entry = Key {
+                kind: key.kind,
+                ttl_ms: key.ttl_ms,
+                read,
+            };
+            if scan.keys.insert(key.name.0.clone(), entry).is_none() {
+                insert(&mut scan.root, &key.name.0, &separator);
+                found += 1;
+            }
+        }
+        scan.cursor = next;
+        scan.pages += 1;
+        scan.done = next == 0;
+        let Some(running) = &mut scan.running else {
+            return false;
+        };
+        running.found += found;
+        running.pages += 1;
+        let more = !scan.done && !running.stop && running.found < wanted;
+        if !more {
+            scan.running = None;
+        }
+        more
+    }
+
+    /// A page of `db`'s scan `generation` failed.
+    pub fn failed(&mut self, db: u32, generation: u64, why: String) {
+        if let Some(database) = self.database_mut(db)
+            && database.scan.generation == generation
+        {
+            database.scan.running = None;
+            database.scan.error = Some(why);
+        }
+    }
+
+    /// The key `name` of `db`, when it was seen.
+    pub fn key(&self, db: u32, name: &[u8]) -> Option<&Key> {
+        self.database(db)?.scan.keys.get(name)
+    }
+
+    /// The keys seen below `prefix` in `db` ("seen so far").
+    pub fn group_count(&self, db: u32, prefix: &[u8]) -> Option<usize> {
+        let group = self.group(db, prefix)?;
+        Some(group.count)
+    }
+
+    fn group(&self, db: u32, prefix: &[u8]) -> Option<&Group> {
+        let steps = segments(prefix, &self.separator);
+        // A prefix that does not end with the separator names no group.
+        if steps.concat() != prefix {
+            return None;
+        }
+        let mut group = &self.database(db)?.scan.root;
+        for step in steps {
+            group = group.groups.get(step)?;
+        }
+        Some(group)
+    }
+
+    /// The rows to show, local ids. A closed database or group holds one
+    /// placeholder child (its chevron), never its keys.
+    pub fn items(&self) -> Vec<Item> {
+        let filter = self.filter.as_str();
+        self.databases
+            .iter()
+            .filter_map(|db| {
+                let id = database_id(db.index);
+                // The sidebar's filter looks at what was read, as the SQL
+                // tree's: a database shows when a key below it matches.
+                let open = self.open.contains(&id) || !filter.is_empty();
+                let children = if open {
+                    self.database_rows(db)
+                } else {
+                    vec![placeholder(&id)]
+                };
+                if !filter.is_empty()
+                    && !children.iter().any(|item| {
+                        matches!(parse(&item.id), Some(Row::Key { .. } | Row::Group { .. }))
+                    })
+                {
+                    return None;
+                }
+                Some(Item {
+                    label: format!("db{}", db.index),
+                    id,
+                    expanded: open,
+                    children,
+                })
+            })
+            .collect()
+    }
+
+    fn database_rows(&self, db: &Database) -> Vec<Item> {
+        let id = database_id(db.index);
+        let mut rows = Vec::new();
+        if let Some(filter) = &db.filter {
+            rows.push(line(&id, "filter", &filter.shown()));
+        }
+        rows.extend(self.group_rows(db.index, &db.scan.root, &[]));
+        if !self.filter.is_empty() {
+            return rows;
+        }
+        let seen = db.seen();
+        let scan = &db.scan;
+        let said = match (&scan.running, scan.done, seen) {
+            (Some(running), ..) => format!(
+                "Reading keys… {} found in {} pages",
+                thousands(running.found as u64),
+                running.pages
+            ),
+            (None, true, 0) if db.filter.is_some() => "No key matches".to_string(),
+            (None, true, 0) => "No keys".to_string(),
+            (None, true, _) => format!("Scan complete: {} keys seen", thousands(seen as u64)),
+            (None, false, 0) if scan.pages == 0 && scan.error.is_none() => "Reading keys…".into(),
+            (None, false, _) => format!("{} keys seen so far", thousands(seen as u64)),
+        };
+        rows.push(line(&id, "seen", &said));
+        if let Some(error) = &scan.error {
+            rows.push(line(&id, "error", error));
+        }
+        if !scan.done && scan.running.is_none() && scan.pages > 0 {
+            rows.push(Item {
+                id: format!("line:more{SEP}{}", db.index),
+                label: "Load more".into(),
+                expanded: false,
+                children: Vec::new(),
+            });
+        }
+        rows
+    }
+
+    fn group_rows(&self, db: u32, group: &Group, prefix: &[u8]) -> Vec<Item> {
+        let filter = self.filter.as_str();
+        let mut rows = Vec::new();
+        for (segment, child) in &group.groups {
+            let mut full = prefix.to_vec();
+            full.extend_from_slice(segment);
+            let id = group_id(db, &full);
+            let open = self.open.contains(&id) || !filter.is_empty();
+            let children = if open {
+                self.group_rows(db, child, &full)
+            } else {
+                vec![placeholder(&id)]
+            };
+            if !filter.is_empty() && children.is_empty() {
+                continue;
+            }
+            rows.push(Item {
+                id,
+                label: KeyName(segment.clone()).display(),
+                expanded: open,
+                children,
+            });
+        }
+        for name in &group.keys {
+            let label = key_label(name, prefix);
+            if !filter.is_empty()
+                && !KeyName(name.clone())
+                    .display()
+                    .to_lowercase()
+                    .contains(filter)
+            {
+                continue;
+            }
+            rows.push(Item {
+                id: key_id(db, name),
+                label,
+                expanded: false,
+                children: Vec::new(),
+            });
+        }
+        rows
+    }
+}
+
+/// The key `name` grouped in `root` under its prefixes.
+fn insert(root: &mut Group, name: &[u8], separator: &[u8]) {
+    let mut group = root;
+    group.count += 1;
+    for step in steps(name, separator) {
+        group = group.groups.entry(step.to_vec()).or_default();
+        group.count += 1;
+    }
+    group.keys.insert(name.to_vec());
+}
+
+/// The prefix groups of `name`, each segment with its separator
+/// (`cache:session:9f2c` gives `cache:` and `session:`); none without a
+/// separator. A name that ends with the separator is a key of its group.
+fn steps<'a>(name: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
+    let mut steps = segments(name, separator);
+    // A name that is all prefix (`cache:`) is a key of the group above it.
+    if steps.concat().len() == name.len() {
+        steps.pop();
+    }
+    steps
+}
+
+/// Every segment of `name` that ends with the separator: a group's own
+/// prefix gives its whole way down.
+fn segments<'a>(name: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
+    let mut steps = Vec::new();
+    if separator.is_empty() {
+        return steps;
+    }
+    let mut start = 0;
+    let mut at = 0;
+    while at + separator.len() <= name.len() {
+        if &name[at..at + separator.len()] == separator {
+            let end = at + separator.len();
+            steps.push(&name[start..end]);
+            start = end;
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    steps
+}
+
+/// What a key's row says: its name after its group's prefix, escaped when
+/// it is not printable UTF-8; the whole name when nothing is left.
+fn key_label(name: &[u8], prefix: &[u8]) -> String {
+    let rest = name.strip_prefix(prefix).unwrap_or(name);
+    if rest.is_empty() {
+        KeyName(name.to_vec()).display()
+    } else {
+        KeyName(rest.to_vec()).display()
+    }
+}
+
+/// `INFO keyspace`'s counts by database (`db0:keys=3,expires=1,…`; the
+/// rest of each line, which differs between Valkey and Redis, ignored).
+pub fn parse_keyspace(info: &str) -> BTreeMap<u32, u64> {
+    info.lines()
+        .filter_map(|line| {
+            let (db, fields) = line.trim().split_once(':')?;
+            let index = db.strip_prefix("db")?.parse().ok()?;
+            let keys = fields
+                .split(',')
+                .find_map(|field| field.strip_prefix("keys="))?
+                .parse()
+                .ok()?;
+            Some((index, keys))
+        })
+        .collect()
+}
+
+/// The number of databases in a `CONFIG GET databases` reply (a map in
+/// RESP3, a pair in RESP2).
+pub fn database_count(reply: &RespValue) -> Option<u32> {
+    reply.field("databases")?.text()?.parse().ok()
+}
+
+/// `1234567` as `1,234,567`.
+pub fn thousands(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What a TTL left says beside a key: `23 m`, `1 d`, `40 s`.
+pub fn ttl_text(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} m", s / 60),
+        3600..86_400 => format!("{} h", s / 3600),
+        _ => format!("{} d", s / 86_400),
+    }
+}
+
+/// The word a key's type is shown with.
+pub fn kind_word(kind: &KeyKind) -> &str {
+    match kind {
+        KeyKind::String => "string",
+        KeyKind::Hash => "hash",
+        KeyKind::List => "list",
+        KeyKind::Set => "set",
+        KeyKind::ZSet => "sorted set",
+        KeyKind::Stream => "stream",
+        KeyKind::Other(word) => word,
+    }
+}
+
+pub fn database_id(db: u32) -> String {
+    format!("rdb:{db}")
+}
+
+fn group_id(db: u32, prefix: &[u8]) -> String {
+    format!("rdb:{db}{SEP}g:{}", hex(prefix))
+}
+
+fn key_id(db: u32, name: &[u8]) -> String {
+    format!("rdb:{db}{SEP}k:{}", hex(name))
+}
+
+fn line(database: &str, what: &str, label: &str) -> Item {
+    Item {
+        id: format!("line:{what}{SEP}{database}"),
+        label: label.to_string(),
+        expanded: false,
+        children: Vec::new(),
+    }
+}
+
+/// The one child a closed row holds, for its chevron.
+fn placeholder(id: &str) -> Item {
+    Item {
+        id: format!("{id}{SEP}…"),
+        label: String::new(),
+        expanded: false,
+        children: Vec::new(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+/// What the local id `local` of a row is.
+pub fn parse(local: &str) -> Option<Row> {
+    if let Some(rest) = local.strip_prefix("line:") {
+        let (what, database) = rest.split_once(SEP)?;
+        let db = database.strip_prefix("rdb:")?.parse().ok()?;
+        return Some(if what == "more" {
+            Row::More(db)
+        } else {
+            Row::Line(db)
+        });
+    }
+    let rest = local.strip_prefix("rdb:")?;
+    let Some((db, below)) = rest.split_once(SEP) else {
+        return Some(Row::Database(rest.parse().ok()?));
+    };
+    let db = db.parse().ok()?;
+    if let Some(prefix) = below.strip_prefix("g:") {
+        return Some(Row::Group {
+            db,
+            prefix: unhex(prefix)?,
+        });
+    }
+    let name = below.strip_prefix("k:")?;
+    Some(Row::Key {
+        db,
+        name: unhex(name)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(name: &[u8], kind: KeyKind) -> KeyInfo {
+        KeyInfo {
+            name: KeyName(name.to_vec()),
+            kind,
+            ttl_ms: None,
+        }
+    }
+
+    /// Labels of the rows shown, indented by depth.
+    fn outline(items: &[Item]) -> Vec<String> {
+        fn walk(items: &[Item], depth: usize, out: &mut Vec<String>) {
+            for item in items {
+                if item.label.is_empty() {
+                    continue;
+                }
+                out.push(format!("{}{}", "  ".repeat(depth), item.label));
+                if item.expanded {
+                    walk(&item.children, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(items, 0, &mut out);
+        out
+    }
+
+    fn tree() -> RedisTree {
+        let mut tree = RedisTree::new(0, ":");
+        tree.set_databases(
+            "# Keyspace\r\ndb0:keys=5,expires=1,avg_ttl=0,subexpiry=0\r\ndb2:keys=1001,expires=0\r\n",
+            None,
+        );
+        tree
+    }
+
+    #[test]
+    fn the_databases_come_from_the_keyspace_and_the_server_s_count() {
+        let tree = tree();
+        assert_eq!(tree.databases().len(), 16);
+        assert_eq!(tree.database(2).unwrap().keys, Some(1001));
+        assert!(tree.database(1).unwrap().is_empty());
+        // The connection's own database opens, when it holds keys.
+        assert!(tree.is_open("rdb:0"));
+        let mut many = RedisTree::new(3, ":");
+        many.set_databases("db20:keys=1,expires=0", Some(4));
+        assert_eq!(
+            many.databases().len(),
+            21,
+            "a database INFO names is listed"
+        );
+        assert!(!many.is_open("rdb:3"), "empty: closed");
+        assert_eq!(
+            database_count(&RespValue::Map(vec![(
+                RespValue::Bulk(b"databases".to_vec()),
+                RespValue::Bulk(b"16".to_vec())
+            )])),
+            Some(16)
+        );
+    }
+
+    /// Keys merged by name across pages (a scan may repeat one), grouped by
+    /// prefix with counts seen so far; a key that is all prefix, one
+    /// without a separator and the seed's odd key each find their row.
+    #[test]
+    fn keys_are_merged_by_name_and_grouped_by_prefix() {
+        let mut tree = tree();
+        let generation = tree.restart(0);
+        assert_eq!(tree.begin(0), Some(generation));
+        let odd = b"kerno:odd name with spaces\nand a newline \xff\xfe";
+        let page = vec![
+            key(b"cache:session:a", KeyKind::Hash),
+            key(b"cache:session:b", KeyKind::Hash),
+            key(b"cache:page:1", KeyKind::String),
+            key(b"plain", KeyKind::String),
+            key(odd, KeyKind::String),
+        ];
+        assert!(tree.page(0, generation, 7, page, 1000), "more to find");
+        // The next page repeats a key and ends the scan.
+        let again = vec![
+            key(b"cache:session:a", KeyKind::Hash),
+            key(b"cache:", KeyKind::String),
+        ];
+        assert!(!tree.page(0, generation, 0, again, 1000));
+        assert_eq!(tree.database(0).unwrap().seen(), 6);
+        assert_eq!(tree.group_count(0, b"cache:"), Some(3));
+        assert_eq!(tree.group_count(0, b"cache:session:"), Some(2));
+        tree.set_open(&group_id(0, b"cache:"), true);
+        tree.set_open(&group_id(0, b"cache:session:"), true);
+        tree.set_open(&group_id(0, b"kerno:"), true);
+        assert_eq!(
+            outline(&tree.items())[..12],
+            [
+                "db0",
+                "  cache:",
+                "    page:",
+                "    session:",
+                "      a",
+                "      b",
+                "  kerno:",
+                "    odd name with spaces\\nand a newline \\xff\\xfe",
+                "  cache:",
+                "  plain",
+                "  Scan complete: 6 keys seen",
+                "db1",
+            ]
+        );
+        // A row's id gives back the exact bytes.
+        assert_eq!(
+            parse(&key_id(0, odd)),
+            Some(Row::Key {
+                db: 0,
+                name: odd.to_vec()
+            })
+        );
+        assert_eq!(
+            parse(&group_id(0, b"cache:")),
+            Some(Row::Group {
+                db: 0,
+                prefix: b"cache:".to_vec()
+            })
+        );
+        assert_eq!(parse("rdb:12"), Some(Row::Database(12)));
+        assert_eq!(parse(&format!("line:more{SEP}rdb:3")), Some(Row::More(3)));
+        // Another separator groups the same keys again.
+        tree.set_separator("_");
+        assert_eq!(tree.group_count(0, b"cache:"), None);
+    }
+
+    /// "Load more" reads pages until it found what it wants, through empty
+    /// pages (a MATCH filters after the server reads a page), stops when
+    /// asked, and a late page of an older scan changes nothing.
+    #[test]
+    fn load_more_counts_keys_found_not_pages() {
+        let mut tree = tree();
+        let generation = tree.restart(2);
+        tree.begin(2);
+        assert!(tree.page(2, generation, 5, vec![], 2), "an empty page");
+        assert!(tree.page(2, generation, 6, vec![key(b"a", KeyKind::Set)], 2));
+        assert!(!tree.page(2, generation, 9, vec![key(b"b", KeyKind::Set)], 2));
+        assert_eq!(tree.set_open("rdb:2", true), None, "read already");
+        let rows = outline(&tree.items());
+        assert!(
+            rows.contains(&"  2 keys seen so far".to_string()),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"  Load more".to_string()), "{rows:?}");
+        tree.begin(2);
+        assert!(tree.stop(2));
+        assert!(!tree.page(2, generation, 10, vec![], 1000), "stopped");
+        // A refresh starts again: the old scan's page is dropped.
+        let newer = tree.restart(2);
+        tree.begin(2);
+        assert!(!tree.page(2, generation, 0, vec![key(b"c", KeyKind::Set)], 9));
+        assert_eq!(tree.database(2).unwrap().seen(), 0);
+        tree.failed(2, newer, "the server closed the connection".into());
+        assert!(tree.database(2).unwrap().scan.error.is_some());
+    }
+
+    #[test]
+    fn the_filter_escapes_the_glob_unless_it_is_a_pattern() {
+        let typed = KeyFilter {
+            text: "star*[x]?".into(),
+            pattern: false,
+        };
+        assert_eq!(typed.pattern(), b"*star\\*\\[x\\]\\?*".to_vec());
+        let glob = KeyFilter {
+            text: "cache:*".into(),
+            pattern: true,
+        };
+        assert_eq!(glob.pattern(), b"cache:*".to_vec());
+    }
+
+    #[test]
+    fn counts_and_times_read_plainly() {
+        assert_eq!(thousands(100_029), "100,029");
+        assert_eq!(thousands(12), "12");
+        assert_eq!(ttl_text(86_400_000), "1 d");
+        assert_eq!(ttl_text(1_390_000), "23 m");
+        assert_eq!(ttl_text(-5), "0 s");
+        assert_eq!(steps(b"a::b", b":"), [&b"a:"[..], &b":"[..]]);
+        assert!(steps(b"plain", b":").is_empty());
+    }
+
+    /// 100,000 keys of the seed's shape: the rows of a database with a
+    /// group of 25,000 open are built fast enough to be built at each
+    /// change of the sidebar.
+    #[test]
+    fn the_rows_of_100_000_keys_are_built_quickly() {
+        let mut tree = tree();
+        let generation = tree.restart(0);
+        tree.begin(0);
+        let keys: Vec<KeyInfo> = (0..100_000)
+            .map(|n| {
+                let name = match n % 4 {
+                    0 => format!("cache:session:{n:08x}"),
+                    1 => format!("user:{n}:profile"),
+                    2 => format!("cache:page:{n}"),
+                    _ => format!("queue:jobs:{n}"),
+                };
+                key(name.as_bytes(), KeyKind::String)
+            })
+            .collect();
+        tree.page(0, generation, 0, keys, usize::MAX);
+        tree.set_open(&group_id(0, b"cache:"), true);
+        tree.set_open(&group_id(0, b"cache:session:"), true);
+        let started = Instant::now();
+        let items = tree.items();
+        let took = started.elapsed();
+        assert_eq!(
+            items[0].children.len(),
+            4,
+            "cache:, queue:, user:, and its line"
+        );
+        assert!(
+            took < std::time::Duration::from_millis(400),
+            "{took:?} to build the rows"
+        );
+    }
+}

@@ -25,7 +25,10 @@ out of v1 follow in the sections below; IDs refer to `docs/DBEAVER-PARITY.md`.
    compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle (a preview
    since K89, D-155 to D-163: still to come its client tools, `sqlplus`, SQLcl and Data Pump, and the copy to and
    from other engines, part O5, the compares, wallets and `tnsnames.ora`, a form for a user who logs in, an
-   expired password changed at connect, a container switched by `ALTER SESSION`), ClickHouse, DuckDB. Each
+   expired password changed at connect, a container switched by `ALTER SESSION`), Redis and Valkey (a preview
+   that browses and reads since K90 R2, D-162 and D-164: still to come the command console (R3), edits with
+   their confirmations (R4), the administration (R5), publish/subscribe, Cluster and Sentinel, the `redis`
+   crate's 2.0 once released), ClickHouse, DuckDB. Each
    brings its own `Dialect` (quoting, `LIMIT` or `TOP`/`FETCH`, `explain`, `parse_plan`), its introspection
    queries, a `TypeKind` mapping and a cancel mechanism. Where a feature has no equivalent, the provided
    `Dialect` defaults refuse and the UI hides the entry (as it does for engines without schemas). If a new

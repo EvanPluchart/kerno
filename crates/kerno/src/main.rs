@@ -44,6 +44,7 @@ mod open_url;
 mod portability;
 mod query;
 mod quick_open;
+mod redis;
 mod save_panel;
 mod schema_export_dialog;
 mod settings;
@@ -276,6 +277,7 @@ fn drivers() -> Drivers {
         .with(kerno_sqlite::SqliteDriver)
         .with(kerno_mssql::MssqlDriver)
         .with(kerno_oracle::OracleDriver)
+        .with(kerno_redis::RedisDriver)
 }
 
 /// The instance socket: `Some` when this instance holds it.

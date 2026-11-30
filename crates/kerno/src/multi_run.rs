@@ -341,6 +341,8 @@ impl MultiRun {
             .read(cx)
             .saved()
             .iter()
+            // A script runs on SQL connections only (D-164).
+            .filter(|saved| saved.config.engine.is_sql())
             .filter(|saved| {
                 folder_of(&saved.config)
                     .is_some_and(|path| kerno_core::config::in_folder(&path, folder))
@@ -588,6 +590,7 @@ impl MultiRun {
         let listed: Vec<(String, String, Option<String>)> = connections
             .saved()
             .iter()
+            .filter(|saved| saved.config.engine.is_sql())
             .map(|saved| {
                 (
                     saved.id.clone(),

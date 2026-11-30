@@ -21,7 +21,7 @@ pub enum Field {
     Port,
     Instance,
     User,
-    /// Oracle's service name or SID (D-163).
+    /// Oracle's service name or SID (D-163); a Redis database number (D-164).
     Database,
     PasswordSource,
     PasswordProgram,
@@ -143,11 +143,13 @@ impl PasswordChoice {
     ];
 
     /// The choices a connection to `engine` has: AWS RDS IAM is
-    /// PostgreSQL's, MySQL's and MariaDB's, the Entra ID token SQL Server's.
+    /// PostgreSQL's, MySQL's and MariaDB's (RDS has no IAM login for SQL
+    /// Server or Oracle here, and ElastiCache's for Redis is another token),
+    /// the Entra ID token SQL Server's.
     pub fn choices(engine: Engine) -> impl Iterator<Item = PasswordChoice> {
         Self::ALL.into_iter().filter(move |choice| match choice {
             // RDS's IAM login is PostgreSQL's, MySQL's and MariaDB's only.
-            Self::RdsIam => !matches!(engine, Engine::SqlServer | Engine::Oracle),
+            Self::RdsIam => !matches!(engine, Engine::SqlServer | Engine::Oracle | Engine::Redis),
             Self::EntraToken => engine == Engine::SqlServer,
             _ => true,
         })
@@ -662,8 +664,20 @@ impl ConnectionForm {
         };
 
         required(&self.host, Field::Host, "The host", &mut errors);
-        required(&self.user, Field::User, "The user", &mut errors);
+        // Redis logs an empty user in as its `default` user (K90).
+        if self.engine != Engine::Redis {
+            required(&self.user, Field::User, "The user", &mut errors);
+        }
         let db_port = port(&self.port, Field::Port, &mut errors);
+        // A Redis database is a number (D-164): said here, not at connect.
+        let database = self.database.trim();
+        if self.engine == Engine::Redis && !database.is_empty() && database.parse::<u32>().is_err()
+        {
+            errors.push(error(
+                Field::Database,
+                "A Redis database is a number: 0, 1, 2, … (empty: the server's default, 0)",
+            ));
+        }
 
         let mut options = BTreeMap::new();
         for line in self.options.lines().map(str::trim) {

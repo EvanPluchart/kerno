@@ -1367,6 +1367,35 @@ fn a_server_without_read_only_sessions_runs_no_query() {
     mcp.close(Duration::from_secs(10));
 }
 
+/// K90 (D-164): a Redis connection, offered in the app, is refused in words
+/// by each call that would open it: the MCP server speaks SQL. Nothing
+/// connects (the host does not exist).
+#[test]
+fn a_redis_connection_is_refused_in_words() {
+    let home = Home::new();
+    let config = ConnectionConfig {
+        name: "Cache".into(),
+        host: "cache.invalid".into(),
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    home.save(&config, None);
+    let mut mcp = home.mcp(&["--connection", "Cache"]);
+    mcp.initialize();
+    for (tool, args) in [
+        ("query", json!({ "connection": "Cache", "sql": "GET k" })),
+        ("schema", json!({ "connection": "Cache" })),
+    ] {
+        let result = mcp.call(tool, args);
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("run SQL only: open Redis connections in the app"),
+            "{tool}: {text}"
+        );
+    }
+    mcp.close(Duration::from_secs(10));
+}
+
 /// Calls on one connection run one at a time: two naps sent together never
 /// run side by side on the server.
 #[test]

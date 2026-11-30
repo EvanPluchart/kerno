@@ -94,6 +94,7 @@ mod oracle;
 mod password_sources;
 mod portability;
 mod reconnect;
+mod redis;
 mod reorder;
 mod restore_extensions;
 mod restore_roles;
@@ -164,7 +165,8 @@ fn open(cx: &mut TestAppContext, storage: Arc<Storage>) -> Fixture {
             .with(kerno_mysql::MysqlDriver)
             .with(kerno_sqlite::SqliteDriver)
             .with(kerno_mssql::MssqlDriver)
-            .with(kerno_oracle::OracleDriver);
+            .with(kerno_oracle::OracleDriver)
+            .with(kerno_redis::RedisDriver);
         // No user known_hosts: tests never read the developer's SSH files.
         let connections = cx.new(|_| Connections::new(saved, drivers, None));
         let tabs = storage.tabs().unwrap();

@@ -2595,3 +2595,24 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   schema; the rights check reading a read-only user as "could not check"; the admin tab finding none of its
   columns (Oracle folds unquoted aliases).
 - Tests: 11 UI tests, 3 server tests, a command-line and an MCP test, 6 unit tests; captures light and dark.
+
+## 2026-11-30 — K90 part R2: Redis and Valkey in the app, a preview that browses (D-164)
+
+- Redis is offered: its card ("Redis and Valkey", Preview, the neutral glyph), its URLs, export and import; the
+  dialog takes an empty user and a database number and says what the TLS levels and this preview are; the
+  command line and `kerno mcp` refuse it in words before reading any text.
+- The tree browses keys: databases with their counts, keys by `SCAN` pages merged by name and grouped by prefix
+  (the separator in Settings), "Load more", Stop, a filter found as written or as a pattern, menus that write
+  nothing. A tab per key reads it a page at a time by type, with its TTL counting down and its copies.
+- Reads only, by construction: every session read-only, one reader that sends only what the server's table calls a
+  read, `CONFIG GET databases` the one named exception; the SQL surfaces hidden for a Redis connection; no
+  bootstrap statement runs on one.
+- Tests: 18 UI tests (16 on both servers, a URL and a running instance on both, the SQL pickers), 9 unit tests (tree, reader, key tab), the core's URL, CLI and `redis-cli`
+  quoting tests, one CLI and one MCP binary test; each seen failing as its doc comment says. Captures
+  `docs/screenshots/final/m13-redis-*` (dialog, tree with a hash, stream, list, the odd key, a long string and its
+  value viewer), light and dark.
+- Checks before the docs commit: fmt, clippy `-D warnings` and `cargo deny check` clean; `kerno-core` 866 unit
+  tests and its integration binaries, `kerno-redis` 8 unit, 12 integration and the read sweep; the app's 1,091
+  tests (its UI suites included) in four bounded runs, then the two tests and the pickers' filter added after
+  (57 tests of the Redis, compare, data compare, multi-run and transfer suites); `tests/cli.rs` 27 and `tests/mcp.rs` 18. Every Redis test
+  ran on both servers; no `kerno_test:*` key left in database 3 of either.

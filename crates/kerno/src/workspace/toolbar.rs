@@ -265,7 +265,23 @@ pub struct Facts {
     /// The connection is a database file (SQLite): no server to administer
     /// and no client tools yet.
     pub file: bool,
+    /// The connection is a Redis one (D-164): the SQL items are hidden.
+    pub redis: bool,
 }
+
+/// Whether `item` is not drawn: it runs SQL, and the connection is a
+/// Redis one (its editor, transactions, pickers, dashboard, tools and
+/// table search; D-164).
+pub fn hidden_for(item: Item, facts: Facts) -> bool {
+    facts.redis
+        && matches!(
+            item,
+            NewEditor | Commit | Rollback | Mode | Log | Target | Dashboard | Tools | Search
+        )
+}
+
+/// Why a hidden item does nothing, when a command reaches it.
+pub const NOT_FOR_REDIS: &str = "a Redis connection has no SQL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryFacts {
@@ -277,6 +293,9 @@ pub struct QueryFacts {
 /// Why `item` cannot be used now, when it cannot; the words of the
 /// sidebar's connection menu and of the status bar's menus.
 pub fn why_not(item: Item, facts: Facts) -> Option<&'static str> {
+    if hidden_for(item, facts) {
+        return Some(NOT_FOR_REDIS);
+    }
     let no_query = facts.query.is_none().then_some("no query tab");
     // The pickers show where any tab is; only a query tab's can change
     // (the tab menu's words).
@@ -381,11 +400,15 @@ impl Workspace {
                 .get(&id)
                 .is_some_and(|saved| saved.config.engine.is_file())
         });
+        let redis = self.command_connection(cx).is_some_and(|id| {
+            (self.connections.read(cx).get(&id)).is_some_and(|saved| !saved.config.engine.is_sql())
+        });
         Facts {
             link,
             query,
             fixed,
             file,
+            redis,
         }
     }
 
@@ -576,7 +599,7 @@ impl Workspace {
                 group
                     .iter()
                     .copied()
-                    .filter(|item| !hidden.contains(item.key()))
+                    .filter(|item| !hidden.contains(item.key()) && !hidden_for(*item, facts))
                     .collect::<Vec<_>>()
             })
             .filter(|group| !group.is_empty())
@@ -1187,6 +1210,7 @@ mod tests {
             }),
             fixed: false,
             file: false,
+            redis: false,
         }
     }
 
@@ -1256,6 +1280,7 @@ mod tests {
             }),
             fixed: false,
             file: false,
+            redis: false,
         };
         assert_eq!(why_not(Connection, no_target), None);
         assert_eq!(why_not(Target, no_target), Some("no connection"));
@@ -1266,6 +1291,7 @@ mod tests {
             query: None,
             fixed: true,
             file: false,
+            redis: false,
         };
         assert_eq!(
             reasons(table_tab),
@@ -1314,6 +1340,7 @@ mod tests {
                 query: None,
                 fixed: false,
                 file: false,
+                redis: false,
             };
             for (item, action) in [
                 (Connect, SidebarAction::Connect),

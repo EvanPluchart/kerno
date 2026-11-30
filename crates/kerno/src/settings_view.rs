@@ -127,6 +127,7 @@ pub(crate) enum Kind {
     PageSize,
     FetchOnScroll,
     NullText,
+    RedisSeparator,
     TimeZone,
     StackResults,
     ConfirmDestructive,
@@ -339,6 +340,22 @@ pub(crate) static ROWS: &[Row] = &[
         label: "NULL is shown as",
         description: "",
         keywords: &["empty", "display"],
+    },
+    Row {
+        kind: Kind::RedisSeparator,
+        section: Section::Grid,
+        key: "settings-redis-separator",
+        label: "Redis keys are grouped on",
+        description: "The tree groups a Redis key under each prefix that ends with this text \
+             (cache:session:9f2c under cache: then session:). Empty, keys are not grouped.",
+        keywords: &[
+            "redis",
+            "valkey",
+            "separator",
+            "prefix",
+            "group",
+            "namespace",
+        ],
     },
     Row {
         kind: Kind::TimeZone,
@@ -836,6 +853,7 @@ pub struct SettingsView {
     search: Entity<InputState>,
     page_size: Entity<InputState>,
     null_text: Entity<InputState>,
+    redis_separator: Entity<InputState>,
     local_clients: Entity<LocalClientsView>,
     environments: Entity<EnvironmentsView>,
     ai: Entity<crate::ai_settings_view::AiSettingsView>,
@@ -886,6 +904,7 @@ impl SettingsView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let page_size = text(settings.page_size.to_string(), "1000", window, cx);
         let null_text = text(settings.null_text.clone(), "NULL", window, cx);
+        let redis_separator = text(settings.redis_separator.clone(), "none", window, cx);
         let subscriptions = vec![
             // Escape clears what is typed; on an empty field it closes the
             // settings, as before.
@@ -922,6 +941,13 @@ impl SettingsView {
                     cx.refresh_windows();
                 }
             }),
+            // The tree groups its keys again at once (K90, D-164).
+            cx.subscribe(&redis_separator, |_, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = input.read(cx).value().to_string();
+                    AppState::update_settings(cx, |settings| settings.redis_separator = text);
+                }
+            }),
         ];
         let local_clients = cx.new(LocalClientsView::new);
         let environments = cx.new(|cx| EnvironmentsView::new(connections, window, cx));
@@ -932,6 +958,7 @@ impl SettingsView {
             search,
             page_size,
             null_text,
+            redis_separator,
             local_clients,
             environments,
             ai,
@@ -1287,6 +1314,17 @@ impl SettingsView {
                         .test_support()
                         .w(px(120.))
                         .child(Input::new(&self.null_text).small()),
+                )
+                .into_any_element(),
+            Kind::RedisSeparator => h_flex()
+                .gap_2()
+                .child(label(row.label))
+                .child(
+                    div()
+                        .id(row.key)
+                        .test_support()
+                        .w(px(120.))
+                        .child(Input::new(&self.redis_separator).small()),
                 )
                 .into_any_element(),
             Kind::TimeZone => Self::toggle(row, settings.show_time_zone, |settings, on| {

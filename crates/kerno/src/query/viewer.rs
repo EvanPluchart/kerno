@@ -41,7 +41,7 @@ pub(super) const WRAP_BYTES: usize = 64 * 1024;
 
 /// Whether a view of `len` bytes of text wraps its long lines: never a hex
 /// dump, whose rows are as wide as each other.
-pub(super) fn wraps(view: View, len: usize) -> bool {
+pub(crate) fn wraps(view: View, len: usize) -> bool {
     view != View::Hex && len <= WRAP_BYTES
 }
 
@@ -49,7 +49,7 @@ pub(super) fn wraps(view: View, len: usize) -> bool {
 pub(super) const NOT_WRAPPED: &str = "long lines are not wrapped at this size";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum View {
+pub(crate) enum View {
     Text,
     Json,
     Hex,
@@ -79,7 +79,7 @@ struct ValueViewer {
 /// The language the kit's editor highlights a view in: JSON as the SQL
 /// editor's syntax colours draw it; text and hex plain (the hex view's
 /// parts are [`HexMarks`]).
-pub(super) fn language(view: View) -> &'static str {
+pub(crate) fn language(view: View) -> &'static str {
     match view {
         View::Json => "json",
         View::Text | View::Hex => "text",
@@ -154,7 +154,7 @@ impl HexMarks {
 
 /// A read-only editor for a value laid out at length (the viewer, the value
 /// panel): no line numbers, wrapped, highlighted by [`language`].
-pub(super) fn value_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+pub(crate) fn value_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     cx.new(|cx| {
         EditorState::new(window, cx)
             .language("text")
@@ -605,7 +605,7 @@ pub fn open(column: &Column, value: Option<&[u8]>, window: &mut Window, cx: &mut
 }
 
 /// Opens the viewer; `back` takes the keyboard once it closes.
-fn show(
+pub(crate) fn show(
     column: &Column,
     value: Option<&[u8]>,
     back: Option<FocusHandle>,
@@ -648,7 +648,7 @@ fn show(
 /// JSON object or array (a number, a string or a boolean is no document).
 /// Indenting a large document takes a while: the value panel calls this off
 /// the UI thread.
-pub(super) fn views_for(column: &Column, value: Option<&[u8]>) -> (Vec<View>, Option<String>) {
+pub(crate) fn views_for(column: &Column, value: Option<&[u8]>) -> (Vec<View>, Option<String>) {
     let text = value.and_then(|bytes| std::str::from_utf8(bytes).ok());
     let document = |text: &str| matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
     let json = text
@@ -669,7 +669,7 @@ pub(super) fn views_for(column: &Column, value: Option<&[u8]>) -> (Vec<View>, Op
 }
 
 /// What a view of a value shows; the hex dump of its first bytes only.
-pub(super) fn view_text(bytes: &[u8], view: View, json: Option<&str>) -> String {
+pub(crate) fn view_text(bytes: &[u8], view: View, json: Option<&str>) -> String {
     match view {
         View::Json => json.unwrap_or_default().to_string(),
         View::Hex => hex_dump(&bytes[..bytes.len().min(MAX_SHOWN_BYTES / 4)]),

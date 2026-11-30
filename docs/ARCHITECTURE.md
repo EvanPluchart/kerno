@@ -68,6 +68,18 @@ drop keeps (Oracle's recycle bin). A table without a key is ordered and edited t
 A Stop the server has not read leaves the tab "Stopping…" and offers to disconnect it (`QueryTab::disconnect_tab`
 closes the session without the rollback a closing tab sends first).
 
+Redis and Valkey (`kerno-redis`, a preview, D-162, D-164) speak no SQL (`Engine::is_sql` false): the session's
+SQL side refuses in words and `Session::key_value()` gives the `KeyValue` trait (commands as byte arguments,
+`SCAN` pages, Kerno's fixed admin reads, consoles), every command checked by the server's own command table
+(`keyvalue::CommandTable`). The app's surface is `crates/kerno/src/redis/`: `tree.rs` (the key browser as plain
+data: databases, keys merged by name and grouped by prefix), `browse.rs` (the navigator's reads, rows and menus
+for it, in `impl Navigator` blocks), `key_tab.rs` (a key's tab, paged by type) and `mod.rs`'s `Reader`, the one
+door every command goes through: it sends only what the table counts as a read on a read-only connection, and the
+connection's sessions are opened read-only too (`Connections::connect`), so this preview cannot write. Every
+SQL-only surface asks `Engine::is_sql()` and hides itself (the sidebar's connection menu, the toolbar, the
+palette, the status bar's Administration); a query tab never takes a Redis connection, and `Connector::bootstrap`
+runs nothing on one.
+
 A database file (SQLite, `Engine::is_file`) is a `ConnectionConfig::file` and `ConnectParams::file` instead of
 a host, port and user; nothing of it goes through the secret store, a tunnel or a password source. Its driver is
 blocking: each session's connection lives on a thread of its own, the sink moves to that thread while a
@@ -154,7 +166,8 @@ connections, and their actions). Folders and connections are the roots; opening 
 databases (the session's own first, marked default), schemas and objects. Each open connection has its own browse
 state, and one generation counter that only grows drops answers that arrive late. Row ids are `f:{path}` for a folder,
 `c:{id}` for a connection and `c:{id}␞{node}` for a node under it. A disconnect collapses the connection's row;
-a failed connect keeps it open with the failure under it. Collapsing never disconnects. Folder looks (colour, glyph,
+a failed connect keeps it open with the failure under it. Collapsing never disconnects. A Redis connection's
+browse holds a `redis::tree::RedisTree` in place of the SQL `Tree` (its rows' ids hold key names in hex). Folder looks (colour, glyph,
 or a picture copied at 32 px into `folder-icons/` of the data directory by `folder_dialog.rs`, D-047) are kept in the
 settings JSON, not in a table.
 
