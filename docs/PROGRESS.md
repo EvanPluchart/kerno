@@ -2564,3 +2564,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - After review: no password's verifier leaves a DDL; a schema dropped under the session no longer drops the
   connection; every admin, Properties, template and isolation text is run on the server (the isolation one was
   wrong); names Oracle reads as its own functions (`CURRENT_DATE`, `SYSTIMESTAMP`…) are always quoted.
+
+## 2026-11-30 — K90 part R1: Redis and Valkey in the core and their driver (D-162)
+
+- `Engine::Redis` (one engine for Redis and Valkey) is known to the core and its driver and offered by no door
+  (picker, URLs of its four schemes, form, export, import, command line, MCP); `Engine::is_sql()` false for it
+  alone. Every exhaustive match gained an arm; every comparison with an engine was read (the list in D-162).
+- `kerno_core::keyvalue`: the `KeyValue` and `Console` traits (keys as bytes, replies as a RESP3 tree,
+  `Session::key_value()`), and the command classifier built from the server's `COMMAND` reply as an allow-list,
+  failing closed. Its rule is stricter than the plan's: Redis 8's `_FT.DEBUG` subcommands and its `readonly`
+  search commands outside `@read` broke the plan's.
+- `crates/kerno-redis` on `redis =1.8.3`: Kerno's own stream and TLS (PostgreSQL's rustls configuration moved to
+  `kerno_core::tls` unchanged), no response timeout, one connection per database and per console, the server
+  from `HELLO`, Stop by `CLIENT UNBLOCK`, `SCRIPT KILL` or closing the connection, errors in words.
+- Tests: on both servers, 11 integration tests and the sweep of every read (85 of Valkey's 95, 135 of Redis 8's
+  161 really ran, nothing changed); 8 unit tests in the driver (4 of the classifier on both saved tables), 8 in
+  the core and one of the shared TLS against Valkey's TLS port; each seen failing under a named mutation.
+

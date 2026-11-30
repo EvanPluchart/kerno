@@ -4457,6 +4457,103 @@ one that finds the user's files, its updates and the backup tools.
   runner); the start-failure page still says "Set HOME" when no data folder is found; the installer, the
   OpenSSH tunnel, Pageant, and a pass in the real app (ROADMAP, Windows).
 
+## D-162 — Redis and Valkey, part R1: the core's engine, the key-value trait, the classifier, the driver (K90; 2026-11-30)
+
+The owner's yes of 2026-11-29 covers the `redis` crate, `BSL-1.0` in `deny.toml` (for `xxhash-rust`) and both test
+images (M13's Y1, Y2, Y7). This is the plan's R1; the tree and the key tab (R2), the console (R3), the asks and
+edits in the app (R4), the admin tab (R5) and the docs (R6) are later parts. Every fact marked "verified" was asked
+of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by a test of `crates/kerno-redis`.
+
+- **Not offered yet, by SQL Server's and Oracle's mechanism.** `Engine::Redis` (serde `redis`, "Redis", port 6379,
+  no default user: an empty user is Redis's `default`; schemes `redis`, `valkey`, `rediss`, `valkeys`) is left out
+  of `Engine::ALL`: the picker, a URL of any of the four schemes, the form, the export, the import refuse it ("Redis
+  connections are not available in Kerno yet"), and `cli::run::Kerno::connect`, which the command line and `kerno
+  mcp` open their sessions with, says so for a saved one. The driver is registered nowhere in the app. Behind
+  that door, and staying when Redis is offered: `Engine::is_sql()` is false for Redis alone; the command line
+  refuses a non-SQL connection in words, and its guard refuses any text for Redis. `validate` takes an empty user
+  for Redis. When it is offered, `rediss://` and `valkeys://` ask for verify-full (`redis-cli --tls` checks the
+  certificate; the plan said "TLS required": the stronger reading, an `sslmode` parameter still overrides it).
+- **Every comparison with an engine read** (`grep -rnE "[!=]= *Engine::|matches!\([^)]*Engine::"`, 104 lines,
+  the UI tests apart). Exhaustive matches gained a Redis arm (22 in the core's library, 11 in the app's, 67 in its
+  UI tests, 4 in integration tests): the tools, backup, restore and script refuse it in words (`NO_REDIS_TOOLS`);
+  `transfer::map_type` refuses it both ways first, so `transfer.rs`'s `!= Engine::Postgres` branches (426, 729,
+  1221) are never reached; password files: none; `LexRules::of(Redis)` is PostgreSQL's, which no Redis surface
+  reads (its callers lex SQL the editor, the guard or the splitter send, and a Redis session sends no SQL: its
+  `execute` refuses before anything); the app's arms are for an engine no window can open (logo: the neutral
+  glyph until R2; database dialog, structure editor, transfer dialog: nothing; the connection dialog's texts).
+  Unchanged and why: `browse.rs` 883 to 889 and 996 (a test dialect), `compare.rs` 46/48 (`None`: refused),
+  `test_data.rs` (MySQL's and SQLite's types, reached only through a table), `dbeaver.rs` 545 (no DBeaver Redis
+  import), `config.rs` 1002 (a PostgreSQL bootstrap value), `local_path.rs` (SQLite's file), `cli/run.rs` 781
+  (behind the refusal), the MySQL driver's and the app's other comparisons (no Redis session reaches them).
+- **The key-value trait** (`kerno_core::keyvalue`). `Session::key_value()` (default `None`); `KeyValue`:
+  `server_kind`, `commands`, `read_only`, `classify`, `run(db, args, confirmed)`, `run_many`, `scan`, `admin`
+  (Kerno's fixed reads: `INFO`, `CONFIG GET`, `CLIENT LIST`, `SLOWLOG GET`, `COMMANDLOG GET`, `MEMORY USAGE`),
+  `console(db)`; `Console`: `run`, `stop`, `classify`, `close`; `KeyName` (bytes, shown with `escape_ascii` when
+  not printable UTF-8), `KeyKind`, `KeyInfo`, `ScanPage`, `RespValue` (every RESP3 kind), `ServerKind`,
+  `StopOutcome`. A command is arguments, as bytes, exactly as sent: the classifier never reads a text to split
+  again. `Error::Asks` is new: a dangerous command sent without `confirmed`.
+- **The classifier is the server's table, as an allow-list** (`CommandTable`, from `COMMAND` and `COMMAND
+  COUNT`, read once per session). On a read-only connection a command runs only when the server flags it
+  `readonly` and not `write`, puts it in `@read`, in neither `@admin` nor `@dangerous` (its container's categories
+  counted for a subcommand), and every flag of its key specs is one of `RO`, `access`, `not_key`, `incomplete`
+  (an allow-list too: `variable_flags` or a flag of a later release counts as a write). The plan's rule was
+  "readonly and no writing key spec"; Redis 8's table broke it: `_FT.DEBUG`'s subcommands (`SET_MAX_INDEXES`,
+  `GC_FORCEINVOKE`, `TTL_EXPIRE` …) are flagged `readonly` with no category of their own under a container in
+  `@admin @dangerous`, and `FT.SYNDUMP`, `FT.INFO`, `search.CLUSTERINFO`, `timeseries.CLUSTERSET` are `readonly`
+  in no `@read`. The rule now matches what the server lets `kerno_readonly` (`+@read -@admin -@dangerous`) run.
+  Then: `PFCOUNT` and Redis 8's vector-set reads are refused ("updates the key even when it reads"), `TOUCH` on a
+  read-only connection; `EVAL_RO`, `EVALSHA_RO`, `FCALL_RO` ask on read-only and run on read-write; a read in
+  `@dangerous` (`KEYS`, `SORT_RO`) asks; on read-write `@dangerous`, scripts and `DEL`/`UNLINK` of several keys
+  ask. Refused everywhere: `AUTH`, `HELLO` with arguments, `RESET`, `QUIT`, `SELECT`, `CLIENT REPLY`, `MONITOR`,
+  the (un)subscribe commands, `SYNC`, `PSYNC`, `REPLCONF`. Kerno's connection-local list (before the dangerous
+  rule: `INFO` is `@dangerous`) runs everywhere, even with a table that could not be read: `PING`, `ECHO`, `TIME`,
+  `DBSIZE`, `INFO`, `COMMAND …`, `HELLO` alone, `CLIENT ID|INFO|GETNAME|SETNAME`, and `CLIENT NO-TOUCH` only `on`
+  on a read-only connection. Names fold ASCII case only, as the server (the Kelvin sign is not `k`); a top-level
+  name holding `|` (`CLIENT|LIST`) and an unknown subcommand are refused, never read as their container. **Fail
+  closed**: a reply whose count differs from `COMMAND COUNT`, an entry Kerno cannot read, or one without key specs
+  (before Redis 7) trusts nothing but the connection-local list; Redis before 7 is refused at connect.
+- **Proof by measurement** (`tests/read_sweep.rs`, a binary of its own: `DBSIZE` counts the whole database).
+  Every command each table classes `Read` runs through a read-only Kerno console as `kerno` (whose server would
+  take any write) on throwaway keys of every type in database 3 (string, hash, list, set, zset, stream, a fresh
+  HyperLogLog, geo; on Redis 8 JSON, Bloom, Cuckoo, TimeSeries, Top-K, Count-Min, t-digest), with the arity's
+  arguments and a short hand table; after each, `DBSIZE`, every key's `DUMP` and `PTTL` and its idle time are
+  checked. Verified: nothing changed; 85 of Valkey's 95 reads and 135 of Redis 8's 161 really ran (an error
+  reply proves nothing; the floor is 80 %), the rest named in the output (Valkey's `ph*`, Redis 8's `ar*`, the
+  search commands without an index, `OBJECT FREQ` without an LFU policy). With `PFCOUNT` classed a read, the
+  HyperLogLog's `DUMP` changed; with `TOUCH` allowed, idle times were reset: both seen failing.
+- **The driver** (`crates/kerno-redis`: `connect`, `session`, `console`, `value`, a `dialect` of defaults).
+  Kerno's own stream (TCP or the tunnel's), Kerno's TLS (`kerno_core::tls`, ring passed explicitly, moved from
+  `kerno-postgres` unchanged; `tokio-rustls` already in the lock, ring only), handed to
+  `MultiplexedConnection::new_with_config` with RESP3, **no response timeout** (verified: a reply 2.2 s later is
+  delivered), the crate's own connection timeout off and Kerno's around TCP, TLS, the login and the setup
+  (`connect_timeout`, 15 s by default, the only option; any other is refused in words). `disable` and `prefer` are
+  plain TCP, `require` and up TLS (TLS has a port of its own, as Oracle's TCPS). Setup in one round trip: `CLIENT
+  ID`, `CLIENT SETNAME kerno`, `CLIENT NO-TOUCH on` when read-only, then on the first connection `HELLO` (kind
+  and version: "Valkey 9.2.1", "Redis 8.12.0"; `mode` `cluster` or `sentinel` refused in words), `COMMAND COUNT`
+  and `COMMAND`. One connection per database in use (opened on first use), one per console plus its side
+  connection on database 0 (no `SELECT`, which Redis 8 refuses while a script is busy), opened with the console.
+  A command whose flags or categories hold its connection (`blocking`, `pubsub`, `@scripting`, `@transaction`,
+  `CLIENT TRACKING|CACHING|NO-EVICT|NO-TOUCH|SETNAME`) is refused on a shared connection: a console runs it.
+  `execute`, the catalog and `cancel_session` refuse in words; `admin_query` is `None`; `Session::cancel` does
+  nothing (the shared connections run nothing it could stop); `database()` is `db N`.
+- **Stop** (`Console::stop`, from the side connection). A blocking command: `CLIENT UNBLOCK <id> ERROR`, verified
+  under 100 ms on both servers for `BLPOP` and `XREAD BLOCK 0`, the console usable after; a value the command took
+  first comes back as its reply. Refused (`kerno_readonly` has no `client|unblock`): the console's connection is
+  closed, the server frees the client (verified within 2 s), the next command opens a new one, and the outcome
+  says the server may still finish the command. A script: `SCRIPT KILL` / `FUNCTION KILL`, answered at the busy
+  threshold (verified: killed before 7 s); one that wrote first: "cannot be stopped", it runs to its end
+  (verified). Anything else: "Redis runs one command at a time: this one cannot be stopped". Not solved: `SCRIPT
+  KILL` kills whatever script the server runs, another client's if Kerno's ended in between (no way to target one).
+- **Errors in words** (`error::explain`, the driver's texts): `WRONGPASS` (wrong password or unknown user: the
+  server does not say which), `NOAUTH` and a missing password as `PasswordRequired`, `NOPERM` naming the user
+  and the command, `BUSY`, `LOADING`, a database out of range, not a Redis server, the TLS port spoken in plain
+  (the server closes at once), Cluster and Sentinel, and the system's words for a host not found, a refused port
+  and Kerno's timeout. Verified on both servers but `LOADING` and `NOPERM` at connect (unit-tested texts). The
+  password is in no error and no `Debug` (the crate redacts its own).
+- **Dependencies**: `redis =1.8.3` (`aio`, `tokio-comp`, nothing else); `cargo` added exactly `redis`, `arcstr`,
+  `combine` and `xxhash-rust`; `cargo tree -i aws-lc-rs` still has `oracledb` as its only root; `deny.toml` allows
+  `BSL-1.0`. CI's Linux job starts `--redis` and requires both servers (unverified until a push).
+
 ## D-160 — Review of K88 S2 to S4: SQL Server in the app, attacked on `kerno-mssql` (2026-11-30)
 
 An adversarial review of D-158 through the app's own paths (GPUI test contexts, the driver), on `kerno-mssql`,
