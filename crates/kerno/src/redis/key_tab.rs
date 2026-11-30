@@ -1146,7 +1146,10 @@ fn cell(bytes: &[u8]) -> SharedString {
 }
 
 impl Render for KeyTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The kit's editor paints its text above a dialog's overlay: a
+        // dialog open over the tab (the value viewer) hides it meanwhile.
+        let covered = window.has_active_dialog(cx);
         let theme = cx.theme().clone();
         let (muted, border, mono) = (
             theme.muted_foreground,
@@ -1294,7 +1297,7 @@ impl Render for KeyTab {
                 .child(SharedString::from(why.clone()))
                 .test_text(why.clone())
                 .into_any_element(),
-            _ => self.render_body(cx).into_any_element(),
+            _ => self.render_body(covered, cx).into_any_element(),
         };
         let footer = header
             .as_ref()
@@ -1372,7 +1375,7 @@ impl Render for KeyTab {
 }
 
 impl KeyTab {
-    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body(&self, covered: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
         let view = cx.entity();
@@ -1406,7 +1409,13 @@ impl KeyTab {
                 let views = self.views();
                 let selected = views.iter().position(|v| *v == self.view).unwrap_or(0);
                 let hint = std::str::from_utf8(bytes).ok().and_then(unix_time_hint);
-                let (title, value) = (self.title().to_string(), bytes.clone());
+                // The viewer says which bytes of the value it shows.
+                let place = self
+                    .header
+                    .as_ref()
+                    .map(|header| place_text(header, &self.body, &self.place))
+                    .unwrap_or_default();
+                let (title, value) = (format!("{} · {place}", self.title()), bytes.clone());
                 v_flex()
                     .size_full()
                     .gap_2()
@@ -1458,16 +1467,16 @@ impl KeyTab {
                             .child(SharedString::from(hint.clone()))
                             .test_text(hint)
                     }))
-                    .child(
-                        div().flex_1().min_h_0().child(
+                    .child(div().flex_1().min_h_0().when(!covered, |this| {
+                        this.child(
                             Editor::new(&self.editor)
                                 .h_full()
                                 .bordered(false)
                                 .appearance(false)
                                 .readonly(true)
                                 .font_features(gpui_kit::FontFeatures::disable_ligatures()),
-                        ),
-                    )
+                        )
+                    }))
                     .into_any_element()
             }
             body => {
@@ -1501,6 +1510,7 @@ impl KeyTab {
                                         let view = view.clone();
                                         h_flex()
                                             .id(("redis-key-row", index))
+                                            .w_full()
                                             .gap_3()
                                             .h(px(22.))
                                             .text_sm()
@@ -1580,9 +1590,18 @@ impl KeyTab {
                 .iter()
                 .map(|(member, score)| (cell(score), cell(member), member.clone()))
                 .collect(),
+            // A value that looks like a Unix time says its date, as the
+            // grid's cells do.
             Body::Pairs(pairs) => pairs
                 .iter()
-                .map(|(field, value)| (cell(field), cell(value), value.clone()))
+                .map(|(field, value)| {
+                    let hint = std::str::from_utf8(value).ok().and_then(unix_time_hint);
+                    let shown = match hint {
+                        Some(hint) => format!("{}   ({hint})", cell(value)).into(),
+                        None => cell(value),
+                    };
+                    (cell(field), shown, value.clone())
+                })
                 .collect(),
             Body::Items(items)
                 if self
@@ -1638,8 +1657,12 @@ impl KeyTab {
                 .iter()
                 .map(|group| {
                     format!(
-                        "{} (pending {}, {} consumers, last delivered {})",
-                        group.name, group.pending, group.consumers, group.last_delivered
+                        "{} (pending {}, {} consumer{}, last delivered {})",
+                        group.name,
+                        group.pending,
+                        group.consumers,
+                        if group.consumers == 1 { "" } else { "s" },
+                        group.last_delivered
                     )
                 })
                 .collect();

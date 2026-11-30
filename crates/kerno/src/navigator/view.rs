@@ -392,7 +392,13 @@ impl Navigator {
             // others (some change at each keystroke) leave the tree alone.
             cx.observe_global::<AppState>(|this, cx| {
                 let seen = folder_settings(cx);
-                if seen != this.folders_seen {
+                // A Redis key browser groups its keys again on a new
+                // separator (D-164).
+                let separator = &AppState::get(cx).settings.redis_separator;
+                let regroup = (this.browse.values())
+                    .filter_map(|browse| browse.redis.as_ref())
+                    .any(|redis| !redis.separator_is(separator));
+                if seen != this.folders_seen || regroup {
                     this.folders_seen = seen;
                     this.sync(cx);
                 }

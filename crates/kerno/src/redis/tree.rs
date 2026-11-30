@@ -224,6 +224,11 @@ impl RedisTree {
         self.databases.iter_mut().find(|db| db.index == index)
     }
 
+    /// Whether the keys are grouped on `separator`.
+    pub fn separator_is(&self, separator: &str) -> bool {
+        self.separator == separator.as_bytes()
+    }
+
     /// Groups the keys again on another separator; what was read stays.
     pub fn set_separator(&mut self, separator: &str) {
         if separator.as_bytes() == self.separator {

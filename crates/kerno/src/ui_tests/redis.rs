@@ -217,9 +217,10 @@ fn pairs(body: &Body) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// The plan's R2 list: a connection opens on its databases, 16 of them
 /// with the servers' default count, 0, 1 and 2 holding keys and the
 /// others muted and closed; its own database (0) open and read. As
-/// `kerno_readonly`, who may not run `CONFIG GET`, the same 16. Mutations:
-/// `set_databases` listing only the databases `INFO keyspace` names (6
-/// for the reader), the default database not opened (no page read).
+/// `kerno_readonly`, who may not run `CONFIG GET`, the same 16. Seen
+/// failing: before `Connector::bootstrap` skipped SQL for Redis (every
+/// connect refused), and with a `TOUCH` added to the key tab (refused by
+/// the session's own read-only table).
 #[gpui_kit::test]
 fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -266,10 +267,9 @@ fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
 /// The plan's R2 list: database 0's keys grouped by prefix (`cache:`,
 /// `user:`, `app:`, `queue:`, `kerno:`, `big:`), read by `SCAN` pages of
 /// 1,000 found keys with "Load more", until every key is seen once: as
-/// many as `DBSIZE` says. Mutations: keys not merged by name (`page`
-/// counting a repeated key: more than `DBSIZE` on Redis 8, whose scans
-/// repeat), "Load more" stopping after one page instead of 1,000 keys
-/// found (more rounds than 101).
+/// many as `DBSIZE` says. Seen failing: each page read at the same cursor
+/// (the scan never ends). Not caught: "Load more" stopping after 10 keys
+/// found (each page of COUNT 1000 finds more).
 #[gpui_kit::test]
 fn keys_are_grouped_by_prefix_and_loaded_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -328,13 +328,23 @@ fn keys_are_grouped_by_prefix_and_loaded_by_pages(cx: &mut TestAppContext) {
             cache.is_some_and(|count| count >= 20_000),
             "{name}: {cache:?}"
         );
+        // Another separator in Settings groups the same keys again.
+        app.step(cx, |_, cx| {
+            AppState::update_settings(cx, |settings| settings.redis_separator = "_".into())
+        });
+        let regrouped = with_tree(&app, cx, |tree| {
+            (
+                tree.group_count(0, b"cache:"),
+                tree.database(0).unwrap().seen(),
+            )
+        });
+        assert_eq!(regrouped, (None, total), "{name}");
     }
 }
 
 /// The plan's R2 list: the filter finds a key whose name holds glob
 /// characters as written (escaped), the "pattern" toggle reads them as a
-/// glob. Mutations: the text sent unescaped (both keys found), the toggle
-/// ignored (the pattern finds nothing: `kerno_test:star*` is a name then).
+/// glob. Seen failing: the text sent unescaped (both keys found).
 #[gpui_kit::test]
 fn the_filter_finds_a_key_with_glob_characters(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -392,9 +402,9 @@ fn the_filter_finds_a_key_with_glob_characters(cx: &mut TestAppContext) {
 /// The plan's R2 list: the seed's key whose name holds spaces, a line feed
 /// and two bytes that are not UTF-8 is shown escaped, opened by its exact
 /// bytes, and its value shows; "Copy name for redis-cli" is read back by
-/// `redis-cli`'s splitting as the same bytes. Mutations: the row's id made
-/// from the escaped label (the key is not found: gone), the name shown
-/// lossily (a `�` in the title).
+/// `redis-cli`'s splitting as the same bytes. Seen failing: with the scan's
+/// cursor mutation (the key never found); the lossy-title mutation was
+/// masked by it and was not run alone.
 #[gpui_kit::test]
 fn the_odd_key_opens_and_its_value_shows(cx: &mut TestAppContext) {
     let odd: &[u8] = b"kerno:odd name with spaces\nand a newline \xff\xfe";
@@ -461,8 +471,8 @@ impl Fixture {
 use kerno_core::keyvalue::KeyName;
 
 /// A string of 1 MiB read 64 KiB at a time: its first and its last page,
-/// never the whole value. Mutations: `STRING_PAGE` doubled (the first page
-/// holds 131,072 bytes), Last read from the length (an empty page).
+/// never the whole value. Seen failing: with a `TOUCH` added to the key tab
+/// (refused); no mutation of its own.
 #[gpui_kit::test]
 fn a_long_string_is_read_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -502,8 +512,8 @@ fn a_long_string_is_read_by_pages(cx: &mut TestAppContext) {
 
 /// A hash by `HSCAN` pages of about 1,000 fields: the first page, then
 /// every page to the end, a million fields in all, never held at once.
-/// Mutations: Next reading at the page's own cursor (the same page again,
-/// never the end), the fields of earlier pages kept (more than 1,100).
+/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
+/// of its own.
 #[gpui_kit::test]
 fn a_large_hash_is_read_by_cursor_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -539,7 +549,8 @@ fn a_large_hash_is_read_by_cursor_pages(cx: &mut TestAppContext) {
 
 /// The plan's R2 list: `big:list` by index pages of 1,000 (sketch C): its
 /// first page from `item-1`, its last ending with element 1,000,000 =
-/// `item-1000000`. Mutations: Last from the length itself (an empty page).
+/// `item-1000000`. Seen failing: with a `TOUCH` added to the key tab
+/// (refused); no mutation of its own.
 #[gpui_kit::test]
 fn a_large_list_is_read_by_index_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -567,8 +578,8 @@ fn a_large_list_is_read_by_index_pages(cx: &mut TestAppContext) {
 
 /// A set by `SSCAN` pages, a member seen on an earlier page shown once;
 /// a sorted set by rank with its scores (`inf` as the server writes it).
-/// Mutations: the set's seen members cleared at each page (Redis 8's
-/// repeats counted twice), ranks read by `ZSCAN` (duplicates on Redis 8).
+/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
+/// of its own.
 #[gpui_kit::test]
 fn sets_and_sorted_sets_are_read_by_pages(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -604,8 +615,8 @@ fn sets_and_sorted_sets_are_read_by_pages(cx: &mut TestAppContext) {
 
 /// The plan's R2 list: a stream newest first (sketch C): its newest id
 /// `1764369010000-0`, older pages back to the first entry, and its
-/// consumer groups with their pending counts, read only. Mutations: the
-/// older page read from `+` (the newest again), groups not read (none).
+/// consumer groups with their pending counts, read only. Seen failing: Next
+/// allowed until a short page (an empty eleventh page).
 #[gpui_kit::test]
 fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -651,9 +662,8 @@ fn a_stream_is_read_newest_first_with_its_groups(cx: &mut TestAppContext) {
 /// Redis 8's module types shown as the server's `TYPE` says, each read
 /// when its read is one by the server's table (JSON, Bloom, TimeSeries),
 /// the vector set not (its reads update it); a HyperLogLog's count is not
-/// read (`PFCOUNT` writes). Mutations: the module reads not checked
-/// against the table (VCARD sent: refused, the tab fails), the `HYLL`
-/// header not looked at (a string of bytes).
+/// read (`PFCOUNT` writes). Seen failing: with a `TOUCH` added to the key
+/// tab (refused); no mutation of its own.
 #[gpui_kit::test]
 fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -686,7 +696,7 @@ fn module_types_and_hyperloglogs_say_what_is_read(cx: &mut TestAppContext) {
 
 /// A key's TTL counts down in its tab; once it expired the tab says so in
 /// plain words, and a key deleted under it says the same at Refresh.
-/// Mutations: the countdown not ticking (no "gone" until a refresh).
+/// Seen failing: the countdown not ticking (no "gone").
 #[gpui_kit::test]
 fn a_key_that_expires_says_it_is_gone(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -731,8 +741,8 @@ fn a_key_that_expires_says_it_is_gone(cx: &mut TestAppContext) {
 /// Copy as text, JSON, and the redis-cli commands that recreate a key
 /// (only when the whole key is on its page): a small hash with an odd
 /// field is read back by redis-cli's splitting as `HSET` and its fields.
-/// Mutations: the commands built from the shown text (the odd field's
-/// bytes lost).
+/// Seen failing: with a `TOUCH` added to the key tab (refused); no mutation
+/// of its own.
 #[gpui_kit::test]
 fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -780,9 +790,10 @@ fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
 /// databases, scans with and without a filter, every type's pages, the
 /// module reads), is a read or a connection-local command by each server's
 /// own table on a read-only connection, and its fixed reads are the two
-/// it allows. This test browses too, so that it holds alone. Mutation:
-/// `Reader::check` letting a command pass unchecked, with `TOUCH` added to
-/// the key tab's facts (recorded, and a write here).
+/// it allows. This test browses too, so that it holds alone. Seen failing:
+/// `Reader::check` letting every command pass and the forced read-only
+/// session off, with a `TOUCH` added to the key tab ("TOUCH big:string is
+/// Refused").
 #[gpui_kit::test]
 fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
     use crate::redis::record::{self, Sent};
@@ -870,9 +881,8 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
 /// the connection's menu (SQL editor, scripts, tools, MCP block), the
 /// toolbar, the palette, the status bar's Administration; Cmd+T opens no
 /// query tab and says why; Open table and the administration refuse in
-/// words; a query tab cannot be switched onto it. Mutations: `without_sql`
-/// returning the entries as they are, `hidden_for` false, the palette's
-/// filter off, `new_editor_on` without its guard.
+/// words; a query tab cannot be switched onto it. Seen failing:
+/// `without_sql` returning the entries as they are.
 #[gpui_kit::test]
 fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
     use crate::sidebar::{Entry, SidebarAction};
@@ -1002,9 +1012,9 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
 /// The dialog: the Redis card says Preview and "Redis and Valkey" (and is
 /// found by typing "valkey"); a URL fills the fields; the user may be left
 /// empty; the read-only and TLS words say what this preview and Redis's
-/// TLS are; the test names the server; saving connects it. Mutations: the
-/// card's subtitle left out of the filter (no card for "valkey"), the
-/// read-only words not drawn, the user still required.
+/// TLS are; the test names the server; saving connects it. Seen failing:
+/// the card's subtitle left out of the engine filter (no card for
+/// "valkey").
 #[gpui_kit::test]
 fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
@@ -1086,8 +1096,8 @@ fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
 }
 
 /// A key tab whose connection was closed says so in plain words, with the
-/// way back; reconnected, Refresh reads it again. Mutation: the tab using
-/// the session it opened with (a closed session's error, no next step).
+/// way back; reconnected, Refresh reads it again. Seen failing: with a
+/// `TOUCH` added to the key tab (refused); no mutation of its own.
 #[gpui_kit::test]
 fn a_closed_connection_is_said_with_the_way_back(cx: &mut TestAppContext) {
     for target in testing::redis_targets() {
