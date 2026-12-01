@@ -9,6 +9,7 @@
 //! outside any transaction; another session reads its percent done
 //! (`sys.dm_exec_requests`), and Cancel sends the driver's cancel.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -26,13 +27,16 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, px,
 };
+use kerno_core::sql::LexRules;
+use kerno_core::storage::{HistoryStatus, SavedTask};
 use kerno_core::tools::mssql::{self, RestorePlan, ServerBackupOptions, ServerRestoreOptions};
-use kerno_core::tools::{NameVars, Stamp};
+use kerno_core::tools::{NameVars, Stamp, TaskSettings};
 use kerno_core::{Engine, Error, Session, describe, exec};
 
 use crate::bridge;
 use crate::connections::manager::{Connections, Status};
 use crate::sql_confirm::{self, Confirmation, Statement};
+use crate::state::AppState;
 use crate::tabs::Target;
 
 /// Which statement the dialog writes.
@@ -41,6 +45,9 @@ pub enum ServerMode {
     Backup,
     Restore,
 }
+
+/// Called once a task was saved or ran: the Tasks view reads them again.
+type TasksChanged = dyn Fn(&mut App);
 
 /// How often the progress is drawn again while the server works.
 const TICK: Duration = Duration::from_millis(500);
@@ -109,6 +116,10 @@ pub struct ServerBackupDialog {
     /// The percent done, as `f64` bits; `u64::MAX` while unknown.
     percent: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    /// The saved task the dialog is opened on: "Save task" writes it back,
+    /// and each run is kept with it.
+    task: Option<SavedTask>,
+    on_tasks_changed: Option<Rc<TasksChanged>>,
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -247,6 +258,8 @@ impl ServerBackupDialog {
             started: None,
             percent: Arc::new(AtomicU64::new(u64::MAX)),
             cancel: Arc::new(AtomicBool::new(false)),
+            task: None,
+            on_tasks_changed: None,
             tasks: Vec::new(),
             _subscriptions: subscriptions,
         }
@@ -470,6 +483,7 @@ impl ServerBackupDialog {
         self.percent.store(u64::MAX, Ordering::Relaxed);
         let (percent, cancel) = (self.percent.clone(), self.cancel.clone());
         let mode = self.mode;
+        let shown = sql.clone();
         let database = match mode {
             ServerMode::Backup => self.database.clone(),
             ServerMode::Restore => Self::text(&self.target, cx),
@@ -498,6 +512,11 @@ impl ServerBackupDialog {
             };
             let _ = this.update(cx, |this, cx| {
                 let elapsed = this.started.map(|at| at.elapsed()).unwrap_or_default();
+                let status = match &outcome {
+                    Ok(()) => HistoryStatus::Ok,
+                    Err(Error::Cancelled) => HistoryStatus::Cancelled,
+                    Err(_) => HistoryStatus::Error,
+                };
                 this.step = match outcome {
                     Ok(()) => Step::Finished {
                         success: true,
@@ -531,6 +550,9 @@ impl ServerBackupDialog {
                         text: failure_words(&error, mode, &database),
                     },
                 };
+                if let Step::Finished { text, .. } = &this.step {
+                    this.record_run(status, &shown, text, cx);
+                }
                 cx.notify();
             });
         }));
@@ -550,6 +572,151 @@ impl ServerBackupDialog {
             }
         }));
         cx.notify();
+    }
+
+    /// The settings a task keeps, as the dialog stands (the moves of a
+    /// restore are worked out at each run, never kept).
+    pub fn task_settings(&self, cx: &App) -> Result<TaskSettings, String> {
+        let path = Self::text(&self.path, cx);
+        let settings = match self.mode {
+            ServerMode::Backup => TaskSettings::ServerBackup(ServerBackupOptions {
+                path,
+                ..self.backup.clone()
+            }),
+            ServerMode::Restore => TaskSettings::ServerRestore(ServerRestoreOptions {
+                database: Self::text(&self.target, cx),
+                path,
+                moves: Vec::new(),
+                ..self.restore.clone()
+            }),
+        };
+        settings
+            .check(Engine::SqlServer)
+            .map_err(|error| error.to_string())?;
+        Ok(settings)
+    }
+
+    /// Opens the dialog on a saved task's settings; `changed` is called once
+    /// the task is saved again or ran.
+    pub fn apply_task(
+        &mut self,
+        task: SavedTask,
+        changed: impl Fn(&mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let set = |input: &Entity<InputState>, text: String, window: &mut Window, cx: &mut App| {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        };
+        match &task.settings {
+            TaskSettings::ServerBackup(options) => {
+                self.backup = options.clone();
+                self.database = options.database.clone();
+                set(&self.path, options.path.clone(), window, cx);
+            }
+            TaskSettings::ServerRestore(options) => {
+                self.restore = options.clone();
+                set(&self.path, options.path.clone(), window, cx);
+                set(&self.target, options.database.clone(), window, cx);
+            }
+            _ => {}
+        }
+        self.task = Some(task);
+        self.on_tasks_changed = Some(Rc::new(changed));
+        if self.mode == ServerMode::Restore {
+            self.read_plan(cx);
+        }
+        cx.notify();
+    }
+
+    /// Saves the settings as a new task, asking its name, or (`over`) back
+    /// into the task the dialog is opened on.
+    pub fn save_task(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = match self.task_settings(cx) {
+            Ok(settings) => settings,
+            Err(why) => {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::warning(SharedString::from(
+                        format!("The task cannot be saved: {why}"),
+                    )),
+                    cx,
+                );
+                return;
+            }
+        };
+        if let (true, Some(task)) = (over, &self.task) {
+            let mut task = task.clone();
+            task.settings = settings;
+            self.store_task(task, cx);
+            return;
+        }
+        let suggested = format!(
+            "{} of {}",
+            settings.label(),
+            settings.database().unwrap_or_default()
+        );
+        let connection = self.connection.clone();
+        let view = cx.entity();
+        crate::tasks_view::ask_task_name(
+            "Save as task",
+            suggested,
+            String::new(),
+            window,
+            cx,
+            move |name, description, _, cx| {
+                let mut task = SavedTask::new(name, connection.clone(), settings.clone());
+                task.description = description;
+                view.update(cx, |this, cx| this.store_task(task, cx));
+            },
+        );
+    }
+
+    fn store_task(&mut self, task: SavedTask, cx: &mut Context<Self>) {
+        let storage = AppState::get(cx).storage.clone();
+        let saving = {
+            let task = task.clone();
+            bridge::spawn_blocking(cx, move || storage.save_task(&task))
+        };
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let saved = saving.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(id) = saved {
+                    this.task = Some(SavedTask { id, ..task });
+                    if let Some(changed) = this.on_tasks_changed.clone() {
+                        changed(cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Keeps how a task's run ended with the task, as the wizards do.
+    fn record_run(&self, status: HistoryStatus, sql: &str, ended: &str, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else {
+            return;
+        };
+        let lines = vec![format!("$ {sql}"), ended.to_string()];
+        let (storage, id) = (AppState::get(cx).storage.clone(), task.id);
+        let recording = bridge::spawn_blocking(cx, move || {
+            storage.record_task_run(id, status, &lines, LexRules::MSSQL)
+        });
+        let changed = self.on_tasks_changed.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = recording.await {
+                tracing::warn!(%error, "the task's run was not kept");
+            }
+            if let Some(changed) = changed {
+                cx.update(|cx| changed(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The task the dialog is opened on, once saved; for tests.
+    #[cfg(test)]
+    pub fn saved_task(&self) -> Option<&SavedTask> {
+        self.task.as_ref()
     }
 
     /// Cancel while it runs.
@@ -881,6 +1048,28 @@ impl Render for ServerBackupDialog {
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                     })
+                    .when(self.task.is_some(), |this| {
+                        this.child(
+                            Button::new("server-backup-save-task")
+                                .outline()
+                                .label("Save task")
+                                .disabled(running)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_task(true, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("server-backup-save-as-task")
+                            .outline()
+                            .label("Save as task…")
+                            .disabled(running)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_task(false, window, cx)
+                                }),
+                            ),
+                    )
                     .child(
                         Button::new("server-backup-start")
                             .primary()

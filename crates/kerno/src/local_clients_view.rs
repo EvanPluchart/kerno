@@ -91,7 +91,8 @@ impl LocalClientsView {
                 } else {
                     this.error = Some(format!(
                         "{} holds none of pg_dump, psql, pg_restore, pg_dumpall, mysqldump, \
-                         mysql, mariadb-dump or mariadb: it was not added.",
+                         mysql, mariadb-dump, mariadb, sqlcmd, sqlpackage or bcp: it was not \
+                         added.",
                         dir.display()
                     ));
                     cx.notify();
@@ -284,13 +285,19 @@ impl Render for LocalClientsView {
                     .into_any_element(),
             ],
             Some(clients) => {
-                let postgres = clients
-                    .iter()
-                    .filter(|install| install.family == ClientFamily::Postgres)
-                    .count();
+                // Each row's index counts on from the families above it.
+                let count = |family| {
+                    clients
+                        .iter()
+                        .filter(|install| install.family == family)
+                        .count()
+                };
+                let postgres = count(ClientFamily::Postgres);
+                let mysql = postgres + count(ClientFamily::MySql);
                 vec![
                     self.render_family(ClientFamily::Postgres, &clients, 0, cx),
                     self.render_family(ClientFamily::MySql, &clients, postgres, cx),
+                    self.render_family(ClientFamily::SqlServer, &clients, mysql, cx),
                 ]
             }
         };
@@ -303,8 +310,8 @@ impl Render for LocalClientsView {
                      Files (the PostgreSQL, MySQL and MariaDB installers' folders) and PATH."
             } else {
                 "The client tools backup, restore and Execute script run. Found in Homebrew \
-                     (every installed version), Postgres.app, the EDB and Linux package folders \
-                     and $PATH."
+                     (every installed version), Postgres.app, the EDB and Linux package folders, \
+                     /opt/mssql-tools18 and $PATH."
             }))
             .child(
                 div()

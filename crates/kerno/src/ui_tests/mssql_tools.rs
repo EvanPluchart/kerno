@@ -263,6 +263,22 @@ fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
     );
     let (success, text) = app.run_on_server(cx, &backup);
     assert!(success, "{text}");
+    // Saved as a task: the server's own kind, the path it ran with.
+    app.click(cx, "server-backup-save-as-task");
+    app.click(cx, "task-name-ok");
+    app.wait_until(cx, "the task", |_, cx| {
+        cx.update(|cx| backup.read(cx).saved_task().is_some_and(|task| task.id > 0))
+    });
+    let task = cx
+        .update(|cx| backup.read(cx).saved_task().cloned())
+        .unwrap();
+    let kerno_core::tools::TaskSettings::ServerBackup(options) = &task.settings else {
+        panic!("{task:?}")
+    };
+    assert_eq!(
+        (options.database.as_str(), options.path.as_str()),
+        (SOURCE_DB, path.as_str())
+    );
     app.click(cx, "server-backup-close");
 
     let restore = app.server_dialog(cx, SOURCE_DB, ServerMode::Restore);

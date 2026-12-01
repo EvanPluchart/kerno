@@ -1249,6 +1249,8 @@ impl BackupDialog {
             TaskSettings::GlobalBackup(o) => (o.extra_args.clone(), o.auth_user.clone()),
             TaskSettings::Restore(o) => (o.extra_args.clone(), o.auth_user.clone()),
             TaskSettings::ExecuteScript(o) => (o.extra_args.clone(), o.auth_user.clone()),
+            // The server's own: its dialog, never this wizard (D-176).
+            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => return,
         };
         set(&self.extra, extra, window, cx);
         set(
@@ -1317,6 +1319,7 @@ impl BackupDialog {
                 self.script = options;
                 self.load_input(input, window, cx);
             }
+            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => {}
         }
         cx.notify();
     }

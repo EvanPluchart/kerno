@@ -1879,6 +1879,7 @@ fn no_client(run: &Run) -> bool {
             "has no pg_",
             "has no mysql",
             "found no",
+            "No SQL Server client",
         ]
         .iter()
         .any(|said| run.stderr.contains(said));
@@ -2342,8 +2343,14 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
     for (file, engine) in [
         ("postgres.json", Engine::Postgres),
         ("mysql.json", Engine::MySql),
+        ("mssql.json", Engine::SqlServer),
     ] {
-        if !servers().contains(&engine) {
+        // SQL Server is not among the servers every command test runs on.
+        let up = match engine {
+            Engine::SqlServer => testing::available(engine),
+            _ => servers().contains(&engine),
+        };
+        if !up {
             continue;
         }
         let home = Home::new();
@@ -2404,7 +2411,9 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
         }
         for task in json["tasks"].as_array().unwrap() {
             let name = task["name"].as_str().unwrap();
-            if name == "Restore shop, faster" {
+            // A folder restore needs a real folder; a restore on the server
+            // reads its file's sets, which only the server holds.
+            if name == "Restore shop, faster" || name == "Restore shop on the server" {
                 continue;
             }
             let run = home.run(&["task", "run", name, "--write", "--dry-run"]);
@@ -2416,6 +2425,27 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
             assert!(
                 run.stderr.contains("dry run: nothing was run"),
                 "{name}: {run:?}"
+            );
+        }
+        if engine == Engine::SqlServer {
+            // D-176: a server backup that replaces the sets its file holds
+            // needs --overwrite, as a file a backup replaces; the server's
+            // own restore needs --write. Both refused before connecting.
+            let task = &mut json["tasks"][0];
+            task["name"] = "Back up shop over".into();
+            task["settings"]["settings"]["replace_sets"] = true.into();
+            json["tasks"] = Value::Array(vec![task.clone(), json["tasks"][1].clone()]);
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            let refused = home.run(&["task", "run", "Back up shop over"]);
+            assert!(
+                refused.code != 0 && refused.stderr.contains("add --overwrite"),
+                "{refused:?}"
+            );
+            let refused = home.run(&["task", "run", "Restore shop on the server"]);
+            assert!(
+                refused.code != 0 && refused.stderr.contains("add --write"),
+                "{refused:?}"
             );
         }
     }

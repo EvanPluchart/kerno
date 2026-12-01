@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use super::args::TaskRunArgs;
-use super::run::{Failure, Kerno, Target};
+use super::run::{Failure, Kerno, Open, Target};
 use super::{Interrupt, bounded, password, print, printed, with_runtime};
 use crate::config::{
     ConnectParams, ConnectionsFile, Engine, ImportAction, PortableConnection, PortableTask,
@@ -389,6 +389,19 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
     if writes && let Some(refusal) = kerno.write_refusal(&target) {
         return Err(refusal.into());
     }
+    // A server backup that replaces the sets its file holds is a file
+    // replaced, as a file backup's (D-176).
+    if let TaskSettings::ServerBackup(options) = &settings
+        && options.replace_sets
+        && !args.overwrite
+        && !args.dry_run
+    {
+        return Err(Failure::Failed(format!(
+            "The task “{}” replaces the backups {} holds on the server's disk: add --overwrite \
+             to run it.",
+            task.name, options.path
+        )));
+    }
     let secrets = kerno.secrets(&mut target, password(args.password_stdin)?)?;
     let job = Job {
         kerno,
@@ -465,18 +478,157 @@ impl Job<'_> {
         // session; it never writes.
         let folder_backup = matches!(&self.settings, TaskSettings::Backup(options)
             if self.family == ClientFamily::MySql && options.format == BackupFormat::Directory);
+        // SQL Server's own backup and restore run in master (D-176).
+        let server_side = matches!(
+            self.settings,
+            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_)
+        );
+        let database = if server_side {
+            "master".to_string()
+        } else {
+            database
+        };
         let opening = self.kerno.connect(
             self.drivers,
             &self.target,
             self.secrets.clone(),
-            folder_backup,
+            folder_backup || server_side,
             Some(&database),
         );
         let open = bounded(opening, interrupt.clone(), None).await?;
         let session = open.session.clone();
-        let outcome = self.run_on(&session, &database, interrupt).await;
+        let outcome = if server_side {
+            self.run_on_server(&open, interrupt).await
+        } else {
+            self.run_on(&session, &database, interrupt).await
+        };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), session.close()).await;
         outcome
+    }
+
+    /// SQL Server's own backup or restore: the statement, printed, then run
+    /// by the server on a session in master while another reads its percent
+    /// done; Ctrl-C sends the driver's cancel. A restore reads the file's
+    /// sets first and moves its files under a new name.
+    async fn run_on_server(&self, open: &Open, interrupt: Interrupt) -> Result<Ended, Failure> {
+        let failed = |error: Error| Failure::Failed(error.to_string());
+        let name = &self.target.saved.config.name;
+        let session = open.session.clone();
+        let (sql, done) = match &self.settings {
+            TaskSettings::ServerBackup(options) => {
+                say(&format!(
+                    "backs up “{}” of “{name}” to {} on the server's own disk, with the account \
+                     the server runs as",
+                    options.database, options.path
+                ));
+                (
+                    tools::mssql::server_backup_sql(options).map_err(failed)?,
+                    format!(
+                        "Backed up {} to {} on the server.",
+                        options.database, options.path
+                    ),
+                )
+            }
+            TaskSettings::ServerRestore(options) => {
+                let plan = tools::mssql::restore_plan(
+                    &session,
+                    &options.path,
+                    options.set,
+                    &options.database,
+                )
+                .await
+                .map_err(failed)?;
+                let set = plan.set(options.set).cloned().ok_or_else(|| {
+                    Failure::Failed(format!("{} holds no such backup set.", options.path))
+                })?;
+                if !set.full {
+                    return Err(Failure::Failed(format!(
+                        "Set {} of {} is not a full database backup: Kerno restores full backups \
+                         only.",
+                        set.position, options.path
+                    )));
+                }
+                if plan.exists && !options.replace {
+                    return Err(Failure::Failed(format!(
+                        "“{}” exists: the task restores into a new database unless it says \
+                         \"replace\": true.",
+                        options.database
+                    )));
+                }
+                let mut options = options.clone();
+                options.moves = plan.moves(&set, &options.database);
+                say(&format!(
+                    "restores set {} of {} (from “{}”) on the server's own disk into “{}” of \
+                     “{name}”{}",
+                    set.position,
+                    options.path,
+                    set.database,
+                    options.database,
+                    if plan.exists {
+                        ", replacing what it holds"
+                    } else {
+                        ""
+                    }
+                ));
+                (
+                    tools::mssql::server_restore_sql(&options, set.position).map_err(failed)?,
+                    format!("Restored {} into {}.", options.path, options.database),
+                )
+            }
+            _ => return Err(Failure::Failed("not a task of the server's own".into())),
+        };
+        let run = Run {
+            secrets: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            interrupt,
+            dry_run: self.dry_run,
+        };
+        if run.shown(&sql)? {
+            return Ok(run.dry());
+        }
+        let watch = open
+            .connector
+            .session(Some("master"))
+            .await
+            .map_err(failed)?;
+        let log = run.log();
+        let on_line = run.on_line(&log);
+        let last = Arc::new(Mutex::new(-1.0_f64));
+        let on_percent = move |percent: f64| {
+            let mut seen = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if percent.floor() > seen.floor() {
+                *seen = percent;
+                on_line(format!("{percent:.0}% done"));
+            }
+        };
+        let outcome = run
+            .watch(tools::mssql::run_on_server(
+                session,
+                watch.clone(),
+                sql,
+                on_percent,
+                run.cancel.clone(),
+            ))
+            .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), watch.close()).await;
+        let log = log.lock().map(|log| log.clone()).unwrap_or_default();
+        Ok(match outcome {
+            Ok(()) => Ended {
+                status: HistoryStatus::Ok,
+                said: done,
+                log,
+            },
+            Err(Error::Cancelled) => Ended {
+                status: HistoryStatus::Cancelled,
+                said: "Cancelled: the server stopped the statement.".into(),
+                log,
+            },
+            Err(error) => Ended {
+                status: HistoryStatus::Error,
+                said: error.to_string(),
+                log,
+            },
+        })
     }
 
     async fn run_on(
@@ -555,6 +707,7 @@ impl Job<'_> {
             TaskSettings::GlobalBackup(_) => Some(Tool::PgDumpall),
             TaskSettings::Restore(_) => tools::restore_tool(engine, format),
             TaskSettings::ExecuteScript(_) => tools::script_tool(engine),
+            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => None,
         }
         .ok_or_else(|| Failure::Failed(format!("{}.", tools::NO_CLIENT_TOOLS)))?;
 
@@ -907,6 +1060,10 @@ impl Job<'_> {
                     })
                     .await)
             }
+            // Run by `run_on_server`, before any tool is looked for.
+            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => Err(Failure::Failed(
+                "the server's own tasks need no client tool".into(),
+            )),
         }
     }
 

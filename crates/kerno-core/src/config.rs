@@ -2895,7 +2895,7 @@ mod tests {
     fn the_guide_s_task_files_import_today_and_now() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guide = std::fs::read_to_string(root.join("docs/GUIDE.md")).unwrap();
-        for name in ["postgres.json", "mysql.json"] {
+        for name in ["postgres.json", "mysql.json", "mssql.json"] {
             let text =
                 std::fs::read_to_string(root.join("tests/fixtures/tasks").join(name)).unwrap();
             let marker = format!("<!-- tests/fixtures/tasks/{name} -->\n```json\n");

@@ -945,6 +945,8 @@ pub const FALLBACK_DIRS: &[&str] = &[
     "/opt/homebrew/opt/libpq/bin",
     "/opt/homebrew/opt/mysql-client/bin",
     "/opt/homebrew/opt/mariadb/bin",
+    // Microsoft's ODBC sqlcmd and bcp (mssql-tools18 on Linux and macOS).
+    "/opt/mssql-tools18/bin",
     "/Applications/Postgres.app/Contents/Versions/latest/bin",
     "/usr/bin",
 ];
@@ -3892,6 +3894,10 @@ pub enum TaskSettings {
     GlobalBackup(GlobalBackupOptions),
     Restore(RestoreOptions),
     ExecuteScript(ScriptOptions),
+    /// SQL Server's own `BACKUP DATABASE`, on the server's disk (D-176).
+    ServerBackup(mssql::ServerBackupOptions),
+    /// SQL Server's own `RESTORE DATABASE`, from the server's disk.
+    ServerRestore(mssql::ServerRestoreOptions),
 }
 
 impl TaskSettings {
@@ -3902,6 +3908,8 @@ impl TaskSettings {
             Self::GlobalBackup(_) => "global_backup",
             Self::Restore(_) => "restore",
             Self::ExecuteScript(_) => "execute_script",
+            Self::ServerBackup(_) => "server_backup",
+            Self::ServerRestore(_) => "server_restore",
         }
     }
 
@@ -3912,6 +3920,8 @@ impl TaskSettings {
             Self::GlobalBackup(_) => "Global backup",
             Self::Restore(_) => "Restore",
             Self::ExecuteScript(_) => "Execute script",
+            Self::ServerBackup(_) => "Backup on the server",
+            Self::ServerRestore(_) => "Restore on the server",
         }
     }
 
@@ -3921,6 +3931,8 @@ impl TaskSettings {
             Self::Backup(options) => Some(&options.database),
             Self::Restore(options) => Some(&options.database),
             Self::ExecuteScript(options) => Some(&options.database),
+            Self::ServerBackup(options) => Some(&options.database),
+            Self::ServerRestore(options) => Some(&options.database),
             Self::GlobalBackup(_) => None,
         }
     }
@@ -3933,12 +3945,16 @@ impl TaskSettings {
             Self::GlobalBackup(options) => options.auth_user.as_deref(),
             Self::Restore(options) => options.auth_user.as_deref(),
             Self::ExecuteScript(options) => options.auth_user.as_deref(),
+            Self::ServerBackup(_) | Self::ServerRestore(_) => None,
         }
     }
 
     /// Whether a run writes to the database: it is confirmed each time.
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Restore(_) | Self::ExecuteScript(_))
+        matches!(
+            self,
+            Self::Restore(_) | Self::ExecuteScript(_) | Self::ServerRestore(_)
+        )
     }
 
     /// The files the task reads or writes, each with what it is, the empty
@@ -3950,6 +3966,8 @@ impl TaskSettings {
             Self::GlobalBackup(options) => ("output folder", options.output_folder.as_path()),
             Self::Restore(options) => ("backup file", options.input.as_path()),
             Self::ExecuteScript(options) => ("script", options.input.as_path()),
+            // The server's files are on its disk, not this computer's.
+            Self::ServerBackup(_) | Self::ServerRestore(_) => return Vec::new(),
         };
         [file]
             .into_iter()
@@ -3962,6 +3980,27 @@ impl TaskSettings {
     /// choosing into a database shows that file before it is saved. On
     /// Windows a file Kerno will not open is said too. `None` without files.
     pub fn files_note(&self) -> Option<String> {
+        match self {
+            Self::ServerBackup(options) => {
+                return Some(format!(
+                    "Backs up “{}” to {} on the server's own disk.",
+                    options.database, options.path
+                ));
+            }
+            Self::ServerRestore(options) => {
+                return Some(format!(
+                    "Restores {} from the server's own disk into “{}”{}.",
+                    options.path,
+                    options.database,
+                    if options.replace {
+                        ", replacing it"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            _ => {}
+        }
         let (_, path) = *self.files().first()?;
         let database = self.database().unwrap_or_default();
         let mut note = match self {
@@ -3970,6 +4009,7 @@ impl TaskSettings {
             }
             Self::Restore(_) => format!("Restores {} into “{database}”", path.display()),
             Self::ExecuteScript(_) => format!("Runs {} in “{database}”", path.display()),
+            Self::ServerBackup(_) | Self::ServerRestore(_) => return None,
         };
         for (what, path) in self.files() {
             if let Some(refused) = crate::local_path::note(path, what) {
@@ -3989,6 +4029,13 @@ impl TaskSettings {
             Self::GlobalBackup(options) => &options.extra_args,
             Self::Restore(options) => &options.extra_args,
             Self::ExecuteScript(options) => &options.extra_args,
+            // A statement of the server's: no tool, no argument.
+            Self::ServerBackup(options) => {
+                return mssql::server_backup_sql(options).map(drop);
+            }
+            Self::ServerRestore(options) => {
+                return mssql::server_restore_sql(options, 1).map(drop);
+            }
         };
         extra_args(extra, ClientFamily::required(engine)?).map(drop)
     }

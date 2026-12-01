@@ -1,0 +1,59 @@
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "name": "Local SQL Server",
+      "engine": "sqlserver",
+      "host": "localhost",
+      "port": 1433,
+      "user": "app",
+      "database": "shop"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Back up shop on the server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "server_backup",
+        "settings": {
+          "database": "shop",
+          "path": "/var/opt/mssql/backup/shop.bak",
+          "copy_only": true,
+          "compression": false,
+          "checksum": true,
+          "replace_sets": false
+        }
+      }
+    },
+    {
+      "name": "Restore shop on the server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "server_restore",
+        "settings": {
+          "database": "shop_copy",
+          "path": "/var/opt/mssql/backup/shop.bak",
+          "replace": false
+        }
+      }
+    },
+    {
+      "name": "Seed shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "shop",
+          "input": "/srv/shop/seed.sql",
+          "code_page": 65001,
+          "no_beep": false
+        }
+      }
+    }
+  ]
+}

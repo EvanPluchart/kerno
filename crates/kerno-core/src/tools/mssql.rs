@@ -518,8 +518,8 @@ pub fn literal(text: &str) -> String {
 
 /// `BACKUP DATABASE … TO DISK`: a backup the server writes on its own disk,
 /// by its own account (D-176).
+/// A task names its database and path; the rest takes these defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ServerBackupOptions {
     pub database: String,
     /// The file, on the server's disk, as the server names it
@@ -527,14 +527,22 @@ pub struct ServerBackupOptions {
     pub path: String,
     /// `COPY_ONLY`: leaves the server's own backup plan as it was (a plain
     /// full backup becomes the base of its next differential backups).
+    #[serde(default = "on")]
     pub copy_only: bool,
     /// `COMPRESSION` (`NO_COMPRESSION` when off; Express has none).
+    #[serde(default)]
     pub compression: bool,
     /// `CHECKSUM`: the pages are checked as they are read.
+    #[serde(default = "on")]
     pub checksum: bool,
     /// `INIT`: replaces the backup sets the file holds; off, the new set is
     /// added after them.
+    #[serde(default)]
     pub replace_sets: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Default for ServerBackupOptions {
@@ -617,7 +625,6 @@ fn check_server_path(path: &str) -> Result<()> {
 
 /// `RESTORE DATABASE … FROM DISK`, on the server, from a file on its disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ServerRestoreOptions {
     /// The database restored into: a new one, or an existing one replaced.
     pub database: String,
@@ -625,10 +632,13 @@ pub struct ServerRestoreOptions {
     pub path: String,
     /// The backup set in the file (`FILE = n`, from 1; `RESTORE HEADERONLY`
     /// lists them): `None` takes the last one, the newest.
+    #[serde(default)]
     pub set: Option<u32>,
     /// `REPLACE`: the existing database is overwritten.
+    #[serde(default)]
     pub replace: bool,
     /// `CHECKSUM`: the backup's checksums are verified.
+    #[serde(default)]
     pub checksum: bool,
     /// Each of the backup's files moved to a path on the server (`MOVE
     /// 'logical' TO 'path'`): needed for a database restored under another
