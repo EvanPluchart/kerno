@@ -353,9 +353,11 @@ impl Navigator {
         }
         .read_only_reason(cx);
         let editing = |label: &str, why: Option<String>, act: Act| match why {
-            Some(why) => {
-                PopupMenuItem::new(SharedString::from(format!("{label} ({why})"))).disabled(true)
-            }
+            Some(why) => PopupMenuItem::new(SharedString::from(format!(
+                "{label} ({})",
+                edit::short(&why)
+            )))
+            .disabled(true),
             None => item(label, act),
         };
         let more_possible = |db: u32| {

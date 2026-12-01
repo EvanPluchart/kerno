@@ -26,7 +26,7 @@ use gpui_kit::{
 use kerno_core::keyvalue::{KeyName, RespValue};
 use kerno_core::{Result, describe};
 
-use super::{Question, READ_ONLY, Reader, shown_line};
+use super::{Question, Reader, shown_line};
 use crate::bridge;
 use crate::connections::manager::{Connections, Status};
 
@@ -73,11 +73,22 @@ impl Where {
         let saved = self.connections.read(cx).get(&self.connection)?;
         saved.config.read_only.then(|| {
             format!(
-                "“{}” is a read-only connection. {READ_ONLY}",
+                "“{}” is a read-only connection: Kerno sends it nothing that writes. To write, \
+                 turn Read-only off in the connection's settings.",
                 saved.config.name
             )
         })
     }
+}
+
+/// A reason short enough for a menu entry: its first sentence or clause.
+pub fn short(why: &str) -> &str {
+    let end = [". ", ": "]
+        .iter()
+        .filter_map(|cut| why.find(cut))
+        .min()
+        .unwrap_or(why.len());
+    why[..end].trim_end_matches('.')
 }
 
 /// What a write's reply does next.
@@ -921,9 +932,10 @@ pub fn set_item(name: &[u8], index: u64, item: &[u8], read: &[u8]) -> Plan {
 }
 
 /// Why a list item is not removed by its position.
-pub const NO_REMOVE_BY_INDEX: &str = "Remove by position: Redis has no command for it, and the \
-                                      usual LSET then LREM takes two commands (Kerno sends one \
-                                      per edit). Remove items by value with LREM in the console.";
+pub const NO_REMOVE_BY_INDEX: &str = "Redis has no command to remove an item by its position: \
+                                      the usual LSET then LREM takes two commands, and Kerno \
+                                      sends one per edit. Remove items by value with LREM in \
+                                      the console.";
 
 /// `SADD key member`.
 pub fn add_member(name: &[u8], member: &[u8]) -> Plan {
@@ -1257,6 +1269,15 @@ mod tests {
                 .to_vec()
         );
         assert!(add_scored(b"z", b"m", "abc").is_err());
+        // A menu entry says the first clause of why it is greyed.
+        assert_eq!(
+            short("“r” is a read-only connection: Kerno sends it nothing. To write…"),
+            "“r” is a read-only connection"
+        );
+        assert_eq!(
+            short(NO_REMOVE_BY_INDEX),
+            "Redis has no command to remove an item by its position"
+        );
         assert!(new_key(b"j", 6, "", b"{not json").is_err());
         assert_eq!(
             set_string(b"k", b"v", 1).command.last().unwrap(),

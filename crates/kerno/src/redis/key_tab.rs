@@ -1617,7 +1617,7 @@ fn row_menu(
         let view = view.clone();
         menu.item(
             PopupMenuItem::new(SharedString::from(match &why {
-                Some(why) => format!("{label} ({why})"),
+                Some(why) => format!("{label} ({})", edit::short(why)),
                 None => label.to_string(),
             }))
             .disabled(why.is_some())
@@ -1758,7 +1758,7 @@ impl Render for KeyTab {
                             let view = view.clone();
                             menu.item(
                                 PopupMenuItem::new(SharedString::from(match &why {
-                                    Some(why) => format!("{label} ({why})"),
+                                    Some(why) => format!("{label} ({})", edit::short(why)),
                                     None => label.to_string(),
                                 }))
                                 .disabled(why.is_some())
