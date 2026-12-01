@@ -9,6 +9,7 @@
 //! said yes to the very commands it holds. A read-only connection never
 //! sends a write: its door refuses it before any dialog.
 
+pub mod admin;
 pub mod browse;
 pub mod console;
 pub mod edit;
@@ -122,6 +123,11 @@ mod yes {
         pub(super) fn spent(self) -> (Vec<Vec<Vec<u8>>>, bool) {
             (self.commands, self.writes)
         }
+
+        /// Its commands, read before it is spent.
+        pub(super) fn commands(&self) -> &[Vec<Vec<u8>>] {
+            &self.commands
+        }
     }
 
     /// Asks through the app's confirmation (`sql_confirm`: the commands
@@ -188,14 +194,61 @@ mod yes {
     }
 }
 
-/// The fixed administrative reads Kerno sends: the keyspace's counts and
-/// the number of databases (`CONFIG GET databases`, which a user without
-/// `@admin` is refused: then 16 are listed). `MEMORY USAGE` and `OBJECT
-/// ENCODING` are reads of the command table and go as commands.
+/// How many entries the administration's logs ask for (`SLOWLOG GET`,
+/// `COMMANDLOG GET`): the servers' default `slowlog-max-len`.
+pub const LOG_COUNT: u32 = 128;
+
+/// The kinds of Valkey's `COMMANDLOG GET`.
+pub const COMMANDLOG_KINDS: [&str; 3] = ["slow", "large-request", "large-reply"];
+
+/// The `INFO` sections Kerno asks for: `everything` for the
+/// administration's Server view (modules' sections included), `keyspace`
+/// for the tree and the Databases view.
+pub const INFO_SECTIONS: [&str; 2] = ["everything", "keyspace"];
+
+/// The fixed administrative reads Kerno sends, each an exact shape (D-164,
+/// widened by R5, D-175): the keyspace's counts and the number of databases
+/// for the tree (`CONFIG GET databases`, which a user without `@admin` is
+/// refused: then 16 are listed); for the administration tab `INFO
+/// everything`, `CLIENT LIST`, `SLOWLOG GET 128`, Valkey's `COMMANDLOG GET
+/// 128 <kind>` and `CONFIG GET *`. No word of a user's ever reaches them.
+/// `MEMORY USAGE` and `OBJECT ENCODING` are reads of the command table and
+/// go as commands.
 pub fn allowed_admin(read: &AdminRead) -> bool {
     match read {
-        AdminRead::Info(Some(section)) => section == "keyspace",
-        AdminRead::ConfigGet(pattern) => pattern == "databases",
+        AdminRead::Info(Some(section)) => INFO_SECTIONS.contains(&section.as_str()),
+        AdminRead::ConfigGet(pattern) => pattern == "databases" || pattern == "*",
+        AdminRead::ClientList => true,
+        AdminRead::SlowlogGet(count) => *count == LOG_COUNT,
+        AdminRead::CommandlogGet(count, kind) => {
+            *count == LOG_COUNT && COMMANDLOG_KINDS.contains(&kind.as_str())
+        }
+        AdminRead::Info(None) | AdminRead::MemoryUsage(_) => false,
+    }
+}
+
+/// The one write the administration sends: `CLIENT KILL ID <id>`, its words
+/// fixed and its id a number (R5, D-175). It leaves through [`ask`] and
+/// [`Reader::terminate`], which sends nothing of another shape.
+pub fn client_kill(id: u64) -> Vec<Vec<u8>> {
+    let mut args: Vec<Vec<u8>> = [&b"CLIENT"[..], b"KILL", b"ID"]
+        .iter()
+        .map(|word| word.to_vec())
+        .collect();
+    args.push(id.to_string().into_bytes());
+    args
+}
+
+/// Whether `commands` is exactly one [`client_kill`].
+fn is_client_kill(commands: &[Vec<Vec<u8>>]) -> bool {
+    match commands {
+        [args] => {
+            args.len() == 4 && {
+                let id = std::str::from_utf8(&args[3]).ok();
+                id.and_then(|id| id.parse::<u64>().ok())
+                    .is_some_and(|id| client_kill(id) == *args)
+            }
+        }
         _ => false,
     }
 }
@@ -402,6 +455,40 @@ impl Reader {
         }
     }
 
+    /// The server as `HELLO` named it: "Valkey 9.2.1", "Redis 8.12.0".
+    pub fn server(&self) -> String {
+        self.session.server().version.clone()
+    }
+
+    /// The database the session opened on (its connection's), where the
+    /// administration reads: no second connection for server-wide reads.
+    pub fn database(&self) -> u32 {
+        (self.session.database())
+            .and_then(|db| db.strip_prefix("db ")?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The one command a [`Yes`] to a [`client_kill`] allows, in database
+    /// `db`: anything else is refused before the gate, the gate asked again
+    /// first (a read-only connection never sends it).
+    pub fn terminate(
+        &self,
+        db: u32,
+        yes: Yes,
+    ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let session = self.session.clone();
+        async move {
+            if !is_client_kill(yes.commands()) {
+                return Err(Error::Unsupported(
+                    "the administration sends only CLIENT KILL ID with a client's number".into(),
+                ));
+            }
+            let kv = Self::kv(&session)?;
+            let args = spend_one(kv, yes)?;
+            kv.run(db, &args, true).await
+        }
+    }
+
     /// One of Kerno's fixed reads of the server, from [`allowed_admin`].
     pub fn admin(
         &self,
@@ -412,7 +499,7 @@ impl Reader {
         async move {
             if !allowed_admin(&read) {
                 return Err(Error::Unsupported(
-                    "Kerno sends only its two fixed reads of the server here".into(),
+                    "Kerno sends only its own fixed reads of the server here".into(),
                 ));
             }
             let kv = Self::kv(&session)?;
@@ -688,9 +775,9 @@ mod tests {
 
     /// The one door (K90 review): no file of the app but this one reaches a
     /// session's key-value side or a console of it, so every command leaves
-    /// through [`Reader`] or its [`ConsoleDoor`] (widened in R3, D-171), and
-    /// none makes a [`Yes`] (R4, D-173). Tests may (they set up and check
-    /// the servers).
+    /// through [`Reader`] or its [`ConsoleDoor`] (widened in R3, D-171),
+    /// none makes a [`Yes`] (R4, D-173), and none spells a `CLIENT KILL`
+    /// (R5, D-175). Tests may (they set up and check the servers).
     #[test]
     fn only_the_reader_reaches_the_key_value_side() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -731,24 +818,108 @@ mod tests {
             // refuses the struct's private fields; this says it in words,
             // and catches a second way of making one.
             let yes = text.contains("Yes {") || text.contains("fn spent(");
-            if text.contains("key_value()") || text.contains("KeyValue") || console || yes {
+            // A client kill built anywhere but in `client_kill` (R5,
+            // D-175): the administration's one write has one maker. (The
+            // palette's keyword "kill" is a word, not a command.)
+            let kill = text.contains("\"KILL\"") || text.to_ascii_lowercase().contains("b\"kill\"");
+            if text.contains("key_value()") || text.contains("KeyValue") || console || yes || kill {
                 reached.push(file.display().to_string());
             }
         }
         assert!(reached.is_empty(), "outside the Reader: {reached:#?}");
     }
 
+    /// Kerno's fixed reads, each an exact shape (D-164, widened by R5,
+    /// D-175): what it sends, and the near misses refused. Seen failing
+    /// with `ConfigGet` allowed for any pattern (`requirepass` passed).
     #[test]
     fn only_the_preview_s_fixed_reads_are_sent() {
-        assert!(allowed_admin(&AdminRead::Info(Some("keyspace".into()))));
-        assert!(allowed_admin(&AdminRead::ConfigGet("databases".into())));
+        let words = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|w| w.as_bytes().to_vec()).collect()
+        };
+        let allowed = [
+            (
+                AdminRead::Info(Some("keyspace".into())),
+                words(&["INFO", "keyspace"]),
+            ),
+            (
+                AdminRead::Info(Some("everything".into())),
+                words(&["INFO", "everything"]),
+            ),
+            (
+                AdminRead::ConfigGet("databases".into()),
+                words(&["CONFIG", "GET", "databases"]),
+            ),
+            (
+                AdminRead::ConfigGet("*".into()),
+                words(&["CONFIG", "GET", "*"]),
+            ),
+            (AdminRead::ClientList, words(&["CLIENT", "LIST"])),
+            (
+                AdminRead::SlowlogGet(LOG_COUNT),
+                words(&["SLOWLOG", "GET", "128"]),
+            ),
+            (
+                AdminRead::CommandlogGet(LOG_COUNT, "slow".into()),
+                words(&["COMMANDLOG", "GET", "128", "slow"]),
+            ),
+            (
+                AdminRead::CommandlogGet(LOG_COUNT, "large-request".into()),
+                words(&["COMMANDLOG", "GET", "128", "large-request"]),
+            ),
+            (
+                AdminRead::CommandlogGet(LOG_COUNT, "large-reply".into()),
+                words(&["COMMANDLOG", "GET", "128", "large-reply"]),
+            ),
+        ];
+        for (read, args) in allowed {
+            assert!(allowed_admin(&read), "{read:?}");
+            assert_eq!(read.args(), args, "{read:?}");
+        }
         for refused in [
             AdminRead::Info(None),
-            AdminRead::ConfigGet("*".into()),
-            AdminRead::ClientList,
+            AdminRead::Info(Some("server clients".into())),
+            AdminRead::Info(Some("Everything".into())),
+            AdminRead::Info(Some("keyspace\r\nFLUSHALL".into())),
+            AdminRead::ConfigGet("requirepass".into()),
+            AdminRead::ConfigGet("*pass*".into()),
+            AdminRead::ConfigGet("databases*".into()),
+            AdminRead::ConfigGet("* requirepass".into()),
             AdminRead::SlowlogGet(10),
+            AdminRead::SlowlogGet(0),
+            AdminRead::CommandlogGet(10, "slow".into()),
+            AdminRead::CommandlogGet(LOG_COUNT, "SLOW".into()),
+            AdminRead::CommandlogGet(LOG_COUNT, "slow large-reply".into()),
+            AdminRead::MemoryUsage(kerno_core::keyvalue::KeyName(b"k".to_vec())),
         ] {
             assert!(!allowed_admin(&refused), "{refused:?}");
+        }
+    }
+
+    /// The administration's one write is `CLIENT KILL ID <number>`, words
+    /// fixed (D-175): anything else a yes could hold is not that shape.
+    /// Seen failing with the id's round trip left out (`007` passed).
+    #[test]
+    fn the_one_write_of_the_administration_is_a_client_kill() {
+        let words = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|w| w.as_bytes().to_vec()).collect()
+        };
+        assert_eq!(client_kill(42), words(&["CLIENT", "KILL", "ID", "42"]));
+        assert!(is_client_kill(&[client_kill(42)]));
+        assert!(is_client_kill(&[client_kill(u64::MAX)]));
+        for refused in [
+            vec![],
+            vec![client_kill(1), client_kill(2)],
+            vec![words(&["CLIENT", "KILL", "ID", "007"])],
+            vec![words(&["CLIENT", "KILL", "ID", "-1"])],
+            vec![words(&["CLIENT", "KILL", "ID", "1", "SKIPME", "no"])],
+            vec![words(&["CLIENT", "KILL", "ADDR", "127.0.0.1:1"])],
+            vec![words(&["client", "kill", "id", "1"])],
+            vec![words(&["CLIENT", "KILL", "ID", "1 2"])],
+            vec![words(&["CLIENT", "KILL", "ID"])],
+            vec![words(&["FLUSHALL"])],
+        ] {
+            assert!(!is_client_kill(&refused), "{refused:?}");
         }
     }
 }

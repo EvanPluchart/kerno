@@ -8,6 +8,11 @@
 //! Columns and actions follow DBeaver's session managers
 //! (`PostgreSessionEditor`, `MySQLSessionEditor`): refresh, auto-refresh,
 //! cancel query, terminate, each confirmed.
+//!
+//! A Redis or Valkey server (K90 R5, D-175) has sub-tabs of its own, read
+//! by `redis::admin` through the app's Redis door: its information, its
+//! clients (terminated with `CLIENT KILL ID`, asked through `redis::ask`),
+//! its slow log, its configuration and its databases.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -36,7 +41,6 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, Pixels, Render, SharedString, Stateful, Styled as _,
     Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, px,
 };
-use kerno_core::exec::Collected;
 use kerno_core::format::byte_size;
 use kerno_core::result::Column as ResultColumn;
 use kerno_core::sort::compare_cells;
@@ -46,6 +50,7 @@ use crate::bridge;
 use crate::connections::manager::{Connections, Status};
 use crate::engine_logo::engine_logo;
 use crate::query::tab::TabStatus;
+use crate::redis::admin::Log;
 use crate::sql_confirm::{self, Confirmation, Statement};
 use crate::state::AppState;
 use crate::tabs::{TabSnapshot, Target};
@@ -62,10 +67,20 @@ pub enum Pane {
     Databases,
     Tables,
     Settings,
+    /// A Redis or Valkey server's `INFO`, by section (K90 R5, D-175).
+    RedisServer,
+    /// Its `CLIENT LIST`.
+    RedisClients,
+    /// Its slow log (`SLOWLOG GET`, Valkey's `COMMANDLOG GET`).
+    RedisSlowLog,
+    /// Its `CONFIG GET *`, secrets masked.
+    RedisConfig,
+    /// Its databases, from `INFO keyspace`.
+    RedisDatabases,
 }
 
 impl Pane {
-    const ALL: [Pane; 7] = [
+    const ALL: [Pane; 12] = [
         Pane::Sessions,
         Pane::Locks,
         Pane::Roles,
@@ -73,10 +88,17 @@ impl Pane {
         Pane::Databases,
         Pane::Tables,
         Pane::Settings,
+        Pane::RedisServer,
+        Pane::RedisClients,
+        Pane::RedisSlowLog,
+        Pane::RedisConfig,
+        Pane::RedisDatabases,
     ];
 
-    fn view(self) -> AdminView {
-        match self {
+    /// The driver's view a SQL list reads; none for Redis's lists, which
+    /// `redis::admin` reads.
+    fn view(self) -> Option<AdminView> {
+        Some(match self {
             Pane::Sessions => AdminView::Sessions,
             Pane::Locks => AdminView::Locks,
             Pane::Roles => AdminView::Roles,
@@ -84,7 +106,12 @@ impl Pane {
             Pane::Databases => AdminView::DatabaseSizes,
             Pane::Tables => AdminView::TableSizes,
             Pane::Settings => AdminView::Settings,
-        }
+            Pane::RedisServer
+            | Pane::RedisClients
+            | Pane::RedisSlowLog
+            | Pane::RedisConfig
+            | Pane::RedisDatabases => return None,
+        })
     }
 
     /// The id of its cells: unique in the window, two lists can be on screen.
@@ -97,6 +124,11 @@ impl Pane {
             Pane::Databases => "admin-databases-cell",
             Pane::Tables => "admin-tables-cell",
             Pane::Settings => "admin-settings-cell",
+            Pane::RedisServer => "admin-redis-server-cell",
+            Pane::RedisClients => "admin-redis-clients-cell",
+            Pane::RedisSlowLog => "admin-redis-log-cell",
+            Pane::RedisConfig => "admin-redis-config-cell",
+            Pane::RedisDatabases => "admin-redis-databases-cell",
         }
     }
 
@@ -110,17 +142,33 @@ impl Pane {
             Pane::Databases => "database sizes",
             Pane::Tables => "table sizes",
             Pane::Settings => "settings",
+            Pane::RedisServer => "server's information",
+            Pane::RedisClients => "clients",
+            Pane::RedisSlowLog => "slow log",
+            Pane::RedisConfig => "configuration",
+            Pane::RedisDatabases => "databases",
         }
     }
 }
 
+type Sections = [(&'static str, &'static [Pane]); 5];
+
 /// The sub-tabs, in order, with the lists each shows.
-const SECTIONS: [(&str, &[Pane]); 5] = [
+const SECTIONS: Sections = [
     ("Sessions", &[Pane::Sessions]),
     ("Locks", &[Pane::Locks]),
     ("Roles", &[Pane::Roles, Pane::Grants]),
     ("Sizes", &[Pane::Databases, Pane::Tables]),
     ("Settings", &[Pane::Settings]),
+];
+
+/// A Redis or Valkey server's sub-tabs (D-175).
+const REDIS_SECTIONS: Sections = [
+    ("Server", &[Pane::RedisServer]),
+    ("Clients", &[Pane::RedisClients]),
+    ("Slow log", &[Pane::RedisSlowLog]),
+    ("Configuration", &[Pane::RedisConfig]),
+    ("Databases", &[Pane::RedisDatabases]),
 ];
 
 /// Index of each sub-tab.
@@ -129,6 +177,29 @@ pub const LOCKS: usize = 1;
 pub const ROLES: usize = 2;
 pub const SIZES: usize = 3;
 pub const SETTINGS: usize = 4;
+
+/// Index of each of a Redis server's sub-tabs.
+pub const REDIS_SERVER: usize = 0;
+pub const REDIS_CLIENTS: usize = 1;
+pub const REDIS_SLOW_LOG: usize = 2;
+pub const REDIS_CONFIG: usize = 3;
+pub const REDIS_DATABASES: usize = 4;
+
+/// A span of time for people, from microseconds: `640 µs`, `138.6 ms`,
+/// `12 s`, `4 m 12 s`, `5 h 30 m`, `3 d 2 h`.
+pub fn duration_text(micros: u64) -> String {
+    let seconds = micros / 1_000_000;
+    match micros {
+        0 => "0 s".into(),
+        1..1_000 => format!("{micros} µs"),
+        1_000..1_000_000 => format!("{:.1} ms", micros as f64 / 1_000.0),
+        _ if seconds < 60 && micros.is_multiple_of(1_000_000) => format!("{seconds} s"),
+        _ if seconds < 60 => format!("{:.1} s", micros as f64 / 1_000_000.0),
+        _ if seconds < 3_600 => format!("{} m {} s", seconds / 60, seconds % 60),
+        _ if seconds < 86_400 => format!("{} h {} m", seconds / 3_600, seconds % 3_600 / 60),
+        _ => format!("{} d {} h", seconds / 86_400, seconds % 86_400 / 3_600),
+    }
+}
 
 /// What can be sent to another session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +218,9 @@ impl Signal {
         }
     }
 }
+
+/// What terminating a Redis client is called (D-175).
+pub const TERMINATE_CLIENT: &str = "Terminate client";
 
 /// Why no signal can be sent to a session now, when none can: never on a
 /// read-only connection, never to this tab's own session.
@@ -185,6 +259,9 @@ enum PaneState {
     /// The server has no such list (an old release): nothing to retry and
     /// nothing wrong with the account.
     Missing,
+    /// The server's user may not read it (Redis's `NOPERM`): what was
+    /// refused and what permission gives it.
+    Refused(String),
 }
 
 struct PaneView {
@@ -223,6 +300,15 @@ pub struct AdminTab {
     asked: Option<String>,
     /// Lists read, for the tests of the auto-refresh.
     reads: usize,
+    /// A Redis or Valkey server's tab: its own sub-tabs, read through the
+    /// app's Redis door (D-175).
+    redis: bool,
+    /// The log its slow log view reads; whether the server has Valkey's
+    /// `COMMANDLOG` (known once a session is open).
+    log: Log,
+    commandlog: bool,
+    /// The figures of its Server view, read with its `INFO`.
+    summary: Option<Vec<(&'static str, String)>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -285,16 +371,25 @@ impl AdminTab {
                 }
             },
         ));
+        let redis = connections
+            .read(cx)
+            .get(&target.connection)
+            .is_some_and(|saved| saved.config.engine == Engine::Redis);
         let filters = [SESSIONS, LOCKS, ROLES, SIZES, SETTINGS].map(|section| {
-            (section != ROLES).then(|| {
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(match section {
-                        SESSIONS => "Filter sessions",
-                        LOCKS => "Filter locks",
-                        SIZES => "Filter databases and tables",
-                        _ => "Filter settings",
-                    })
-                });
+            (redis || section != ROLES).then(|| {
+                let placeholder = match (redis, section) {
+                    (true, REDIS_SERVER) => "Filter fields",
+                    (true, REDIS_CLIENTS) => "Filter clients",
+                    (true, REDIS_SLOW_LOG) => "Filter the log",
+                    (true, REDIS_CONFIG) => "Filter parameters",
+                    (true, REDIS_DATABASES) => "Filter databases",
+                    (true, _) => "Filter",
+                    (false, SESSIONS) => "Filter sessions",
+                    (false, LOCKS) => "Filter locks",
+                    (false, SIZES) => "Filter databases and tables",
+                    (false, _) => "Filter settings",
+                };
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                 subscriptions.push(cx.subscribe(&input, move |this, input, event, cx| {
                     if let InputEvent::Change = event {
                         let text = input.read(cx).value().to_string();
@@ -321,6 +416,10 @@ impl AdminTab {
             message: None,
             asked: None,
             reads: 0,
+            redis,
+            log: Log::Slowlog,
+            commandlog: false,
+            summary: None,
             _subscriptions: subscriptions,
         };
         tab.was_connected = tab.connected(cx);
@@ -383,6 +482,14 @@ impl AdminTab {
             .read(cx)
             .get(&self.target.connection)
             .map(|saved| saved.config.engine)
+    }
+
+    /// Its sub-tabs: a SQL server's, or a Redis server's.
+    fn sections(&self) -> &'static Sections {
+        match self.redis {
+            true => &REDIS_SECTIONS,
+            false => &SECTIONS,
+        }
     }
 
     fn view(&self, pane: Pane) -> &PaneView {
@@ -453,7 +560,7 @@ impl AdminTab {
     }
 
     fn read_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.read(SECTIONS[self.section].1.to_vec(), window, cx);
+        self.read(self.sections()[self.section].1.to_vec(), window, cx);
     }
 
     /// Closes the tab's session now: the tab is closing, or its connection
@@ -513,8 +620,43 @@ impl AdminTab {
                     return;
                 }
             };
+            // A Redis server: its fixed reads, through the app's Redis door.
+            if let Some(reader) = crate::redis::Reader::new(session.clone()) {
+                let commandlog = (reader.command_names().iter()).any(|name| name == "COMMANDLOG");
+                let Ok(log) = this.update(cx, |this, _| {
+                    this.commandlog = commandlog;
+                    this.log = match (commandlog, this.log) {
+                        (false, _) => Log::Slowlog,
+                        (true, Log::Slowlog) => Log::Commandlog("slow"),
+                        (true, log) => log,
+                    };
+                    this.log
+                }) else {
+                    return;
+                };
+                for pane in panes {
+                    let read = crate::redis::admin::read(&reader, pane, log);
+                    let Ok(reading) = cx.update(|_, cx| bridge::spawn(cx, read)) else {
+                        return;
+                    };
+                    let outcome = reading.await;
+                    let shown = this.update(cx, |this, cx| match outcome {
+                        Ok(read) => {
+                            if read.summary.is_some() {
+                                this.summary = read.summary;
+                            }
+                            this.show(pane, read.table.columns, read.table.rows, cx)
+                        }
+                        Err(error) => this.failed(pane, &error, cx),
+                    });
+                    if shown.is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
             for pane in panes {
-                let outcome = match session.admin_query(pane.view()) {
+                let outcome = match pane.view().and_then(|view| session.admin_query(view)) {
                     None => Err(Error::Unsupported(format!(
                         "the {} of this server",
                         pane.noun()
@@ -530,7 +672,13 @@ impl AdminTab {
                     }
                 };
                 let shown = this.update(cx, |this, cx| match outcome {
-                    Ok(collected) => this.show(pane, collected, cx),
+                    Ok(collected) => {
+                        let result = (collected.results.into_iter())
+                            .find(|result| !result.columns.is_empty())
+                            .unwrap_or_default();
+                        let rows = result.rows();
+                        this.show(pane, result.columns.to_vec(), rows, cx)
+                    }
                     Err(error) => this.failed(pane, &error, cx),
                 });
                 if shown.is_err() {
@@ -545,8 +693,14 @@ impl AdminTab {
         if error.is_disconnect() {
             self.close_session(cx);
         }
+        let refused = (self.redis)
+            .then(|| crate::redis::admin::refusal(pane, self.log, error))
+            .flatten();
         self.panes[pane as usize].state = match error {
-            Error::Unsupported(_) => PaneState::Missing,
+            _ if refused.is_some() => PaneState::Refused(refused.unwrap_or_default()),
+            // A Redis server has every list: a refusal of Kerno's own is
+            // no missing release.
+            Error::Unsupported(_) if !self.redis => PaneState::Missing,
             error => PaneState::Failed(describe(error).to_string()),
         };
         cx.notify();
@@ -554,14 +708,13 @@ impl AdminTab {
 
     /// Puts a list on screen in place of what it showed, keeping the
     /// selected row (by its key), the scroll position and the sort.
-    fn show(&mut self, pane: Pane, collected: Collected, cx: &mut Context<Self>) {
-        let result = collected
-            .results
-            .into_iter()
-            .find(|result| !result.columns.is_empty())
-            .unwrap_or_default();
-        let rows = result.rows();
-        let columns = result.columns.to_vec();
+    fn show(
+        &mut self,
+        pane: Pane,
+        columns: Vec<ResultColumn>,
+        rows: Vec<Vec<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
         let view = &mut self.panes[pane as usize];
         view.state = PaneState::Ready;
         view.loaded = true;
@@ -590,8 +743,8 @@ impl AdminTab {
 
     /// Shows a sub-tab, reading its lists the first time.
     pub fn select(&mut self, section: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.section = section.min(SECTIONS.len() - 1);
-        let unread: Vec<Pane> = SECTIONS[self.section]
+        self.section = section.min(self.sections().len() - 1);
+        let unread: Vec<Pane> = self.sections()[self.section]
             .1
             .iter()
             .copied()
@@ -601,6 +754,15 @@ impl AdminTab {
             self.read(unread, window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the sub-tab on screen refreshes on its own: a SQL server's
+    /// sessions and locks, a Redis server's information and clients.
+    fn refreshes(&self) -> bool {
+        match self.redis {
+            true => matches!(self.section, REDIS_SERVER | REDIS_CLIENTS),
+            false => matches!(self.section, SESSIONS | LOCKS),
+        }
     }
 
     /// Reads the sessions again every `every`, or stops when `None`.
@@ -631,9 +793,11 @@ impl AdminTab {
     /// they are on screen and not being read already.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.shown.borrow().contains(&cx.entity_id());
-        let pane = match self.section {
-            SESSIONS => Pane::Sessions,
-            LOCKS => Pane::Locks,
+        let pane = match (self.redis, self.section) {
+            (false, SESSIONS) => Pane::Sessions,
+            (false, LOCKS) => Pane::Locks,
+            (true, REDIS_SERVER) => Pane::RedisServer,
+            (true, REDIS_CLIENTS) => Pane::RedisClients,
             _ => return,
         };
         if shown && !self.busy() && self.connected(cx) {
@@ -642,7 +806,7 @@ impl AdminTab {
     }
 
     fn filter(&mut self, section: usize, text: &str, cx: &mut Context<Self>) {
-        for &pane in SECTIONS[section].1 {
+        for &pane in self.sections()[section].1 {
             self.panes[pane as usize].grid.update(cx, |table, cx| {
                 table.delegate_mut().set_filter(text);
                 // The selection is an index into what is shown.
@@ -683,10 +847,18 @@ impl AdminTab {
     /// The session selected in the sessions list: its id, and whether it is
     /// this tab's own.
     fn selected_session(&self, cx: &App) -> Option<(String, bool)> {
-        let table = self.view(Pane::Sessions).grid.read(cx);
+        let table = self.view(self.sessions_pane()).grid.read(cx);
         let (row, _) = selected(table)?;
         let grid = table.delegate();
         Some((grid.raw(row, 0)?.to_string(), grid.is_own(row)))
+    }
+
+    /// The list of the sessions a signal goes to: a Redis server's clients.
+    fn sessions_pane(&self) -> Pane {
+        match self.redis {
+            true => Pane::RedisClients,
+            false => Pane::Sessions,
+        }
     }
 
     /// The session holding the lock of the row selected in the locks list.
@@ -713,7 +885,7 @@ impl AdminTab {
 
     /// Whether `id` is this tab's own session, as the last read said.
     fn is_own(&self, id: &str, cx: &App) -> bool {
-        let grid = self.view(Pane::Sessions).grid.read(cx).delegate();
+        let grid = self.view(self.sessions_pane()).grid.read(cx).delegate();
         (0..grid.rows.len())
             .any(|row| grid.rows[row][0].as_deref() == Some(id) && grid.own_row(row))
     }
@@ -737,10 +909,21 @@ impl AdminTab {
     /// statement that will run.
     pub fn ask(&mut self, signal: Signal, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reason) = signal_unavailable(self.read_only(cx), self.is_own(&id, cx)) {
+            let label = match self.redis {
+                true => TERMINATE_CLIENT,
+                false => signal.label(),
+            };
             window.push_notification(
-                Notification::warning(SharedString::from(format!("{}: {reason}.", signal.label()))),
+                Notification::warning(SharedString::from(format!("{label}: {reason}."))),
                 cx,
             );
+            return;
+        }
+        // A Redis server's client: its one write, through the Redis door.
+        if self.redis {
+            if signal == Signal::Terminate {
+                self.ask_terminate_client(id, window, cx);
+            }
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -860,6 +1043,122 @@ impl AdminTab {
         cx.notify();
     }
 
+    /// Asks before terminating the Redis client `id` (`CLIENT KILL ID`),
+    /// through the app's Redis confirmation: the command shown, production
+    /// asked twice; a Kerno connection says what happens to it.
+    fn ask_terminate_client(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(number) = id.parse::<u64>() else {
+            return;
+        };
+        let args = crate::redis::client_kill(number);
+        self.asked = Some(crate::redis::shown_line(&args));
+        let (who, kerno) = {
+            let grid = self.view(Pane::RedisClients).grid.read(cx).delegate();
+            let row = grid.rows.iter().find(|row| row[0].as_deref() == Some(&id));
+            let cell = |name: &str| {
+                let column = grid.column_named(name)?;
+                row.and_then(|row| row[column].clone())
+            };
+            let who: Vec<String> = [
+                cell("address"),
+                cell("name").map(|name| format!("named “{name}”")),
+                cell("user").map(|user| format!("user {user}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (who.join(", "), cell("opened_by").is_some())
+        };
+        let mut explanation = format!(
+            "The server disconnects client {id}{}: a command it is running or blocked on stops, \
+             and what it queued in MULTI is dropped. Its program may connect again.",
+            match who.is_empty() {
+                true => String::new(),
+                false => format!(" ({who})"),
+            }
+        );
+        if kerno {
+            explanation.push_str(
+                " It is one of Kerno's connections (this window's key browser or a console, or \
+                 another Kerno's): that view says its connection was lost; connect it again from \
+                 the sidebar, and a console opens a new one at its next line.",
+            );
+        }
+        let (environment, role) = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| (saved.config.environment.clone(), saved.config.role()))
+            .unwrap_or_default();
+        let question = crate::redis::Question {
+            title: format!("Terminate client {id}?"),
+            explanation,
+            commands: vec![args],
+            action: TERMINATE_CLIENT,
+            destructive: true,
+            writes: true,
+            connection: self.connection_name(cx),
+            environment,
+            role,
+        };
+        let view = cx.entity();
+        crate::redis::ask(
+            question,
+            window,
+            cx,
+            move |yes, window, cx| {
+                let id = id.clone();
+                view.update(cx, |this, cx| this.terminate_client(yes, id, window, cx));
+            },
+            |_| {},
+        );
+    }
+
+    /// Terminates the Redis client `id` with the user's yes, then reads the
+    /// clients again.
+    fn terminate_client(
+        &mut self,
+        yes: crate::redis::Yes,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.job.take();
+        self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(turn) = Self::turn(&this, previous, cx).await else {
+                return;
+            };
+            let outcome = match turn.map(crate::redis::Reader::new) {
+                Ok(Some(reader)) => {
+                    let terminating = reader.terminate(reader.database(), yes);
+                    let Ok(sending) = cx.update(|_, cx| bridge::spawn(cx, terminating)) else {
+                        return;
+                    };
+                    sending.await
+                }
+                Ok(None) => Err(Error::Unsupported("not a Redis session".into())),
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (failed, text) = match outcome {
+                    Ok(kerno_core::keyvalue::RespValue::Int(0)) => {
+                        (false, format!("Client {id} was already gone."))
+                    }
+                    Ok(_) => (false, format!("Terminated client {id}.")),
+                    Err(error) => (true, format!("Client {id}: {}", describe(&error))),
+                };
+                let notification = match failed {
+                    true => crate::error_notification(text.clone()),
+                    false => Notification::success(SharedString::from(text.clone())),
+                };
+                window.push_notification(notification, cx);
+                this.message = Some((failed, text));
+                this.read(vec![Pane::RedisClients], window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
     /// Copies the selected cell, or the selected row, of the list that has
     /// the focus. Returns whether there was something to copy.
     fn copy_selection(&self, window: &Window, cx: &mut App) -> bool {
@@ -932,7 +1231,21 @@ impl AdminTab {
             PaneState::Ready => "ready".into(),
             PaneState::Failed(error) => format!("failed: {error}"),
             PaneState::Missing => "missing".into(),
+            PaneState::Refused(why) => format!("refused: {why}"),
         }
+    }
+
+    /// The figures on top of a Redis server's information; for tests.
+    #[cfg(test)]
+    pub fn summary(&self) -> Option<&[(&'static str, String)]> {
+        self.summary.as_deref()
+    }
+
+    /// The log the slow log view reads, and whether the server has
+    /// `COMMANDLOG`; for tests.
+    #[cfg(test)]
+    pub fn log(&self) -> (Log, bool) {
+        (self.log, self.commandlog)
     }
 
     /// How many lists were read; for tests.
@@ -1020,7 +1333,7 @@ impl AdminTab {
                     .child(SharedString::from(version))
             }))
             .child(div().flex_1())
-            .when(matches!(self.section, SESSIONS | LOCKS), |bar| {
+            .when(self.refreshes(), |bar| {
                 bar.child(
                     Button::new("admin-auto-refresh")
                         .ghost()
@@ -1048,7 +1361,7 @@ impl AdminTab {
     /// The names of the sub-tabs with their counts: "Sessions (2 of 6)"
     /// when the filter or "Hide idle" leaves some out.
     pub fn section_titles(&self, cx: &App) -> Vec<String> {
-        SECTIONS
+        self.sections()
             .iter()
             .map(|(label, panes)| {
                 // The grants count with their role, not apart.
@@ -1086,6 +1399,9 @@ impl AdminTab {
     /// The filter box of the sub-tab and, for the sessions, what can be
     /// done to the one selected.
     fn render_section_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.redis {
+            return self.render_redis_bar(cx);
+        }
         let filter = self.filters[self.section].as_ref()?;
         let locks = self.section == LOCKS;
         // On the locks, the buttons act on the session holding the lock.
@@ -1201,6 +1517,132 @@ impl AdminTab {
         )
     }
 
+    /// A Redis server's sub-tab bar: its filter; on the clients, Terminate
+    /// for the one selected; on the slow log of a Valkey server, which of
+    /// its logs.
+    fn render_redis_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let filter = self.filters[self.section].as_ref()?;
+        let clients = self.section == REDIS_CLIENTS;
+        let terminate = clients.then(|| {
+            let selected = self.selected_session(cx);
+            let reason = match &selected {
+                Some((_, own)) => signal_unavailable(self.read_only(cx), *own),
+                None => Some("select a client first"),
+            };
+            let target = selected.map(|(id, _)| id);
+            Button::new("admin-terminate")
+                .outline()
+                .small()
+                .label(TERMINATE_CLIENT)
+                .when_some(reason, |button, reason| button.tooltip(reason))
+                .disabled(reason.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(target) = target.clone() {
+                        this.ask(Signal::Terminate, target, window, cx)
+                    }
+                }))
+        });
+        let logs = (self.section == REDIS_SLOW_LOG && self.commandlog).then(|| {
+            let view = cx.entity();
+            let current = self.log;
+            Button::new("admin-log")
+                .ghost()
+                .small()
+                .label(SharedString::from(current.label()))
+                .tooltip("Which of the server's command logs to show")
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                    for kind in crate::redis::COMMANDLOG_KINDS {
+                        let log = Log::Commandlog(kind);
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(log.label())
+                                .checked(log == current)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| this.set_log(log, window, cx))
+                                }),
+                        );
+                    }
+                    menu
+                })
+        });
+        let theme = cx.theme();
+        let message = (self.message.as_ref())
+            .filter(|_| clients)
+            .map(|(failed, text)| {
+                div()
+                    .id("admin-message")
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(match failed {
+                        true => theme.danger,
+                        false => theme.muted_foreground,
+                    })
+                    .child(SharedString::from(text.clone()))
+            });
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div().w(px(260.)).child(
+                        Input::new(filter)
+                            .small()
+                            .id("admin-filter")
+                            .cleanable(true),
+                    ),
+                )
+                .children(logs)
+                .children(terminate)
+                .children(message)
+                .into_any_element(),
+        )
+    }
+
+    /// Shows another of Valkey's command logs, read now.
+    pub fn set_log(&mut self, log: Log, window: &mut Window, cx: &mut Context<Self>) {
+        self.log = log;
+        self.read(vec![Pane::RedisSlowLog], window, cx);
+    }
+
+    /// The figures of a Redis server's information, above its fields.
+    fn render_summary(&self, cx: &App) -> Option<AnyElement> {
+        let summary = self.summary.as_ref()?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .id("admin-summary")
+                .test_support()
+                .flex_none()
+                .flex_wrap()
+                .gap_x_6()
+                .gap_y_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(summary.iter().map(|(label, value)| {
+                    v_flex()
+                        .min_w(px(140.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(*label)),
+                        )
+                        .child(div().text_sm().child(SharedString::from(value.clone())))
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// A message in place of a list, with what to do next.
     fn render_notice(
         &self,
@@ -1245,17 +1687,24 @@ impl AdminTab {
             return self.render_notice(
                 ("admin-waiting", 0),
                 "Not connected".into(),
-                format!(
-                    "“{}” is not connected. Connect it to see its sessions, roles, sizes and \
-                     settings.",
-                    self.connection_name(cx)
-                ),
+                match self.redis {
+                    true => format!(
+                        "“{}” is not connected. Connect it to see its server, clients, slow log \
+                         and configuration.",
+                        self.connection_name(cx)
+                    ),
+                    false => format!(
+                        "“{}” is not connected. Connect it to see its sessions, roles, sizes and \
+                         settings.",
+                        self.connection_name(cx)
+                    ),
+                },
                 Some(connect),
                 cx,
             );
         }
         let theme = cx.theme();
-        let panes = SECTIONS[self.section].1;
+        let panes = self.sections()[self.section].1;
         let titled = panes.len() > 1;
         let titles: Vec<String> = panes
             .iter()
@@ -1291,6 +1740,24 @@ impl AdminTab {
                                 "The account may lack the privilege to read them: connect as a \
                                  user who has it, then try again.",
                             ),
+                            Some(retry),
+                            cx,
+                        )
+                    }
+                    // The server's user may not read it: said, with the
+                    // permission that gives it.
+                    PaneState::Refused(why) => {
+                        let retry = Button::new(("admin-retry", pane as usize))
+                            .outline()
+                            .label("Try again")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.read(vec![pane], window, cx)
+                            }))
+                            .into_any_element();
+                        self.render_notice(
+                            ("admin-refused", pane as usize),
+                            format!("This user may not see the {}", pane.noun()),
+                            why.clone(),
                             Some(retry),
                             cx,
                         )
@@ -1359,7 +1826,14 @@ impl AdminTab {
                     .into_any_element()
             })
             .collect();
-        v_flex().size_full().children(areas).into_any_element()
+        let summary = (self.redis && self.section == REDIS_SERVER)
+            .then(|| self.render_summary(cx))
+            .flatten();
+        v_flex()
+            .size_full()
+            .children(summary)
+            .children(areas)
+            .into_any_element()
     }
 }
 
@@ -1654,10 +2128,11 @@ impl AdminGrid {
     /// "Index size", `waiting_on` is "Waiting on".
     fn header(&self, column: usize) -> String {
         let name = &self.columns[self.shown[column]].name;
-        let words = match name.strip_suffix("_bytes") {
-            Some("size") => "size".to_string(),
-            Some(what) => format!("{what} size"),
-            None => name.clone(),
+        let words = match (name.strip_suffix("_bytes"), self.span(column)) {
+            (_, Some((what, _))) => what.to_string(),
+            (Some("size"), _) => "size".to_string(),
+            (Some(what), _) => format!("{what} size"),
+            (None, None) => name.clone(),
         }
         .replace('_', " ");
         let mut chars = words.chars();
@@ -1665,6 +2140,26 @@ impl AdminGrid {
             .next()
             .map(|first| first.to_uppercase().chain(chars).collect())
             .unwrap_or_default()
+    }
+
+    /// A Redis list's column on screen that holds a span of time, by its
+    /// name's unit (`duration_us`, `average TTL_ms`, `age_seconds`): its
+    /// name without the unit, and the unit in microseconds. The SQL lists
+    /// keep their columns as they were (`waited_seconds`).
+    fn span(&self, column: usize) -> Option<(&str, u64)> {
+        let redis = matches!(
+            self.pane,
+            Pane::RedisServer
+                | Pane::RedisClients
+                | Pane::RedisSlowLog
+                | Pane::RedisConfig
+                | Pane::RedisDatabases
+        );
+        let name = &self.columns[*self.shown.get(column)?].name;
+        [("_us", 1), ("_ms", 1_000), ("_seconds", 1_000_000)]
+            .into_iter()
+            .find_map(|(unit, micros)| Some((name.strip_suffix(unit)?, micros)))
+            .filter(|_| redis)
     }
 
     /// Whether a column of `columns` holds numbers, right-aligned. The
@@ -1692,6 +2187,11 @@ impl AdminGrid {
             && let Ok(bytes) = text.parse::<u64>()
         {
             return byte_size(bytes);
+        }
+        if let Some((_, micros)) = self.span(column)
+            && let Ok(count) = text.parse::<u64>()
+        {
+            return duration_text(count.saturating_mul(micros));
         }
         let shown = kerno_core::format::display(Some(text.as_bytes()), described, 300).text;
         // To the second on screen; the copy keeps the fraction.
@@ -1741,11 +2241,30 @@ impl AdminGrid {
         menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
         }));
-        let (Pane::Sessions | Pane::Locks, Some(id), Some(view)) = (pane, id, tab.upgrade()) else {
+        let (Pane::Sessions | Pane::Locks | Pane::RedisClients, Some(id), Some(view)) =
+            (pane, id, tab.upgrade())
+        else {
             return menu;
         };
         let reason = signal_unavailable(view.read(cx).read_only(cx), own);
         menu = menu.separator();
+        // A Redis server's client: terminated, never cancelled (D-175).
+        if pane == Pane::RedisClients {
+            let label = match reason {
+                Some(reason) => format!("{TERMINATE_CLIENT} ({reason})"),
+                None => TERMINATE_CLIENT.to_string(),
+            };
+            return menu.item(
+                PopupMenuItem::new(SharedString::from(label))
+                    .disabled(reason.is_some())
+                    .on_click(move |_, window, cx| {
+                        let (view, id) = (view.clone(), id.clone());
+                        window.defer(cx, move |window, cx| {
+                            view.update(cx, |this, cx| this.ask(Signal::Terminate, id, window, cx))
+                        });
+                    }),
+            );
+        }
         // A lock names two sessions: the one holding it first (DBeaver's
         // lock manager acts on the holder), then the one waiting.
         let targets: Vec<(Signal, String, String)> = if pane == Pane::Locks {
@@ -1821,6 +2340,12 @@ impl AdminGrid {
                                  the one in its way, while it waits for a row or table another \
                                  session holds. Refresh to look again."
                 .into(),
+            (Pane::RedisSlowLog, _) => "Nothing in this log: no command passed the server's \
+                                        threshold (slowlog-log-slower-than for the slow log, 10 \
+                                        ms by default) since it was last reset. Refresh to look \
+                                        again."
+                .into(),
+            (Pane::RedisDatabases, _) => "Every database of this server is empty.".into(),
             (pane, _) => format!("No {} on this server.", pane.noun()),
         }
     }

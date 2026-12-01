@@ -14,8 +14,9 @@ pub const MASK: &str = "***";
 /// `auth` or `pass` (`requirepass`, `masterauth`, Valkey's `primaryauth`,
 /// `tls-key-file-pass`, Sentinel's `auth-pass` and `sentinel-pass`), any
 /// case. Fail closed: a parameter of a later release with such a name is
-/// masked too.
-fn names_a_secret(name: &[u8]) -> bool {
+/// masked too. The one list: the console's masking and the
+/// administration's configuration view (D-175) both read it.
+pub fn names_a_secret(name: &[u8]) -> bool {
     let name = name.to_ascii_lowercase();
     name.windows(4)
         .any(|word| word == b"auth" || word == b"pass")

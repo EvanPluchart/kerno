@@ -277,8 +277,8 @@ pub struct Facts {
 }
 
 /// Whether `item` is not drawn: it runs SQL, and the connection is a
-/// Redis one (its editor, transactions, pickers, dashboard, tools and
-/// table search; D-164).
+/// Redis one (its editor, transactions, pickers, tools and table search;
+/// D-164). The dashboard opens a Redis server's own administration (D-175).
 pub fn hidden_for(item: Item, facts: Facts) -> bool {
     match item {
         // A console is a Redis connection's only (D-171).
@@ -287,15 +287,7 @@ pub fn hidden_for(item: Item, facts: Facts) -> bool {
             facts.redis
                 && matches!(
                     item,
-                    NewEditor
-                        | Commit
-                        | Rollback
-                        | Mode
-                        | Log
-                        | Target
-                        | Dashboard
-                        | Tools
-                        | Search
+                    NewEditor | Commit | Rollback | Mode | Log | Target | Tools | Search
                 )
         }
     }

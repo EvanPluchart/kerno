@@ -833,8 +833,10 @@ fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
 /// tests of this file, on both servers (a whole browsing session: the
 /// databases, scans with and without a filter, every type's pages, the
 /// module reads), is a read or a connection-local command by each server's
-/// own table on a read-only connection, and its fixed reads are the two
-/// it allows. This test browses too, so that it holds alone. Seen failing:
+/// own table on a read-only connection, and its fixed reads are the ones
+/// it allows, each of the administration's sent (R5, D-175: every view and
+/// each of Valkey's command logs opened). This test browses too, so that it
+/// holds alone. Seen failing:
 /// `Reader::check` letting every command pass and the forced read-only
 /// session off, with a `TOUCH` added to the key tab ("TOUCH big:string is
 /// Refused").
@@ -880,6 +882,26 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                 if cx.update(|cx| tab.read(cx).can(to)) {
                     go(&app, cx, &tab, to);
                 }
+            }
+        }
+        // Every view of the administration (R5, D-175), each of Valkey's
+        // command logs: its fixed reads only.
+        open_admin(&app, cx);
+        for (section, pane) in [
+            (REDIS_SERVER, Pane::RedisServer),
+            (REDIS_CLIENTS, Pane::RedisClients),
+            (REDIS_SLOW_LOG, Pane::RedisSlowLog),
+            (REDIS_CONFIG, Pane::RedisConfig),
+            (REDIS_DATABASES, Pane::RedisDatabases),
+        ] {
+            assert_eq!(admin_section(&app, cx, section, pane), "ready", "{name}");
+        }
+        if name == "kerno-redis" {
+            for kind in crate::redis::COMMANDLOG_KINDS {
+                app.on_admin(cx, |tab, window, cx| {
+                    tab.set_log(Log::Commandlog(kind), window, cx)
+                });
+                app.wait_admin(cx, Pane::RedisSlowLog);
             }
         }
         // Each server's own table judges what was sent to it.
@@ -946,6 +968,25 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
             });
             assert!(reached, "{name}: no {view:?} was sent");
         }
+        use kerno_core::keyvalue::AdminRead;
+        let mut reads = vec![
+            AdminRead::Info(Some("everything".into())),
+            AdminRead::Info(Some("keyspace".into())),
+            AdminRead::ClientList,
+            AdminRead::ConfigGet("*".into()),
+        ];
+        match name {
+            "kerno-redis" => reads.extend(
+                crate::redis::COMMANDLOG_KINDS
+                    .map(|kind| AdminRead::CommandlogGet(crate::redis::LOG_COUNT, kind.into())),
+            ),
+            _ => reads.push(AdminRead::SlowlogGet(crate::redis::LOG_COUNT)),
+        }
+        for read in reads {
+            let reached = (sent.iter())
+                .any(|sent| matches!(sent, Sent::Admin(to, done) if to == server && *done == read));
+            assert!(reached, "{name}: no {read:?} was sent");
+        }
         for sent in sent {
             match sent {
                 Sent::Command(to, _)
@@ -988,21 +1029,27 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
 /// Every SQL surface is hidden for a Redis connection, and each still
 /// shows for a PostgreSQL one (the regression a shared path would cause):
 /// the connection's menu (SQL editor, scripts, tools, MCP block), the
-/// toolbar, the palette, the status bar's Administration; Cmd+T opens no
-/// query tab and says why; Open table and the administration refuse in
-/// words; a query tab cannot be switched onto it. Seen failing:
+/// toolbar, the palette; Cmd+T opens no query tab and says why; Open table
+/// refuses in words; a query tab cannot be switched onto it. The
+/// administration is offered on all four (D-175: the connection's menu,
+/// the toolbar's dashboard, the palette, the status bar). Seen failing:
 /// `without_sql` returning the entries as they are.
 #[gpui_kit::test]
 fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
     let _servers = shared();
+    use crate::navigator::actions::ToolEntry;
     use crate::sidebar::{Entry, SidebarAction};
     use crate::workspace::toolbar::{Item, hidden_for};
+    // Open dashboard is a Redis connection's too (D-175).
     fn has_sql(entries: &[Entry]) -> bool {
         entries.iter().any(|entry| match entry {
-            Entry::Item(action, _) => matches!(
-                action,
-                SidebarAction::NewSqlEditor | SidebarAction::CopyMcpConfig | SidebarAction::Tool(_)
-            ),
+            Entry::Item(action, _) => match action {
+                SidebarAction::Tool(entry) => *entry != ToolEntry::Dashboard,
+                action => matches!(
+                    action,
+                    SidebarAction::NewSqlEditor | SidebarAction::CopyMcpConfig
+                ),
+            },
             Entry::Submenu(label, items) => {
                 label.as_ref() == crate::sidebar::TOOLS
                     || label.as_ref() == crate::sidebar::SCRIPTS
@@ -1021,7 +1068,6 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
     for id in [
         "new_query_tab",
         "quick_open",
-        "open_admin",
         "backup_database",
         "view_diagram",
     ] {
@@ -1029,6 +1075,8 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
         assert!(!palette(true).contains(&id), "{id}");
     }
     assert!(palette(true).contains(&"refresh_object") && palette(true).contains(&"new_connection"));
+    // A Redis server's administration is its own (D-175).
+    assert!(palette(true).contains(&"open_admin") && palette(false).contains(&"open_admin"));
     for target in testing::redis_targets() {
         let name = target.name;
         let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
@@ -1041,6 +1089,13 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
         });
         assert!(!has_sql(&menu), "{name}: {menu:?}");
         assert!(
+            menu.iter().any(|entry| matches!(
+                entry,
+                Entry::Item(SidebarAction::Tool(ToolEntry::Dashboard), None)
+            )),
+            "{name}: {menu:?}"
+        );
+        assert!(
             !menu
                 .windows(2)
                 .any(|pair| matches!(pair, [Entry::Separator, Entry::Separator])),
@@ -1049,16 +1104,12 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
         app.click(cx, ("connection", 0usize));
         let facts = cx.update(|cx| app.workspace.read(cx).toolbar_facts(cx));
         assert!(facts.redis, "{name}");
-        for item in [
-            Item::NewEditor,
-            Item::Commit,
-            Item::Dashboard,
-            Item::Tools,
-            Item::Search,
-        ] {
+        for item in [Item::NewEditor, Item::Commit, Item::Tools, Item::Search] {
             assert!(hidden_for(item, facts), "{name}: {item:?}");
             assert!(!app.has(cx, item.element_id()), "{name}: {item:?} drawn");
         }
+        assert!(!hidden_for(Item::Dashboard, facts), "{name}");
+        assert!(app.has(cx, Item::Dashboard.element_id()), "{name}");
         assert!(app.has(cx, Item::Connect.element_id()), "{name}");
         // Cmd+T opens a console there, never a query tab (D-171).
         let tabs = app.titles(cx).len();
@@ -1080,12 +1131,12 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
             said + 1,
             "{name}: no tables, said"
         );
-        // A key tab's status bar has no SQL administration.
+        // A key tab's status bar opens the server's administration (D-175).
         let _tab = open_key(&app, cx, 0, b"kerno:seed_done");
         let facts = cx.update(|cx| app.workspace.read(cx).status_facts_for_tests(cx));
         let entries = crate::tabs::status_menu(crate::tabs::StatusItem::Connection, "", &facts);
         assert!(
-            !entries.iter().any(|entry| matches!(
+            entries.iter().any(|entry| matches!(
                 entry,
                 crate::tabs::Entry::Item(crate::tabs::TabAction::Administration, _)
             )),
@@ -3272,5 +3323,604 @@ fn a_new_key_of_each_type_is_made_from_the_tree(cx: &mut TestAppContext) {
             RespValue::Bulk(b"v".to_vec()),
             "{name}"
         );
+    }
+}
+
+// The administration tab (K90 part R5, D-175) ------------------------------------------
+
+use crate::admin::tab::{
+    Pane, REDIS_CLIENTS, REDIS_CONFIG, REDIS_DATABASES, REDIS_SERVER, REDIS_SLOW_LOG, Signal,
+};
+use crate::redis::admin::Log;
+
+/// A connection of the test's own to `target`, past Kerno, as `kerno`,
+/// named `name`: RESP spoken by hand, one command at a time, so that the
+/// test knows its id and can ask whether the server still answers it.
+struct Raw {
+    reader: std::io::BufReader<std::net::TcpStream>,
+    writer: std::net::TcpStream,
+    id: i64,
+}
+
+impl Raw {
+    fn open(target: &RedisTarget, name: &str) -> Self {
+        let stream =
+            std::net::TcpStream::connect((target.params.host.as_str(), target.params.port))
+                .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut raw = Self {
+            reader: std::io::BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+            id: 0,
+        };
+        let login: [&[u8]; 3] = [b"AUTH", b"kerno", testing::DB_PASSWORD.as_bytes()];
+        assert_eq!(raw.send(&login), Some(vec!["OK".into()]));
+        assert_eq!(
+            raw.send(&[b"CLIENT", b"SETNAME", name.as_bytes()]),
+            Some(vec!["OK".into()])
+        );
+        raw.id = raw.send(&[b"CLIENT", b"ID"]).unwrap()[0].parse().unwrap();
+        raw
+    }
+
+    /// One command; its reply's scalars, flattened (`None` once the server
+    /// closed the connection).
+    fn send(&mut self, words: &[&[u8]]) -> Option<Vec<String>> {
+        use std::io::Write as _;
+        let mut request = format!("*{}\r\n", words.len()).into_bytes();
+        for word in words {
+            request.extend(format!("${}\r\n", word.len()).into_bytes());
+            request.extend_from_slice(word);
+            request.extend(b"\r\n");
+        }
+        self.writer.write_all(&request).ok()?;
+        let mut out = Vec::new();
+        self.read(&mut out)?;
+        Some(out)
+    }
+
+    fn read(&mut self, out: &mut Vec<String>) -> Option<()> {
+        use std::io::{BufRead as _, Read as _};
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        let (kind, rest) = line.split_at(1);
+        match kind {
+            "*" => {
+                for _ in 0..rest.parse::<i64>().ok()?.max(0) {
+                    self.read(out)?;
+                }
+            }
+            "$" if rest == "-1" => out.push(String::new()),
+            "$" => {
+                let mut bytes = vec![0; rest.parse::<usize>().ok()? + 2];
+                self.reader.read_exact(&mut bytes).ok()?;
+                bytes.truncate(bytes.len() - 2);
+                out.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            _ => out.push(rest.to_string()),
+        }
+        Some(())
+    }
+
+    /// Whether the server still answers it.
+    fn alive(&mut self) -> bool {
+        self.send(&[b"PING"]) == Some(vec!["PONG".into()])
+    }
+}
+
+/// The administration tab of the first connection, opened as the palette's
+/// Server Administration opens it.
+fn open_admin(app: &Fixture, cx: &mut TestAppContext) -> Entity<crate::admin::tab::AdminTab> {
+    app.dispatch(cx, actions::OpenAdmin);
+    app.admin(cx)
+}
+
+/// Shows sub-tab `section` and waits for its list to be read or refused.
+fn admin_section(app: &Fixture, cx: &mut TestAppContext, section: usize, pane: Pane) -> String {
+    app.on_admin(cx, |tab, window, cx| tab.select(section, window, cx));
+    let tab = app.admin(cx);
+    let mut state = String::new();
+    app.wait_until(cx, "the list", |_, cx| {
+        state = cx.update(|cx| tab.read(cx).state(pane));
+        assert!(!state.starts_with("failed"), "{pane:?}: {state}");
+        state == "ready" || state.starts_with("refused")
+    });
+    state
+}
+
+/// The column named `header` of a list.
+fn column_of(headers: &[String], header: &str) -> usize {
+    (headers.iter())
+        .position(|name| name == header)
+        .unwrap_or_else(|| panic!("no {header}: {headers:?}"))
+}
+
+/// Copies the cell (`row`, `column`) of a list, by its cells' id, as Cmd+C
+/// does.
+fn copy_admin_cell(
+    app: &Fixture,
+    cx: &mut TestAppContext,
+    id: &'static str,
+    row: usize,
+    column: usize,
+) -> String {
+    app.click(cx, (id, (row << 12) | column));
+    app.press(cx, &["secondary-c"]);
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default()
+}
+
+/// The plan's R5: each view of a Redis server's administration filled for
+/// `kerno`, on both servers, opened from each entry point (the connection's
+/// menu, the status bar, the toolbar's dashboard, the palette). The server:
+/// `INFO everything` by section, the figures on top with the server from
+/// `HELLO`, Redis 8's modules; the clients with this tab's own and Kerno's
+/// marked; the slow log (Valkey's `COMMANDLOG`); the configuration with
+/// `requirepass` (really set on both servers) masked in the list, in a copy
+/// and never in the recorder; the databases' keys. Seen failing: the
+/// configuration's mask left out ("kerno_test_pw" shown and copied), and
+/// `INFO` read as a map (one `module` line on Redis 8).
+#[gpui_kit::test]
+fn each_administration_view_is_filled_on_both_servers(cx: &mut TestAppContext) {
+    use crate::redis::record;
+    use crate::sidebar::SidebarAction;
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let id = id_of(&app, cx);
+        // Each entry point opens the same tab.
+        app.sidebar_does(
+            cx,
+            Subject::Connection(id.clone()),
+            SidebarAction::Tool(crate::navigator::actions::ToolEntry::Dashboard),
+        );
+        let tab = app.admin(cx);
+        assert_eq!(
+            app.titles(cx).last().cloned(),
+            Some(format!("{name} · administration"))
+        );
+        let _key = open_key(&app, cx, 0, b"kerno:seed_done");
+        app.right_click(cx, "status-connection", None);
+        super::click_menu_entry(&app, cx, "Administration");
+        assert_eq!(app.admin(cx), tab, "{name}: the status bar");
+        let _key = open_key(&app, cx, 0, b"kerno:seed_done");
+        app.click(cx, crate::workspace::toolbar::Item::Dashboard.element_id());
+        assert_eq!(app.admin(cx), tab, "{name}: the toolbar");
+        let _key = open_key(&app, cx, 0, b"kerno:seed_done");
+        assert_eq!(open_admin(&app, cx), tab, "{name}: the palette");
+
+        // The server.
+        assert_eq!(
+            admin_section(&app, cx, REDIS_SERVER, Pane::RedisServer),
+            "ready"
+        );
+        let (headers, rows) = app.admin_shown(cx, Pane::RedisServer);
+        assert_eq!(headers, ["Section", "Field", "Value"], "{name}");
+        assert!(
+            rows.iter()
+                .any(|row| row[0] == "Server" && row[1] == "uptime_in_seconds"),
+            "{name}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row[0] == "Keyspace" && row[1] == "db2"),
+            "{name}"
+        );
+        let summary = cx.update(|cx| tab.read(cx).summary().unwrap().to_vec());
+        let server = match name {
+            "kerno-redis" => "Valkey 9.2.1, standalone",
+            _ => "Redis 8.12.0, standalone",
+        };
+        assert_eq!(summary[0], ("Server", server.to_string()), "{name}");
+        let labels: Vec<&str> = summary.iter().map(|(label, _)| *label).collect();
+        for label in [
+            "Up for",
+            "Clients",
+            "Memory used",
+            "Memory limit",
+            "Hit rate",
+            "Role",
+        ] {
+            assert!(labels.contains(&label), "{name}: {labels:?}");
+        }
+        assert!(
+            app.has(cx, "admin-summary"),
+            "{name}: the figures on screen"
+        );
+        if name == "kerno-redis8" {
+            let modules = (rows.iter())
+                .filter(|row| row[0] == "Modules" && row[1] == "module")
+                .count();
+            assert!(modules >= 5, "{name}: {modules} modules");
+        }
+
+        // The clients: this tab's own and Kerno's marked.
+        assert_eq!(
+            admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients),
+            "ready"
+        );
+        let (headers, rows) = app.admin_shown(cx, Pane::RedisClients);
+        for header in [
+            "Id",
+            "Address",
+            "Name",
+            "User",
+            "Database",
+            "Age",
+            "Idle",
+            "Flags",
+            "Command",
+            "Memory size",
+            "Opened by",
+        ] {
+            column_of(&headers, header);
+        }
+        let opened = column_of(&headers, "Opened by");
+        let own: Vec<_> = rows
+            .iter()
+            .filter(|row| row[opened] == "this tab")
+            .collect();
+        assert_eq!(own.len(), 1, "{name}: {rows:?}");
+        assert!(own[0][0].ends_with(" · this tab"), "{name}: {own:?}");
+        assert_eq!(
+            own[0][column_of(&headers, "Command")],
+            "CLIENT LIST",
+            "{name}"
+        );
+        assert!(
+            rows.iter().any(|row| row[opened] == "Kerno"),
+            "{name}: the tree's"
+        );
+
+        // The slow log: Valkey's command log, Redis's slow log.
+        assert_eq!(
+            admin_section(&app, cx, REDIS_SLOW_LOG, Pane::RedisSlowLog),
+            "ready"
+        );
+        let (log, commandlog) = cx.update(|cx| tab.read(cx).log());
+        match name {
+            "kerno-redis" => assert_eq!((log, commandlog), (Log::Commandlog("slow"), true)),
+            _ => assert_eq!((log, commandlog), (Log::Slowlog, false)),
+        }
+        assert_eq!(app.has(cx, "admin-log"), commandlog, "{name}");
+
+        // The configuration: requirepass is set, and never shown.
+        let real = on_redis(&target, 0, vec![vec![b"CONFIG", b"GET", b"requirepass"]]);
+        assert_eq!(
+            real[0].field("requirepass").and_then(RespValue::text),
+            Some(testing::DB_PASSWORD),
+            "{name}"
+        );
+        assert_eq!(
+            admin_section(&app, cx, REDIS_CONFIG, Pane::RedisConfig),
+            "ready"
+        );
+        let (headers, rows) = app.admin_shown(cx, Pane::RedisConfig);
+        assert_eq!(headers, ["Parameter", "Value"], "{name}");
+        assert!(rows.iter().any(|row| row[0] == "maxmemory"), "{name}");
+        let secret = rows.iter().position(|row| row[0] == "requirepass").unwrap();
+        assert_eq!(rows[secret][1], kerno_core::keyvalue::MASK, "{name}");
+        assert!(
+            !format!("{rows:?}").contains(testing::DB_PASSWORD),
+            "{name}: a secret on screen"
+        );
+        // Found with the filter, then copied as Cmd+C copies it.
+        app.admin_filter(cx, "requirepass");
+        let (_, rows) = app.admin_shown(cx, Pane::RedisConfig);
+        assert_eq!(
+            rows,
+            [["requirepass", kerno_core::keyvalue::MASK]],
+            "{name}"
+        );
+        let copied = copy_admin_cell(&app, cx, "admin-redis-config-cell", 0, 1);
+        assert_eq!(copied, kerno_core::keyvalue::MASK, "{name}: the copy");
+        let copied = copy_admin_cell(&app, cx, "admin-redis-config-cell", 0, 0);
+        assert_eq!(copied, "requirepass", "{name}");
+
+        // The databases.
+        assert_eq!(
+            admin_section(&app, cx, REDIS_DATABASES, Pane::RedisDatabases),
+            "ready"
+        );
+        let (headers, rows) = app.admin_shown(cx, Pane::RedisDatabases);
+        assert_eq!(
+            headers,
+            ["Database", "Keys", "Expires", "Average TTL"],
+            "{name}"
+        );
+        assert!(
+            rows.iter().any(|row| row[0] == "2" && row[1] == "1001"),
+            "{name}: {rows:?}"
+        );
+
+        // Nothing the recorder holds carries the password (what the views
+        // send at all is `the_preview_sends_nothing_but_reads`'s).
+        let server = server_of(&target);
+        assert!(
+            !sent_with(server, testing::DB_PASSWORD.as_bytes()),
+            "{name}"
+        );
+        for sent in record::all() {
+            if let record::Sent::Admin(_, read) = sent {
+                assert!(
+                    !format!("{read:?}").contains(testing::DB_PASSWORD),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+/// The plan's R5: for `kerno_readonly` (no `@admin`) each list the server
+/// refuses says what it refused and what permission gives it, never an
+/// empty list or a raw `NOPERM`; its `+info` still gives the server and the
+/// databases. Seen failing with the refusal read as any other failure
+/// ("could not be read").
+#[gpui_kit::test]
+fn each_refused_view_says_what_permission_gives_it(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let config = redis_config(&target, REDIS_READONLY_USER);
+        let app = connected_redis(cx, config, REDIS_READONLY_PASSWORD);
+        open_admin(&app, cx);
+        assert_eq!(
+            admin_section(&app, cx, REDIS_SERVER, Pane::RedisServer),
+            "ready"
+        );
+        assert_eq!(
+            admin_section(&app, cx, REDIS_DATABASES, Pane::RedisDatabases),
+            "ready"
+        );
+        let slowlog = match name {
+            "kerno-redis" => "+commandlog|get",
+            _ => "+slowlog|get",
+        };
+        for (section, pane, permission) in [
+            (REDIS_CLIENTS, Pane::RedisClients, "+client|list"),
+            (REDIS_SLOW_LOG, Pane::RedisSlowLog, slowlog),
+            (REDIS_CONFIG, Pane::RedisConfig, "+config|get"),
+        ] {
+            let state = admin_section(&app, cx, section, pane);
+            assert!(state.starts_with("refused: "), "{name}: {state}");
+            assert!(state.contains(REDIS_READONLY_USER), "{name}: {state}");
+            assert!(
+                state.contains(&format!("A user with {permission}")),
+                "{name}: {state}"
+            );
+            assert!(!state.contains("[NOPERM]"), "{name}: {state}");
+            assert!(
+                app.has(cx, ("admin-refused", pane as usize)),
+                "{name}: {pane:?}"
+            );
+        }
+    }
+}
+
+/// The plan's R5: a client the test opened is terminated with `CLIENT KILL
+/// ID <its id>`, shown in the ask, nothing sent before the yes (the client
+/// still answers, nothing recorded), then gone from the server and from the
+/// list; on production two clicks, the client alive after the first; on a
+/// read-only connection refused with its reason and no ask; this tab's own
+/// connection refused; a Kerno connection's ask says what happens to it.
+/// Seen failing: the ask told it does not write (production asked once).
+#[gpui_kit::test]
+fn a_client_the_test_opened_is_terminated_after_the_ask(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let pid = std::process::id();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        // The row of the client named `victim`, refreshing until it shows.
+        let row_of = |app: &Fixture, cx: &mut TestAppContext, victim: &str| {
+            let rows = app.admin_rows_until(cx, Pane::RedisClients, victim, |rows| {
+                rows.iter().any(|row| row[2] == victim)
+            });
+            rows.iter().position(|row| row[2] == victim).unwrap()
+        };
+        // How many times its kill was sent.
+        let kills = |id: i64| {
+            let line = crate::redis::client_kill(id as u64);
+            (crate::redis::record::all().into_iter())
+                .filter(|sent| {
+                    matches!(sent, crate::redis::record::Sent::Written(to, args)
+                        if to == server && *args == line)
+                })
+                .count()
+        };
+
+        let victim = format!("kerno_test_kill_{pid}_{}", target.params.port);
+        let mut client = Raw::open(&target, &victim);
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        let row = row_of(&app, cx, &victim);
+        app.click(cx, ("admin-redis-clients-cell", row << 12));
+        assert_eq!(app.admin_why_not(cx), None, "{name}");
+        app.click(cx, "admin-terminate");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        let line = format!("CLIENT KILL ID {}", client.id);
+        assert_eq!(app.admin_asked(cx), Some(line.clone()), "{name}");
+        assert!(paints(&app, cx, &line), "{name}: the command shown");
+        assert!(client.alive(), "{name}: nothing before the yes");
+        assert_eq!(kills(client.id), 0, "{name}");
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the end", |app, cx| app.admin_message(cx).is_some());
+        assert_eq!(
+            app.admin_message(cx),
+            Some((false, format!("Terminated client {}.", client.id))),
+            "{name}"
+        );
+        assert!(!client.alive(), "{name}: the server closed it");
+        assert_eq!(kills(client.id), 1, "{name}");
+        app.admin_rows_until(cx, Pane::RedisClients, "gone from the list", |rows| {
+            !rows.iter().any(|row| row[2] == victim)
+        });
+
+        // This tab's own connection: refused. A Kerno connection: said.
+        let (headers, rows) = app.admin_shown(cx, Pane::RedisClients);
+        let opened = column_of(&headers, "Opened by");
+        let own = rows
+            .iter()
+            .position(|row| row[opened] == "this tab")
+            .unwrap();
+        app.click(cx, ("admin-redis-clients-cell", own << 12));
+        assert_eq!(app.admin_why_not(cx), Some("this tab's session"), "{name}");
+        let kerno = rows.iter().position(|row| row[opened] == "Kerno").unwrap();
+        app.click(cx, ("admin-redis-clients-cell", kerno << 12));
+        app.click(cx, "admin-terminate");
+        assert!(paints(&app, cx, "one of Kerno's connections"), "{name}");
+        app.click(cx, "sql-cancel");
+        assert!(!app.has(cx, "sql-confirm"), "{name}");
+
+        // Production: asked twice, nothing sent after the first click.
+        let victim = format!("kerno_test_kill_prod_{pid}_{}", target.params.port);
+        let mut client = Raw::open(&target, &victim);
+        let production = ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..writable(redis_config(&target, "kerno"))
+        };
+        let app = connected_redis(cx, production, testing::DB_PASSWORD);
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        let row = row_of(&app, cx, &victim);
+        app.click(cx, ("admin-redis-clients-cell", row << 12));
+        app.click(cx, "admin-terminate");
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-production"), "{name}: production said");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked a second time");
+        assert!(client.alive(), "{name}: nothing after the first click");
+        assert_eq!(kills(client.id), 0, "{name}");
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the end", |app, cx| app.admin_message(cx).is_some());
+        assert!(!client.alive(), "{name}");
+
+        // Read-only: refused with its reason, no ask, nothing sent.
+        let victim = format!("kerno_test_kill_ro_{pid}_{}", target.params.port);
+        let mut client = Raw::open(&target, &victim);
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        let row = row_of(&app, cx, &victim);
+        app.click(cx, ("admin-redis-clients-cell", row << 12));
+        assert_eq!(
+            app.admin_why_not(cx),
+            Some("read-only connection"),
+            "{name}"
+        );
+        let id = client.id.to_string();
+        app.on_admin(cx, |tab, window, cx| {
+            tab.ask(Signal::Terminate, id, window, cx)
+        });
+        assert!(!app.has(cx, "sql-confirm"), "{name}: no ask");
+        assert!(client.alive(), "{name}");
+        assert_eq!(kills(client.id), 0, "{name}");
+    }
+}
+
+/// The plan's R5: a slow command of the test's own shows in the slow log
+/// (Valkey's command log) with its password masked: a busy `EVAL` past the
+/// server's threshold (read, never changed) whose arguments end with `AUTH
+/// <secret>`; its script, longer than the 128 bytes the server keeps,
+/// shown cut. The secret is in no list, copy or recorded command. Seen
+/// failing with `mask_secrets` left out of `logged_command` (the secret
+/// shown and copied).
+#[gpui_kit::test]
+fn a_slow_command_shows_with_its_password_masked(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let pid = std::process::id();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let marker = format!("kerno_test_slow_{pid}_{}", target.params.port);
+        let secret = format!("kerno_test_secret_{pid}");
+        let mut raw = Raw::open(&target, &marker);
+        let threshold: i64 = raw
+            .send(&[b"CONFIG", b"GET", b"slowlog-log-slower-than"])
+            .unwrap()[1]
+            .parse()
+            .unwrap();
+        if !(0..=100_000).contains(&threshold) {
+            println!("SKIPPED {name}: slowlog-log-slower-than is {threshold}");
+            continue;
+        }
+        // A loop of plain Lua, longer each time until it takes twice the
+        // threshold: `TIME` is frozen inside a script until the server's
+        // busy threshold (5 s, every client refused meanwhile: seen), so it
+        // cannot time the loop. Each try holds the server tens of ms.
+        let script = "-- Kerno's test: a loop that runs past the slow log's threshold, padded \
+                      past the 128 bytes a log keeps of an argument.\n\
+                      for i = 1, tonumber(ARGV[1]) do end return 1";
+        let mut turns: u64 = 1_000_000;
+        loop {
+            let started = std::time::Instant::now();
+            let reply = raw.send(&[
+                b"EVAL",
+                script.as_bytes(),
+                b"0",
+                turns.to_string().as_bytes(),
+                marker.as_bytes(),
+                b"AUTH",
+                secret.as_bytes(),
+            ]);
+            assert_eq!(reply, Some(vec!["1".into()]), "{name}");
+            let took = started.elapsed().as_micros() as i64;
+            if took > 2 * threshold {
+                break;
+            }
+            assert!(turns < 200_000_000, "{name}: {turns} turns took {took} µs");
+            turns *= 2;
+        }
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_SLOW_LOG, Pane::RedisSlowLog);
+        let rows = app.admin_rows_until(cx, Pane::RedisSlowLog, "the slow EVAL", |rows| {
+            rows.iter()
+                .any(|row| row.iter().any(|cell| cell.contains(&marker)))
+        });
+        let (headers, _) = app.admin_shown(cx, Pane::RedisSlowLog);
+        let command = column_of(&headers, "Command");
+        let at = (rows.iter())
+            .position(|row| row[command].contains(&marker))
+            .unwrap();
+        let shown = &rows[at][command];
+        assert!(
+            shown.starts_with("EVAL \"-- Kerno's test: "),
+            "{name}: {shown}"
+        );
+        assert!(
+            shown.contains("\u{2026}("),
+            "{name}: the script cut: {shown}"
+        );
+        assert!(
+            shown.ends_with(&format!("{marker} AUTH \"***\"")),
+            "{name}: {shown}"
+        );
+        assert!(!format!("{rows:?}").contains(&secret), "{name}");
+        assert_eq!(
+            rows[at][column_of(&headers, "Client name")],
+            marker,
+            "{name}"
+        );
+        app.admin_filter(cx, &marker);
+        // One row per try that passed the threshold, each masked.
+        let (_, shown) = app.admin_shown(cx, Pane::RedisSlowLog);
+        assert!(!shown.is_empty(), "{name}");
+        for row in &shown {
+            assert!(row[command].ends_with("AUTH \"***\""), "{name}: {row:?}");
+        }
+        let copied = copy_admin_cell(&app, cx, "admin-redis-log-cell", 0, command);
+        assert!(
+            copied.contains(&marker) && !copied.contains(&secret),
+            "{name}: {copied}"
+        );
+        assert!(!sent_with(server_of(&target), secret.as_bytes()), "{name}");
     }
 }
