@@ -46,11 +46,11 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let mut hidden = vec![false; args.len()];
     // The arguments from `from` on, until `stop` says one ends the password's part.
     fn hide_from(hidden: &mut [bool], from: usize, stop: impl Fn(usize) -> bool) {
-        for at in from..hidden.len() {
+        for (at, hide) in hidden.iter_mut().enumerate().skip(from) {
             if stop(at) {
                 break;
             }
-            hidden[at] = true;
+            *hide = true;
         }
     }
     let never = |_: usize| false;
