@@ -1561,6 +1561,41 @@ fn a_command_runs_and_its_reply_is_a_tree(cx: &mut TestAppContext) {
             ["\"a key whose name is not UTF-8\""],
             "{name}"
         );
+        // A list, a set (RESP3's set kind), a verbatim text one line a
+        // row, a large reply paged, and on Redis 8 a JSON document.
+        let mut more = vec![
+            "LRANGE kerno:list:recent 0 -1",
+            "SMEMBERS kerno:set:tags",
+            "INFO server",
+            "LRANGE big:list 0 9999",
+        ];
+        if name == "kerno-redis8" {
+            more.push("JSON.GET kerno:json:user");
+        }
+        run_lines(&app, cx, &tab, &more);
+        let list = tree_of(cx, &tab, 4);
+        assert_eq!(list[0], "(array) 5 items", "{name}: {list:?}");
+        assert_eq!(list[1], "  1) \"one\"", "{name}");
+        let set = tree_of(cx, &tab, 5);
+        assert_eq!(set[0], "(set) 3 members", "{name}: {set:?}");
+        let info = tree_of(cx, &tab, 6);
+        assert!(info[0].starts_with("(verbatim txt) "), "{name}: {info:?}");
+        assert!(
+            info.iter()
+                .any(|row| row.trim_start().ends_with("tcp_port:6379")),
+            "{name}: {info:?}"
+        );
+        let big = cx.update(|cx| tab.read(cx).rows(7));
+        assert_eq!(big[0].text, "(array) 10,000 items", "{name}");
+        assert_eq!(big.len(), 1 + 100 + 1, "{name}");
+        assert_eq!(big.last().unwrap().more, Some(9_900), "{name}");
+        if name == "kerno-redis8" {
+            let json = tree_of(cx, &tab, 8);
+            assert!(
+                json[0].starts_with('"') && json[0].contains("Ada"),
+                "{name}: {json:?}"
+            );
+        }
         // Copied three ways.
         let copied = |cx: &mut TestAppContext, how| {
             cx.update(|cx| tab.read(cx).copy_text(0, &[], how).unwrap())
@@ -1765,7 +1800,7 @@ fn a_blocking_read_is_stopped(cx: &mut TestAppContext) {
             (
                 "kerno",
                 testing::DB_PASSWORD,
-                "The blocked command was released",
+                "The blocked command was released before it returned anything",
             ),
             (
                 REDIS_READONLY_USER,
@@ -1805,7 +1840,7 @@ fn a_blocking_read_is_stopped(cx: &mut TestAppContext) {
             app.wait_until(cx, "the Stop's answer", |_, cx| {
                 cx.update(|cx| tab.read(cx).blocks[0].stop.is_some())
             });
-            let stop = cx.update(|cx| tab.read(cx).blocks[0].stop.clone().unwrap());
+            let stop = cx.update(|cx| tab.read(cx).blocks[0].stop_text().unwrap());
             assert!(stop.contains(said), "{name}: {stop}");
             run_lines(&app, cx, &tab, &["PING"]);
             assert_eq!(
@@ -1869,7 +1904,7 @@ fn a_busy_script_is_stopped_at_the_threshold(cx: &mut TestAppContext) {
             cx.update(|cx| tab.read(cx).blocks[0].stop.is_some())
         });
         let blocks = cx.update(|cx| tab.read(cx).blocks.clone());
-        let stop = blocks[0].stop.clone().unwrap_or_default();
+        let stop = blocks[0].stop_text().unwrap_or_default();
         assert!(
             stop.contains("The server stopped the script"),
             "{name}: {stop}"
@@ -2077,5 +2112,113 @@ fn the_console_completes_names_subcommands_and_keys(cx: &mut TestAppContext) {
         );
         let hint = cx.update(|cx| tab.read(cx).hint(cx)).unwrap_or_default();
         assert!(hint.starts_with("HGETALL key — "), "{name}: {hint}");
+    }
+}
+
+/// The plan's R3: a console's own connection is closed with its tab
+/// (Cmd+W), also while a read blocks on it, and when its database picker
+/// moves it: the server no longer lists that client. Seen failing:
+/// `ConsoleTab::close` keeping its door (the client still listed).
+#[gpui_kit::test]
+fn the_console_s_connection_is_closed_with_its_tab(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let listed = |id: i64| {
+            let id = id.to_string();
+            let reply = on_redis(
+                &target,
+                0,
+                vec![vec![b"CLIENT", b"LIST", b"ID", id.as_bytes()]],
+            );
+            !reply[0].text().unwrap_or_default().trim().is_empty()
+        };
+        let client_id = |app: &Fixture, cx: &mut TestAppContext, tab: &Entity<ConsoleTab>| {
+            run_lines(app, cx, tab, &["CLIENT ID"]);
+            match outcomes(cx, tab).last().map(|(_, outcome)| outcome.clone()) {
+                Some(Outcome::Reply(RespValue::Int(id))) => id,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        let wait_gone = |app: &Fixture, cx: &mut TestAppContext, id: i64, what: &str| {
+            app.wait_until(cx, what, |_, _| {
+                std::thread::sleep(Duration::from_millis(100));
+                !listed(id)
+            });
+        };
+        for blocking in [false, true] {
+            let what = format!("{name}, blocking {blocking}");
+            let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+            let id = client_id(&app, cx, &tab);
+            assert!(listed(id), "{what}");
+            if blocking {
+                start_lines(
+                    &app,
+                    cx,
+                    &tab,
+                    &["XREAD BLOCK 0 STREAMS kerno_test:console:never $"],
+                );
+                app.wait_until(cx, "the read blocks", |_, cx| {
+                    cx.update(|cx| tab.read(cx).command_in_flight())
+                });
+            }
+            app.press(cx, &["secondary-w"]);
+            assert_eq!(
+                cx.update(|cx| app.workspace.read(cx).redis_console_tabs().len()),
+                0,
+                "{what}"
+            );
+            wait_gone(&app, cx, id, &what);
+        }
+        // The picker: a new connection there, the old one closed.
+        let tab = open_console(&app, cx, 0);
+        let id = client_id(&app, cx, &tab);
+        app.step(cx, |_, cx| {
+            tab.update(cx, |tab, cx| tab.set_database(2, cx))
+        });
+        let moved = client_id(&app, cx, &tab);
+        assert_ne!(moved, id, "{name}");
+        wait_gone(&app, cx, id, name);
+    }
+}
+
+/// The plan's R3: Cmd+Enter runs the cursor's line, or the lines of the
+/// selection; Cmd+Shift+Enter runs them all, from the focused editor. Seen
+/// failing: the console's arm left out of `run_statement` (nothing ran).
+#[gpui_kit::test]
+fn the_keyboard_runs_a_line_the_selection_and_all(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        app.step(cx, |window, cx| {
+            let editor = tab.read(cx).editor().clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("PING\nDBSIZE", window, cx)
+            });
+            let focus = editor.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        let lines = |cx: &mut TestAppContext| -> Vec<String> {
+            outcomes(cx, &tab)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect()
+        };
+        app.press(cx, &["secondary-enter"]);
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(lines(cx), ["PING"], "{name}: the cursor's line");
+        app.press(cx, &["secondary-a", "secondary-enter"]);
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            lines(cx),
+            ["PING", "PING", "DBSIZE"],
+            "{name}: the selection"
+        );
+        app.press(cx, &["secondary-shift-enter"]);
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(lines(cx).len(), 5, "{name}: all");
     }
 }

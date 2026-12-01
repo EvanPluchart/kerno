@@ -112,8 +112,8 @@ pub struct Block {
     pub outcome: Outcome,
     pub started: Instant,
     pub elapsed: Option<Duration>,
-    /// What a Stop pressed during it said.
-    pub stop: Option<String>,
+    /// What a Stop pressed during it did ([`Block::stop_text`]).
+    pub stop: Option<kerno_core::keyvalue::StopOutcome>,
     /// The nodes opened or closed against their default.
     toggled: HashSet<Vec<usize>>,
     /// The children shown of each container, past the first ones.
@@ -121,6 +121,18 @@ pub struct Block {
 }
 
 impl Block {
+    /// What its Stop did, as it is: a command released before it returned
+    /// anything says so (the core's words speak of its reply).
+    pub fn stop_text(&self) -> Option<String> {
+        let stop = self.stop.as_ref()?;
+        Some(match (stop, &self.outcome) {
+            (kerno_core::keyvalue::StopOutcome::Unblocked, Outcome::Stopped(_)) => {
+                "The blocked command was released before it returned anything.".to_string()
+            }
+            _ => stop.message(),
+        })
+    }
+
     fn new(line: String, outcome: Outcome) -> Self {
         Self {
             line,
@@ -338,7 +350,9 @@ impl ConsoleTab {
         let Ok(reader) = self.reader(cx) else {
             return;
         };
-        let key = session_key(&reader);
+        // A session's address alone could be reused by another
+        // connection's session once it is dropped.
+        let key = (self.target.connection.clone(), session_key(&reader));
         if let Some(docs) = cx
             .try_global::<DocsCache>()
             .and_then(|cache| cache.0.get(&key))
@@ -735,7 +749,7 @@ impl ConsoleTab {
         let (outcome, status, error) = match reply {
             Ok(value) => (Outcome::Reply(value), HistoryStatus::Ok, None),
             Err(Error::Cancelled) => {
-                let said = "Stopped.".to_string();
+                let said = "Stopped: nothing came back.".to_string();
                 (
                     Outcome::Stopped(said.clone()),
                     HistoryStatus::Cancelled,
@@ -824,7 +838,7 @@ impl ConsoleTab {
             let outcome = stopping.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(block) = this.blocks.get_mut(index) {
-                    block.stop = Some(outcome.message());
+                    block.stop = Some(outcome);
                 }
                 cx.notify();
             });
@@ -1103,7 +1117,7 @@ fn session_key(reader: &Reader) -> usize {
 
 /// The documentation read once per session (D-171), shared by its consoles.
 #[derive(Default)]
-struct DocsCache(HashMap<usize, Arc<CommandDocs>>);
+struct DocsCache(HashMap<(String, usize), Arc<CommandDocs>>);
 
 impl gpui_kit::Global for DocsCache {}
 
@@ -1727,8 +1741,7 @@ impl ConsoleTab {
             .child(body)
             .children(
                 block
-                    .stop
-                    .clone()
+                    .stop_text()
                     .map(|stop| said(("console-stop-said", index), stop, theme.warning)),
             )
             .into_any_element()
