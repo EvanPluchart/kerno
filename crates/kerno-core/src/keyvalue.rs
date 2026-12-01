@@ -22,6 +22,9 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 
+mod console_text;
+pub use console_text::{CommandDoc, CommandDocs, MASK, mask_secrets, mask_text};
+
 /// A key's name: bytes, as the server holds them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyName(pub Vec<u8>);

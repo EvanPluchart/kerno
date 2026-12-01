@@ -145,6 +145,8 @@ gpui_kit::actions!(
         SaveQuery,
         /// Opens a new query tab.
         NewQueryTab,
+        /// Opens a command console on a Redis connection (D-171).
+        NewConsole,
         /// Closes the active tab.
         CloseTab,
         /// Closes every tab but the active one.
@@ -882,6 +884,16 @@ pub const COMMANDS: &[Command] = &[
         ["secondary-t"],
         ["sql", "editor"],
         NewQueryTab
+    ),
+    // Shown in the palette for a Redis connection only (D-171); Cmd+T opens
+    // it there too.
+    command!(
+        "new_redis_console",
+        "New Console",
+        "Tabs",
+        [],
+        ["redis", "valkey", "command", "cli", "redis-cli"],
+        NewConsole
     ),
     command!(
         "open_sql_file",

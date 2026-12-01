@@ -46,6 +46,8 @@ pub enum Item {
     Disconnect,
     /// New SQL editor, with the recent scripts.
     NewEditor,
+    /// New command console, for a Redis connection only (D-171).
+    NewConsole,
     Commit,
     Rollback,
     /// Auto or manual commit, and the isolation level.
@@ -69,7 +71,7 @@ use Item::*;
 pub const GROUPS: [&[Item]; 7] = [
     &[NewConnection],
     &[Connect, Reconnect, Disconnect],
-    &[NewEditor],
+    &[NewEditor, NewConsole],
     &[Commit, Rollback, Mode],
     &[Log, ReadOnly],
     &[Connection, Target],
@@ -91,6 +93,7 @@ impl Item {
             Reconnect => "reconnect",
             Disconnect => "disconnect",
             NewEditor => "new-editor",
+            NewConsole => "new-console",
             Commit => "commit",
             Rollback => "rollback",
             Mode => "mode",
@@ -118,6 +121,7 @@ impl Item {
             Reconnect => "Reconnect to the server",
             Disconnect => "Disconnect from the server",
             NewEditor => "Open a SQL editor",
+            NewConsole => "Open a command console",
             Commit => "Commit the transaction",
             Rollback => "Roll back the transaction",
             Mode => "Transaction mode",
@@ -140,6 +144,7 @@ impl Item {
             Reconnect => "reconnect_tab_connection",
             Disconnect => "disconnect_tab_connection",
             NewEditor => "new_query_tab",
+            NewConsole => "new_redis_console",
             Commit => "commit_transaction",
             Rollback => "rollback_transaction",
             Mode => "toggle_commit_mode",
@@ -159,6 +164,7 @@ impl Item {
             Reconnect => Box::new(actions::ReconnectTabConnection),
             Disconnect => Box::new(actions::DisconnectTabConnection),
             NewEditor => Box::new(actions::NewQueryTab),
+            NewConsole => Box::new(actions::NewConsole),
             Commit => Box::new(actions::CommitTransaction),
             Rollback => Box::new(actions::RollbackTransaction),
             Mode => Box::new(actions::ToggleCommitMode),
@@ -177,6 +183,7 @@ impl Item {
             Reconnect => IconName::RefreshCw,
             Disconnect => IconName::Unplug,
             NewEditor => IconName::FileCode,
+            NewConsole => IconName::SquareTerminal,
             Commit => IconName::Check,
             Rollback => IconName::Undo2,
             Log => IconName::ScrollText,
@@ -273,11 +280,25 @@ pub struct Facts {
 /// Redis one (its editor, transactions, pickers, dashboard, tools and
 /// table search; D-164).
 pub fn hidden_for(item: Item, facts: Facts) -> bool {
-    facts.redis
-        && matches!(
-            item,
-            NewEditor | Commit | Rollback | Mode | Log | Target | Dashboard | Tools | Search
-        )
+    match item {
+        // A console is a Redis connection's only (D-171).
+        NewConsole => !facts.redis,
+        _ => {
+            facts.redis
+                && matches!(
+                    item,
+                    NewEditor
+                        | Commit
+                        | Rollback
+                        | Mode
+                        | Log
+                        | Target
+                        | Dashboard
+                        | Tools
+                        | Search
+                )
+        }
+    }
 }
 
 /// Why a hidden item does nothing, when a command reaches it.
@@ -319,7 +340,7 @@ pub fn why_not(item: Item, facts: Facts) -> Option<&'static str> {
         }
     };
     match item {
-        NewConnection | NewEditor => None,
+        NewConnection | NewEditor | NewConsole => None,
         Connect => match facts.link {
             Link::None => Some("no connection"),
             Link::Open => Some("connected"),
@@ -527,6 +548,7 @@ impl Workspace {
                 on_connection(SidebarAction::NewSqlEditor, self, window, cx)
             }
             NewEditor => self.new_query_tab(&actions::NewQueryTab, window, cx),
+            NewConsole => self.new_console(&actions::NewConsole, window, cx),
             Commit => self.perform(None, TabAction::Commit, window, cx),
             Rollback => self.perform(None, TabAction::Rollback, window, cx),
             Log => self.perform(None, TabAction::TransactionLog, window, cx),

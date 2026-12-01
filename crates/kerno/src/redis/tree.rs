@@ -145,6 +145,12 @@ impl Database {
     pub fn seen(&self) -> usize {
         self.scan.keys.len()
     }
+
+    /// The names of the keys seen so far, in no order: what a console
+    /// completes key names from, never a scan of its own (D-171).
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.scan.keys.keys().map(Vec::as_slice)
+    }
 }
 
 /// What a row of the key browser stands for.
@@ -214,7 +220,6 @@ impl RedisTree {
         }
     }
 
-    #[cfg(test)]
     pub fn databases(&self) -> &[Database] {
         &self.databases
     }

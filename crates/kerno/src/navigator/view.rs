@@ -162,6 +162,9 @@ pub enum NavigatorEvent {
         name: Vec<u8>,
         kind: Option<kerno_core::keyvalue::KeyKind>,
     },
+    /// Open a command console on a Redis database (K90 R3, D-171):
+    /// `target`'s database is its number.
+    NewConsole { target: Target },
 }
 
 /// The databases of a connection being browsed: the root of its tree.
