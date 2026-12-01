@@ -1950,7 +1950,7 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
         });
         let kept = cx.update(|cx| tab.read(cx).stored_text(cx));
         assert!(
-            kept.ends_with("AUTH kerno \"***\"") && !kept.contains("hunter2"),
+            kept.ends_with("AUTH \"***\" \"***\"") && !kept.contains("hunter2"),
             "{name}: {kept}"
         );
     }

@@ -10,19 +10,26 @@ use super::{RespValue, cli_line, cli_split};
 /// What a masked argument becomes.
 pub const MASK: &str = "***";
 
-/// The configuration parameters whose value is a password.
-const SECRET_PARAMETERS: [&str; 4] = [
-    "requirepass",
-    "masterauth",
-    "tls-key-file-pass",
-    "tls-client-key-file-pass",
-];
+/// Whether a parameter's name says its value is a password: it names
+/// `auth` or `pass` (`requirepass`, `masterauth`, Valkey's `primaryauth`,
+/// `tls-key-file-pass`, Sentinel's `auth-pass` and `sentinel-pass`), any
+/// case. Fail closed: a parameter of a later release with such a name is
+/// masked too.
+fn names_a_secret(name: &[u8]) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.windows(4)
+        .any(|word| word == b"auth" || word == b"pass")
+}
 
-/// `args` with every password masked (`AUTH`, `HELLO … AUTH user pw`,
-/// `MIGRATE … AUTH pw` / `AUTH2 user pw`, `ACL SETUSER … >pw <pw #hash
-/// !hash`, `CONFIG SET requirepass pw` and the other password parameters);
-/// `None` when it holds none. Words compare without ASCII case, as the
-/// server's.
+/// `args` with every password masked; `None` when it holds none. Fail
+/// closed (the review of D-171): everything after the command `AUTH`, and
+/// after any later `AUTH` or `AUTH2` word (`HELLO … AUTH user pw`, `MIGRATE
+/// … AUTH pw` / `AUTH2 user pw`, Valkey's `CLUSTER MIGRATESLOTS … AUTH user
+/// pw`; a key or client name "auth" before it masks more, never less); the
+/// rules `>pw <pw #hash !hash` of `ACL SETUSER`; the value of a parameter
+/// whose name says it is a password in `CONFIG SET`, `SENTINEL SET` and
+/// `SENTINEL CONFIG SET` (several pairs each). Words compare without ASCII
+/// case, as the server's.
 pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let word = |at: usize, name: &str| {
         args.get(at)
@@ -36,36 +43,33 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
             *arg = kept;
         }
     };
-    if word(0, "auth") {
-        // `AUTH password` or `AUTH user password`: the last one.
-        if args.len() >= 2 {
-            hide(args.len() - 1, 0);
+    let login = match word(0, "auth") {
+        true => Some(0),
+        false => (1..args.len()).find(|&at| word(at, "auth") || word(at, "auth2")),
+    };
+    if let Some(at) = login {
+        for each in at + 1..args.len() {
+            hide(each, 0);
         }
-    } else if word(0, "hello") {
-        if let Some(at) = (1..args.len()).find(|&at| word(at, "auth")) {
-            hide(at + 2, 0);
-        }
-    } else if word(0, "migrate") {
-        // host port key db timeout, then the options until KEYS.
-        for at in 6..args.len() {
-            if word(at, "keys") {
-                break;
-            }
-            if word(at, "auth") {
-                hide(at + 1, 0);
-            } else if word(at, "auth2") {
-                hide(at + 2, 0);
-            }
-        }
-    } else if word(0, "acl") && word(1, "setuser") {
+    }
+    if word(0, "acl") && word(1, "setuser") {
         for (at, rule) in args.iter().enumerate().skip(3) {
             if matches!(rule.first(), Some(b'>' | b'<' | b'#' | b'!')) {
                 hide(at, 1);
             }
         }
-    } else if word(0, "config") && word(1, "set") {
-        for at in (2..args.len()).step_by(2) {
-            if SECRET_PARAMETERS.iter().any(|name| word(at, name)) {
+    }
+    // Where the parameter and value pairs start.
+    let pairs = if word(0, "config") && word(1, "set") {
+        Some(2)
+    } else if word(0, "sentinel") && (word(1, "set") || (word(1, "config") && word(2, "set"))) {
+        Some(3)
+    } else {
+        None
+    };
+    if let Some(first) = pairs {
+        for at in (first..args.len()).step_by(2) {
+            if names_a_secret(&args[at]) {
                 hide(at + 1, 0);
             }
         }
@@ -73,12 +77,44 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     (masked != args).then_some(masked)
 }
 
-/// The commands whose line may hold a password, by their first word.
-const SECRET_COMMANDS: [&str; 5] = ["auth", "hello", "migrate", "acl", "config"];
+/// The words of a line that may hold a password, beside a parameter name
+/// that says so ([`names_a_secret`]).
+const SECRET_WORDS: [&str; 6] = ["hello", "migrate", "acl", "setuser", "config", "sentinel"];
+
+/// Whether a line `redis-cli` cannot read may hold a password: one of its
+/// words, quotes and backslashes dropped and `\xHH` read, is a command or
+/// parameter of [`mask_secrets`] or names `auth` or `pass`.
+fn may_hold_a_secret(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'\\' && bytes.get(at + 1) == Some(&b'x'))
+            .then(|| bytes.get(at + 2..at + 4))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match (hex, bytes[at]) {
+            (Some(value), _) => {
+                plain.push(value);
+                at += 4;
+                continue;
+            }
+            (None, b'"' | b'\'' | b'\\') => {}
+            (None, byte) => plain.push(byte),
+        }
+        at += 1;
+    }
+    plain.split(u8::is_ascii_whitespace).any(|word| {
+        names_a_secret(word)
+            || SECRET_WORDS
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+    })
+}
 
 /// A console's text as it may be kept (the tab's text stored for the next
-/// launch): each line that holds a password masked, and a line that cannot
-/// be read but starts with a command that may hold one cut to that word.
+/// launch, a line shown): each line that holds a password masked, and a
+/// line that cannot be read but may hold one replaced whole by [`MASK`].
 pub fn mask_text(text: &str) -> String {
     text.split('\n')
         .map(|line| match cli_split(line) {
@@ -86,16 +122,8 @@ pub fn mask_text(text: &str) -> String {
                 Some(masked) => cli_line(&masked),
                 None => line.to_string(),
             },
-            Err(_) => {
-                let first = line.split_whitespace().next().unwrap_or_default();
-                match SECRET_COMMANDS
-                    .iter()
-                    .any(|name| first.eq_ignore_ascii_case(name))
-                {
-                    true => format!("{first} {MASK}"),
-                    false => line.to_string(),
-                }
-            }
+            Err(_) if may_hold_a_secret(line) => MASK.to_string(),
+            Err(_) => line.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -277,11 +305,11 @@ mod tests {
     fn a_password_in_a_line_is_masked() {
         for (line, shown) in [
             ("AUTH hunter2", "AUTH ***"),
-            ("auth kerno hunter2", "auth kerno ***"),
-            ("HELLO 3 AUTH kerno hunter2", "HELLO 3 AUTH kerno ***"),
+            ("auth kerno hunter2", "auth *** ***"),
+            ("HELLO 3 AUTH kerno hunter2", "HELLO 3 AUTH *** ***"),
             (
                 "hello 3 auth kerno hunter2 setname x",
-                "hello 3 auth kerno *** setname x",
+                "hello 3 auth *** *** *** ***",
             ),
             (
                 "MIGRATE h 6379 k 0 5000 COPY AUTH hunter2",
@@ -289,7 +317,7 @@ mod tests {
             ),
             (
                 "MIGRATE h 6379 \"\" 0 5000 AUTH2 kerno hunter2 KEYS auth a",
-                "MIGRATE h 6379 \"\" 0 5000 AUTH2 kerno *** KEYS auth a",
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 *** *** *** *** ***",
             ),
             (
                 "ACL SETUSER ada on >hunter2 ~* +@all",
@@ -315,11 +343,57 @@ mod tests {
             "HGET user:1 password",
             "CONFIG SET maxmemory 1mb",
             "CONFIG GET requirepass",
-            "MIGRATE h 6379 auth 0 5000",
             "ACL SETUSER ada on",
         ] {
             assert_eq!(masked(clean), None, "{clean}");
         }
+    }
+
+    /// The review of R3's first commit: each way a password still reached
+    /// the history, masked now (fail closed: everything after an `AUTH` or
+    /// `AUTH2` word, a value whose parameter names `auth` or `pass`).
+    #[test]
+    fn the_review_s_holes_are_closed() {
+        for line in [
+            // A client name or user called "auth" before the real AUTH.
+            "HELLO 3 SETNAME auth AUTH kerno hunter2",
+            "HELLO 3 AUTH auth hunter2",
+            // Valkey's name for masterauth, several pairs, any case.
+            "CONFIG SET primaryauth hunter2",
+            "config set maxmemory 1mb PrimaryAuth hunter2 requirepass hunter2",
+            "CONFIG SET some-new-pass hunter2",
+            // Sentinel's passwords.
+            "SENTINEL SET mymaster auth-pass hunter2",
+            "SENTINEL SET mymaster quorum 2 auth-pass hunter2",
+            "SENTINEL CONFIG SET sentinel-pass hunter2",
+            // Valkey 9's slot migration logs in to the target.
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 0 10 NODE abc AUTH kerno hunter2",
+            "MIGRATE h 6379 auth 0 5000 AUTH hunter2",
+            "MIGRATE h 6379 \"\" 0 5000 COPY REPLACE AUTH2 kerno hunter2 KEYS a b",
+        ] {
+            let got = masked(line).unwrap_or_else(|| panic!("{line}: not masked"));
+            assert!(!got.contains("hunter2"), "{line}: {got}");
+        }
+        // Names, not secrets.
+        for clean in ["CONFIG SET primaryuser repl", "CONFIG SET masteruser repl"] {
+            assert_eq!(masked(clean), None, "{clean}");
+        }
+        // Lines redis-cli cannot read: masked whole when a word of them
+        // could be a password's command or parameter, quotes and escapes
+        // read through.
+        for unreadable in [
+            "\"AUTH\" hunter2\"",
+            "'auth' kerno 'hunter2",
+            "\"\\x41UTH\" kerno \"hunter2",
+            "CONFIG SET requirepass \"hunter2",
+            "SENTINEL SET m auth-pass 'hunter2",
+            "x \"y\" HELLO 3 AUTH kerno 'hunter2",
+        ] {
+            assert!(cli_split(unreadable).is_err(), "{unreadable}");
+            let kept = mask_text(unreadable);
+            assert!(!kept.contains("hunter2"), "{unreadable}: {kept}");
+        }
+        assert_eq!(mask_text("GET \"open"), "GET \"open");
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable
@@ -329,7 +403,7 @@ mod tests {
         let text = "GET a\nAUTH kerno hunter2\nAUTH \"hunter2\nGET \"open";
         let kept = mask_text(text);
         assert!(!kept.contains("hunter2"), "{kept}");
-        assert_eq!(kept, "GET a\nAUTH kerno \"***\"\nAUTH ***\nGET \"open");
+        assert_eq!(kept, "GET a\nAUTH \"***\" \"***\"\n***\nGET \"open");
     }
 
     fn bulk(text: &str) -> RespValue {

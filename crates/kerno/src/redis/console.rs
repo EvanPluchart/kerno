@@ -2131,6 +2131,6 @@ mod tests {
         assert_eq!(lines_in(text, 8..9), ["  HGETALL b"]);
         assert_eq!(lines_in(text, 2..20), ["GET a", "", "  HGETALL b", "TTL c"]);
         assert_eq!(command_words(text), [0..3, 9..16, 19..22]);
-        assert_eq!(mask_line("AUTH kerno hunter2"), "AUTH kerno \"***\"");
+        assert_eq!(mask_line("AUTH kerno hunter2"), "AUTH \"***\" \"***\"");
     }
 }
