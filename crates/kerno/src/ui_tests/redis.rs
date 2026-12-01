@@ -2006,7 +2006,9 @@ fn a_busy_script_is_stopped_at_the_threshold(cx: &mut TestAppContext) {
 /// its status and duration, searchable; a line holding a password is kept
 /// masked, its error left out, and the tab's stored text is masked too.
 /// Seen failing: `mask_line` returning the line as typed (`hunter2` in the
-/// history).
+/// history); the review's (D-179) lines with a no-break space or a vertical
+/// tab, which the split takes for one word and the server for no command,
+/// with `odd_space_secret` false (`hunter2` in the history).
 #[gpui_kit::test]
 fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2025,13 +2027,28 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
                 "DBSIZE",
                 "CONFIG SET requirepass hunter2",
                 "ACL SETUSER kerno_test_user on >hunter2",
+                // Pasted with a no-break space, typed with a vertical tab
+                // (the review, D-179): one word to the console's split, and
+                // refused as no command, yet the user's password.
+                "AUTH\u{a0}kerno\u{a0}hunter2",
+                "AUTH\u{b}kerno hunter2",
             ],
         );
         let id = id_of(&app, cx);
         let storage = app.storage.clone();
         app.wait_until(cx, "the history", |_, _| {
-            storage.history(Some(&id), "", 50).unwrap().len() >= 3
+            storage.history(Some(&id), "", 50).unwrap().len() >= 5
         });
+        // The server does not read such a line as AUTH either: an unknown
+        // command (asked past Kerno, on a connection of the test's own,
+        // never with a real password).
+        let mut raw = Raw::open(&target, "kerno_test_odd_space");
+        let odd = raw.send(&["AUTH\u{a0}kerno\u{a0}nope".as_bytes()]);
+        assert!(
+            odd.as_ref()
+                .is_some_and(|reply| reply[0].contains("unknown command")),
+            "{name}: {odd:?}"
+        );
         let history = storage.history(Some(&id), "", 50).unwrap();
         let dbsize = (history.iter())
             .find(|entry| entry.sql == "DBSIZE")
@@ -2075,6 +2092,13 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
             kept.ends_with("AUTH \"***\" \"***\"") && !kept.contains("hunter2"),
             "{name}: {kept}"
         );
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.append_line("AUTH\u{a0}kerno\u{a0}hunter2", window, cx)
+            })
+        });
+        let kept = cx.update(|cx| tab.read(cx).stored_text(cx));
+        assert!(!kept.contains("hunter2"), "{name}: {kept}");
     }
 }
 

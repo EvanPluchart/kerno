@@ -113,14 +113,26 @@ fn may_hold_a_secret(line: &str) -> bool {
     })
 }
 
+/// Whether a line holds a space the console's split does not split on (a
+/// no-break space pasted from a page, a vertical tab: one word to it, and no
+/// command the server knows) around a word that may be a password's command
+/// or parameter: what the user meant may hold a password (K90 review,
+/// D-179).
+fn odd_space_secret(line: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() && !c.is_ascii_whitespace();
+    line.contains(odd) && may_hold_a_secret(&line.replace(odd, " "))
+}
+
 /// A console's text as it may be kept (the tab's text stored for the next
 /// launch, a line shown): each line that holds a password masked, and a
-/// line that cannot be read but may hold one replaced whole by [`MASK`].
+/// line that cannot be read, or holds a space the split does not take,
+/// that may hold one replaced whole by [`MASK`].
 pub fn mask_text(text: &str) -> String {
     text.split('\n')
         .map(|line| match cli_split(line) {
             Ok(args) => match mask_secrets(&args) {
                 Some(masked) => cli_line(&masked),
+                None if odd_space_secret(line) => MASK.to_string(),
                 None => line.to_string(),
             },
             Err(_) if may_hold_a_secret(line) => MASK.to_string(),
@@ -395,6 +407,29 @@ mod tests {
             assert!(!kept.contains("hunter2"), "{unreadable}: {kept}");
         }
         assert_eq!(mask_text("GET \"open"), "GET \"open");
+    }
+
+    /// The K90 review (D-179): a line whose spaces are not the split's (a
+    /// no-break space pasted from a page, a vertical tab, an em space) is
+    /// one word, no command, refused, yet the user's password: masked whole
+    /// when a word of it may be a password's command or parameter. Seen
+    /// failing with `odd_space_secret` false (`hunter2` kept).
+    #[test]
+    fn a_password_behind_an_odd_space_is_masked() {
+        for line in [
+            "AUTH\u{a0}kerno\u{a0}hunter2",
+            "AUTH\u{b}kerno hunter2",
+            "CONFIG\u{2003}SET requirepass hunter2",
+            "ACL\u{a0}SETUSER ada on >hunter2",
+            "HELLO\u{a0}3 AUTH kerno hunter2",
+        ] {
+            assert!(cli_split(line).is_ok(), "{line:?}");
+            let kept = mask_text(line);
+            assert!(!kept.contains("hunter2"), "{line:?}: {kept}");
+        }
+        for clean in ["GET\u{a0}key", "SET k \"a\u{a0}b\""] {
+            assert_eq!(mask_text(clean), clean, "{clean:?}");
+        }
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable

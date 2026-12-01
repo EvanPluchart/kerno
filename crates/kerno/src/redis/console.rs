@@ -1520,7 +1520,8 @@ fn mask_line(line: &str) -> String {
     match cli_split(line) {
         Ok(args) => match mask_secrets(&args) {
             Some(masked) => cli_line(&masked),
-            None => line.trim().to_string(),
+            // A space the split does not take may hide one (D-179).
+            None => mask_text(line.trim()),
         },
         Err(_) => unreadable_line(line),
     }
