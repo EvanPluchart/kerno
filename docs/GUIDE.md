@@ -492,7 +492,19 @@ On a read-write connection the views still send only reads; a write leaves only 
 confirmation, which shows the exact command as `redis-cli` would read it back (a binary name quoted with `\xff`),
 what it does, and on production asks twice. What changes the server rather than keys (`CONFIG SET`, `CLIENT KILL`,
 `ACL SETUSER`, `FLUSHALL`, `SAVE`, `REPLICAOF`, …) asks with that reason, whatever the server's table says. A user
-the server refuses a command gets its `NOPERM` in plain words.
+the server refuses a command gets its `NOPERM` in plain words. A yes holds only for what it was given: if the
+connection is opened again, made read-only, or its environment comes to ask twice while the dialog is open,
+nothing is sent and Kerno says why. If the connection is lost while a write is sent, Kerno says it cannot tell
+whether the server ran it: read the key again before you try again. A server that answers with a cluster
+redirect (`MOVED`, `ASK`: Kerno does not follow them), as a read-only replica, while it loads its data or runs a
+script is said in words; Kerno never sends a write a second time by itself.
+
+**Names that hide something.** A key's name, a field, a member or a value is drawn as it is only when every
+character in it is visible: one that holds a character drawn as nothing (a zero-width space, a variation
+selector), one that turns text around (a right-to-left override), a space other than the plain one, a lone
+accent, or an accented letter written as a letter and its accent, is shown with its bytes escaped
+(`user:\xe2\x80\x8b1`), so two keys never look the same. Letters of another script that look like Latin ones
+(a Cyrillic `а`) are letters, and shown as such.
 
 **The tree.** Under the connection, its databases: as many as the server has (`CONFIG GET databases`; 16 when
 your user may not run `CONFIG`), each with its number of keys from `INFO keyspace`; empty ones are muted and
@@ -627,7 +639,9 @@ command that waits.
 in the console): search it, and a line picked there goes into the console of that connection (a new one when
 none is shown). A password in a line (`AUTH`, `HELLO … AUTH`, `MIGRATE … AUTH`/`AUTH2`, `ACL SETUSER … >pw`,
 `CONFIG SET requirepass`, `SENTINEL SET … auth-pass`, any parameter whose name says `auth` or `pass`) is shown and
-kept as `***`, and the server's message about such a line is not kept. The console comes back after a restart
+kept as `***`, and the server's message about such a line is not kept. So is an `ACL SETUSER` argument that is no
+rule (a password typed without its `>`), and a whole line that holds a space other than the plain one (a no-break
+space pasted from a page) near such a word. The console comes back after a restart
 with its text and its database; a line that holds a password comes back masked (a password is never written to
 disk), and a line redis-cli cannot read that may hold one comes back as `***`. The status bar names the server,
 the database, "read-only" on a read-only connection and an open transaction.

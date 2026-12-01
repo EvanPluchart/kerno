@@ -2801,3 +2801,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 894; `kerno-redis` 8 + 1 + 1 + 14; the
   app's Redis tests 65/65 and the SQL administration and shared-surface tests 112/112; `tests/cli.rs` 33,
   `tests/mcp.rs` 19.
+
+## 2026-12-01 — K90 review of R3 to R5: Redis and Valkey writes attacked (D-179)
+
+- Fixed, each with a test seen failing under a named mutation: a write asked once was sent after its environment
+  came to ask twice while the dialog was open; the administration's `CLIENT KILL` could be spent on a session
+  opened while it was asked (another server after a host edit); a confirmation longer than its 240 px preview hid
+  its end (a 40-command transaction's `EXEC`): it scrolls now, for every engine; four more ways a console password
+  reached the history (a no-break space or a vertical tab, such a space beside a masked password, an `ACL SETUSER`
+  argument that is no rule); a write cut off said "Not written" (now: Kerno cannot tell, read the key again);
+  `MOVED`, `ASK`, `READONLY`, `LOADING`, `BUSY` in plain words, each write sent once; key names, fields, members
+  and console strings that hide or turn text around are escaped (only what is clearly visible shows: Unicode's
+  categories, Default_Ignorable_Code_Point and NFC from `icu_properties`/`icu_normalizer`, already in the lock).
+- Held, with tests: every command the brief named asks on a read-write connection, by each server's table; two
+  clicks in one frame send once; "Copy as redis-cli commands" comes back the same by `DUMP`.
+- Eight product questions described, not decided (D-179): the confirmation's over-masking, secrets in console
+  replies, `EVAL_RO` on read-write, an edit on a value that changed, a double-click on production, `CONFIG SET
+  dir`, look-alike letters, the preview's missing scrollbar.
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 909 and its integration binaries,
+  twice; `kerno-redis` 8 + 2 + 1 + 15, twice; the app's test binary in pieces (D-179's counts).

@@ -8562,3 +8562,144 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   required; the app's Redis tests 65/65 (both servers required), the SQL administration and shared surfaces
   (admin, sessions, toolbar, menus, tools menu, tabs, palette, status, sidebar) 112/112; `tests/cli.rs` 33/33,
   `tests/mcp.rs` 19/19.
+
+## D-179 — Review of K90 R3, R4 and R5: Redis and Valkey writes attacked (2026-12-01)
+
+An adversarial pass on the promises R3 to R5 made once Kerno could write to a Redis server: a read-only
+connection never sends a write; nothing is sent before the user's last yes; what the confirmation shows is what
+is sent; production asks twice; no password reaches the history, the disk, a log or the clipboard; the UI thread
+never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) in database
+3 on `kerno_test:*` keys, or of a RESP listener of the test's own. Worst first.
+
+**What broke, fixed, each with a test seen failing under the named mutation:**
+
+- **A yes spent after the environment came to ask twice.** `edit::changed_since` checked the read-only switch and
+  the session, not the rules the dialog was asked under: a write asked once (local), its environment's rules then
+  set to ask twice (Settings ▸ Environments; or another environment or role saved from another window, whose
+  reconnect waits on its own question) was sent after one click. `edit::asks_twice` is read when the dialog opens
+  and again at the yes (`settings_changed`); the console's two asks and the key edits use it. Test
+  `a_yes_is_spent_once_and_only_where_it_was_given` (mutation: the rule made false: the `RPUSH` sent, `Int(2)`).
+- **The administration's kill spent on another session.** `terminate_client` took the session `turn` gave at the
+  yes, which opens a new one when the tab's was closed: a connection opened again while the kill was asked (after
+  its host was edited: another server, where the same id is another client) received `CLIENT KILL ID n`. The kill
+  is now spent only on the session its list was read from, after the settings check (same test; mutation: the
+  session comparison made false: the test's own client killed, "Terminated client N.").
+- **What a confirmation runs could be cut out of sight.** `sql_confirm`'s preview was 240 px high with its overflow
+  hidden: a 40-command transaction showed its first dozen lines, `EXEC` 544 px below sight. The preview scrolls
+  (`overflow_y_scroll`), for every engine. Test `a_long_confirmation_scrolls_to_its_last_line` (mutation:
+  `overflow_hidden` as it was: the scroll moved nothing). No scrollbar is drawn: see the open questions.
+- **A password reached the history four more ways.** A line pasted with a no-break space or typed with a vertical
+  tab (`AUTH<nbsp>kerno<nbsp>pw`) is one word to the console's split (and no command to the server, asked past
+  Kerno: "unknown command"): refused and kept as typed, in the history and the tab's stored text. Then the
+  coordinator's review: such a space beside a password `mask_secrets` masks hid a second one (`CONFIG SET
+  requirepass a<nbsp>masterauth pw` kept as `… "***" pw`). And an `ACL SETUSER` argument that is no rule (`on pw`,
+  `"on >pw"` in one argument), which the server's error quotes back. Now a line holding a space the split does not
+  take, near a word that may be a password's command or parameter, is masked whole, first and whatever
+  `mask_secrets` finds (`odd_space_secret`); every console line goes through `mask_text` alone, as the stored text
+  does; an `ACL SETUSER` argument that starts with no rule's mark and is no rule's word is masked. Tests
+  `a_password_behind_an_odd_space_is_masked`, `an_odd_space_beside_a_masked_password_masks_the_line`,
+  `an_acl_argument_that_is_no_rule_is_masked` (core) and `the_history_keeps_a_line_and_never_a_password` widened
+  (app); mutations: the odd-space rule false, consulted only when `mask_secrets` found nothing, the ACL arm as it
+  was (`hunter2` kept each time).
+- **A write cut off was said "Not written".** An edit whose connection was lost, or whose reply could not be read,
+  said "Not written: …": the server may have run it. `edit::failed_text` says Kerno cannot tell and to read the key
+  again before trying again; the console's lost-connection words say the same of a line that writes. Unit tests
+  `a_write_cut_off_is_said_unknown_never_failed`, `a_console_line_cut_off_is_said_unknown` (mutations: the
+  `Closed | Protocol` arm removed; the console's sentence as it was).
+- **Redirects and refusals of a server's role were raw.** `-MOVED 3999 host:port` read "3999 127.0.0.1:7001
+  [MOVED]". `db_error` says, in words, the server's text kept as the detail: a cluster's other node (its address;
+  Kerno does not follow redirects; nothing written here), a read-only replica, a server still loading, a busy
+  script. `tests/lying_table.rs::a_write_refused_or_cut_off_is_sent_once_and_said`: the listener answers each with
+  its error, and closes on another before any reply (`Error::Closed`); each write reached it exactly once: the
+  driver (a plain `MultiplexedConnection`) never sends one again (mutation: the plain words taken out).
+- **Key names that hide or turn text around.** `KeyName::display` escaped control characters only: a right-to-left
+  override in a name turned around the sentence it sat in (an ask's explanation, a notification), a zero-width
+  space made two keys look the same. A first, hand-made list was found short by the coordinator's review; the rule
+  is turned round (`keyvalue::shows_plainly`): a text shows as it is only when no character is Cc, Cf, Zl, Zp, Co,
+  Cs or Cn, none is Default_Ignorable_Code_Point, no space is other than U+0020, no combining mark stands alone (at
+  the start or after a space), and the text is NFC (`é` as one code point and as `e` with its accent differ on
+  screen); otherwise every byte that is not printable ASCII is escaped. Unicode's data from `icu_properties` and
+  `icu_normalizer` 2.4, already in the lock through `url`'s `idna`, now direct dependencies of `kerno-core`
+  (`icu_normalizer` without its default UTF-16 features, which would have added two packages): the lock gains two
+  edges and no package; `cargo deny` clean. The same function draws the tree, the key tab's title, its rows
+  (`cell`: fields, members, values; a line feed reads `\n`), stream group names, and the console's strings, simple
+  replies and error texts. Copies (as JSON, the value, the value viewer) stay raw. Tests
+  `a_key_name_that_hides_or_reorders_text_is_escaped`, `only_what_is_clearly_visible_shows_plainly` (core; with
+  the hand-made list all 17 hostile names showed plainly), `a_row_and_a_console_reply_draw_bytes_as_a_key_name`
+  (app; mutation: `cell` as it was).
+
+**What held** (by test where one exists, else by reading):
+
+- **The token.** A yes is spent by the tab that asked (its closure holds its reader); a console's database cannot
+  change while a line is asked (`set_database` refuses during a run); a reconnect or the read-only switch while
+  asked refuses the write (D-173, and above); the dialog closed by Escape is `declined`; Enter never runs a
+  confirmation (`on_ok` false) and a focused button runs on key-up, once per press, held or not (GPUI's keyboard
+  click). **Two clicks before the closed dialog is drawn again send once**: dispatched in one frame, the second
+  reaches nothing (GPUI drops the closed dialog's listeners); kept as a check in the yes test.
+- **The driver's second lock.** No app file but `redis/mod.rs` sends with `confirmed` (the door test); `run_many`
+  checks every command before any is sent; a transaction's `MULTI`, commands and `EXEC` are each gated again in the
+  driver; the console refuses `MULTI` twice, `EXEC`/`DISCARD` with arguments and `WATCH` inside; `EXEC` cannot be
+  queued (it asks); a line that does not split is never sent.
+- **The classifier on read-write**, by each server's own table
+  (`tests/redis.rs::every_command_the_review_named_asks_on_a_read_write_connection`, nothing sent): `COPY` and
+  `RESTORE … REPLACE`, `SORT` and `GEORADIUS … STORE`, `BITOP`, `MOVE`, `RENAME`, `FUNCTION LOAD REPLACE`,
+  `FUNCTION FLUSH`, an `EVAL` calling `FLUSHALL`, `SCRIPT FLUSH`, `ACL SETUSER`, `REPLICAOF`, `SLAVEOF`,
+  `FAILOVER`, `SHUTDOWN`, `DEBUG`, `CONFIG SET dir` and `dbfilename`, `SAVE`, `BGSAVE`, `FLUSHALL`, `SWAPDB`,
+  `CLIENT KILL` and `PUBLISH` are `Write` or `Dangerous` (asked; production twice); `OBJECT FREQ` is a read.
+- **Shown is sent** for the key tab's JSON document: re-indented token by token (`pretty_json`: key order, `1.0`,
+  big integers kept), sent as typed, only parsed to check it. `SET … KEEPTTL` needs Redis 6; Kerno's floor is
+  Redis 7 (a table without key specifications trusts nothing). "Copy as redis-cli commands", read back by
+  `cli_split` and run under another name, gives the same `DUMP` (string, hash, list, set; a sorted set the same
+  members and scores) and keeps the time to live, odd bytes and `inf`, `-inf`, `1e300` scores included
+  (`a_key_copied_as_commands_comes_back_the_same`).
+- **Secrets elsewhere**: the console logs no line; a reply goes to its block only (not to the history nor the
+  restored tab; to the clipboard only on the user's copy). A connection's password and the URL forms: none of
+  D-167's code changed.
+
+**Open product questions** (described, not decided):
+
+1. *The confirmation over-masks.* `mask_secrets` masks every argument after any word `auth`/`auth2` (D-171's fail
+   closed), and the confirmation shows the masked line: `DEL auth k1 k2` asks as `DEL auth "***" "***"`, `HSET h
+   auth x role admin` as `HSET h auth "***" "***" "***"` (the key tab's form on a field named `auth` too): the user
+   confirms keys and values they cannot see. Options: (a) in the confirmation, mask only the commands that take a
+   password (`AUTH`, `HELLO`, `MIGRATE`, `CLUSTER MIGRATESLOTS`, `ACL SETUSER`, `CONFIG SET`, `SENTINEL`), what is
+   kept staying fail closed; (b) show the confirmation unmasked (it is on screen only), mask only what is kept;
+   (c) keep it.
+2. *A console reply holds secrets.* `CONFIG GET requirepass`, `ACL LIST`/`ACL GETUSER` (hashes), `INFO` (a module's
+   settings), `HELLO`: the reply tree shows them and Copy puts them on the clipboard, while the administration
+   masks by name. Options: mask `CONFIG GET` pairs by `names_a_secret` in the tree with a "show" toggle, or keep
+   (the user asked). `CONFIG GET` on read-write also asks as a write ("Send this write?", production twice): it
+   is `@admin @dangerous` and refused on read-only, so the gate gives `writes: true`.
+3. *`EVAL_RO`/`FCALL_RO` run unasked on a read-write connection* (asked on a read-only one for the busy-loop risk).
+   Options: ask on both, or keep.
+4. *An edit on a value that changed.* The ask says the value Kerno read; the edit is one command on the key as it
+   is: `SET … KEEPTTL` replaces a key whose type another client changed meanwhile, `HSET`/`LSET` replace another
+   client's change; the tab reads again after, the dialog's words then out of date. Options: `WATCH` + a read +
+   `MULTI`/`EXEC` (refuse when changed), a Lua compare-and-set (a script: asked as such), or keep.
+5. *Production's two clicks can be one double-click* (two clicks about 100 ms apart, a frame between): arm, then
+   run. Options: ignore a run-click within some ms of arming, move the button, type the connection's name, or keep.
+6. *`CONFIG SET dir` / `dbfilename`*, the classic way to write a file on the server, is asked (twice on
+   production), not refused. Options: refuse both in Kerno, or keep.
+7. *Look-alike letters* (`user:а` Cyrillic and `user:a`) show alike. Options: escape a name that mixes scripts
+   (`unicode-script` is in the lock), a "show bytes" toggle in the tree, or keep.
+8. *The scrolling preview draws no scrollbar*: the user may not see there is more. Options: the kit's `Scrollbar`,
+   or a line "N lines: scroll to read them all".
+
+**Not tried, by name:** the GPUI test with a 2 s server (UI thread, Stop, closing the tab); a hostile fake server's
+scan (a cursor that never ends, the same page for ever, a 10 MiB page) and a reply of the wrong shape to each
+command the app sends; the memory proofs (a 512 MB string, a 1,000,000-field hash, a 10,000,000-item list, a
+console reply of 1,000,000 items); a key whose type changes between `TYPE` and the read; `MOVED`/`ASK` through the
+app's edit path (the driver's words are tested, the edit's words by unit test); an `EVAL` whose script text holds a
+password (`redis.call('AUTH', …)`: not masked; the server refuses `AUTH` in scripts); every `CONFIG GET` parameter
+and `INFO` field of both servers listed against the masks, a module's own configuration; `AUTH` inside a
+transaction or a script in the slow log; paste, drag and drop and the palette on a read-only connection beyond
+D-173's tests; 10,000 queued lines; the app quitting with a dialog open (by reading: the callback never runs).
+
+**Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
+`kerno-core` 909 unit tests (2 ignored) and its integration binaries (`ai` 7, `openssh` 15, `password` 2,
+`sql_hard_inputs` 47, `ssh` 11, `windows` 3), twice; `kerno-redis` 8 unit, `lying_table` 2, `read_sweep` 1, `redis`
+15, twice, both servers required; the app's test binary in pieces: its unit tests 307/307, `ui_tests::redis`
+43/43, `ui_tests::critique` 85/85, the other UI tests 749/749 (1,184 in all); `tests/cli.rs` 33/33,
+`tests/mcp.rs` 19/19. One run of the administration tests failed once in SQL Server's
+`the_admin_tab_lists_and_terminates_sessions` (another agent works on that server); it passed alone and in the
+whole binary: no code of this change runs there.
