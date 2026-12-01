@@ -2746,3 +2746,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   Headless captures light and dark: `docs/screenshots/final/m14-mssql-*`.
 - Not built: a copy between SQL Server and SQLite (SQLite has no mapping to any engine yet). Found, not fixed:
   on a connection that asks first, the one-statement check refuses the schema script's `CREATE VIEW`.
+
+## 2026-12-01 — K89 O5a: Oracle's copy of tables and its compares (D-174)
+
+- Tables copy to and from Oracle with PostgreSQL, MySQL, MariaDB, SQL Server and another Oracle schema on the
+  other side; every type is mapped with its range or refused in words; names are folded to the target's case.
+  An empty text going into a `VARCHAR2`, `CHAR` or `RAW` becomes NULL and is counted first in the report; into a
+  `NOT NULL` column, past 2,000 bytes for a `BLOB`, or for a LOB longer than Kerno reads, the table is refused
+  before anything is written. Digits Oracle or the target would round, a year before 1, NaN where none is held
+  are refused; fractions are cut. A created identity is moved past the copied values.
+- The schema compare and the data compare take two Oracle schemas: `DBMS_METADATA` texts, `SYS_C…` constraints
+  paired by their definition, a sequence's next value aside, `/` after each PL/SQL unit; keys in UTF-8 byte
+  order, zoned times with their zone, objects left out and said.
+- D-172's finding fixed: SQL Server lists a module's body after it in SHOWPLAN_XML, which the careful check took
+  for a second statement; a careful Oracle connection stops at the script's first PL/SQL unit (D-155's rule).
+- Proved on `kerno-oracle` with the four other test servers: extremes round-trip through every engine, compared
+  on the server; each compare's script runs back and a second compare is empty; each new test seen failing under
+  a mutation. Headless captures light and dark: `docs/screenshots/final/m14-oracle-*`.
