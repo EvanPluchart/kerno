@@ -44,6 +44,9 @@ use crate::sql::edits::{CellValue, RowChange, edit_statements};
 /// Why the rows of a `source` table cannot be compared with those of a
 /// `target` one, in plain words; `None` when they can.
 pub fn refusal(source: Engine, target: Engine) -> Option<String> {
+    if source == Engine::SqlServer || target == Engine::SqlServer {
+        return Some("Comparing the rows of SQL Server tables is not supported yet.".into());
+    }
     match (Family::of(source), Family::of(target)) {
         (Some(a), Some(b)) if a == b => None,
         (Some(_), Some(_)) => Some(format!(
@@ -465,7 +468,10 @@ pub fn settings(engine: Engine) -> &'static [&'static str] {
             "SET SESSION TRANSACTION READ ONLY",
             "SET time_zone = '+00:00'",
         ],
-        None => &[],
+        // SQL Server has no read-only session (D-154): the compare runs its
+        // own SELECTs only. Its driver reads values from their binary form,
+        // which no session setting changes (dates, times, floats).
+        Some(Family::SqlServer) | None => &[],
     }
 }
 

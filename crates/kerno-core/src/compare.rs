@@ -37,18 +37,19 @@ pub enum Family {
     Postgres,
     /// MySQL and MariaDB.
     MySql,
+    /// SQL Server (D-172).
+    SqlServer,
 }
 
 impl Family {
     /// The family of `engine`; `None` for an engine the compare does not
     /// handle yet.
     pub fn of(engine: Engine) -> Option<Family> {
-        if engine == Engine::Postgres {
-            Some(Family::Postgres)
-        } else if matches!(engine, Engine::MySql | Engine::MariaDb) {
-            Some(Family::MySql)
-        } else {
-            None
+        match engine {
+            Engine::Postgres => Some(Family::Postgres),
+            Engine::MySql | Engine::MariaDb => Some(Family::MySql),
+            Engine::SqlServer => Some(Family::SqlServer),
+            Engine::Sqlite | Engine::Oracle | Engine::Redis => None,
         }
     }
 
@@ -56,10 +57,14 @@ impl Family {
     /// the engine compares identifiers. MySQL and MariaDB compare column,
     /// index, constraint and routine names without case on every platform;
     /// table, view and trigger names are compared as written (as on a Linux
-    /// server, `lower_case_table_names = 0`).
+    /// server, `lower_case_table_names = 0`). SQL Server compares every
+    /// name by the database's collation, without case by default.
+    // ponytail: a case-sensitive SQL Server database (`_CS_` collation)
+    // would need the collation read here.
     fn same(family: Option<Family>, folded: bool, a: &str, b: &str) -> bool {
         match family {
             Some(Family::MySql) if folded => a.to_lowercase() == b.to_lowercase(),
+            Some(Family::SqlServer) => a.to_lowercase() == b.to_lowercase(),
             _ => a == b,
         }
     }
@@ -468,7 +473,7 @@ fn normalized(text: &str) -> String {
 /// `sql` ending with one semicolon (a `DELIMITER` block ends itself).
 fn terminated(sql: &str) -> String {
     let sql = sql.trim_end();
-    if sql.ends_with(';') || sql.ends_with("DELIMITER ;") {
+    if sql.ends_with(';') || sql.ends_with("DELIMITER ;") || sql.ends_with("\nGO") {
         sql.to_string()
     } else {
         format!("{sql};")
@@ -842,13 +847,27 @@ fn table_diff(
         if &key.referenced_table == table {
             names(&mut key.referenced_columns);
         }
-        key.original = existing
+        let theirs = existing
             .foreign_keys
             .iter()
-            .find(|e| same(&key.name, &e.name))
-            .map(|e| e.name.clone());
-        if let Some(name) = &key.original {
-            key.name = name.clone();
+            .find(|e| same(&key.name, &e.name));
+        key.original = theirs.map(|e| e.name.clone());
+        if let Some(theirs) = theirs {
+            key.name = theirs.name.clone();
+            // The table it references, spelled as the target spells it
+            // where the engine holds the two spellings one name (SQL Server).
+            let table_same = |a: &str, b: &str| Family::same(family, false, a, b);
+            let referenced = (&key.referenced_table, &theirs.referenced_table);
+            if table_same(&referenced.0.schema, &referenced.1.schema)
+                && table_same(&referenced.0.name, &referenced.1.name)
+                && key.referenced_columns.len() == theirs.referenced_columns.len()
+                && (key.referenced_columns.iter())
+                    .zip(&theirs.referenced_columns)
+                    .all(|(a, b)| same(a, b))
+            {
+                key.referenced_table = theirs.referenced_table.clone();
+                key.referenced_columns = theirs.referenced_columns.clone();
+            }
         }
     }
 
@@ -1131,6 +1150,24 @@ pub fn compare(
     target_dialect: &dyn Dialect,
 ) -> Vec<Item> {
     let family = Family::of(target_dialect.engine());
+    // T-SQL runs a `CREATE VIEW`, `PROCEDURE`, `FUNCTION` or `TRIGGER`
+    // alone in its batch: each statement of the script ends one (`GO`).
+    let batch_end = if target_dialect.lex_rules().go_batches {
+        "\nGO"
+    } else {
+        ""
+    };
+    // No `;` added: a module keeps the text of its batch, a `;` included.
+    let ended = |mut lines: Vec<Line>| {
+        if !batch_end.is_empty() {
+            for line in &mut lines {
+                if line.kind != LineKind::Note {
+                    line.text = format!("{}{batch_end}", line.text.trim_end());
+                }
+            }
+        }
+        lines
+    };
     let model = retargeted(source, &target.schema, source_dialect);
     let ddl_of = |dialect: &dyn Dialect, object: &Object| match (&object.object, &object.definition)
     {
@@ -1253,9 +1290,10 @@ pub fn compare(
                 if normalized(existing) != normalized(ddl) {
                     differences.push("the definitions differ".into());
                     let replaced = match kind {
-                        Kind::Trigger => target_dialect
-                            .drop_sql(&theirs.object)
-                            .map(|drop| format!("{};\n\n{}", drop, ddl.trim())),
+                        // T-SQL: a trigger starts its batch.
+                        Kind::Trigger => target_dialect.drop_sql(&theirs.object).map(|drop| {
+                            format!("{}{}\n\n{}", terminated(&drop), batch_end, ddl.trim())
+                        }),
                         Kind::Sequence | Kind::Type => Err(Error::Unsupported(format!(
                             "Kerno does not change a {} in place. Change it by hand; the \
                              source's definition follows.\n{}",
@@ -1294,7 +1332,7 @@ pub fn compare(
             differences,
             source_ddl: ddl_of(source_dialect, original),
             target_ddl: theirs.map_or_else(String::new, |t| ddl_of(target_dialect, t)),
-            lines,
+            lines: ended(lines),
         });
     }
     for theirs in &target.objects {
@@ -1350,7 +1388,7 @@ pub fn compare(
             differences: vec![format!("the {} is only in the target", kind.label())],
             source_ddl: String::new(),
             target_ddl: ddl_of(target_dialect, theirs),
-            lines,
+            lines: ended(lines),
         });
     }
     items.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
@@ -1601,6 +1639,21 @@ mod tests {
             )
         );
         assert!(refusal(Engine::MariaDb, Engine::Postgres).is_some());
+        // SQL Server with itself only (D-172), as the others.
+        assert_eq!(refusal(Engine::SqlServer, Engine::SqlServer), None);
+        assert!(refusal(Engine::SqlServer, Engine::Postgres).is_some());
+        assert!(refusal(Engine::MySql, Engine::SqlServer).is_some());
+        assert!(refusal(Engine::Oracle, Engine::Oracle).is_some());
+    }
+
+    /// SQL Server compares every name without case (its default
+    /// collation); PostgreSQL as written.
+    #[test]
+    fn sql_server_names_compare_without_case() {
+        let family = Some(Family::SqlServer);
+        assert!(Family::same(family, false, "Orders", "orders"));
+        assert!(Family::same(family, true, "Id", "ID"));
+        assert!(!Family::same(Some(Family::Postgres), true, "Id", "ID"));
     }
 
     #[test]
