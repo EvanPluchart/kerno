@@ -2782,5 +2782,5 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   read "100.0 %" with 804 misses (fixed: cut, not rounded). A test script timed with `TIME` held the servers 5 s
   (the time is frozen in a script): replaced by a plain loop.
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 894; `kerno-redis` 8 + 1 + 1 + 14; the
-  app's Redis tests 64/64 and the SQL administration and shared-surface tests 112/112; `tests/cli.rs` 33,
+  app's Redis tests 65/65 and the SQL administration and shared-surface tests 112/112; `tests/cli.rs` 33,
   `tests/mcp.rs` 19.
