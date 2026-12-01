@@ -23,10 +23,10 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
     Window, div, px,
 };
-use kerno_core::keyvalue::{KeyName, RespValue};
+use kerno_core::keyvalue::{KeyKind, KeyName, RespValue};
 use kerno_core::{Result, describe};
 
-use super::{Question, Reader, shown_line};
+use super::{Check, Expect, Guard, Guarded, Question, Reader, shown_line};
 use crate::bridge;
 use crate::connections::manager::{Connections, Status};
 
@@ -42,6 +42,69 @@ pub struct Plan {
     pub command: Vec<Vec<u8>>,
     pub action: &'static str,
     pub destructive: bool,
+    /// What must still hold for the command to be sent (D-180): an edit of
+    /// a value that exists, or a new key that must not.
+    pub guard: Option<Guard>,
+}
+
+impl Plan {
+    /// This plan, sent only if `guard` still holds.
+    pub fn guarded(self, guard: Guard) -> Self {
+        Self {
+            guard: Some(guard),
+            ..self
+        }
+    }
+}
+
+/// A [`Guard`] on `name`'s type and on reads of what the dialog showed.
+pub fn guard(name: &[u8], kind: Option<&KeyKind>, reads: Vec<Check>) -> Guard {
+    let mut checks: Vec<Check> = kind
+        .map(|kind| Check {
+            read: vec![word("TYPE"), name.to_vec()],
+            expect: Expect::Kind(kind.clone()),
+        })
+        .into_iter()
+        .collect();
+    checks.extend(reads);
+    Guard {
+        keys: vec![name.to_vec()],
+        checks,
+    }
+}
+
+/// A read of a [`Check`] from its words and bytes.
+pub fn check(read: &[&[u8]], expect: Expect) -> Check {
+    Check {
+        read: read.iter().map(|part| part.to_vec()).collect(),
+        expect,
+    }
+}
+
+/// What a write refused because the key changed says (D-180).
+pub const CHANGED: &str = "Changed since Kerno read it, so nothing was written";
+
+/// The error code a changed key's refusal carries to [`failed_text`].
+const CHANGED_CODE: &str = "KERNO-CHANGED";
+
+/// What the key holds now, in words, from the reply a check read instead.
+fn changed_now(now: Option<&RespValue>) -> String {
+    match now {
+        None => "another client wrote to it between Kerno's check and the write (EXEC ran \
+                 nothing)"
+            .into(),
+        Some(RespValue::Nil) => "it is no longer there".into(),
+        Some(RespValue::Bulk(bytes)) => format!("it now holds {}", quoted(bytes)),
+        Some(RespValue::Simple(word)) if word == "none" => "the key no longer exists".into(),
+        Some(RespValue::Simple(word)) => {
+            format!("the key is now of type {}", shown(word.as_bytes()))
+        }
+        Some(RespValue::Double(number)) => format!("it now holds {number}"),
+        Some(RespValue::Int(0)) => "it is no longer there".into(),
+        Some(RespValue::Int(_)) => "a key with that name exists now".into(),
+        Some(RespValue::Array(items)) if items.is_empty() => "it is no longer there".into(),
+        Some(_) => "the server answers something else now".into(),
+    }
 }
 
 /// Where an edit goes: a connection and one of its databases.
@@ -164,9 +227,13 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
         .read(cx)
         .get(&at.connection)
         .map(|saved| saved.config.clone());
+    let lock = match &plan.guard {
+        Some(_) => " Kerno sends it only if the key is still as it read it.",
+        None => "",
+    };
     let question = Question {
         title: plan.title,
-        explanation: format!("{} Redis has no undo.", plan.explanation),
+        explanation: format!("{} Redis has no undo.{lock}", plan.explanation),
         commands: vec![plan.command],
         action: plan.action,
         destructive: plan.destructive,
@@ -178,6 +245,7 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
         role: saved.and_then(|c| c.role()),
     };
     let (db, at, asked_twice) = (at.db, at.clone(), asks_twice(at, cx));
+    let guard = plan.guard;
     super::ask(
         question,
         window,
@@ -187,7 +255,24 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
                 window.push_notification(Notification::warning(SharedString::from(why)), cx);
                 return;
             }
-            let task = bridge::spawn(cx, reader.write(db, yes));
+            let task = match guard.clone() {
+                Some(guard) => {
+                    let written = reader.write_if_unchanged(db, yes, guard);
+                    bridge::spawn(cx, async move {
+                        match written.await? {
+                            Guarded::Written(reply) => Ok(reply),
+                            Guarded::Changed(now) => Err(kerno_core::Error::Db(Box::new(
+                                kerno_core::error::DbError {
+                                    message: changed_now(now.as_ref()),
+                                    code: Some(CHANGED_CODE.into()),
+                                    ..Default::default()
+                                },
+                            ))),
+                        }
+                    })
+                }
+                None => bridge::spawn(cx, reader.write(db, yes)),
+            };
             let after = after.clone();
             window
                 .spawn(cx, async move |cx| {
@@ -215,6 +300,10 @@ pub const MAYBE_WRITTEN: &str = "Kerno cannot tell whether the server ran it: th
 /// The words of [`failed`].
 pub fn failed_text(error: &kerno_core::Error) -> String {
     match error {
+        kerno_core::Error::Db(db) if db.code.as_deref() == Some(CHANGED_CODE) => format!(
+            "{CHANGED}: {}. Check its new value, then edit it again.",
+            db.message
+        ),
         kerno_core::Error::Db(db) if db.code.as_deref() == Some("NOPERM") => format!(
             "The server refused it: this user may not run that command ({}). Ask the server's \
              administrator for this permission, or connect as a user who has it.",
@@ -719,6 +808,7 @@ pub fn delete(name: &[u8]) -> Plan {
         command: vec![word("UNLINK"), name.to_vec()],
         action: "Delete",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -741,6 +831,7 @@ pub fn rename(name: &[u8], to: &[u8]) -> std::result::Result<Plan, String> {
         command: vec![word("RENAMENX"), name.to_vec(), to.to_vec()],
         action: "Rename",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -756,6 +847,7 @@ pub fn rename_over(name: &[u8], to: &[u8]) -> Plan {
         command: vec![word("RENAME"), name.to_vec(), to.to_vec()],
         action: "Replace it",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -775,6 +867,7 @@ pub fn duplicate(name: &[u8], to: &[u8]) -> std::result::Result<Plan, String> {
         command: vec![word("COPY"), name.to_vec(), to.to_vec()],
         action: "Duplicate",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -819,6 +912,7 @@ pub fn ttl(name: &[u8], choice: usize, text: &str) -> std::result::Result<Plan, 
         command,
         action: "Set",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -874,13 +968,14 @@ pub fn set_string(name: &[u8], value: &[u8], was: usize) -> Plan {
         title: "Replace the value?".into(),
         explanation: format!(
             "Replaces the whole value of {} ({was} bytes when Kerno read it) with {} bytes. Its \
-             time to live is kept (KEEPTTL). A change another client made since is replaced.",
+             time to live is kept (KEEPTTL).",
             shown(name),
             value.len()
         ),
         command: vec![word("SET"), name.to_vec(), value.to_vec(), word("KEEPTTL")],
         action: "Replace",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -901,6 +996,7 @@ pub fn set_document(name: &[u8], document: &[u8]) -> Plan {
         ],
         action: "Replace",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -924,6 +1020,7 @@ pub fn add_field(name: &[u8], field: &[u8], value: &[u8]) -> std::result::Result
         ],
         action: "Add",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -932,8 +1029,7 @@ pub fn set_field(name: &[u8], field: &[u8], value: &[u8], read: &[u8]) -> Plan {
     Plan {
         title: "Change this field?".into(),
         explanation: format!(
-            "Sets the field {} of {} to the new value. Kerno read {} there; a change another client \
-             made since is replaced.",
+            "Sets the field {} of {} to the new value. Kerno read {} there.",
             shown(field),
             shown(name),
             quoted(read)
@@ -941,6 +1037,7 @@ pub fn set_field(name: &[u8], field: &[u8], value: &[u8], read: &[u8]) -> Plan {
         command: vec![word("HSET"), name.to_vec(), field.to_vec(), value.to_vec()],
         action: "Change",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -956,6 +1053,7 @@ pub fn remove_field(name: &[u8], field: &[u8]) -> Plan {
         command: vec![word("HDEL"), name.to_vec(), field.to_vec()],
         action: "Remove",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -974,6 +1072,7 @@ pub fn push(name: &[u8], tail: bool, item: &[u8]) -> Plan {
         command: vec![word(verb), name.to_vec(), item.to_vec()],
         action: "Add",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -982,8 +1081,7 @@ pub fn set_item(name: &[u8], index: u64, item: &[u8], read: &[u8]) -> Plan {
     Plan {
         title: "Change this item?".into(),
         explanation: format!(
-            "Sets item {index} of the list {}. Kerno read {} there; if the list changed since, \
-             LSET replaces whatever is at index {index} now.",
+            "Sets item {index} of the list {}. Kerno read {} there.",
             shown(name),
             quoted(read)
         ),
@@ -995,6 +1093,7 @@ pub fn set_item(name: &[u8], index: u64, item: &[u8], read: &[u8]) -> Plan {
         ],
         action: "Change",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -1015,6 +1114,7 @@ pub fn add_member(name: &[u8], member: &[u8]) -> Plan {
         command: vec![word("SADD"), name.to_vec(), member.to_vec()],
         action: "Add",
         destructive: false,
+        guard: None,
     }
 }
 
@@ -1030,6 +1130,7 @@ pub fn remove_member(name: &[u8], member: &[u8]) -> Plan {
         command: vec![word("SREM"), name.to_vec(), member.to_vec()],
         action: "Remove",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -1066,6 +1167,7 @@ pub fn add_scored(name: &[u8], member: &[u8], text: &str) -> std::result::Result
         ],
         action: "Add",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -1095,6 +1197,7 @@ pub fn set_score(
         ],
         action: "Change",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -1110,6 +1213,7 @@ pub fn remove_scored(name: &[u8], member: &[u8]) -> Plan {
         command: vec![word("ZREM"), name.to_vec(), member.to_vec()],
         action: "Remove",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -1149,6 +1253,7 @@ pub fn add_entry(name: &[u8], id: &str, fields: &str) -> std::result::Result<Pla
         command,
         action: "Add",
         destructive: false,
+        guard: None,
     })
 }
 
@@ -1164,6 +1269,7 @@ pub fn delete_entry(name: &[u8], id: &str) -> Plan {
         command: vec![word("XDEL"), name.to_vec(), word(id)],
         action: "Delete",
         destructive: true,
+        guard: None,
     }
 }
 
@@ -1266,12 +1372,18 @@ pub fn new_key(
         title: "Create this key?".into(),
         explanation: format!(
             "Creates the key {} as {what}. Kerno checked that no key had that name when you \
-             reviewed it.",
+             reviewed it, and checks again under the server's lock as it writes.",
             shown(name)
         ),
         command,
         action: "Create",
         destructive: false,
+        // The race between that check and the write (D-180).
+        guard: Some(guard(
+            name,
+            None,
+            vec![check(&[b"EXISTS", name], Expect::Int(0))],
+        )),
     })
 }
 
@@ -1297,6 +1409,37 @@ mod tests {
         }
         let refused = failed_text(&Error::ReadOnly("read-only".into()));
         assert!(refused.starts_with("Not written"), "{refused}");
+    }
+
+    /// D-180: a write refused because the key changed says so with what it
+    /// holds now, never "not written: <a server error>".
+    #[test]
+    fn a_changed_key_is_said_with_what_it_holds_now() {
+        let refused = |now: Option<&RespValue>| {
+            failed_text(&kerno_core::Error::Db(Box::new(
+                kerno_core::error::DbError {
+                    message: changed_now(now),
+                    code: Some(CHANGED_CODE.into()),
+                    ..Default::default()
+                },
+            )))
+        };
+        let said = refused(Some(&RespValue::Bulk(b"theirs".to_vec())));
+        assert!(
+            said.starts_with(CHANGED) && said.contains("“theirs”"),
+            "{said}"
+        );
+        let said = refused(Some(&RespValue::Simple("list".into())));
+        assert!(said.contains("now of type list"), "{said}");
+        let said = refused(Some(&RespValue::Simple("none".into())));
+        assert!(said.contains("no longer exists"), "{said}");
+        assert!(refused(None).contains("EXEC ran nothing"));
+        // The guards the plans carry: a new key's EXISTS, read under the lock.
+        let plan = new_key(b"k", 0, "", b"v").unwrap();
+        assert_eq!(
+            plan.guard.unwrap().checks,
+            [check(&[b"EXISTS", b"k"], Expect::Int(0))]
+        );
     }
 
     /// The console's words for the same (D-179). Seen failing with its

@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use super::edit::{self, After, EditForm, Field, Plan, Where};
 use super::tree::{self, KeyFilter, Row, kind_word, thousands, ttl_text};
-use super::{PAGE, Reader};
+use super::{Expect, Guard, PAGE, Reader};
 use crate::bridge;
 use crate::navigator::model::{self, RowId};
 use crate::navigator::view::{Navigator, NavigatorEvent, line_text};
@@ -826,7 +826,12 @@ impl Navigator {
                 }
                 Next::Rename(from, to) if nothing => {
                     let after = Self::redis_written(view.clone(), at.clone(), Next::Refresh(None));
-                    edit::ask_and_write(edit::rename_over(from, to), &at, window, cx, after);
+                    // Both keys watched; the one renamed still there (D-180).
+                    let exists = edit::check(&[b"EXISTS", from], Expect::Int(1));
+                    let mut guard = edit::guard(from, None, vec![exists]);
+                    guard.keys.push(to.clone());
+                    let plan = edit::rename_over(from, to).guarded(guard);
+                    edit::ask_and_write(plan, &at, window, cx, after);
                     return;
                 }
                 _ => {}
@@ -865,10 +870,12 @@ impl Navigator {
             return None;
         }
         let view = cx.entity().downgrade();
-        let ttl = (self.redis_tree(connection))
-            .and_then(|tree| tree.key(db, &name))
-            .and_then(|key| key.ttl_ms);
-        let review = move |at: Where, view: WeakEntity<Self>, rename: bool| {
+        let key = (self.redis_tree(connection)).and_then(|tree| tree.key(db, &name));
+        let ttl = key.and_then(|key| key.ttl_ms);
+        // Sent only if the key is still of the type the tree read (D-180).
+        let kind = key.map(|key| key.kind.clone());
+        let guard = edit::guard(&name, kind.as_ref(), Vec::new());
+        let review = move |at: Where, view: WeakEntity<Self>, rename: bool, guard: Guard| {
             move |plan: Plan, window: &mut Window, cx: &mut App| {
                 let next = match rename {
                     true => Next::Rename(plan.command[1].clone(), plan.command[2].clone()),
@@ -877,13 +884,15 @@ impl Navigator {
                     )),
                 };
                 let after = Self::redis_written(view.clone(), at.clone(), next);
+                let plan = plan.guarded(guard.clone());
                 edit::ask_and_write(plan, &at, window, cx, after)
             }
         };
         match what {
             KeyEdit::Delete => {
                 let after = Self::redis_written(view, at.clone(), Next::Refresh(None));
-                edit::ask_and_write(edit::delete(&name), &at, window, cx, after);
+                let plan = edit::delete(&name).guarded(guard);
+                edit::ask_and_write(plan, &at, window, cx, after);
                 None
             }
             KeyEdit::Rename => Some(edit::open_form(
@@ -895,7 +904,7 @@ impl Navigator {
                     let name = name.clone();
                     move |e| edit::rename(&name, e[0].bytes())
                 },
-                review(at, view, true),
+                review(at, view, true, guard.clone()),
             )),
             KeyEdit::Duplicate => Some(edit::open_form(
                 "Duplicate the key".into(),
@@ -909,7 +918,7 @@ impl Navigator {
                     let name = name.clone();
                     move |e| edit::duplicate(&name, e[0].bytes())
                 },
-                review(at, view, false),
+                review(at, view, false, guard.clone()),
             )),
             KeyEdit::Ttl => Some(edit::open_form(
                 "Set or remove the expiry".into(),
@@ -924,7 +933,7 @@ impl Navigator {
                 window,
                 cx,
                 move |e| edit::ttl(&name, e[0].choice(), &e[1].text()),
-                review(at, view, false),
+                review(at, view, false, guard.clone()),
             )),
         }
     }

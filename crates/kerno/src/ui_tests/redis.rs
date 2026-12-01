@@ -964,7 +964,7 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                             .zip(&line)
                             .all(|(a, w)| a.eq_ignore_ascii_case(w))
                 }
-                Sent::Admin(..) | Sent::Confirmed(..) | Sent::Written(..) => false,
+                Sent::Admin(..) | Sent::Confirmed(..) | Sent::Written(..) | Sent::Lock(..) => false,
             });
             assert!(reached, "{name}: no {view:?} was sent");
         }
@@ -993,9 +993,10 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                 | Sent::Confirmed(to, _)
                 | Sent::Written(to, _)
                 | Sent::Admin(to, _)
+                | Sent::Lock(to, _)
                     if to != server => {}
-                // Browsing never writes.
-                Sent::Written(_, args) => panic!(
+                // Browsing never writes, nor locks for a write.
+                Sent::Written(_, args) | Sent::Lock(_, args) => panic!(
                     "{name}: {} was written",
                     kerno_core::keyvalue::cli_line(&args)
                 ),
@@ -1492,7 +1493,10 @@ fn tree_of(cx: &mut TestAppContext, tab: &Entity<ConsoleTab>, index: usize) -> V
 fn sent_with(server: &str, needle: &[u8]) -> bool {
     use crate::redis::record::{self, Sent};
     record::all().iter().any(|sent| match sent {
-        Sent::Command(to, args) | Sent::Confirmed(to, args) | Sent::Written(to, args) => {
+        Sent::Command(to, args)
+        | Sent::Confirmed(to, args)
+        | Sent::Written(to, args)
+        | Sent::Lock(to, args) => {
             to == server
                 && args
                     .iter()
@@ -4492,6 +4496,119 @@ fn the_confirmation_shows_the_command_as_it_is_sent(cx: &mut TestAppContext) {
         assert!(
             !sent_with(server_of(&target), b"kerno_test_secret"),
             "{name}"
+        );
+    }
+}
+
+/// How many times the door `WATCH`ed `key` on `server` (D-180). (`MULTI`,
+/// `EXEC` and `UNWATCH` name no key: other tests' run beside these.)
+fn watches(server: &str, key: &[u8]) -> usize {
+    use crate::redis::record::{self, Sent};
+    (record::all().into_iter())
+        .filter(|sent| {
+            matches!(sent, Sent::Lock(to, args)
+                if to == server && args[0] == b"WATCH" && args.iter().any(|arg| arg == key))
+        })
+        .count()
+}
+
+/// D-180 (the review's open question 4): an edit of a value that exists is
+/// written only if the value is still the one the dialog showed, under the
+/// server's own lock (`WATCH`, the read, `MULTI`, the one command, `EXEC`)
+/// on a connection of its own. Another client's change between the read and
+/// the yes: nothing written, said with the new value, the other client's
+/// change kept; a key whose type changed: the same; unchanged: written, once.
+/// Both servers. Seen failing with the guard's comparison made true (the
+/// other client's value replaced by the edit).
+#[gpui_kit::test]
+fn an_edit_of_a_value_changed_since_it_was_read_writes_nothing(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let (hash, string): (&'static [u8], &'static [u8]) = (
+            b"kerno_test:review:lock:hash",
+            b"kerno_test:review:lock:string",
+        );
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![hash, string],
+        };
+        on_scratch(&target, &[b"HSET", hash, b"f", b"read"]);
+        on_scratch(&target, &[b"SET", string, b"read"]);
+        let app = connected_redis(
+            cx,
+            writable(redis_config(&target, "kerno")),
+            testing::DB_PASSWORD,
+        );
+
+        // A field another client changed after the tab read it.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, hash);
+        on_scratch(&target, &[b"HSET", hash, b"f", b"theirs"]);
+        let form = start_edit(&app, cx, &tab, Edit::Change(0)).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "mine")],
+            "HSET kerno_test:review:lock:hash f mine",
+        );
+        assert!(
+            paints(&app, cx, "only if the key is still as it read it"),
+            "{name}: the lock said"
+        );
+        let said = notification_count(&app, cx);
+        app.click(cx, "sql-confirm");
+        // The refusal's words are `edit::failed_text`'s (its unit test).
+        app.wait_until(cx, "the refusal", |app, cx| {
+            notification_count(app, cx) > said && watches(server, hash) == 1
+        });
+        assert_eq!(
+            on_scratch(&target, &[b"HGET", hash, b"f"]),
+            RespValue::Bulk(b"theirs".to_vec()),
+            "{name}: their change kept"
+        );
+        assert!(written_with(server, b"mine").is_empty(), "{name}");
+        assert_eq!(watches(server, hash), 1, "{name}: refused under the lock");
+        // Read again, unchanged: written once, inside MULTI and EXEC.
+        wait_key(&app, cx, &tab, name);
+        let form = start_edit(&app, cx, &tab, Edit::Change(0)).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "mine")],
+            "HSET kerno_test:review:lock:hash f mine",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"HGET", hash, b"f"]) == RespValue::Bulk(b"mine".to_vec())
+        });
+        assert_eq!(written_with(server, b"mine").len(), 1, "{name}");
+        assert_eq!(watches(server, hash), 2, "{name}: written under the lock");
+
+        // A string whose key became a list: SET would have replaced it.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, string);
+        on_scratch(&target, &[b"DEL", string]);
+        on_scratch(&target, &[b"RPUSH", string, b"listed"]);
+        let form = start_edit(&app, cx, &tab, Edit::Value).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "mine")],
+            "SET kerno_test:review:lock:string mine KEEPTTL",
+        );
+        let said = notification_count(&app, cx);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the refusal", |app, cx| {
+            notification_count(app, cx) > said
+        });
+        assert_eq!(watches(server, string), 1, "{name}: refused at its type");
+        assert!(written_with(server, string).is_empty(), "{name}");
+        assert_eq!(
+            on_scratch(&target, &[b"LINDEX", string, b"0"]),
+            RespValue::Bulk(b"listed".to_vec()),
+            "{name}: the list kept"
         );
     }
 }

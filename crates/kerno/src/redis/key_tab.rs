@@ -30,7 +30,7 @@ use kerno_core::{Column, Error, TxState, TypeKind, describe};
 
 use super::edit::{self, After, EditForm, Field, Plan, Where};
 use super::tree::{kind_word, thousands, ttl_text};
-use super::{PAGE, Reader};
+use super::{Expect, PAGE, Reader};
 use crate::connections::manager::{Connections, Status};
 use crate::navigator::view::Navigator;
 use crate::query::tab::TabStatus;
@@ -1293,13 +1293,28 @@ impl KeyTab {
             None
         };
         let row = |row: usize| self.row_bytes(row);
+        // Every edit of the key as it is is sent only if it is still of the
+        // type the tab read, and its value, field, item or score still the
+        // one shown (D-180).
+        let kind = self.kind().cloned();
+        let typed = {
+            let (name, kind) = (name.clone(), kind.clone());
+            move |reads: Vec<super::Check>| edit::guard(&name, kind.as_ref(), reads)
+        };
         match edit {
-            Edit::Delete => direct(edit::delete(&name), Then::Key { zero: None }, window, cx),
+            Edit::Delete => direct(
+                edit::delete(&name).guarded(typed(Vec::new())),
+                Then::Key { zero: None },
+                window,
+                cx,
+            ),
             Edit::Rename => form(
                 "Rename the key",
                 vec![Field::name("New name", &name)],
                 Then::Rename(Vec::new()),
-                Box::new(move |e| edit::rename(&name, e[0].bytes())),
+                Box::new(move |e| {
+                    edit::rename(&name, e[0].bytes()).map(|plan| plan.guarded(typed(Vec::new())))
+                }),
                 window,
                 cx,
             ),
@@ -1335,7 +1350,10 @@ impl KeyTab {
                         ),
                     ],
                     Then::Key { zero: None },
-                    Box::new(move |e| edit::ttl(&name, e[0].choice(), &e[1].text())),
+                    Box::new(move |e| {
+                        edit::ttl(&name, e[0].choice(), &e[1].text())
+                            .map(|plan| plan.guarded(typed(Vec::new())))
+                    }),
                     window,
                     cx,
                 )
@@ -1351,7 +1369,7 @@ impl KeyTab {
                     Box::new(move |e| {
                         serde_json::from_slice::<serde_json::Value>(e[0].bytes())
                             .map_err(|error| format!("The document is not JSON ({error})."))?;
-                        Ok(edit::set_document(&name, e[0].bytes()))
+                        Ok(edit::set_document(&name, e[0].bytes()).guarded(typed(Vec::new())))
                     }),
                     window,
                     cx,
@@ -1362,11 +1380,15 @@ impl KeyTab {
                     return None;
                 };
                 let was = bytes.len();
+                let read = edit::check(&[b"GET", &name], Expect::Bytes(bytes.clone()));
                 form(
                     "Edit the value",
                     vec![Field::value("Value", bytes, true)],
                     page(None),
-                    Box::new(move |e| Ok(edit::set_string(&name, e[0].bytes(), was))),
+                    Box::new(move |e| {
+                        let guard = typed(vec![read.clone()]);
+                        Ok(edit::set_string(&name, e[0].bytes(), was).guarded(guard))
+                    }),
                     window,
                     cx,
                 )
@@ -1431,48 +1453,82 @@ impl KeyTab {
             Edit::Change(at_row) => {
                 let (first, second) = row(at_row)?;
                 match self.kind().cloned() {
-                    Some(KeyKind::Hash) => form(
-                        "Edit the field's value",
-                        vec![Field::value("Value", &second, true)],
-                        page(None),
-                        Box::new(move |e| {
-                            Ok(edit::set_field(&name, &first, e[0].bytes(), &second))
-                        }),
-                        window,
-                        cx,
-                    ),
-                    Some(KeyKind::List) => {
-                        let index = self.place.start + at_row as u64;
+                    Some(KeyKind::Hash) => {
+                        let read =
+                            edit::check(&[b"HGET", &name, &first], Expect::Bytes(second.clone()));
                         form(
-                            "Edit the item",
-                            vec![Field::value("Item", &second, true)],
+                            "Edit the field's value",
+                            vec![Field::value("Value", &second, true)],
                             page(None),
                             Box::new(move |e| {
-                                Ok(edit::set_item(&name, index, e[0].bytes(), &second))
+                                Ok(edit::set_field(&name, &first, e[0].bytes(), &second)
+                                    .guarded(typed(vec![read.clone()])))
                             }),
                             window,
                             cx,
                         )
                     }
-                    _ => form(
-                        "Change the score",
-                        vec![Field::line("Score", &String::from_utf8_lossy(&second))],
-                        page(None),
-                        Box::new(move |e| edit::set_score(&name, &first, &e[0].text(), &second)),
-                        window,
-                        cx,
-                    ),
+                    Some(KeyKind::List) => {
+                        let index = self.place.start + at_row as u64;
+                        let read = edit::check(
+                            &[b"LINDEX", &name, index.to_string().as_bytes()],
+                            Expect::Bytes(second.clone()),
+                        );
+                        form(
+                            "Edit the item",
+                            vec![Field::value("Item", &second, true)],
+                            page(None),
+                            Box::new(move |e| {
+                                Ok(edit::set_item(&name, index, e[0].bytes(), &second)
+                                    .guarded(typed(vec![read.clone()])))
+                            }),
+                            window,
+                            cx,
+                        )
+                    }
+                    _ => {
+                        let reads: Vec<_> = (String::from_utf8_lossy(&second).parse::<f64>())
+                            .ok()
+                            .map(|score| {
+                                edit::check(&[b"ZSCORE", &name, &first], Expect::Score(score))
+                            })
+                            .into_iter()
+                            .collect();
+                        form(
+                            "Change the score",
+                            vec![Field::line("Score", &String::from_utf8_lossy(&second))],
+                            page(None),
+                            Box::new(move |e| {
+                                edit::set_score(&name, &first, &e[0].text(), &second)
+                                    .map(|plan| plan.guarded(typed(reads.clone())))
+                            }),
+                            window,
+                            cx,
+                        )
+                    }
                 }
             }
             Edit::Remove(at_row) => {
-                let (first, _) = row(at_row)?;
-                let plan = match self.kind() {
-                    Some(KeyKind::Hash) => edit::remove_field(&name, &first),
-                    Some(KeyKind::Set) => edit::remove_member(&name, &first),
-                    Some(KeyKind::ZSet) => edit::remove_scored(&name, &first),
-                    _ => edit::delete_entry(&name, &String::from_utf8_lossy(&first)),
+                let (first, second) = row(at_row)?;
+                let (plan, read) = match self.kind() {
+                    Some(KeyKind::Hash) => (
+                        edit::remove_field(&name, &first),
+                        edit::check(&[b"HGET", &name, &first], Expect::Bytes(second)),
+                    ),
+                    Some(KeyKind::Set) => (
+                        edit::remove_member(&name, &first),
+                        edit::check(&[b"SISMEMBER", &name, &first], Expect::Int(1)),
+                    ),
+                    Some(KeyKind::ZSet) => (
+                        edit::remove_scored(&name, &first),
+                        edit::check(&[b"ZSCORE", &name, &first], Expect::Present),
+                    ),
+                    _ => (
+                        edit::delete_entry(&name, &String::from_utf8_lossy(&first)),
+                        edit::check(&[b"XRANGE", &name, &first, &first], Expect::Items),
+                    ),
                 };
-                direct(plan, page(None), window, cx)
+                direct(plan.guarded(typed(vec![read])), page(None), window, cx)
             }
         }
     }
@@ -1517,7 +1573,9 @@ impl KeyTab {
                 window.push_notification(Notification::warning(SharedString::from(said)), cx)
             }
             Then::Rename(to) if nothing => {
-                let plan = edit::rename_over(&self.name, &to);
+                let mut guard = edit::guard(&self.name, self.kind(), Vec::new());
+                guard.keys.push(to.clone());
+                let plan = edit::rename_over(&self.name, &to).guarded(guard);
                 let after = after(cx.entity().downgrade(), Then::Renamed(to));
                 edit::ask_and_write(plan, &self.place(), window, cx, after);
                 return;
