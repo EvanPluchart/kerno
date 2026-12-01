@@ -378,8 +378,8 @@ mod tests {
         let twice = refused("TWICE");
         assert!(
             twice.contains("more than once")
-                && twice.contains("line 4")
-                && twice.contains("line 5"),
+                && twice.contains("line 5")
+                && twice.contains("line 6"),
             "{twice}"
         );
         assert_eq!(
