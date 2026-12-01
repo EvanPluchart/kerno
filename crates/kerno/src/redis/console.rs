@@ -1688,16 +1688,20 @@ pub fn summary(value: &RespValue) -> String {
         RespValue::Nil => "(nil)".into(),
         RespValue::Int(number) => format!("(integer) {number}"),
         RespValue::Bulk(bytes) => cut_bytes(bytes),
-        RespValue::Simple(text) => text.clone(),
+        // A server's own words may quote a user's bytes (D-179).
+        RespValue::Simple(text) => KeyName(text.as_bytes().to_vec()).display(),
         RespValue::Okay => "OK".into(),
         RespValue::Double(number) => format!("(double) {}", double(*number)),
         RespValue::Boolean(true) => "(true)".into(),
         RespValue::Boolean(false) => "(false)".into(),
         RespValue::BigNumber(digits) => format!("(big number) {digits}"),
-        RespValue::Error { code, message } => match code {
-            Some(code) => format!("(error) {code} {message}"),
-            None => format!("(error) {message}"),
-        },
+        RespValue::Error { code, message } => {
+            let message = KeyName(message.as_bytes().to_vec()).display();
+            match code {
+                Some(code) => format!("(error) {code} {message}"),
+                None => format!("(error) {message}"),
+            }
+        }
         RespValue::Verbatim { format, text } if text.contains('\n') => {
             format!(
                 "(verbatim {format}) {}",

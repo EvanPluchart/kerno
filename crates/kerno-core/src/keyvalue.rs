@@ -30,39 +30,57 @@ pub use console_text::{CommandDoc, CommandDocs, MASK, mask_secrets, mask_text, n
 pub struct KeyName(pub Vec<u8>);
 
 impl KeyName {
-    /// The name as text: itself when it is UTF-8 without control
-    /// characters or characters drawn as nothing or reordering the text
-    /// around them (`hides_or_reorders`), else every byte that is not
-    /// printable ASCII escaped (`\xff`, `\n`). Only for showing: the bytes
-    /// are what is sent.
+    /// The name as text: itself when it [`shows_plainly`], else every byte
+    /// that is not printable ASCII escaped (`\xff`, `\n`, `\xe2\x80\xae`).
+    /// Only for showing: the bytes are what is sent. The one way a key
+    /// name, a field, a member or a console's string is drawn.
     pub fn display(&self) -> String {
         match std::str::from_utf8(&self.0) {
-            Ok(text) if !text.chars().any(|c| c.is_control() || hides_or_reorders(c)) => {
-                text.to_string()
-            }
+            Ok(text) if shows_plainly(text) => text.to_string(),
             _ => self.0.escape_ascii().to_string(),
         }
     }
 }
 
-/// Whether `c` is drawn as nothing or reorders the text around it: the
-/// bidirectional marks, embeddings, overrides and isolates, the zero-width
-/// characters and joiners, the byte-order mark, the soft hyphen, the
-/// invisible operators (K90 review, D-179). A key name holding one could
-/// turn a sentence around or look like another key.
-fn hides_or_reorders(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-    )
+/// Whether `text` can be drawn as it is: every character visible, the text
+/// never turned around, and no two such texts alike on screen (K90 review,
+/// D-179). The rule is turned round (the coordinator's review): only what is
+/// clearly visible passes. Refused: controls, format characters
+/// (bidirectional overrides and isolates, zero-width joiners, tags),
+/// line and paragraph separators, private use, surrogates, unassigned code
+/// points, everything Unicode calls Default_Ignorable_Code_Point (Hangul
+/// fillers, variation selectors, the combining grapheme joiner), any space
+/// but the ASCII one, a combining mark that starts the text or follows a
+/// space, and a text not in Unicode's composed form (NFC), so that `é` as
+/// one code point and as `e` with its accent differ on screen. Look-alike
+/// letters of other scripts (a Cyrillic `а`) are visible letters and pass.
+/// Unicode's data: ICU4X's, as `icu_properties` and `icu_normalizer` carry it.
+pub fn shows_plainly(text: &str) -> bool {
+    use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory as Gc};
+    use icu_properties::{CodePointMapData, CodePointSetData};
+    let category = CodePointMapData::<Gc>::new();
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let mut after_space = true;
+    for c in text.chars() {
+        let kind = category.get(c);
+        let hidden = matches!(
+            kind,
+            Gc::Control
+                | Gc::Format
+                | Gc::LineSeparator
+                | Gc::ParagraphSeparator
+                | Gc::PrivateUse
+                | Gc::Surrogate
+                | Gc::Unassigned
+        ) || ignorable.contains(c)
+            || (kind == Gc::SpaceSeparator && c != ' ')
+            || (after_space && matches!(kind, Gc::NonspacingMark | Gc::EnclosingMark));
+        if hidden {
+            return false;
+        }
+        after_space = c == ' ';
+    }
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().is_normalized(text)
 }
 
 /// A key's type, as `TYPE` names it.
@@ -1513,6 +1531,47 @@ mod tests {
         }
         assert_ne!(name("user:\u{200b}1"), name("user:1"));
         assert_eq!(name("clé:été"), "clé:été");
+    }
+
+    /// The coordinator's review of D-179: the rule turned round, only what
+    /// is clearly visible shows plainly. Each of these differs from a plain
+    /// name only by what is drawn as nothing or alike, and is escaped: the
+    /// combining grapheme joiner, Hangul fillers, variation selectors, tags,
+    /// line and paragraph separators, a no-break or ideographic space,
+    /// private use, an unassigned code point, a lone combining mark, `é` as
+    /// `e` and its accent (NFD). Letters of every script, emoji and `é` as
+    /// one code point show as they are. Seen failing with the hand-made
+    /// list (the joiner, a filler and a tag shown).
+    #[test]
+    fn only_what_is_clearly_visible_shows_plainly() {
+        let name = |text: &str| KeyName(text.as_bytes().to_vec()).display();
+        let plainly = [
+            "user\u{34f}:1",
+            "user:\u{115f}1",
+            "user:\u{1160}1",
+            "user:\u{3164}1",
+            "user:\u{ffa0}1",
+            "user:1\u{fe0f}",
+            "user:1\u{e0100}",
+            "user:1\u{e0041}",
+            "user:\u{2028}1",
+            "user:\u{2029}1",
+            "user:\u{a0}1",
+            "user:\u{3000}1",
+            "user:\u{e000}1",
+            "user:\u{378}1",
+            "\u{301}user",
+            "a \u{301}b",
+            "cle\u{301}",
+        ]
+        .into_iter()
+        .filter(|hostile| !name(hostile).contains("\\x"))
+        .collect::<Vec<_>>();
+        assert!(plainly.is_empty(), "shown plainly: {plainly:?}");
+        assert_ne!(name("cl\u{e9}"), name("cle\u{301}"));
+        for plain in ["clé", "ключ:1", "鍵:値", "user:🔑", "mañana", "a b"] {
+            assert_eq!(name(plain), plain, "{plain}");
+        }
     }
 
     #[test]

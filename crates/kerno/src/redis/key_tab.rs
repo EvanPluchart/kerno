@@ -810,7 +810,7 @@ fn groups(value: &RespValue) -> Vec<Group> {
         .map(|group| Group {
             name: group
                 .field("name")
-                .map(|v| text_of(&bulk(v)))
+                .map(|v| KeyName(bulk(v)).display())
                 .unwrap_or_default(),
             consumers: group.field("consumers").and_then(int).unwrap_or(0),
             pending: group.field("pending").and_then(int).unwrap_or(0),
@@ -1635,13 +1635,11 @@ fn row_menu(
 }
 
 /// The words of a value in a row: one line, cut.
+/// Drawn as a key name is (`KeyName::display`, D-179): a field, a member or
+/// a value that hides or reorders text, or looks like another, is escaped
+/// (a line feed reads `\n`, on its one line).
 fn cell(bytes: &[u8]) -> SharedString {
-    let text = text_of(&bytes[..bytes.len().min(400)]);
-    let line: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    SharedString::from(line)
+    SharedString::from(KeyName(bytes[..bytes.len().min(400)].to_vec()).display())
 }
 
 impl Render for KeyTab {
@@ -2235,5 +2233,28 @@ mod tests {
         ]);
         assert_eq!(scored(&resp2), vec![(b"a".to_vec(), b"1".to_vec())]);
         assert_eq!(text_of(b"\xff\xfe"), "\\xff\\xfe");
+    }
+
+    /// The review of D-179: a field, a member or a value is drawn as a key
+    /// name is, so one that hides or reorders text, or looks like another,
+    /// is escaped in its row; a console's string, simple reply and error
+    /// too. Seen failing with `cell` as it was (the override drawn).
+    #[test]
+    fn a_row_and_a_console_reply_draw_bytes_as_a_key_name() {
+        use super::super::console::summary;
+        for hostile in ["a\u{202e}b", "user:\u{115f}1", "e\u{301}", "x\u{e0041}"] {
+            assert!(cell(hostile.as_bytes()).contains("\\x"), "{hostile:?}");
+            let bulk = RespValue::Bulk(hostile.as_bytes().to_vec());
+            assert!(summary(&bulk).contains("\\x"), "{hostile:?}");
+            let simple = RespValue::Simple(hostile.into());
+            assert!(summary(&simple).contains("\\x"), "{hostile:?}");
+            let error = RespValue::Error {
+                code: Some("ERR".into()),
+                message: format!("unknown command '{hostile}'"),
+            };
+            assert!(summary(&error).contains("\\x"), "{hostile:?}");
+        }
+        assert_eq!(cell("clé".as_bytes()).as_ref(), "clé");
+        assert_eq!(cell(b"two\nlines").as_ref(), "two\\nlines");
     }
 }
