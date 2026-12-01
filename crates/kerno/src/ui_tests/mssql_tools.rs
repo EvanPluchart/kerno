@@ -158,6 +158,46 @@ fn sql_server_s_script_runs_in_sqlcmd(cx: &mut TestAppContext) {
     );
 }
 
+/// Every server backup writes a file on the server, the restore a database:
+/// both dialogs refuse a read-only connection, copy only or not (review of
+/// K88 S5b). Mutation: the refusal kept for the restore only.
+#[gpui_kit::test]
+fn a_read_only_connection_opens_no_server_backup(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    use crate::connections::manager::Status;
+    let app = connected(cx, Engine::SqlServer);
+    let id = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let open = |app: &Fixture, cx: &mut TestAppContext, mode| {
+        let target = app.target(cx, Some("kerno"));
+        let connections = app.connections.clone();
+        app.step(cx, move |window, cx| {
+            server_backup_dialog::open(connections, target, mode, window, cx)
+        })
+    };
+    // Writable, it opens: a refusal below is the read-only one.
+    assert!(open(&app, cx, ServerMode::Backup).is_some());
+    app.step(cx, |window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.close_dialog(cx);
+    });
+    cx.update(|cx| {
+        app.connections
+            .update(cx, |manager, cx| manager.set_read_only(&id, true, cx))
+    });
+    app.wait_until(cx, "connected read-only", |app, cx| {
+        cx.update(|cx| {
+            let manager = app.connections.read(cx);
+            manager.get(&id).is_some_and(|saved| saved.config.read_only)
+                && matches!(manager.status(&id), Status::Connected { .. })
+        })
+    });
+    for mode in [ServerMode::Backup, ServerMode::Restore] {
+        assert!(open(&app, cx, mode).is_none(), "{mode:?}");
+    }
+}
+
 const SERVER_FOLDER: &str = "/tmp/kerno_test_uibak";
 const RESTORED_DB: &str = "kerno_test_ui_restored";
 /// The database backed up: a small one of the test's own (the fixture's is

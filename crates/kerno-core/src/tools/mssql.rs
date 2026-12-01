@@ -603,8 +603,16 @@ pub fn server_backup_sql(options: &ServerBackupOptions) -> Result<String> {
 /// A path the server can open: absolute, on one line.
 fn check_server_path(path: &str) -> Result<()> {
     let path = path.trim();
+    // A share (`\\host\share`, `//host/share`) is another computer: the
+    // service account would write the database there and send that host its
+    // login.
+    if path.starts_with("\\\\") || path.starts_with("//") || path.starts_with("\\/") {
+        return Err(Error::Unsupported(format!(
+            "“{path}” is a network share: the server would write or read the backup on \
+             another computer, with its own account. Give a path on the server's own disk"
+        )));
+    }
     let absolute = path.starts_with('/')
-        || path.starts_with("\\\\")
         || path
             .as_bytes()
             .get(1..3)
@@ -1190,10 +1198,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use super::super::{
-        ClientFamily, ClientRoots, ClientWanted, ScriptOptions, client_for, detect_clients,
-        extra_args, script_command,
-    };
+    use super::super::{ClientFamily, ScriptOptions, extra_args, script_command};
+    #[cfg(unix)]
+    use super::super::{ClientRoots, ClientWanted, client_for, detect_clients};
     use super::*;
     use crate::config::{Secret, TlsConfig};
 
@@ -1641,7 +1648,16 @@ mod tests {
             "BACKUP DATABASE [shop]]x] TO DISK = N'D:\\Backup\\shop.bak' WITH COMPRESSION, \
              INIT, STATS = 5"
         );
-        for path in ["shop.bak", "", "backup/shop.bak", "/x\n.bak"] {
+        // A share is another computer: the service account would write the
+        // database there, and send it its login (review of K88 S5b).
+        for path in [
+            "shop.bak",
+            "",
+            "backup/shop.bak",
+            "/x\n.bak",
+            "\\\\files\\share\\shop.bak",
+            "//files/share/shop.bak",
+        ] {
             backup.path = path.into();
             assert!(server_backup_sql(&backup).is_err(), "{path:?}");
         }

@@ -8525,7 +8525,9 @@ installed here and are written from their documentation only.
   NO_COMPRESSION[, CHECKSUM], INIT | NOINIT, STATS = 5` and `RESTORE DATABASE [db] FROM DISK = N'…' WITH FILE = n[,
   MOVE N'…' TO N'…'…][, REPLACE][, CHECKSUM], RECOVERY, STATS = 5`: names bracketed, paths `N'…'` with quotes
   doubled, options from a fixed list. The dialog says first, in a framed sentence, that the file is written and
-  read **on the server's disk, by the account the service runs as**; a path must be whole. Defaults: copy only (a
+  read **on the server's disk, by the account the service runs as**; a path must be whole, and a network share
+  (`\\host\share`, `//host/share`) is refused (another computer, which the service account would also send its
+  login; a copy-only backup runs without `--write`, so a task file could otherwise send a database there). Defaults: copy only (a
   full backup would become the base of the server's own differential backups), checksum, added after the file's
   sets (`NOINIT`). **A copy-only backup that adds its set changes no backup chain and destroys nothing: it runs as
   a backup does; one that is not copy only, or replaces the file's sets, is a write** (confirmed as one, twice on
@@ -8537,7 +8539,10 @@ installed here and are written from their documentation only.
   for a Windows path), and a name with `/`, `\`, `:`, a leading `.` or a control character is refused. An existing
   database needs "Replace" (`REPLACE`, destructive, asked twice on production). It runs on a session of Kerno's
   own in `master` (outside any transaction, never a query tab's); the driver gives no `STATS` message, so another
-  session reads `sys.dm_exec_requests.percent_complete` every half second; Cancel sends the driver's cancel. "In
+  session reads `sys.dm_exec_requests.percent_complete` every half second (a login without VIEW SERVER STATE sees
+  only its own session there: no percent, "working…" shown; the test backups ended before the first reading, so a
+  percent was never seen here); Cancel sends the driver's cancel (tested on a 30-second `WAITFOR`, ended as
+  cancelled at once; a cancelled backup or restore itself was not). "In
   use" is said with what to do (close Kerno's tabs, end other sessions with the session manager): Kerno never sets
   `SINGLE_USER` on its own.
 - **BACPAC is not offered.** sqlpackage takes a password or a token only on its command line (`/SourcePassword`,

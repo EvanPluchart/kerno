@@ -304,7 +304,8 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
 - **The server's own backup and restore.** SQL Server has no dump tool: its backup is the server's own
   (`BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`), and **the file is written and read on the
   server's disk, by the account the SQL Server service runs as**, not on this computer: the dialog says so first,
-  and takes a path as the server names it (it starts in the server's default backup folder). Backup options:
+  and takes a path as the server names it (it starts in the server's default backup folder); a network share
+  (`\\host\share`, `//host/share`) is refused, as it is another computer. Backup options:
   **Copy only** (on: the server's own backup plan is left as it was), compression, checksum, and **Replace the
   backups the file already holds** (off: the new one is added after them). A backup copy only and added runs as
   any backup does; without copy only, or replacing the file's backups, it is a write: asked twice on production,
@@ -314,8 +315,9 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   over an existing one (`REPLACE`, everything it holds is lost: asked twice). A database name with `/`, `\`, `:`,
   a leading `.` or a control character is refused: its files are named after it, and each must stay in the
   server's own folders. The statement is shown, then asked;
-  it runs in `master` on a session of Kerno's own, the percent done read from another, and Cancel stops it (a
-  restore cancelled leaves the database "restoring": restore it again or drop it). A database in use cannot be
+  it runs in `master` on a session of Kerno's own, the percent done read from another (a login without VIEW
+  SERVER STATE sees no percent, only "The server is working…"), and Cancel sends the server a cancel (a restore
+  cancelled may leave the database "restoring": restore it again or drop it). A database in use cannot be
   restored over: close Kerno's tabs on it and end the other sessions first.
 - **BACPAC** (`sqlpackage`, a database's schema and data in one file on this computer) is not offered:
   `sqlpackage` takes a password or a token only on its command line, where any user of this computer can read

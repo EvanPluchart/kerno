@@ -17,14 +17,19 @@
 //! Scratch databases are `kerno_test_*`, dropped also when a check fails.
 
 use std::future::Future;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use kerno_core::config::{ConnectParams, Secret};
 use kerno_core::tools::mssql::{self, ServerBackupOptions, ServerRestoreOptions};
-use kerno_core::tools::{self, ClientFamily, ScriptOptions, Tool};
+use kerno_core::tools::{self, Tool};
+#[cfg(unix)]
+use kerno_core::tools::{ClientFamily, ScriptOptions};
 use kerno_core::{Driver, Engine, Session, exec, testing};
 use kerno_mssql::MssqlDriver;
 
@@ -112,8 +117,10 @@ fn container_tools() -> bool {
 }
 
 /// A folder of its own under the system's temporary folder, removed on drop.
+#[cfg(unix)]
 struct Scratch(PathBuf);
 
+#[cfg(unix)]
 impl Scratch {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
@@ -123,6 +130,7 @@ impl Scratch {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -155,6 +163,7 @@ fn wrapper(dir: &Path) -> PathBuf {
 }
 
 /// Runs a script with Kerno's command; its output lines and exit status.
+#[cfg(unix)]
 async fn run_script(
     path: &Path,
     params: &ConnectParams,
@@ -174,6 +183,7 @@ async fn run_script(
     Ok((status, lines, sent.load(Ordering::Relaxed)))
 }
 
+#[cfg(unix)]
 const SCRIPT_DB: &str = "kerno_test_sqlcmd";
 
 /// A script runs to its end in the database chosen, non-ASCII text intact
@@ -416,6 +426,41 @@ async fn the_server_s_own_backup_and_restore() {
     })
     .await;
     in_container(&["rm", "-rf", SERVER_FOLDER]);
+}
+
+/// Cancel stops the server's statement through the driver's cancel and
+/// ends with `Cancelled`, without waiting for the statement (a 30-second
+/// `WAITFOR` stands in for a long backup). Mutation: the cancel flag never
+/// read (the run waits the 30 seconds and ends well).
+#[tokio::test]
+async fn a_statement_on_the_server_is_cancelled() {
+    if !testing::available(MS) {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let ended = mssql::run_on_server(
+        open(as_sa("master")).await,
+        open(as_sa("master")).await,
+        "WAITFOR DELAY '00:00:30'".into(),
+        |_| {},
+        cancel,
+    )
+    .await;
+    assert!(
+        matches!(ended, Err(kerno_core::Error::Cancelled)),
+        "{ended:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// sqlpackage, where it is installed: Kerno refuses to run it with a
