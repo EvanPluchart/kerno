@@ -1050,6 +1050,17 @@ impl AdminTab {
         let Ok(number) = id.parse::<u64>() else {
             return;
         };
+        // The session the list was read from: the kill goes there or nowhere
+        // (K90 review, D-179), never to a session opened while asked.
+        let Some(asked) = self.session.clone().and_then(crate::redis::Reader::new) else {
+            return;
+        };
+        let at = crate::redis::edit::Where {
+            connections: self.connections.clone(),
+            connection: self.target.connection.clone(),
+            db: asked.database(),
+        };
+        let asked_twice = crate::redis::edit::asks_twice(&at, cx);
         let args = crate::redis::client_kill(number);
         self.asked = Some(crate::redis::shown_line(&args));
         let (who, kerno) = {
@@ -1108,10 +1119,29 @@ impl AdminTab {
             cx,
             move |yes, window, cx| {
                 let id = id.clone();
-                view.update(cx, |this, cx| this.terminate_client(yes, id, window, cx));
+                let said = crate::redis::edit::settings_changed(&at, asked_twice, true, cx);
+                let asked = asked.clone();
+                view.update(cx, |this, cx| match said {
+                    Some(why) => this.refused_terminate(&id, why, window, cx),
+                    None => this.terminate_client(yes, asked, id, window, cx),
+                });
             },
             |_| {},
         );
+    }
+
+    /// A terminate whose yes no longer holds: nothing sent, said.
+    fn refused_terminate(
+        &mut self,
+        id: &str,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = format!("Client {id}: {why}");
+        window.push_notification(crate::error_notification(text.clone()), cx);
+        self.message = Some((true, text));
+        cx.notify();
     }
 
     /// Terminates the Redis client `id` with the user's yes, then reads the
@@ -1119,6 +1149,7 @@ impl AdminTab {
     fn terminate_client(
         &mut self,
         yes: crate::redis::Yes,
+        asked: crate::redis::Reader,
         id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1129,6 +1160,15 @@ impl AdminTab {
                 return;
             };
             let outcome = match turn.map(crate::redis::Reader::new) {
+                // Another session than the list's (closed or opened again
+                // while asked, perhaps on another server): nothing sent.
+                Ok(Some(reader)) if !reader.same_session(&asked) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let why = crate::redis::edit::REOPENED.to_string();
+                        this.refused_terminate(&id, why, window, cx)
+                    });
+                    return;
+                }
                 Ok(Some(reader)) => {
                     let terminating = reader.terminate(reader.database(), yes);
                     let Ok(sending) = cx.update(|_, cx| bridge::spawn(cx, terminating)) else {

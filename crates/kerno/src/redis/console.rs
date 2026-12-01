@@ -868,6 +868,7 @@ impl ConsoleTab {
         let view = cx.entity().downgrade();
         let declined = view.clone();
         let refused = shown.clone();
+        let asked_twice = edit::asks_twice(&self.place(), cx);
         super::ask(
             question,
             window,
@@ -875,7 +876,9 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                    let place = this.place();
+                    if let Some(why) = edit::changed_since(&place, &reader, asked_twice, writes, cx)
+                    {
                         this.multi = None;
                         return this.refuse(shown, format!("Not sent: {why}"), window, cx);
                     }
@@ -963,6 +966,7 @@ impl ConsoleTab {
         let view = cx.entity().downgrade();
         let declined = view.clone();
         let refused = shown.clone();
+        let asked_twice = edit::asks_twice(&self.place(), cx);
         super::ask(
             question,
             window,
@@ -970,8 +974,11 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
-                    // The connection may have changed while the dialog was open.
-                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                    // The connection or its environment may have changed
+                    // while the dialog was open.
+                    let place = this.place();
+                    if let Some(why) = edit::changed_since(&place, &reader, asked_twice, writes, cx)
+                    {
                         return this.refuse(shown, format!("Not sent: {why}"), window, cx);
                     }
                     this.send(reader, Outgoing::Write(yes), shown, window, cx)

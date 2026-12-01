@@ -3933,3 +3933,138 @@ fn a_slow_command_shows_with_its_password_masked(cx: &mut TestAppContext) {
         assert!(!sent_with(server_of(&target), secret.as_bytes()), "{name}");
     }
 }
+
+// The review of R3 to R5 (D-179) ----------------------------------------------------------
+
+/// The K90 review (D-179): a yes is spent once, and only under what it was
+/// given for. Two clicks that reach the button before the dialog is drawn
+/// again send the write once (held by GPUI: the closed dialog's button
+/// answers no second click, also without a guard in `ConfirmView`); a write
+/// asked once is not sent when its connection's environment came to ask
+/// twice while the dialog was open (here the rules of its environment,
+/// edited in Settings); the administration's kill is not sent on a session
+/// opened while it was asked (the connection opened again, which could be
+/// another server after its host was edited). Seen failing: without the
+/// twice rule in `settings_changed` (sent after one click: `Int(2)`), and
+/// with `terminate_client` spending the yes on the session `turn` opened
+/// (the test's own client killed: "Terminated client N.").
+#[gpui_kit::test]
+fn a_yes_is_spent_once_and_only_where_it_was_given(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let pid = std::process::id();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let list: &'static [u8] = b"kerno_test:review:twice";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![list],
+        };
+        let length = || on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"LLEN", list]]);
+        let config = writable(redis_config(&target, "kerno"));
+        let environment = config.environment.clone();
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+
+        // Two clicks in one frame: one write.
+        start_lines(&app, cx, &tab, &["RPUSH kerno_test:review:twice once"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        app.step(cx, |window, cx| {
+            use gpui_kit::{InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+            let at = window.try_find("sql-confirm").unwrap().bounds().center();
+            // No frame drawn between the two clicks.
+            for _ in 0..2 {
+                let down = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+                let up = MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                };
+                window.dispatch_event(up.to_platform_input(), cx);
+            }
+        });
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(length(), [RespValue::Int(1)], "{name}: sent once");
+        assert_eq!(written_with(server, b"once").len(), 1, "{name}");
+
+        // The environment's rules ask twice now: the one click sends nothing.
+        start_lines(&app, cx, &tab, &["RPUSH kerno_test:review:twice stricter"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        assert!(!app.has(cx, "sql-production"), "{name}: asked once");
+        cx.update(|cx| {
+            AppState::update_settings(cx, |settings| {
+                for def in &mut settings.environments {
+                    if def.id == environment {
+                        def.rules.confirm_writes_twice = true;
+                    }
+                }
+            })
+        });
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("asks twice")),
+            "{name}: {:?}",
+            outcomes(cx, &tab).last()
+        );
+        assert_eq!(length(), [RespValue::Int(1)], "{name}: not sent");
+        assert!(written_with(server, b"stricter").is_empty(), "{name}");
+
+        // The administration's kill, asked on one session, the connection
+        // opened again before the yes: nothing sent, the client alive.
+        let victim = format!("kerno_test_kill_again_{pid}_{}", target.params.port);
+        let mut client = Raw::open(&target, &victim);
+        let app = connected_redis(
+            cx,
+            writable(redis_config(&target, "kerno")),
+            testing::DB_PASSWORD,
+        );
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        let rows = app.admin_rows_until(cx, Pane::RedisClients, &victim, |rows| {
+            rows.iter().any(|row| row[2] == victim)
+        });
+        let row = rows.iter().position(|row| row[2] == victim).unwrap();
+        app.click(cx, ("admin-redis-clients-cell", row << 12));
+        app.click(cx, "admin-terminate");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        let id = id_of(&app, cx);
+        app.step(cx, |_, cx| {
+            app.connections.update(cx, |connections, cx| {
+                connections.disconnect(&id, cx);
+                connections.connect(&id, cx);
+            })
+        });
+        app.wait_until(cx, "the connection again", |app, cx| {
+            matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the end", |app, cx| app.admin_message(cx).is_some());
+        assert_eq!(
+            app.admin_message(cx),
+            Some((
+                true,
+                format!("Client {}: {}", client.id, crate::redis::edit::REOPENED)
+            )),
+            "{name}"
+        );
+        assert!(client.alive(), "{name}: not killed");
+        let line = crate::redis::client_kill(client.id as u64);
+        assert!(
+            !crate::redis::record::all().iter().any(|sent| {
+                matches!(sent, crate::redis::record::Sent::Written(to, args)
+                    if to == server && *args == line)
+            }),
+            "{name}: nothing written"
+        );
+    }
+}
