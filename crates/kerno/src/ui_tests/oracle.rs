@@ -1073,7 +1073,12 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
-    assert!(tools.is_empty(), "no client tools yet (O5): {tools:?}");
+    // Tables are copied since D-174; the clients come with O5's tools.
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…"],
+        "no client tools yet (O5)"
+    );
     for (action, path) in [
         (Action::GenerateTestData, &people[..]),
         (Action::ViewDiagram, &[db, "KERNO_TEST"][..]),

@@ -499,9 +499,13 @@ pub fn tool_entries(
 ) -> ToolGroups {
     use ToolEntry::*;
     let family = kerno_core::tools::ClientFamily::of(engine);
-    // SQL Server has no client tools in Kerno yet (S5), but its tables are
-    // copied and its schemas compared (D-172).
-    if family.is_none() && engine != kerno_core::Engine::SqlServer {
+    // SQL Server and Oracle have no client tools in Kerno yet (S5, O5), but
+    // their tables are copied and their schemas compared (D-172, D-174).
+    let copied = matches!(
+        engine,
+        kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle
+    );
+    if family.is_none() && !copied {
         return Vec::new();
     }
     // Every tool reads or writes inside the database: none on one this
@@ -547,14 +551,18 @@ pub fn tool_entries(
         client_tools
             .into_iter()
             .filter(|(entry, applies)| {
-                *applies && (family.is_some() || matches!(entry, CopyTables | CompareSchemas))
+                *applies
+                    && (family.is_some()
+                        || *entry == CopyTables
+                        || (*entry == CompareSchemas
+                            && kerno_core::compare::Family::of(engine).is_some()))
             })
             .map(|(entry, _)| (entry, None))
             .collect(),
     ];
     if family.is_none() {
-        // ponytail: SQL Server's other tools (sqlcmd, BACPAC, its
-        // dashboards here) come with S5's clients.
+        // ponytail: SQL Server's and Oracle's other tools (sqlcmd, BACPAC,
+        // Data Pump, their dashboards here) come with S5's and O5's clients.
         groups.retain(|group: &Vec<_>| !group.is_empty());
         return groups;
     }

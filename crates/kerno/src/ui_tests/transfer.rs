@@ -2386,3 +2386,180 @@ fn what_oracle_would_change_is_refused_before_anything_is_written() {
         });
     }
 }
+
+/// D-174: the wizard copies to an Oracle production schema: the schema
+/// field starts at the connected user's (as Oracle stores it), the mapping
+/// shows the names Oracle will store and its types, the confirmation is
+/// asked twice and shows the identity moved past the copied values, the
+/// report says first how many empty texts became NULL. A read-only Oracle
+/// target is refused before the mapping. Mutations: `has_databases` taking
+/// Oracle (a Database field the copy ignores: the schema is not
+/// prefilled where it is shown), the empty count off (no "stored as NULL").
+#[gpui_kit::test]
+fn the_wizard_copies_to_an_oracle_production_schema(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_ui_xfer_ora_src CASCADE"],
+        &[
+            "CREATE SCHEMA kerno_ui_xfer_ora_src",
+            "CREATE TABLE kerno_ui_xfer_ora_src.orders (id integer GENERATED ALWAYS AS \
+             IDENTITY PRIMARY KEY, name varchar(40), placed_at timestamptz, paid boolean)",
+            "INSERT INTO kerno_ui_xfer_ora_src.orders (name, placed_at, paid) VALUES \
+             ('a 😀', '2024-02-29 13:37:42.123456+02', true), ('', NULL, false)",
+        ],
+    );
+    let user = "kerno_test_ui_xora";
+    let _user = oracle_user(user);
+    let mut production = ConnectionConfig {
+        user: user.into(),
+        ..testing::config(Engine::Oracle)
+    };
+    production.name = "prod oracle".into();
+    production.environment = kerno_core::environment::PRODUCTION.into();
+    let app = two_connections(cx, testing::config(Engine::Postgres), production);
+    let dialog = app.transfer_dialog(
+        cx,
+        None,
+        vec![TableRef::new("kerno_ui_xfer_ora_src", "orders")],
+    );
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    app.wait_until(cx, "the target connection", |app, cx| {
+        matches!(app.status(cx, 1), Status::Connected { .. })
+    });
+    // One field, the schema, at the user's own.
+    assert!(!app.has(cx, "transfer-database"));
+    assert_eq!(app.transfer_state(cx, &dialog), "target");
+    app.click(cx, "transfer-next");
+    app.wait_transfer_exactly(cx, &dialog, "mapping");
+    for shown in [
+        "ORDERS",
+        "PLACED_AT",
+        "VARCHAR2(40 CHAR)",
+        "TIMESTAMP(6) WITH TIME ZONE",
+        "BOOLEAN",
+    ] {
+        assert!(paints(&app, cx, shown), "{shown}");
+    }
+    app.click(cx, "transfer-start");
+    assert!(app.has(cx, "sql-production"));
+    let sql = app.confirmation_sql(cx);
+    let schema = user.to_ascii_uppercase();
+    assert!(
+        sql.starts_with(&format!(
+            "CREATE TABLE {schema}.ORDERS (\n    ID NUMBER(10)"
+        )) && sql.contains(&format!(
+            "INSERT INTO {schema}.ORDERS (ID, NAME, PLACED_AT, PAID)"
+        )) && sql.contains("START WITH LIMIT VALUE"),
+        "{sql}"
+    );
+    app.click(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-confirm"));
+    app.click(cx, "sql-confirm");
+    let done = app.wait_transfer(cx, &dialog, "copied");
+    assert!(done.contains("2 rows read, 2 written"), "{done}");
+    assert!(
+        done.contains("Converted: `name` character varying(40) → VARCHAR2(40 CHAR): 1 empty"),
+        "{done}"
+    );
+    assert_eq!(
+        super::oracle::as_system(&format!(
+            "SELECT NAME || '|' || TO_CHAR(SYS_EXTRACT_UTC(PLACED_AT), 'HH24:MI:SS.FF6') \
+             FROM {schema}.ORDERS WHERE ID = 1"
+        ))
+        .as_deref(),
+        Ok("a 😀|11:37:42.123456")
+    );
+    app.click(cx, "transfer-close");
+
+    // A read-only Oracle target: refused in step 2.
+    cx.update(|cx| {
+        app.connections.update(cx, |connections, cx| {
+            let id = connections.saved()[1].id.clone();
+            connections.set_read_only(&id, true, cx)
+        })
+    });
+    let dialog = app.transfer_dialog(
+        cx,
+        None,
+        vec![TableRef::new("kerno_ui_xfer_ora_src", "orders")],
+    );
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    assert_eq!(
+        app.transfer_state(cx, &dialog),
+        "target: “prod oracle” is a read-only connection: nothing can be written to it."
+    );
+}
+
+/// D-174: the wizard opened on an Oracle schema copies its tables to
+/// PostgreSQL: its schemas (users) listed, an object column refused in words
+/// until skipped, the names folded to lower case. Mutation: `has_schemas`
+/// without Oracle (no Schemas column to pick from).
+#[gpui_kit::test]
+fn the_wizard_copies_from_oracle(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
+        return;
+    }
+    let user = "kerno_test_ui_xora_src";
+    let _user = oracle_user(user);
+    let schema = user.to_ascii_uppercase();
+    as_system(&[
+        &format!("CREATE TYPE {schema}.SPOT AS OBJECT (X NUMBER, Y NUMBER)"),
+        &format!(
+            "CREATE TABLE {schema}.ITEMS (ID NUMBER(10) PRIMARY KEY, LABEL VARCHAR2(10 CHAR), \
+             AMOUNT NUMBER(12,2), WHERE_TO {schema}.SPOT)"
+        ),
+        &format!("INSERT INTO {schema}.ITEMS (ID, LABEL, AMOUNT) VALUES (1, 'one', 12.5)"),
+    ]);
+    let _target = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_ui_xfer_from_ora CASCADE"],
+        &["CREATE SCHEMA kerno_ui_xfer_from_ora"],
+    );
+    let source = ConnectionConfig {
+        user: user.into(),
+        ..testing::config(Engine::Oracle)
+    };
+    let app = two_connections(cx, source, testing::config(Engine::Postgres));
+    let dialog = app.transfer_dialog(cx, Some(&schema), Vec::new());
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.wait_until(cx, "the source's schemas", |app, cx| {
+        app.has(cx, ("transfer-schema-name", 0usize))
+    });
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    app.wait_until(cx, "the target connection", |app, cx| {
+        matches!(app.status(cx, 1), Status::Connected { .. })
+    });
+    app.replace_text(cx, "transfer-schema-field", "kerno_ui_xfer_from_ora");
+    app.click(cx, "transfer-next");
+    app.wait_until(cx, "the mapping", |app, cx| {
+        let state = app.transfer_state(cx, &dialog);
+        state.starts_with("mapping") && !state.contains("Reading")
+    });
+    let blocked = app.transfer_state(cx, &dialog);
+    assert!(
+        blocked.starts_with("mapping: ITEMS: `WHERE_TO") && blocked.contains("constructor"),
+        "{blocked}"
+    );
+    app.click(cx, ("transfer-skip", 3usize));
+    assert_eq!(app.transfer_state(cx, &dialog), "mapping");
+    assert!(paints(&app, cx, "numeric(12,2)"));
+    app.click(cx, "transfer-start");
+    app.click(cx, "sql-confirm");
+    let done = app.wait_transfer(cx, &dialog, "copied");
+    assert!(done.contains("1 rows read, 1 written"), "{done}");
+    assert_eq!(
+        on_server(
+            Engine::Postgres,
+            "SELECT label || ' ' || amount FROM kerno_ui_xfer_from_ora.items"
+        ),
+        "one 12.50"
+    );
+}

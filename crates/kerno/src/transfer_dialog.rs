@@ -215,9 +215,18 @@ fn error_text(error: &Error) -> String {
     kerno_core::describe(error).to_string()
 }
 
-/// Whether the wizard shows a database and its schemas for `engine`: the
-/// engines whose tables a copy reaches through a session per database.
+/// Whether the wizard shows schemas for `engine` (Oracle's are its users).
 fn has_schemas(engine: Engine) -> bool {
+    matches!(
+        engine,
+        Engine::Postgres | Engine::SqlServer | Engine::Oracle
+    )
+}
+
+/// Whether the target names a database too: the engines whose tables a
+/// copy reaches through a session per database (an Oracle connection
+/// reaches one database).
+fn has_databases(engine: Engine) -> bool {
     matches!(engine, Engine::Postgres | Engine::SqlServer)
 }
 
@@ -370,8 +379,12 @@ impl TransferDialog {
 
     /// Picks the connection to copy to, and connects it when it is not.
     pub fn choose_target(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let (engine, database) = match self.connections.read(cx).get(&id) {
-            Some(saved) => (saved.config.engine, saved.config.database.clone()),
+        let (engine, database, user) = match self.connections.read(cx).get(&id) {
+            Some(saved) => (
+                saved.config.engine,
+                saved.config.database.clone(),
+                saved.config.user.clone(),
+            ),
             None => return,
         };
         let meta_database = self
@@ -385,9 +398,9 @@ impl TransferDialog {
             // `dbo` is the schema a SQL Server database starts with; its
             // other databases open a session of their own (D-157).
             Engine::SqlServer => (database, "dbo".to_string()),
-            // O5: Oracle's tables are not copied yet (K89); a schema is a
-            // user, the connected one's by default.
-            Engine::Oracle => (database, String::new()),
+            // A schema is a user: the connected one's by default, as Oracle
+            // stores an unquoted name (D-174).
+            Engine::Oracle => (database, user.to_uppercase()),
             // Redis has no tables to copy (`transfer::map_type` refuses it, K90).
             Engine::Redis => (database, String::new()),
             // No schemas: the database is where the tables go.
@@ -1268,7 +1281,8 @@ impl TransferDialog {
                             }))
                     }),
             );
-        let postgres = self.target_engine(cx).is_some_and(has_schemas);
+        let databases = self.target_engine(cx).is_some_and(has_databases);
+        let schemas = self.target_engine(cx).is_some_and(has_schemas);
         let field = |label: &'static str, id: &'static str, input: &Entity<InputState>| {
             h_flex()
                 .gap_3()
@@ -1290,7 +1304,7 @@ impl TransferDialog {
             .child(Self::label("Copy to"))
             .child(connections)
             .when(self.target.is_some(), |this| {
-                this.when(postgres, |this| {
+                this.when(databases, |this| {
                     this.child(field(
                         "Database",
                         "transfer-database",
@@ -1298,7 +1312,7 @@ impl TransferDialog {
                     ))
                 })
                 .child(field(
-                    if postgres { "Schema" } else { "Database" },
+                    if schemas { "Schema" } else { "Database" },
                     "transfer-schema-field",
                     &self.target_schema,
                 ))
