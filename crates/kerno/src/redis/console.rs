@@ -41,7 +41,7 @@ use lsp_types::{
 
 use super::key_tab::double_text;
 use super::tree::thousands;
-use super::{ConsoleDoor, Gate, Question, READ_ONLY, Reader, Yes};
+use super::{ConsoleDoor, Gate, Question, READ_ONLY, Reader, Yes, edit};
 use crate::bridge;
 use crate::connections::manager::{Connections, ConnectionsEvent, Status};
 use crate::navigator::view::Navigator;
@@ -366,6 +366,15 @@ impl ConsoleTab {
             elapsed: last.and_then(|block| block.elapsed),
             notices: 0,
             pending: 0,
+        }
+    }
+
+    /// Where its writes go: its connection and database.
+    fn place(&self) -> edit::Where {
+        edit::Where {
+            connections: self.connections.clone(),
+            connection: self.target.connection.clone(),
+            db: self.db,
         }
     }
 
@@ -866,6 +875,10 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
+                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                        this.multi = None;
+                        return this.refuse(shown, format!("Not sent: {why}"), window, cx);
+                    }
                     this.multi = None;
                     this.send(reader, Outgoing::Transaction(yes), shown, window, cx)
                 });
@@ -957,6 +970,10 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
+                    // The connection may have changed while the dialog was open.
+                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                        return this.refuse(shown, format!("Not sent: {why}"), window, cx);
+                    }
                     this.send(reader, Outgoing::Write(yes), shown, window, cx)
                 });
             },

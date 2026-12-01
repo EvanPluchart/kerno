@@ -91,6 +91,24 @@ pub fn short(why: &str) -> &str {
     why[..end].trim_end_matches('.')
 }
 
+/// Why a yes given in a dialog no longer holds, when it does not: the
+/// connection was made read-only, closed or opened again (a new session)
+/// while the dialog was open. Asked at the yes, before anything is sent;
+/// the read-only switch only for a write (a read asked about still runs).
+pub fn changed_since(at: &Where, asked: &Reader, writes: bool, cx: &App) -> Option<String> {
+    if let Some(why) = at.read_only_reason(cx).filter(|_| writes) {
+        return Some(why);
+    }
+    match at.reader(cx) {
+        Some(live) if live.same_session(asked) => None,
+        _ => Some(
+            "The connection was closed or opened again while you were asked: nothing was sent. \
+             Try again."
+                .into(),
+        ),
+    }
+}
+
 /// What a write's reply does next.
 pub type After = Rc<dyn Fn(Result<RespValue>, &mut Window, &mut App)>;
 
@@ -129,12 +147,16 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
             .unwrap_or_default(),
         role: saved.and_then(|c| c.role()),
     };
-    let db = at.db;
+    let (db, at) = (at.db, at.clone());
     super::ask(
         question,
         window,
         cx,
         move |yes, window, cx| {
+            if let Some(why) = changed_since(&at, &reader, true, cx) {
+                window.push_notification(Notification::warning(SharedString::from(why)), cx);
+                return;
+            }
             let task = bridge::spawn(cx, reader.write(db, yes));
             let after = after.clone();
             window

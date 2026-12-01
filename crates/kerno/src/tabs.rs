@@ -1586,6 +1586,29 @@ mod tests {
         );
     }
 
+    /// A Redis console's open transaction (D-173) is asked about when the
+    /// tab closes whatever the close setting, when its connection is left
+    /// and when Kerno quits, and is discarded (never ended as a SQL
+    /// transaction). Seen failing with `close_question`'s filter left as it
+    /// was (no question without the setting).
+    #[test]
+    fn a_console_s_open_transaction_is_always_asked_about() {
+        let queued = [("Console — r · db3".to_string(), Loss::Queued(2))];
+        let (title, text, ok) = close_question(&queued, false).expect("asked");
+        assert_eq!(title, "Close and discard the transaction?");
+        assert!(text.contains("2 queued commands never sent"), "{text}");
+        assert_eq!(ok, "Discard and close");
+        for question in [
+            end_question("Disconnect “r”", &queued),
+            quit_question(&queued),
+        ] {
+            assert!(
+                matches!(question, Some((_, _, Ending::Discard))),
+                "{question:?}"
+            );
+        }
+    }
+
     #[test]
     fn closing_asks_once_for_what_would_be_lost() {
         let tab = |title: &str, loss| (title.to_string(), loss);

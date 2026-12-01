@@ -8314,6 +8314,13 @@ keys removed by the test that made them.
   `confirmed` (`SET` sent); `why_not` ignoring the switch (the form opened on a read-only connection); hex read as
   text (`"01 fe ff"` sent); the `EXISTS` check skipped (a taken name asked); `SET` without `KEEPTTL` and rename sent
   as `RENAME` (the shown line differed); a `Yes {` outside the door (the door test).
+- **A yes that no longer holds** (after the coordinator's review): the connection made read-only, closed or
+  opened again while a write's dialog is open refuses the write at the yes, in words (`edit::changed_since`, in
+  `ask_and_write` and the console's two asks). Without it the write still failed (the old session was closed),
+  but as a lost connection; seen failing that way. A console's open transaction is asked about when the tab
+  closes whatever the close setting, when its connection is left and when Kerno quits
+  (`tabs::tests::a_console_s_open_transaction_is_always_asked_about`, seen failing with the close filter as it
+  was); `KEYS` is refused on a read-write production connection too (in the console write test).
 - **The write-side sweep** the review asked for is `read_sweep` itself: it runs every command a READ-ONLY
   connection's classifier lets run, through a read-only console as `kerno`, and checks nothing changed; unchanged
   by R4 (Valkey 85 of 95 reads ran, Redis 8 135, as before), so no second sweep was added.

@@ -2282,10 +2282,12 @@ fn exists(target: &RedisTarget, key: &[u8]) -> bool {
 /// what the server says the command does, and nothing is sent before the
 /// yes; a no sends nothing; `RENAME` over a key that exists says it
 /// replaces it; production asks twice, nothing sent after the first click;
-/// `kerno_readonly` gets the server's `NOPERM` in plain words. Seen
-/// failing: the door's read-write gate letting a `Write` run (the `SET`
-/// sent with no dialog), and `ask`'s yes made before the dialog (the key
-/// there after the first production click).
+/// `kerno_readonly` gets the server's `NOPERM` in plain words; `KEYS` on a
+/// read-write production connection is refused before any write ask; a
+/// connection made read-only while the ask is open sends nothing at the
+/// yes. Seen failing: the door's read-write gate letting a `Write` run (no
+/// dialog: "asked"), and the confirmation not told it writes (production
+/// not said, one click).
 #[gpui_kit::test]
 fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2361,6 +2363,32 @@ fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
         wait_run(&app, cx, &tab, name);
         let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", b]]);
         assert_eq!(got, [RespValue::Bulk(b"hello".to_vec())], "{name}");
+        // Made read-only while the ask is open: the yes sends nothing.
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:b stale"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}");
+        let id = id_of(&app, cx);
+        app.step(cx, |_, cx| {
+            app.connections.update(cx, |connections, cx| {
+                connections.set_read_only(&id, true, cx)
+            })
+        });
+        app.wait_until(cx, "the connection again", |app, cx| {
+            matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("read-only")),
+            "{name}: {:?}",
+            outcomes(cx, &tab).last()
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", b]]);
+        assert_eq!(
+            got,
+            [RespValue::Bulk(b"hello".to_vec())],
+            "{name}: not written"
+        );
+        assert!(written_with(server, b"stale").is_empty(), "{name}");
 
         // Production: its run's ask, then the write asked twice, nothing
         // sent before the last click.
@@ -2385,6 +2413,16 @@ fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
         wait_run(&app, cx, &tab, name);
         let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
         assert_eq!(got, [RespValue::Bulk(b"production".to_vec())], "{name}");
+        // KEYS on a read-write production connection: refused, no write ask.
+        start_lines(&app, cx, &tab, &["KEYS kerno_test:*"]);
+        app.click(cx, "sql-confirm");
+        assert!(!app.has(cx, "sql-confirm"), "{name}: no ask for KEYS");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Refused(format!("Not sent: {NO_KEYS_ON_PRODUCTION}")),
+            "{name}"
+        );
 
         // A user the server allows no write: its NOPERM, in plain words.
         let config = writable(redis_config(&target, REDIS_READONLY_USER));
@@ -2418,8 +2456,9 @@ fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
 /// `EXEC` asks once with `MULTI`, the queued commands and `EXEC`, then
 /// runs them in one round trip; `DISCARD` drops them; a key `WATCH`ed and
 /// changed by another client makes `EXEC` run nothing; closing the tab with
-/// an open transaction asks and discards. Seen failing: a queued line sent
-/// at once (the key there before `EXEC`).
+/// an open transaction asks and discards. Seen failing: the lines after
+/// `MULTI` not kept in the tab (the `SET` asked as a write and the run
+/// never ended).
 #[gpui_kit::test]
 fn multi_and_exec_run_in_the_console(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2534,8 +2573,8 @@ fn multi_and_exec_run_in_the_console(cx: &mut TestAppContext) {
 
 /// The plan's R4 (moved from R3): `BLPOP` pops, so it asks on a read-write
 /// connection; once sent, Stop releases it (`CLIENT UNBLOCK`) and the
-/// console is usable after. Seen failing: the console's Stop asking
-/// nothing of the server (the pop never ended).
+/// console is usable after. Seen failing: the driver not counting the pop
+/// as blocking (Stop said it cannot stop it; the pop never ended).
 #[gpui_kit::test]
 fn a_blocking_pop_is_stopped(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2649,9 +2688,8 @@ fn last_written(server: &str, key: &[u8]) -> Vec<Vec<u8>> {
 /// TTL set in seconds and removed; a key renamed with `RENAMENX`, over a
 /// taken name only after a second ask (`RENAME`); duplicated (`COPY`) and
 /// deleted (`UNLINK`); on Redis 8 a JSON document replaced. Seen failing:
-/// `set_string` without `KEEPTTL` (the TTL gone), and the confirmation's
-/// rename sent as `RENAME` at once (the taken key replaced without a
-/// second ask).
+/// `set_string` without `KEEPTTL`, and the rename sent as `RENAME` at once
+/// (each time the confirmation's line was not the one expected).
 #[gpui_kit::test]
 fn each_edit_of_each_type_sends_the_command_it_shows(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2943,7 +2981,7 @@ fn each_edit_of_each_type_sends_the_command_it_shows(cx: &mut TestAppContext) {
 /// The plan's R4: the odd key (spaces, a newline, `\xff\xfe`) is edited,
 /// renamed and deleted by its bytes; a value that is not UTF-8 opens as
 /// hex and is sent as the bytes typed. Seen failing: the form's hex read
-/// as text (`"ff fe"` sent).
+/// as text (the confirmation's line held `"01 fe ff"`).
 #[gpui_kit::test]
 fn the_odd_key_is_edited_renamed_and_deleted_by_its_bytes(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -3011,7 +3049,7 @@ fn the_odd_key_is_edited_renamed_and_deleted_by_its_bytes(cx: &mut TestAppContex
 /// nothing is sent (the recorder; the key unchanged). On production a
 /// delete asks twice and nothing is sent before the second click; a no
 /// sends nothing. Seen failing: `why_not` not reading the connection's
-/// switch (the form opened on the read-only connection).
+/// switch (no reason for Add).
 #[gpui_kit::test]
 fn edits_are_refused_on_read_only_and_asked_twice_on_production(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -3107,8 +3145,8 @@ fn edits_are_refused_on_read_only_and_asked_twice_on_production(cx: &mut TestApp
 /// The plan's R4: "New key…" of a database or a group makes a key of each
 /// type with its first value, the name started with the group's prefix; a
 /// name that is taken is refused before any ask (`EXISTS`), and the new
-/// key opens in its tab. Seen failing: the `EXISTS` read skipped (the
-/// string's `SET … NX` asked, then wrote nothing).
+/// key opens in its tab. Seen failing: the `EXISTS` read skipped (the ask
+/// opened for the taken name; the refusal never came).
 #[gpui_kit::test]
 fn a_new_key_of_each_type_is_made_from_the_tree(cx: &mut TestAppContext) {
     let _servers = shared();
