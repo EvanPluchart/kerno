@@ -41,7 +41,7 @@ use lsp_types::{
 
 use super::key_tab::double_text;
 use super::tree::thousands;
-use super::{ConsoleDoor, Gate, Reader};
+use super::{ConsoleDoor, Gate, Question, READ_ONLY, Reader, Yes, edit};
 use crate::bridge;
 use crate::connections::manager::{Connections, ConnectionsEvent, Status};
 use crate::navigator::view::Navigator;
@@ -50,9 +50,9 @@ use crate::sql_confirm::{self, Confirmation, Statement};
 use crate::state::AppState;
 use crate::tabs::Target;
 
-/// What a refusal adds, true of this version and no promise of the next.
-pub const READS_ONLY: &str = "This version of Kerno only reads on Redis and Valkey: editing keys \
-                              and commands that write are not in it.";
+/// What the console says of its writes on a read-write connection.
+pub const WRITES_ASK: &str = "Every command that writes is shown as it will be sent and asked \
+                              before it leaves; Redis has no undo.";
 
 /// What `KEYS` says where the environment asks twice before a write.
 pub const NO_KEYS_ON_PRODUCTION: &str = "KEYS reads every key name while the whole server waits, \
@@ -102,6 +102,9 @@ pub enum Outcome {
     Declined,
     /// Stopped: what Stop did, as the server answered.
     Stopped(String),
+    /// Kept in the console's transaction (`MULTI`), or a note about it:
+    /// nothing was sent.
+    Queued(String),
 }
 
 /// One line run, newest at the bottom.
@@ -152,6 +155,35 @@ struct Line {
     text: String,
 }
 
+/// What a line sends: a read the door lets run, or what the user's yes
+/// allows.
+enum Outgoing {
+    Read(Vec<Vec<u8>>),
+    Write(Yes),
+    /// `MULTI`, the queued commands and `EXEC`, in one round trip.
+    Transaction(Yes),
+}
+
+/// A command kept in the console's transaction until `EXEC` (D-173):
+/// nothing of it is sent before the yes to the whole.
+struct Queued {
+    args: Vec<Vec<u8>>,
+    writes: bool,
+}
+
+/// A line the door asks about, before its dialog.
+struct Asked {
+    reader: Reader,
+    args: Vec<Vec<u8>>,
+    /// The line as shown, its passwords masked.
+    shown: String,
+    /// Why it asks.
+    why: String,
+    writes: bool,
+    /// What else the dialog says (a `RENAME` over a taken name).
+    more: Option<String>,
+}
+
 /// A run of one or more lines.
 struct Run {
     lines: Vec<Line>,
@@ -183,6 +215,9 @@ pub struct ConsoleTab {
     door: Option<(Reader, ConsoleDoor)>,
     pub blocks: Vec<Block>,
     run: Option<Run>,
+    /// The open transaction: what `MULTI` queued, kept here and sent with
+    /// `EXEC` once the user said yes to it all.
+    multi: Option<Vec<Queued>>,
     /// Lines after a failed one run on.
     pub continue_on_error: bool,
     docs: Option<Arc<CommandDocs>>,
@@ -249,6 +284,7 @@ impl ConsoleTab {
             door: None,
             blocks: Vec::new(),
             run: None,
+            multi: None,
             continue_on_error: false,
             docs: None,
             reading_docs: None,
@@ -319,15 +355,32 @@ impl ConsoleTab {
         let last = self.blocks.last();
         TabStatus {
             connection: Some(self.connection_name(cx)).filter(|name| !name.is_empty()),
-            read_only: true,
+            read_only: self.read_only(cx),
             database: Some(format!("db{}", self.db)),
-            transaction: TxState::Idle,
+            transaction: match self.multi {
+                Some(_) => TxState::Open,
+                None => TxState::Idle,
+            },
             running: self.running(),
             rows: None,
             elapsed: last.and_then(|block| block.elapsed),
             notices: 0,
             pending: 0,
         }
+    }
+
+    /// Where its writes go: its connection and database.
+    fn place(&self) -> edit::Where {
+        edit::Where {
+            connections: self.connections.clone(),
+            connection: self.target.connection.clone(),
+            db: self.db,
+        }
+    }
+
+    /// Whether the console's connection is read-only (its switch).
+    pub fn read_only(&self, cx: &App) -> bool {
+        super::connection_read_only(&self.connections, &self.target.connection, cx)
     }
 
     fn reader(&self, cx: &App) -> Result<Reader, String> {
@@ -383,6 +436,10 @@ impl ConsoleTab {
         if stale && let Some((_, door)) = self.door.take() {
             bridge::spawn(cx, door.close()).detach();
         }
+        // A transaction kept here goes with the connection it was for.
+        if stale || current.is_none() {
+            self.multi = None;
+        }
         if current.is_some() && self.docs.is_none() {
             self.read_docs(cx);
         }
@@ -392,6 +449,7 @@ impl ConsoleTab {
     /// Closes the console's connection (the tab closes).
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.run = None;
+        self.multi = None;
         if let Some((_, door)) = self.door.take() {
             bridge::spawn(cx, door.close()).detach();
         }
@@ -406,6 +464,8 @@ impl ConsoleTab {
         if let Some((_, door)) = self.door.take() {
             bridge::spawn(cx, door.close()).detach();
         }
+        // An open transaction was for the other database: dropped, unsent.
+        self.multi = None;
         self.db = db;
         self.target.database = Some(db.to_string());
         cx.emit(ConsoleEvent::Changed);
@@ -591,66 +651,350 @@ impl ConsoleTab {
                 return self.after_line(true, window, cx);
             }
         };
+        let word = args[0].to_ascii_lowercase();
+        if self.multi.is_some() || matches!(word.as_slice(), b"multi" | b"exec" | b"discard") {
+            return self.in_transaction(reader, args, shown, window, cx);
+        }
         match reader.gate(&args) {
-            Gate::Runs => self.send(reader, args, shown, false, window, cx),
-            Gate::Refused(why) => {
-                // What this version does not do is said only where it is the
-                // reason: `AUTH` or `SELECT` are refused on every connection.
-                let said = match reader.refused_everywhere(&args) {
-                    true => format!("Not sent: {why}."),
-                    false => format!("Not sent: {why}. {READS_ONLY}"),
-                };
-                self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
-                self.push(Block::new(shown, Outcome::Refused(said)), cx);
-                self.after_line(true, window, cx);
-            }
-            Gate::Asks(_) if is_keys(&args) && self.environment_rules(cx).confirm_writes_twice => {
-                let said = format!("Not sent: {NO_KEYS_ON_PRODUCTION}");
-                self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
-                self.push(Block::new(shown, Outcome::Refused(said)), cx);
-                self.after_line(true, window, cx);
-            }
-            Gate::Asks(why) => {
-                let view = cx.entity().downgrade();
-                let declined = view.clone();
-                let (sent, refused) = (args.clone(), shown.clone());
-                let confirmation = self.confirmation(
-                    "Run this command?",
-                    format!("{}.", capitalized(&why)),
-                    shown.clone(),
-                    cx,
-                );
-                sql_confirm::open_or_decline(
-                    confirmation,
+            Gate::Runs => self.send(reader, Outgoing::Read(args), shown, window, cx),
+            Gate::Refused(why) => self.refuse(shown, format!("Not sent: {why}"), window, cx),
+            Gate::Asks { .. }
+                if is_keys(&args) && self.environment_rules(cx).confirm_writes_twice =>
+            {
+                self.refuse(
+                    shown,
+                    format!("Not sent: {NO_KEYS_ON_PRODUCTION}"),
                     window,
                     cx,
-                    move |_, window, cx| {
-                        let (reader, args, shown) = (reader.clone(), sent.clone(), shown.clone());
-                        let _ = view.update(cx, |this, cx| {
-                            this.send(reader, args, shown, true, window, cx)
-                        });
-                    },
-                    move |cx| {
-                        let _ = declined.update(cx, |this, cx| {
-                            this.push(Block::new(refused, Outcome::Declined), cx);
-                            // A no ends the run: what came after may need it.
-                            this.end_run(cx);
-                        });
-                    },
+                )
+            }
+            // `RENAME` over a key that exists replaces it: the ask says so
+            // once the server said whether the new name is taken.
+            Gate::Asks { why, writes } if is_rename(&args) => {
+                let exists = bridge::spawn(
+                    cx,
+                    reader.run(self.db, vec![b"EXISTS".to_vec(), args[2].clone()]),
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    let taken = exists.await;
+                    let _ = this.update_in(cx, |this, window, cx| match taken {
+                        Ok(RespValue::Int(found)) => {
+                            let said = match found {
+                                0 => format!(
+                                    "No key is named {} yet.",
+                                    KeyName(args[2].clone()).display()
+                                ),
+                                _ => format!(
+                                    "A key named {} exists: RENAME replaces it, and its value is \
+                                     lost.",
+                                    KeyName(args[2].clone()).display()
+                                ),
+                            };
+                            let line = Asked {
+                                reader,
+                                args,
+                                shown,
+                                why,
+                                writes,
+                                more: Some(said),
+                            };
+                            this.ask_line(line, window, cx)
+                        }
+                        Ok(_) | Err(_) => this.refuse(
+                            shown,
+                            "Not sent: Kerno could not check whether the new name is taken.".into(),
+                            window,
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+            }
+            Gate::Asks { why, writes } => {
+                let line = Asked {
+                    reader,
+                    args,
+                    shown,
+                    why,
+                    writes,
+                    more: None,
+                };
+                self.ask_line(line, window, cx)
+            }
+        }
+    }
+
+    /// A line of a transaction (D-173): `MULTI` opens it here, each line
+    /// after it is checked by the door and kept, `DISCARD` drops them, and
+    /// `EXEC` asks once for them all, then sends `MULTI`, them and `EXEC`
+    /// in one round trip. Nothing is sent before that yes: a declined or
+    /// discarded transaction never reached the server. A line the door
+    /// refuses discards the transaction, as the server's `EXECABORT`.
+    fn in_transaction(
+        &mut self,
+        reader: Reader,
+        args: Vec<Vec<u8>>,
+        shown: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let word = args[0].to_ascii_lowercase();
+        let upper = String::from_utf8_lossy(&word).to_ascii_uppercase();
+        let gate = reader.gate(&args);
+        let keys_here = is_keys(&args) && self.environment_rules(cx).confirm_writes_twice;
+        let refused = match (&gate, word.as_slice(), self.multi.as_ref()) {
+            (Gate::Refused(why), ..) => Some(format!("Not sent: {why}")),
+            (_, b"multi", Some(_)) => Some(
+                "Not sent: a transaction is already open (MULTI): EXEC or DISCARD it first."
+                    .to_string(),
+            ),
+            (_, b"multi", None) if args.len() > 1 => {
+                Some("Not sent: MULTI takes no argument.".to_string())
+            }
+            (_, b"exec" | b"discard", None) => Some(format!(
+                "Not sent: {upper} without MULTI: no transaction is open."
+            )),
+            (_, b"exec" | b"discard", Some(_)) if args.len() > 1 => {
+                Some(format!("Not sent: {upper} takes no argument."))
+            }
+            (_, b"watch", Some(_)) => Some(
+                "Not sent: WATCH inside MULTI is not allowed (the server refuses it too): watch \
+                 the keys before MULTI."
+                    .to_string(),
+            ),
+            _ if keys_here => Some(format!("Not sent: {NO_KEYS_ON_PRODUCTION}")),
+            _ => None,
+        };
+        if let Some(said) = refused {
+            // A command refused inside the transaction ends it, as the
+            // server would (EXECABORT); one refused before it changes nothing.
+            let ends = !matches!(word.as_slice(), b"multi" | b"watch");
+            let said = match self.multi.take_if(|_| ends) {
+                Some(queued) => format!(
+                    "{said} The transaction was discarded: none of its {} sent.",
+                    plural(queued.len(), "queued command was", "queued commands were")
+                ),
+                None => said,
+            };
+            return self.refuse(shown, said, window, cx);
+        }
+        match word.as_slice() {
+            b"multi" => {
+                self.multi = Some(Vec::new());
+                self.note(
+                    shown,
+                    "Transaction open: each line after this one is kept here and sent with \
+                     MULTI and EXEC, in one go, once you said yes to EXEC. DISCARD drops them."
+                        .into(),
+                    window,
+                    cx,
+                );
+            }
+            b"discard" => {
+                let queued = self.multi.take().unwrap_or_default();
+                self.note(
+                    shown,
+                    format!(
+                        "Discarded: {} never sent.",
+                        plural(queued.len(), "queued command", "queued commands")
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            b"exec" if self.multi.as_ref().is_some_and(Vec::is_empty) => {
+                self.multi = None;
+                self.note(
+                    shown,
+                    "Nothing was queued: the transaction is closed, and nothing was sent.".into(),
+                    window,
+                    cx,
+                );
+            }
+            b"exec" => self.ask_exec(reader, shown, window, cx),
+            _ => {
+                let writes = matches!(gate, Gate::Asks { writes: true, .. });
+                if let Some(queue) = self.multi.as_mut() {
+                    queue.push(Queued { args, writes });
+                }
+                self.note(
+                    shown,
+                    "Queued: sent with EXEC, once you said yes to it.".into(),
+                    window,
+                    cx,
                 );
             }
         }
     }
 
-    /// Sends `args` on the console's connection: its block shown at once,
+    /// Asks once for the whole transaction: `MULTI`, every queued command
+    /// and `EXEC`, as they will be sent. A no keeps it open.
+    fn ask_exec(
+        &mut self,
+        reader: Reader,
+        shown: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queued = self.multi.as_deref().unwrap_or_default();
+        let writes = queued.iter().any(|queued| queued.writes);
+        let count = queued.len();
+        let mut commands = vec![vec![b"MULTI".to_vec()]];
+        commands.extend(queued.iter().map(|queued| queued.args.clone()));
+        commands.push(vec![b"EXEC".to_vec()]);
+        let config = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.clone());
+        let question = Question {
+            title: "Run this transaction?".into(),
+            explanation: format!(
+                "Kerno sends MULTI, the {} and EXEC in one go: the server runs them one after the \
+                 other, no other client's command between them. If a key this console WATCHed \
+                 changed meanwhile, EXEC runs none of them. Redis has no undo: what ran stays.",
+                plural(count, "queued command", "queued commands")
+            ),
+            commands,
+            action: "Run",
+            destructive: writes,
+            writes,
+            connection: self.connection_name(cx),
+            environment: (config.as_ref())
+                .map(|config| config.environment.clone())
+                .unwrap_or_default(),
+            role: config.and_then(|config| config.role()),
+        };
+        let view = cx.entity().downgrade();
+        let declined = view.clone();
+        let refused = shown.clone();
+        super::ask(
+            question,
+            window,
+            cx,
+            move |yes, window, cx| {
+                let (reader, shown) = (reader.clone(), shown.clone());
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                        this.multi = None;
+                        return this.refuse(shown, format!("Not sent: {why}"), window, cx);
+                    }
+                    this.multi = None;
+                    this.send(reader, Outgoing::Transaction(yes), shown, window, cx)
+                });
+            },
+            move |cx| {
+                let _ = declined.update(cx, |this, cx| {
+                    // The transaction stays open: EXEC again, or DISCARD.
+                    this.push(Block::new(refused, Outcome::Declined), cx);
+                    this.end_run(cx);
+                });
+            },
+        );
+    }
+
+    /// A line kept or done here, nothing sent: its block and the history.
+    fn note(&mut self, shown: String, said: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(&shown, HistoryStatus::Ok, None, None, cx);
+        self.push(Block::new(shown, Outcome::Queued(said)), cx);
+        cx.emit(ConsoleEvent::Changed);
+        self.after_line(false, window, cx);
+    }
+
+    /// The number of commands an open transaction keeps; `None` when none
+    /// is open: what closing the tab asks about.
+    pub fn queued(&self) -> Option<usize> {
+        self.multi.as_ref().map(Vec::len)
+    }
+
+    /// A line never sent, and why: its block, the history, the run's end
+    /// unless it goes on after a failure.
+    fn refuse(&mut self, shown: String, said: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
+        self.push(Block::new(shown, Outcome::Refused(said)), cx);
+        self.after_line(true, window, cx);
+    }
+
+    /// Asks before a line the door does not let run as it is: the line as
+    /// it will be sent, what the server says the command does, why it asks
+    /// (D-173). A no ends the run.
+    fn ask_line(&mut self, line: Asked, window: &mut Window, cx: &mut Context<Self>) {
+        let Asked {
+            reader,
+            args,
+            shown,
+            why,
+            writes,
+            more,
+        } = line;
+        let summary = self
+            .docs
+            .as_ref()
+            .and_then(|docs| docs.get(&String::from_utf8_lossy(&args[0])))
+            .map(|doc| doc.summary.trim().to_string())
+            .filter(|summary| !summary.is_empty());
+        let mut explanation: Vec<String> = summary.into_iter().collect();
+        explanation.push(format!("{}.", capitalized(&why)));
+        explanation.extend(more);
+        if writes {
+            explanation.push("Redis has no undo: once sent, it is done.".into());
+        }
+        let config = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.clone());
+        let question = Question {
+            title: match writes {
+                true => "Send this write?".into(),
+                false => "Run this command?".into(),
+            },
+            explanation: explanation.join(" "),
+            commands: vec![args],
+            action: if writes { "Send" } else { "Run" },
+            destructive: writes,
+            writes,
+            connection: self.connection_name(cx),
+            environment: (config.as_ref())
+                .map(|config| config.environment.clone())
+                .unwrap_or_default(),
+            role: config.and_then(|config| config.role()),
+        };
+        let view = cx.entity().downgrade();
+        let declined = view.clone();
+        let refused = shown.clone();
+        super::ask(
+            question,
+            window,
+            cx,
+            move |yes, window, cx| {
+                let (reader, shown) = (reader.clone(), shown.clone());
+                let _ = view.update(cx, |this, cx| {
+                    // The connection may have changed while the dialog was open.
+                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                        return this.refuse(shown, format!("Not sent: {why}"), window, cx);
+                    }
+                    this.send(reader, Outgoing::Write(yes), shown, window, cx)
+                });
+            },
+            move |cx| {
+                let _ = declined.update(cx, |this, cx| {
+                    this.push(Block::new(refused, Outcome::Declined), cx);
+                    // A no ends the run: what came after may need it.
+                    this.end_run(cx);
+                });
+            },
+        );
+    }
+
+    /// Sends a line on the console's connection: its block shown at once,
     /// the connection opened first when there is none (or when the session
     /// it came from is gone), so that Stop can reach it.
     fn send(
         &mut self,
         reader: Reader,
-        args: Vec<Vec<u8>>,
+        outgoing: Outgoing,
         shown: String,
-        confirmed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -661,15 +1005,14 @@ impl ConsoleTab {
         if let Some(run) = self.run.as_mut() {
             run.block = Some(index);
         }
-        self.send_on(reader, args, index, confirmed, window, cx);
+        self.send_on(reader, outgoing, index, window, cx);
     }
 
     fn send_on(
         &mut self,
         reader: Reader,
-        args: Vec<Vec<u8>>,
+        outgoing: Outgoing,
         index: usize,
-        confirmed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -682,7 +1025,11 @@ impl ConsoleTab {
         };
         let task = match open {
             Some(door) => {
-                let work = bridge::spawn(cx, door.run(args, confirmed));
+                let work = match outgoing {
+                    Outgoing::Read(args) => bridge::spawn(cx, door.run(args)),
+                    Outgoing::Write(yes) => bridge::spawn(cx, door.write(yes)),
+                    Outgoing::Transaction(yes) => bridge::spawn(cx, door.transaction(yes)),
+                };
                 cx.spawn_in(window, async move |this, cx| {
                     let reply = work.await;
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -712,7 +1059,7 @@ impl ConsoleTab {
                                 }
                                 this.after_line(true, window, cx);
                             } else {
-                                this.send_on(reader, args, index, confirmed, window, cx);
+                                this.send_on(reader, outgoing, index, window, cx);
                             }
                         }
                         Err(error) => {
@@ -1178,6 +1525,10 @@ fn unreadable_line(line: &str) -> String {
     mask_text(line.trim())
 }
 
+fn is_rename(args: &[Vec<u8>]) -> bool {
+    args.len() == 3 && args[0].eq_ignore_ascii_case(b"rename")
+}
+
 fn is_keys(args: &[Vec<u8>]) -> bool {
     args.first()
         .is_some_and(|word| word.eq_ignore_ascii_case(b"keys"))
@@ -1212,7 +1563,8 @@ pub fn reading_of(
              server is gone, reconnect it from its row in the sidebar.",
             describe(error)
         ),
-        Error::ReadOnly(why) => format!("Not sent: {why}. {READS_ONLY}"),
+        Error::ReadOnly(why) | Error::Unsupported(why) => format!("Not sent: {why}"),
+        Error::Asks(why) => format!("Not sent without your yes: {why}."),
         other => describe(other).to_string(),
     };
     let Some(config) = config else {
@@ -1707,6 +2059,12 @@ impl ConsoleTab {
             Outcome::Stopped(why) => {
                 said(("console-stopped", index), why.clone(), theme.warning).into_any_element()
             }
+            Outcome::Queued(said_so) => said(
+                ("console-queued", index),
+                said_so.clone(),
+                theme.muted_foreground,
+            )
+            .into_any_element(),
         };
         v_flex()
             .id(("console-block", index))
@@ -1934,13 +2292,17 @@ impl Render for ConsoleTab {
                     .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             );
         let hint = self.hint(cx);
+        let said = match self.read_only(cx) {
+            true => READ_ONLY,
+            false => WRITES_ASK,
+        };
         let read_only = div()
             .id("console-read-only")
             .test_support()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(READS_ONLY)
-            .test_text(READS_ONLY);
+            .child(said)
+            .test_text(said);
         let results = match self.blocks.is_empty() {
             true => div()
                 .id("console-empty")

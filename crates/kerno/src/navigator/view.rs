@@ -165,6 +165,9 @@ pub enum NavigatorEvent {
     /// Open a command console on a Redis database (K90 R3, D-171):
     /// `target`'s database is its number.
     NewConsole { target: Target },
+    /// Keys of a Redis database were written from the tree (K90 R4,
+    /// D-173): the key tabs of that database read themselves again.
+    RedisChanged { target: Target },
 }
 
 /// The databases of a connection being browsed: the root of its tree.
@@ -512,6 +515,11 @@ impl Navigator {
     /// open: the Redis key browser's reader reads on it (D-164).
     pub(crate) fn meta_session(&self, connection: &str, cx: &App) -> Option<Arc<dyn Session>> {
         self.meta(connection, cx)
+    }
+
+    /// The saved connections: where the key browser's edits go (D-173).
+    pub(crate) fn connections(&self) -> &Entity<Connections> {
+        &self.connections
     }
 
     /// The key browser of a Redis `connection`, when it is browsed.

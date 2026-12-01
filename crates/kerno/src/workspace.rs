@@ -429,8 +429,14 @@ impl OpenTab {
             | OpenTab::Extensions(_)
             | OpenTab::Compare(_)
             | OpenTab::DataCompare(_)
-            | OpenTab::RedisKey(_)
-            | OpenTab::RedisConsole(_) => Vec::new(),
+            | OpenTab::RedisKey(_) => Vec::new(),
+            // An open MULTI, kept in the tab and never sent (D-173).
+            OpenTab::RedisConsole(tab) => tab
+                .read(cx)
+                .queued()
+                .map(Loss::Queued)
+                .into_iter()
+                .collect(),
             OpenTab::TableEditor(tab) => {
                 if tab.read(cx).dirty(cx) {
                     vec![Loss::Form]
@@ -1636,8 +1642,12 @@ impl Workspace {
                 self.tabs[index].redis_key().expect("a key tab").clone()
             }
             None => {
-                let connections = self.connections.clone();
-                let tab = cx.new(|cx| KeyTab::new(target, name, connections, window, cx));
+                let (connections, navigator) = (
+                    self.connections.clone(),
+                    self.sidebar.read(cx).navigator().downgrade(),
+                );
+                let tab =
+                    cx.new(|cx| KeyTab::new(target, name, connections, navigator, window, cx));
                 self.tabs.push(OpenTab::RedisKey(tab.clone()));
                 self.adopt_last_tab();
                 self.activate_tab(self.active_index(), window, cx);
@@ -1701,8 +1711,7 @@ impl Workspace {
         self.active_open().and_then(OpenTab::redis_console)
     }
 
-    /// The key tabs open, in order; for tests.
-    #[cfg(test)]
+    /// The key tabs open, in order.
     pub fn redis_key_tabs(&self) -> Vec<Entity<KeyTab>> {
         self.tabs
             .iter()
@@ -3394,6 +3403,15 @@ impl Workspace {
             }
             NavigatorEvent::NewConsole { target } => {
                 self.open_redis_console(target.clone(), "", window, cx);
+            }
+            // The key tabs of the database a tree edit wrote to read again
+            // (D-173): a renamed or deleted key says it is gone.
+            NavigatorEvent::RedisChanged { target } => {
+                for tab in self.redis_key_tabs() {
+                    if tab.read(cx).target() == target {
+                        tab.update(cx, |tab, cx| tab.refresh(window, cx));
+                    }
+                }
             }
             NavigatorEvent::SetDefault { target } => {
                 let tab = self.active_query_tab().filter(|tab| {
@@ -6210,8 +6228,7 @@ impl Workspace {
             .unwrap_or((None, "login"));
         let mut items = vec![(StatusItem::Connection, connection, None)];
         items.extend(database.map(|database| (StatusItem::Database, database, None)));
-        // A Redis tab names its server, from HELLO (`Valkey 9.2.1`), and says
-        // the preview only reads (D-164).
+        // A Redis tab names its server, from HELLO (`Valkey 9.2.1`) (D-164).
         let redis = (self.active_open())
             .and_then(|tab| tab.connection(cx))
             .filter(|id| !self.is_sql_connection(id, cx));
@@ -6224,7 +6241,6 @@ impl Workspace {
             items.push((
                 StatusItem::ReadOnly,
                 match rights {
-                    _ if redis.is_some() => "read-only preview".into(),
                     Some(LoginRights::Writes(_)) => format!("read-only, but the {who} can write"),
                     Some(LoginRights::Unknown) => {
                         format!("read-only, the {who}'s rights not checked here")

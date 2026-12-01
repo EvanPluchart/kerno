@@ -7,12 +7,13 @@
 //! read when the server's table counts it as one. Nothing here writes.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
@@ -21,15 +22,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, Window, div, px, uniform_list,
+    Styled as _, Task, TestSupportExt as _, WeakEntity, Window, div, px, uniform_list,
 };
 use kerno_core::format::{byte_size, pretty_json, unix_time_hint};
 use kerno_core::keyvalue::{KeyKind, KeyName, RespValue, cli_line};
 use kerno_core::{Column, Error, TxState, TypeKind, describe};
 
+use super::edit::{self, After, EditForm, Field, Plan, Where};
 use super::tree::{kind_word, thousands, ttl_text};
-use super::{BROWSE_ONLY, PAGE, Reader};
+use super::{PAGE, Reader};
 use crate::connections::manager::{Connections, Status};
+use crate::navigator::view::Navigator;
 use crate::query::tab::TabStatus;
 use crate::query::viewer::{self, View};
 use crate::tabs::Target;
@@ -47,7 +50,8 @@ pub const GONE: &str = "This key no longer exists: it expired or was deleted aft
 /// What a HyperLogLog says of its count.
 pub const HLL_NOT_COUNTED: &str = "A HyperLogLog (a string to the server). Its count is not \
                                    read: PFCOUNT stores the count it computes in the key, so it \
-                                   writes, and this preview only reads.";
+                                   writes, and Kerno's views only read (run it in the console, \
+                                   which asks first).";
 
 /// The key's facts, read when the tab opens and at each refresh.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +140,9 @@ pub enum State {
 pub struct KeyTab {
     focus_handle: FocusHandle,
     connections: Entity<Connections>,
+    /// The tree, told when the key itself changes (renamed, deleted, its
+    /// expiry): it reads its database again.
+    navigator: WeakEntity<Navigator>,
     target: Target,
     db: u32,
     name: Vec<u8>,
@@ -160,6 +167,7 @@ impl KeyTab {
         target: Target,
         name: Vec<u8>,
         connections: Entity<Connections>,
+        navigator: WeakEntity<Navigator>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -171,6 +179,7 @@ impl KeyTab {
         let mut tab = Self {
             focus_handle: cx.focus_handle(),
             connections,
+            navigator,
             target,
             db,
             name,
@@ -212,11 +221,12 @@ impl KeyTab {
             .unwrap_or_default()
     }
 
-    /// What the status bar says: the database, and that it only reads.
+    /// What the status bar says: the database, and whether the connection
+    /// is read-only.
     pub fn status(&self, cx: &App) -> TabStatus {
         TabStatus {
             connection: Some(self.connection_name(cx)).filter(|name| !name.is_empty()),
-            read_only: true,
+            read_only: super::connection_read_only(&self.connections, &self.target.connection, cx),
             database: Some(format!("db{}", self.db)),
             transaction: TxState::Idle,
             running: self.state == State::Loading,
@@ -1070,6 +1080,461 @@ async fn other_read(
     }))
 }
 
+// Edits (part R4, D-173) -----------------------------------------------------------------
+
+/// An edit of the key tab: one command each, asked before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    /// The whole value: a string, a JSON document.
+    Value,
+    /// A field, an item, a member or an entry added.
+    Add,
+    /// Row `n` of the page changed: its value, its score.
+    Change(usize),
+    /// Row `n` of the page removed.
+    Remove(usize),
+    Rename,
+    Ttl,
+    Duplicate,
+    Delete,
+}
+
+/// What a write's reply does to the tab.
+#[derive(Debug, Clone)]
+enum Then {
+    /// The page reads again; `zero` is said when nothing was written.
+    Page { zero: Option<String> },
+    /// The key itself changed: the tree reads its database again too.
+    Key { zero: Option<String> },
+    /// `RENAMENX` to this name: 0 asks whether to replace that key.
+    Rename(Vec<u8>),
+    /// Renamed to this name: the tab follows the key.
+    Renamed(Vec<u8>),
+}
+
+/// The reply of a write, handed to the tab.
+fn after(view: WeakEntity<KeyTab>, then: Then) -> After {
+    Rc::new(move |reply, window, cx| {
+        let _ = view.update(cx, |this, cx| this.written(reply, then.clone(), window, cx));
+    })
+}
+
+impl KeyTab {
+    /// Where its edits go.
+    fn place(&self) -> Where {
+        Where {
+            connections: self.connections.clone(),
+            connection: self.target.connection.clone(),
+            db: self.db,
+        }
+    }
+
+    fn kind(&self) -> Option<&KeyKind> {
+        self.header.as_ref().map(|header| &header.kind)
+    }
+
+    fn is_json(&self) -> bool {
+        matches!(self.kind(), Some(KeyKind::Other(word)) if word == "ReJSON-RL")
+    }
+
+    /// The edits of the toolbar's menu for this key's type, with their
+    /// labels.
+    pub fn edits(&self) -> Vec<(Edit, &'static str)> {
+        let mut edits = Vec::new();
+        match self.kind() {
+            Some(KeyKind::String) => edits.push((Edit::Value, "Edit the value…")),
+            Some(KeyKind::Hash) => edits.push((Edit::Add, "Add a field…")),
+            Some(KeyKind::List) => edits.push((Edit::Add, "Add an item…")),
+            Some(KeyKind::Set | KeyKind::ZSet) => edits.push((Edit::Add, "Add a member…")),
+            Some(KeyKind::Stream) => edits.push((Edit::Add, "Add an entry…")),
+            Some(KeyKind::Other(_)) if self.is_json() => {
+                edits.push((Edit::Value, "Replace the document…"))
+            }
+            _ => {}
+        }
+        edits.extend([
+            (Edit::Rename, "Rename…"),
+            (Edit::Ttl, "Set or remove the expiry…"),
+            (Edit::Duplicate, "Duplicate…"),
+            (Edit::Delete, "Delete the key"),
+        ]);
+        edits
+    }
+
+    /// The edits of a row's menu, with their labels.
+    pub fn row_edits(&self, row: usize) -> Vec<(Edit, &'static str)> {
+        match self.kind() {
+            Some(KeyKind::Hash) => vec![
+                (Edit::Change(row), "Edit the value…"),
+                (Edit::Remove(row), "Remove the field"),
+            ],
+            Some(KeyKind::List) => vec![
+                (Edit::Change(row), "Edit the item…"),
+                (Edit::Remove(row), "Remove the item"),
+            ],
+            Some(KeyKind::Set) => vec![(Edit::Remove(row), "Remove the member")],
+            Some(KeyKind::ZSet) => vec![
+                (Edit::Change(row), "Change the score…"),
+                (Edit::Remove(row), "Remove the member"),
+            ],
+            Some(KeyKind::Stream) => vec![(Edit::Remove(row), "Delete the entry")],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Why `edit` cannot be done now, when it cannot: a read-only
+    /// connection (as the SQL data tab says it), a key not read, a value
+    /// larger than its page, a remove Redis has no command for.
+    pub fn why_not(&self, edit: Edit, cx: &App) -> Option<String> {
+        if let Some(why) = self.place().read_only_reason(cx) {
+            return Some(why);
+        }
+        match self.state {
+            State::Ready => {}
+            State::Gone => return Some(GONE.into()),
+            _ => return Some("The key is still being read.".into()),
+        }
+        let length = self.header.as_ref().and_then(|h| h.length).unwrap_or(0);
+        let row_exists = |row: usize| self.rows(&self.body).len() > row;
+        match (edit, self.kind(), &self.body) {
+            (Edit::Value, Some(KeyKind::String), Body::Hll) => Some(
+                "A HyperLogLog is changed with its own commands (PFADD, PFMERGE) in the console."
+                    .into(),
+            ),
+            (Edit::Value, Some(KeyKind::String), Body::String { offset, bytes })
+                if *offset != 0 || bytes.len() as u64 != length =>
+            {
+                Some(format!(
+                    "The value is {}, more than one page ({}): Kerno edits a string whole, so \
+                     change this one in the console.",
+                    byte_size(length),
+                    byte_size(STRING_PAGE)
+                ))
+            }
+            (Edit::Value, Some(KeyKind::String), Body::String { .. }) => None,
+            (Edit::Value, _, Body::Other(Ok(_))) if self.is_json() => None,
+            (Edit::Value, _, Body::Other(Err(why))) if self.is_json() => {
+                Some(format!("The document was not read: {why}"))
+            }
+            (Edit::Value, ..) => Some("This key has no single value to edit here.".into()),
+            (
+                Edit::Add,
+                Some(
+                    KeyKind::Hash | KeyKind::List | KeyKind::Set | KeyKind::ZSet | KeyKind::Stream,
+                ),
+                _,
+            ) => None,
+            (Edit::Add, ..) => Some("Nothing is added to this type of key here.".into()),
+            (Edit::Change(row) | Edit::Remove(row), ..) if !row_exists(row) => {
+                Some("That row is no longer on the page.".into())
+            }
+            (Edit::Remove(_), Some(KeyKind::List), _) => Some(edit::NO_REMOVE_BY_INDEX.into()),
+            (
+                Edit::Change(_) | Edit::Remove(_),
+                Some(KeyKind::Hash | KeyKind::List | KeyKind::ZSet),
+                _,
+            )
+            | (Edit::Remove(_), Some(KeyKind::Set | KeyKind::Stream), _) => None,
+            (Edit::Change(_), ..) => Some("This row has no value to change.".into()),
+            (Edit::Remove(_), ..) => Some("This row cannot be removed here.".into()),
+            (Edit::Rename | Edit::Ttl | Edit::Duplicate | Edit::Delete, ..) => None,
+        }
+    }
+
+    /// Starts `edit`: its form (returned, which the tests fill), or for a
+    /// removal its confirmation at once. Refused in words when
+    /// [`KeyTab::why_not`] says why.
+    pub fn edit(
+        &mut self,
+        edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditForm>> {
+        if let Some(why) = self.why_not(edit, cx) {
+            window.push_notification(Notification::warning(SharedString::from(why)), cx);
+            return None;
+        }
+        let name = self.name.clone();
+        let at = self.place();
+        let view = cx.entity().downgrade();
+        let page = |zero: Option<&str>| Then::Page {
+            zero: zero.map(str::to_string),
+        };
+        // A form whose review asks for its plan, then `then` with the reply.
+        let form = |title: &str,
+                    fields: Vec<Field>,
+                    then: Then,
+                    build: Box<edit::Build>,
+                    window: &mut Window,
+                    cx: &mut App|
+         -> Option<Entity<EditForm>> {
+            let (at, view) = (at.clone(), view.clone());
+            Some(edit::open_form(
+                title.to_string(),
+                fields,
+                window,
+                cx,
+                move |entered| build(entered),
+                move |plan, window, cx| {
+                    let then = match &then {
+                        Then::Rename(_) => Then::Rename(plan.command[2].clone()),
+                        then => then.clone(),
+                    };
+                    edit::ask_and_write(plan, &at, window, cx, after(view.clone(), then))
+                },
+            ))
+        };
+        let direct = |plan: Plan,
+                      then: Then,
+                      window: &mut Window,
+                      cx: &mut App|
+         -> Option<Entity<EditForm>> {
+            edit::ask_and_write(plan, &at, window, cx, after(view.clone(), then));
+            None
+        };
+        let row = |row: usize| self.row_bytes(row);
+        match edit {
+            Edit::Delete => direct(edit::delete(&name), Then::Key { zero: None }, window, cx),
+            Edit::Rename => form(
+                "Rename the key",
+                vec![Field::name("New name", &name)],
+                Then::Rename(Vec::new()),
+                Box::new(move |e| edit::rename(&name, e[0].bytes())),
+                window,
+                cx,
+            ),
+            Edit::Duplicate => {
+                let copy = [name.as_slice(), b":copy"].concat();
+                let shown = edit::shown(&copy);
+                form(
+                    "Duplicate the key",
+                    vec![Field::name("Name of the copy", &copy)],
+                    Then::Key {
+                        zero: Some(format!(
+                            "A key with that name exists ({shown} or the one typed): COPY wrote \
+                             nothing."
+                        )),
+                    },
+                    Box::new(move |e| edit::duplicate(&name, e[0].bytes())),
+                    window,
+                    cx,
+                )
+            }
+            Edit::Ttl => {
+                let seconds = (self.header.as_ref())
+                    .and_then(Header::ttl_left)
+                    .map(|ms| (ms / 1000).max(1).to_string())
+                    .unwrap_or_default();
+                form(
+                    "Set or remove the expiry",
+                    vec![
+                        Field::choice("Expiry", edit::TTL_CHOICES.to_vec(), 0),
+                        Field::line(
+                            "Seconds from now, or a date as YYYY-MM-DD HH:MM (UTC)",
+                            &seconds,
+                        ),
+                    ],
+                    Then::Key { zero: None },
+                    Box::new(move |e| edit::ttl(&name, e[0].choice(), &e[1].text())),
+                    window,
+                    cx,
+                )
+            }
+            Edit::Value if self.is_json() => {
+                let Body::Other(Ok(text)) = &self.body else {
+                    return None;
+                };
+                form(
+                    "Replace the document",
+                    vec![Field::value("Document (JSON)", text.as_bytes(), true)],
+                    page(None),
+                    Box::new(move |e| {
+                        serde_json::from_slice::<serde_json::Value>(e[0].bytes())
+                            .map_err(|error| format!("The document is not JSON ({error})."))?;
+                        Ok(edit::set_document(&name, e[0].bytes()))
+                    }),
+                    window,
+                    cx,
+                )
+            }
+            Edit::Value => {
+                let Body::String { bytes, .. } = &self.body else {
+                    return None;
+                };
+                let was = bytes.len();
+                form(
+                    "Edit the value",
+                    vec![Field::value("Value", bytes, true)],
+                    page(None),
+                    Box::new(move |e| Ok(edit::set_string(&name, e[0].bytes(), was))),
+                    window,
+                    cx,
+                )
+            }
+            Edit::Add => match self.kind().cloned() {
+                Some(KeyKind::Hash) => form(
+                    "Add a field",
+                    vec![Field::name("Field", b""), Field::value("Value", b"", false)],
+                    page(Some(
+                        "That field exists already: HSETNX wrote nothing. Edit its value instead.",
+                    )),
+                    Box::new(move |e| edit::add_field(&name, e[0].bytes(), e[1].bytes())),
+                    window,
+                    cx,
+                ),
+                Some(KeyKind::List) => form(
+                    "Add an item",
+                    vec![
+                        Field::choice("Where", edit::PUSH_CHOICES.to_vec(), 1),
+                        Field::value("Item", b"", false),
+                    ],
+                    page(None),
+                    Box::new(move |e| Ok(edit::push(&name, e[0].choice() == 1, e[1].bytes()))),
+                    window,
+                    cx,
+                ),
+                Some(KeyKind::Set) => form(
+                    "Add a member",
+                    vec![Field::value("Member", b"", false)],
+                    page(Some("Already a member: SADD wrote nothing.")),
+                    Box::new(move |e| Ok(edit::add_member(&name, e[0].bytes()))),
+                    window,
+                    cx,
+                ),
+                Some(KeyKind::ZSet) => form(
+                    "Add a member",
+                    vec![
+                        Field::value("Member", b"", false),
+                        Field::line("Score", "0"),
+                    ],
+                    page(Some(
+                        "Already a member: ZADD NX wrote nothing. Change its score instead.",
+                    )),
+                    Box::new(move |e| edit::add_scored(&name, e[0].bytes(), &e[1].text())),
+                    window,
+                    cx,
+                ),
+                _ => form(
+                    "Add an entry",
+                    vec![
+                        Field::line("Id (* lets the server give the next one)", "*"),
+                        Field::value("Fields: field=value, one per line (text)", b"", false),
+                    ],
+                    page(None),
+                    Box::new(move |e| {
+                        edit::add_entry(&name, &e[0].text(), &String::from_utf8_lossy(e[1].bytes()))
+                    }),
+                    window,
+                    cx,
+                ),
+            },
+            Edit::Change(at_row) => {
+                let (first, second) = row(at_row)?;
+                match self.kind().cloned() {
+                    Some(KeyKind::Hash) => form(
+                        "Edit the field's value",
+                        vec![Field::value("Value", &second, true)],
+                        page(None),
+                        Box::new(move |e| {
+                            Ok(edit::set_field(&name, &first, e[0].bytes(), &second))
+                        }),
+                        window,
+                        cx,
+                    ),
+                    Some(KeyKind::List) => {
+                        let index = self.place.start + at_row as u64;
+                        form(
+                            "Edit the item",
+                            vec![Field::value("Item", &second, true)],
+                            page(None),
+                            Box::new(move |e| {
+                                Ok(edit::set_item(&name, index, e[0].bytes(), &second))
+                            }),
+                            window,
+                            cx,
+                        )
+                    }
+                    _ => form(
+                        "Change the score",
+                        vec![Field::line("Score", &String::from_utf8_lossy(&second))],
+                        page(None),
+                        Box::new(move |e| edit::set_score(&name, &first, &e[0].text(), &second)),
+                        window,
+                        cx,
+                    ),
+                }
+            }
+            Edit::Remove(at_row) => {
+                let (first, _) = row(at_row)?;
+                let plan = match self.kind() {
+                    Some(KeyKind::Hash) => edit::remove_field(&name, &first),
+                    Some(KeyKind::Set) => edit::remove_member(&name, &first),
+                    Some(KeyKind::ZSet) => edit::remove_scored(&name, &first),
+                    _ => edit::delete_entry(&name, &String::from_utf8_lossy(&first)),
+                };
+                direct(plan, page(None), window, cx)
+            }
+        }
+    }
+
+    /// Row `row` of the page as bytes: a hash's field and value, a list's
+    /// item (twice), a set's member, a sorted set's member and score, a
+    /// stream entry's id.
+    fn row_bytes(&self, row: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        match &self.body {
+            Body::Pairs(pairs) => pairs.get(row).cloned(),
+            Body::Items(items) => items.get(row).map(|item| (item.clone(), item.clone())),
+            Body::Entries { entries, .. } => entries
+                .get(row)
+                .map(|(id, _)| (id.as_bytes().to_vec(), Vec::new())),
+            _ => None,
+        }
+    }
+
+    /// A write's reply: its error said in plain words, a write that did
+    /// nothing said, a `RENAMENX` refused by a taken name asked again as
+    /// `RENAME`; then the page, and for a key-level edit the tree, read
+    /// again.
+    fn written(
+        &mut self,
+        reply: kerno_core::Result<RespValue>,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match reply {
+            Ok(value) => value,
+            Err(error) => {
+                edit::failed(&error, window, cx);
+                self.refresh(window, cx);
+                return;
+            }
+        };
+        let nothing = matches!(value, RespValue::Int(0) | RespValue::Nil);
+        let key_level = !matches!(then, Then::Page { .. });
+        match then {
+            Then::Page { zero: Some(said) } | Then::Key { zero: Some(said) } if nothing => {
+                window.push_notification(Notification::warning(SharedString::from(said)), cx)
+            }
+            Then::Rename(to) if nothing => {
+                let plan = edit::rename_over(&self.name, &to);
+                let after = after(cx.entity().downgrade(), Then::Renamed(to));
+                edit::ask_and_write(plan, &self.place(), window, cx, after);
+                return;
+            }
+            Then::Rename(to) | Then::Renamed(to) => self.name = to,
+            _ => {}
+        }
+        if key_level {
+            let (connection, db) = (self.target.connection.clone(), self.db);
+            let _ = self.navigator.update(cx, |navigator, cx| {
+                navigator.redis_refresh(&connection, db, cx)
+            });
+        }
+        self.refresh(window, cx);
+    }
+}
+
 impl Focusable for KeyTab {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1135,6 +1600,40 @@ fn capitalised(word: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The menu of row `index` of the page: its edits, each greyed with its
+/// reason where it cannot be done, and the copy of its value.
+fn row_menu(
+    view: &Entity<KeyTab>,
+    index: usize,
+    value: Vec<u8>,
+    menu: PopupMenu,
+    cx: &mut App,
+) -> PopupMenu {
+    let tab = view.read(cx);
+    let edits: Vec<(Edit, &str, Option<String>)> = (tab.row_edits(index).into_iter())
+        .map(|(edit, label)| (edit, label, tab.why_not(edit, cx)))
+        .collect();
+    let menu = edits.into_iter().fold(menu, |menu, (edit, label, why)| {
+        let view = view.clone();
+        menu.item(
+            PopupMenuItem::new(SharedString::from(match &why {
+                Some(why) => format!("{label} ({})", edit::short(why)),
+                None => label.to_string(),
+            }))
+            .disabled(why.is_some())
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.edit(edit, window, cx);
+                })
+            }),
+        )
+    });
+    menu.separator().item(
+        PopupMenuItem::new("Copy the value")
+            .on_click(move |_, window, cx| KeyTab::copy(text_of(&value), window, cx)),
+    )
+}
+
 /// The words of a value in a row: one line, cut.
 fn cell(bytes: &[u8]) -> SharedString {
     let text = text_of(&bytes[..bytes.len().min(400)]);
@@ -1196,59 +1695,84 @@ impl Render for KeyTab {
                     view.update(cx, |this, cx| this.go(to, window, cx));
                 })
         };
-        let toolbar =
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new("redis-key-refresh")
-                        .ghost()
-                        .xsmall()
-                        .label("Refresh")
-                        .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-                )
-                .child({
-                    let view = view.clone();
-                    Button::new("redis-key-copy")
-                        .ghost()
-                        .xsmall()
-                        .label("Copy")
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |menu, _, cx| {
-                            let tab = view.read(cx);
-                            let (text, json) = (tab.page_text(), tab.page_json());
-                            let commands = tab.page_commands();
-                            let why = tab.why_no_commands();
-                            menu.item(PopupMenuItem::new("Copy as text").on_click(
-                                move |_, window, cx| Self::copy(text.clone(), window, cx),
-                            ))
-                            .item(PopupMenuItem::new("Copy as JSON").on_click(
-                                move |_, window, cx| Self::copy(json.clone(), window, cx),
-                            ))
-                            .item(
+        let toolbar = h_flex()
+            .gap_1()
+            .child(
+                Button::new("redis-key-refresh")
+                    .ghost()
+                    .xsmall()
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child({
+                let view = view.clone();
+                Button::new("redis-key-copy")
+                    .ghost()
+                    .xsmall()
+                    .label("Copy")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let tab = view.read(cx);
+                        let (text, json) = (tab.page_text(), tab.page_json());
+                        let commands = tab.page_commands();
+                        let why = tab.why_no_commands();
+                        menu.item(
+                            PopupMenuItem::new("Copy as text").on_click(move |_, window, cx| {
+                                Self::copy(text.clone(), window, cx)
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Copy as JSON").on_click(move |_, window, cx| {
+                                Self::copy(json.clone(), window, cx)
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(SharedString::from(match &why {
+                                Some(why) => format!("Copy as redis-cli commands ({why})"),
+                                None => "Copy as redis-cli commands".to_string(),
+                            }))
+                            .disabled(commands.is_none())
+                            .on_click(move |_, window, cx| {
+                                if let Some(commands) = commands.clone() {
+                                    Self::copy(commands, window, cx)
+                                }
+                            }),
+                        )
+                    })
+            })
+            .child({
+                // The key's edits (D-173), each greyed with its reason
+                // where it cannot be done (a read-only connection).
+                let view = view.clone();
+                Button::new("redis-key-edit")
+                    .ghost()
+                    .xsmall()
+                    .label("Edit")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let tab = view.read(cx);
+                        let edits: Vec<(Edit, &str, Option<String>)> = (tab.edits().into_iter())
+                            .map(|(edit, label)| (edit, label, tab.why_not(edit, cx)))
+                            .collect();
+                        edits.into_iter().fold(menu, |menu, (edit, label, why)| {
+                            let view = view.clone();
+                            menu.item(
                                 PopupMenuItem::new(SharedString::from(match &why {
-                                    Some(why) => format!("Copy as redis-cli commands ({why})"),
-                                    None => "Copy as redis-cli commands".to_string(),
+                                    Some(why) => format!("{label} ({})", edit::short(why)),
+                                    None => label.to_string(),
                                 }))
-                                .disabled(commands.is_none())
+                                .disabled(why.is_some())
                                 .on_click(
                                     move |_, window, cx| {
-                                        if let Some(commands) = commands.clone() {
-                                            Self::copy(commands, window, cx)
-                                        }
+                                        view.update(cx, |this, cx| {
+                                            this.edit(edit, window, cx);
+                                        })
                                     },
                                 ),
                             )
                         })
-                })
-                .child(
-                    div()
-                        .id("redis-key-edit-later")
-                        .test_support()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Editing keys comes in a later version")
-                        .test_text("Editing keys comes in a later version"),
-                );
+                    })
+            });
         let head = v_flex()
             .gap_1()
             .child(
@@ -1370,7 +1894,19 @@ impl Render for KeyTab {
                         })),
                 )
             })
-            .child(div().text_xs().text_color(muted).child(BROWSE_ONLY))
+            .child({
+                let said = self
+                    .place()
+                    .read_only_reason(cx)
+                    .unwrap_or_else(|| edit::NO_UNDO.to_string());
+                div()
+                    .id("redis-key-edit-said")
+                    .test_support()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(SharedString::from(said.clone()))
+                    .test_text(said)
+            })
     }
 }
 
@@ -1534,16 +2070,23 @@ impl KeyTab {
                                                     .child(second),
                                             )
                                             // A double click shows the value whole.
-                                            .on_click(move |event, window, cx| {
-                                                if event.click_count() >= 2 {
-                                                    KeyTab::view_value(
-                                                        &view,
-                                                        first.to_string(),
-                                                        value.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
+                                            .on_click({
+                                                let (view, value) = (view.clone(), value.clone());
+                                                move |event, window, cx| {
+                                                    if event.click_count() >= 2 {
+                                                        KeyTab::view_value(
+                                                            &view,
+                                                            first.to_string(),
+                                                            value.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
                                                 }
+                                            })
+                                            // The row's edits and its copy.
+                                            .context_menu(move |menu, _, cx| {
+                                                row_menu(&view, index, value.clone(), menu, cx)
                                             })
                                     })
                                     .collect()

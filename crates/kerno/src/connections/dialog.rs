@@ -167,12 +167,9 @@ const ORACLE_TLS_FILES: &str = "A CA file (PEM) is added to the public authoriti
                                 Stop needs the ALTER SYSTEM privilege: without it only \
                                 disconnecting stops a statement.";
 
-/// What a Redis connection says under Read-only (D-164): R4's sentence, and
-/// what this preview is.
+/// What a Redis connection says under Read-only (D-173).
 pub const REDIS_READ_ONLY: &str = "Kerno refuses writes; for the server to refuse them too, \
-                                   connect as a user without write permission. This preview of \
-                                   Redis only browses: nothing in this version of Kerno writes to \
-                                   a Redis server, whatever this switch says.";
+                                   connect as a user without write permission.";
 
 /// What SQL Server's TLS tab says of the CA file (D-154).
 const SQL_SERVER_CA_FILE: &str = "For SQL Server the CA file holds one certificate (.pem, .crt \
@@ -1583,7 +1580,7 @@ impl ConnectionDialog {
                         cx.notify();
                     })),
             )
-            // What a browse-only preview means, said where read-only is.
+            // What read-only means for Redis, said where it is switched.
             .when(self.form.engine == Engine::Redis, |this| {
                 this.child(
                     div()

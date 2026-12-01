@@ -8285,3 +8285,118 @@ precisions are Microsoft's documentation of each type, PostgreSQL's and MySQL's 
   MariaDB → SQL Server → back, SQL Server → each engine → back and SQL Server → SQL Server, compared on a
   server value for value; the T-SQL schema script and the sync script run back and a second compare is empty.
   Each test was seen failing under a named mutation (K88 S5a's report).
+
+## D-173 — Redis and Valkey, part R4: writes behind the app's confirmation, and edits in the key tab (K90; 2026-12-01)
+
+The plan's R4 (M13 ▸ Redis ▸ Parts), wave 2 of "From preview to complete": D-164's forced read-only is lifted,
+behind asks; from here the promise is every engine's: a read-only connection never writes, a write shows its
+command and asks, production asks twice. Every fact below was asked of `kerno-redis` (Valkey 9.2.1) and
+`kerno-redis8` (Redis 8.12.0) by `ui_tests/redis.rs` and `kerno-redis`'s tests, in database 3 on `kerno_test:*`
+keys removed by the test that made them.
+
+- **The switch.** `Connections::connect` no longer forces `read_only` for a non-SQL engine: a Redis session is
+  read-only as the connection's saved switch says, as the SQL data tab reads it (a read-only environment starts
+  new connections read-only, as for SQL). On a read-only session nothing changed: the allow-list, Kerno's list of
+  writers (D-169) and `CLIENT NO-TOUCH on`. The dialog keeps R4's sentence alone ("Kerno refuses writes; for the
+  server to refuse them too, connect as a user without write permission"); "nothing in this version writes" is
+  gone. The status bar says "read-only" (no longer "read-only preview") and only when the switch is on. The
+  Preview tag stays (wave 5).
+- **The classifier on a read-write connection** (`CommandTable::classify`): a command of Kerno's list is never a
+  `Read`, whatever the table says (a table that flags `SET` `readonly @read` made it a read before); a listed
+  command whose first word changes the server rather than keys (`SERVER_WRITERS`: `ACL`, `CLIENT`, `CONFIG`,
+  `CLUSTER`, `FUNCTION`, `SCRIPT`, `MODULE`, `DEBUG`, `SAVE`, `BGSAVE`, `SHUTDOWN`, `REPLICAOF`, `FLUSHALL`,
+  `FLUSHDB`, `SWAPDB`, `MIGRATE`, `PUBLISH`, … every one also on the list, by test) is `Dangerous` with that
+  reason; `WATCH` and `UNWATCH` are connection-local (still refused on a read-only connection and on a shared
+  one). The driver's second lock (`kerno_redis::session::gate`): a `Write`, as a `Dangerous` command, is sent only
+  with `confirmed` (it used to run), so the app's door is not the only guard.
+- **One door, a token.** Reads keep their path (`Reader::run`, `run_many`, `scan`): judged on the read-only
+  table on every connection, so a view can never write, read-write connection or not (the browsing recorder test
+  now runs on a read-write connection). Anything else leaves only with a `redis::Yes`, a token whose fields and
+  making are private to a module of `redis/mod.rs`; `redis::ask` is its one maker, inside `sql_confirm`'s run
+  callback, which runs after the last click (production's second). It holds the exact argument lists it was
+  shown for and is spent by `Reader::write`, `ConsoleDoor::write` or `ConsoleDoor::transaction`, which ask the
+  gate again first (a yes never passes a refusal: a read-only connection sends no write whatever was asked).
+  `ask` shows each command as `cli_line` and refuses to ask when the line does not read back (`cli_split`) as the
+  bytes it stands for, so what is shown is what is sent; the one exception is a password, shown masked
+  (`mask_secrets`), checked as its masked bytes. The door test also fails when a file outside `redis/mod.rs` holds
+  `Yes {` (seen failing with a comment holding it in `console.rs`).
+- **The ask.** Every write asks, on every environment: SQL's data edits always do
+  (`EnvironmentRules::confirm_edits`: Kerno asks "whatever the value", CLAUDE.md §1), so a plain single-key write
+  on a local connection asks too; the console follows the same rule rather than the query tab's (which runs a
+  local `UPDATE` unasked): a Redis line has no transaction to roll back. `writes: true` for a write (production
+  twice); a read the server counts as dangerous (`KEYS`, `SORT_RO`) and a read-only script on a read-only
+  connection ask once, as reads. The console's ask says the server's own summary of the command (`COMMAND DOCS`)
+  and why it asks; `RENAME` reads `EXISTS` on the new name first and says when it replaces a key (a failed read
+  refuses the line).
+- **The console writes.** Each line that writes asks on its own; a no ends the run (D-171's rule). One ask lists
+  several commands only for a transaction: `MULTI` opens it in the tab (the status bar says "transaction open"),
+  each line after it is checked by the door and kept, nothing sent; `EXEC` asks once with `MULTI`, the queued
+  commands and `EXEC`, then sends them in one round trip (`Console::transaction`, new) on the console's
+  connection; `DISCARD` drops them; a refused line discards them (as the server's `EXECABORT`). `WATCH` is sent at
+  once; the driver remembers the connection it went on and refuses a transaction on another one (the connection
+  was lost and reopened: the watch went with it). Closing the tab, its connection or Kerno with a transaction
+  open asks (`Loss::Queued`, always asked, "Discard and close") and discards it; changing the tab's database
+  discards it too. `BLPOP` and the other pops ask and are stopped as any blocked command (`CLIENT UNBLOCK`).
+- **Edits in the key tab** (`redis/edit.rs`, new; `key_tab.rs`). An **Edit** menu in the tab's toolbar and a
+  right-click menu on each row; each edit is one command from a small form (`EditForm`: names text or hex, values
+  text, hex or JSON checked; a value that is not UTF-8 opens as hex and is sent as the bytes typed, never
+  re-encoded), whose box shows the command; Review opens the ask. String: the whole value (`SET … KEEPTTL`), only
+  when the whole string is on the page (up to 64 KiB). Hash: `HSETNX` (a field that exists: nothing written, said),
+  `HSET`, `HDEL`. List: `LPUSH`/`RPUSH`, `LSET` at the row's index; **removal by position is not offered**, said
+  why (no Redis command; `LSET` then `LREM` would be two commands, and the `MULTI` variant would remove a different
+  item if the list changed meanwhile). Set: `SADD`, `SREM`. Sorted set: `ZADD NX`, `ZADD XX`, `ZREM`. Stream:
+  `XADD` (fields typed `field=value`, text only), `XDEL`. JSON on Redis 8: `JSON.SET key $`. Every key: rename
+  (`RENAMENX`; a 0 reply opens a second ask, `RENAME`, which replaces the other key), expiry (`EXPIRE` seconds,
+  `EXPIREAT` a UTC date, `PERSIST`), duplicate (`COPY`, 0 said), delete (`UNLINK`). Where another client's change
+  could be replaced (a hash field, a list index) the ask says the value Kerno read. After a write the tab reads the
+  key again (a renamed key's tab follows it); a change to the key itself refreshes the tree's database too.
+- **Edits in the tree.** A key's menu: Rename…, Set or remove the expiry…, Duplicate…, Delete (F2 and Delete do
+  them); a database's **New key…** and a group's **New key here…** (the prefix filled in): a key of any type with
+  its first value; Review reads `EXISTS` and refuses a taken name before any ask (a string's `SET … NX` and JSON's
+  `NX` hold even if another client takes the name in between; the other types' first commands would add to an
+  existing key of the same type: a race said here, not closed). A tree edit tells the open key tabs of its database
+  to read again (`NavigatorEvent::RedisChanged`).
+- **Refusals in words.** On a read-only connection every edit entry is greyed with its reason's first clause
+  ("“name” is a read-only connection"), the tab's footer says the whole sentence and how to write, and a call
+  past the menu is refused before any form. A user the server refuses (`kerno_readonly` on a read-write
+  connection) gets its `NOPERM` in plain words, as the console says it.
+- **Proof.** UI tests on both servers: `a_console_write_asks_then_sends_what_it_showed` (line shown, nothing
+  before the yes, a no sends nothing, a binary key and value, `RENAME` over a taken key said, production twice
+  with the key unchanged after the first click, `NOPERM` in words), `multi_and_exec_run_in_the_console`,
+  `a_blocking_pop_is_stopped`, `each_edit_of_each_type_sends_the_command_it_shows` (each type's edits, the
+  recorder against the line read back, the server's typed read, `KEEPTTL`'s TTL kept, `RENAMENX` then the second
+  ask), `the_odd_key_is_edited_renamed_and_deleted_by_its_bytes`,
+  `edits_are_refused_on_read_only_and_asked_twice_on_production`, `a_new_key_of_each_type_is_made_from_the_tree`;
+  unit tests `redis::edit::tests` (every plan read back as its bytes, the odd key and every byte; hex, dates,
+  menu reasons); the core's lying-table test now asks on read-write; `lying_table.rs` has a read-write session
+  whose listener receives no writer before a yes; the driver's `a_dangerous_command_runs_only_once_the_user_said_yes`
+  checks a plain `SET`. Mutations seen failing: the door's read-write gate letting a `Write` run (no dialog);
+  the confirmation not told it writes (production asked once); a console line after `MULTI` not queued (it asked
+  and was sent); Stop not knowing a blocking command (the pop never released); a known writer read as a read on
+  read-write (the lying table's `SET` reached the listener, classify tests); the driver sending a write without
+  `confirmed` (`SET` sent); `why_not` ignoring the switch (the form opened on a read-only connection); hex read as
+  text (`"01 fe ff"` sent); the `EXISTS` check skipped (a taken name asked); `SET` without `KEEPTTL` and rename sent
+  as `RENAME` (the shown line differed); a `Yes {` outside the door (the door test).
+- **A yes that no longer holds** (after the coordinator's review): the connection made read-only, closed or
+  opened again while a write's dialog is open refuses the write at the yes, in words (`edit::changed_since`, in
+  `ask_and_write` and the console's two asks). Without it the write still failed (the old session was closed),
+  but as a lost connection; seen failing that way. A console's open transaction is asked about when the tab
+  closes whatever the close setting, when its connection is left and when Kerno quits
+  (`tabs::tests::a_console_s_open_transaction_is_always_asked_about`, seen failing with the close filter as it
+  was); `KEYS` is refused on a read-write production connection too (in the console write test).
+- **The write-side sweep** the review asked for is `read_sweep` itself: it runs every command a READ-ONLY
+  connection's classifier lets run, through a read-only console as `kerno`, and checks nothing changed; unchanged
+  by R4 (Valkey 85 of 95 reads ran, Redis 8 135, as before), so no second sweep was added.
+- **Choices the owner could undo.** Every write asks, the console's too, on a local connection (SQL's query tab
+  does not); a line per ask, a transaction one ask; `MULTI` kept in Kerno until the confirmed `EXEC` rather than
+  sent at once (queue-time errors such as a wrong number of arguments come back as `EXECABORT` at `EXEC`); no
+  removal of a list item by position; stream fields typed as text in the form; a new key's name checked by a read
+  before the ask (a race for non-string types); the read-write explanation of a dangerous read keeps the read-only
+  wording; refusal reasons on a read-only connection end with how to write.
+- **Not done.** No administration (R5). A string larger than one page is edited in the console only. Hash field
+  TTLs are not edited. A tree edit's refresh reads the database's first page again (the pages read before are
+  dropped). The pass by hand in the real window (wave 4) was not made.
+- **Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
+  `kerno-core` 885 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14, twice, both
+  servers required; the app's whole test binary 1,145/1,145 (the Redis module 53 with its unit tests; the
+  confirmation, query-tab, data-tab, tabs and toolbar tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.

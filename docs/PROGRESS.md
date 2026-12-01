@@ -2746,3 +2746,23 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   Headless captures light and dark: `docs/screenshots/final/m14-mssql-*`.
 - Not built: a copy between SQL Server and SQLite (SQLite has no mapping to any engine yet). Found, not fixed:
   on a connection that asks first, the one-statement check refuses the schema script's `CREATE VIEW`.
+
+## 2026-12-01 — K90 R4: Redis and Valkey write, each write asked first (D-173)
+
+- The forced read-only of the preview is gone: a Redis session is read-only as its switch says. Reads keep their
+  path, judged on the read-only table on every connection; a write leaves only with `redis::Yes`, the token that
+  `redis::ask` makes inside the confirmation for the exact commands it showed (read back as their bytes), and the
+  driver refuses a write without the yes too. On read-write a command of Kerno's list is never a read; what
+  changes the server asks with its own reason.
+- The console asks per write line (the server's summary, why, `RENAME` over a taken key said, production twice);
+  `MULTI` is kept in the tab until `EXEC` is confirmed, then `MULTI`, the queue and `EXEC` go in one round trip;
+  `WATCH` is held to its connection; closing with a transaction open asks and discards; `BLPOP` asks and is stopped.
+- The key tab's Edit menu and row menus edit every type with one command each from a small form (text, hex or
+  JSON), and the tree's key menu renames, sets the expiry, duplicates and deletes; New key of each type from a
+  database or a group. On a read-only connection every entry is greyed with its reason.
+- 7 new UI tests on both servers, 2 app unit tests, the classifier's, driver's and lying table's tests widened to
+  read-write, each seen failing under a named mutation (D-173); captures `docs/screenshots/final/m14-redis-edit-*`
+  light and dark, looked at: a greyed entry's reason ran off the menu and said read-only twice (fixed).
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 885; `kerno-redis` 8 + 1 + 1 + 14,
+  twice; the app's whole test binary 1,145/1,145 (the Redis module 53 with its unit tests; the confirmation,
+  query-tab, data-tab, tabs and toolbar tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.

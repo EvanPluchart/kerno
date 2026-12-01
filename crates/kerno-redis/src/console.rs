@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use kerno_core::keyvalue::{CommandClass, CommandTable, Console, RespValue, StopOutcome};
 use kerno_core::{Error, Result};
 
-use crate::connect::{self, Link, Setup, Target};
+use crate::connect::{self, Link, Setup, Target, command_error, db_error};
 use crate::session::{gate, send};
+use crate::value::resp;
 
 /// What the console's connection is running, for Stop.
 #[derive(Clone)]
@@ -50,6 +51,9 @@ pub struct RedisConsole {
     /// Database 0 of the same user, for Stop; opened with the console.
     side: tokio::sync::Mutex<Option<Link>>,
     running: Mutex<Option<Running>>,
+    /// The connection a `WATCH` was sent on, until `EXEC` or `UNWATCH`: a
+    /// transaction refuses to run on another one (the watch is gone).
+    watched: Mutex<Option<Weak<Link>>>,
     /// One command at a time.
     turn: tokio::sync::Mutex<()>,
     runs: AtomicU64,
@@ -76,6 +80,7 @@ impl RedisConsole {
             link: Mutex::new(Some(Arc::new(link))),
             side: tokio::sync::Mutex::new(side),
             running: Mutex::new(None),
+            watched: Mutex::new(None),
             turn: tokio::sync::Mutex::new(()),
             runs: AtomicU64::new(0),
         })
@@ -146,42 +151,66 @@ impl Console for RedisConsole {
     async fn run(&self, args: &[Vec<u8>], confirmed: bool) -> Result<RespValue> {
         gate(&self.table, args, self.read_only, confirmed)?;
         let Ok(_turn) = self.turn.try_lock() else {
-            return Err(Error::Unsupported(
-                "the console runs one command at a time: stop the one running first".into(),
-            ));
+            return Err(Error::Unsupported(BUSY.into()));
         };
-        let current = self.link.lock().expect("console lock").clone();
-        let link = match current {
-            Some(link) if !link.is_gone() => link,
-            _ => {
-                let link = Arc::new(Self::connect(&self.target, self.read_only, self.db).await?);
-                *self.link.lock().expect("console lock") = Some(link.clone());
-                link
-            }
-        };
-        let running = Running {
-            seq: self.runs.fetch_add(1, Ordering::SeqCst),
-            kind: self.kind(args),
-            id: link.id,
-            link: Arc::downgrade(&link),
-        };
-        *self.running.lock().expect("console lock") = Some(running);
-        let mut con = link.con.clone();
-        // The link itself is dropped here, so that a Stop that closes the
-        // connection closes it for good.
-        drop(link);
+        let link = self.current_link().await?;
+        let watch = Arc::downgrade(&link);
+        let mut con = self.start(args, link);
         let reply = send(&mut con, args).await;
-        let stopped = self.link.lock().expect("console lock").is_none();
-        *self.running.lock().expect("console lock") = None;
-        match reply {
-            // `CLIENT UNBLOCK … ERROR`: released by Stop. What a command took
-            // before it was released comes back as its reply instead.
-            Err(Error::Db(error)) if error.code.as_deref() == Some("UNBLOCKED") => {
-                Err(Error::Cancelled)
+        if reply.is_ok() {
+            let mut watched = self.watched.lock().expect("console lock");
+            match args.first().map(|word| word.to_ascii_lowercase()) {
+                Some(word) if word == b"watch" => *watched = Some(watch),
+                Some(word) if word == b"unwatch" => *watched = None,
+                _ => {}
             }
-            Err(_) if stopped => Err(Error::Cancelled),
-            reply => reply,
         }
+        self.finish(reply)
+    }
+
+    async fn transaction(&self, commands: &[Vec<Vec<u8>>], confirmed: bool) -> Result<RespValue> {
+        let words = |word: &[u8]| vec![word.to_vec()];
+        let all: Vec<Vec<Vec<u8>>> = std::iter::once(words(b"MULTI"))
+            .chain(commands.iter().cloned())
+            .chain(std::iter::once(words(b"EXEC")))
+            .collect();
+        for args in &all {
+            gate(&self.table, args, self.read_only, confirmed)?;
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::Unsupported(BUSY.into()));
+        };
+        let link = self.current_link().await?;
+        // EXEC ends the watch, run or not.
+        let watched = self.watched.lock().expect("console lock").take();
+        if watched.is_some_and(|watched| !Weak::ptr_eq(&watched, &Arc::downgrade(&link))) {
+            return Err(Error::Unsupported(
+                "the console's connection was lost after WATCH, and its watch with it: nothing \
+                 was sent. Run WATCH again, then the transaction."
+                    .into(),
+            ));
+        }
+        let mut pipe = redis::pipe();
+        for args in &all {
+            let mut cmd = redis::Cmd::new();
+            for arg in args {
+                cmd.arg(arg.as_slice());
+            }
+            pipe.add_command(cmd);
+        }
+        let mut con = self.start(&all[0], link);
+        let replies = con
+            .send_packed_commands(&pipe, 0, all.len())
+            .await
+            .map_err(|error| command_error(&error));
+        let reply = replies.and_then(|replies| match replies.into_iter().last() {
+            Some(redis::Value::ServerError(error)) => {
+                Err(db_error(error.code(), error.details().unwrap_or_default()).into())
+            }
+            Some(value) => Ok(resp(value)),
+            None => Err(Error::Protocol("no reply to EXEC".into())),
+        });
+        self.finish(reply)
     }
 
     fn is_running(&self) -> bool {
@@ -231,7 +260,53 @@ impl Console for RedisConsole {
 /// How long Stop asks again while the server has not seen the command yet.
 const LATE_START_WAIT: Duration = Duration::from_secs(1);
 
+/// What a second command says while one runs.
+const BUSY: &str = "the console runs one command at a time: stop the one running first";
+
 impl RedisConsole {
+    /// The console's connection, opened again when a Stop closed it or the
+    /// server dropped it.
+    async fn current_link(&self) -> Result<Arc<Link>> {
+        let current = self.link.lock().expect("console lock").clone();
+        Ok(match current {
+            Some(link) if !link.is_gone() => link,
+            _ => {
+                let link = Arc::new(Self::connect(&self.target, self.read_only, self.db).await?);
+                *self.link.lock().expect("console lock") = Some(link.clone());
+                link
+            }
+        })
+    }
+
+    /// Marks `args` as running on `link`, for Stop, and gives the handle to
+    /// send on. The link itself is dropped here, so that a Stop that closes
+    /// the connection closes it for good.
+    fn start(&self, args: &[Vec<u8>], link: Arc<Link>) -> redis::aio::MultiplexedConnection {
+        let running = Running {
+            seq: self.runs.fetch_add(1, Ordering::SeqCst),
+            kind: self.kind(args),
+            id: link.id,
+            link: Arc::downgrade(&link),
+        };
+        *self.running.lock().expect("console lock") = Some(running);
+        link.con.clone()
+    }
+
+    /// The reply of what [`Self::start`] marked, as Stop left it.
+    fn finish(&self, reply: Result<RespValue>) -> Result<RespValue> {
+        let stopped = self.link.lock().expect("console lock").is_none();
+        *self.running.lock().expect("console lock") = None;
+        match reply {
+            // `CLIENT UNBLOCK … ERROR`: released by Stop. What a command took
+            // before it was released comes back as its reply instead.
+            Err(Error::Db(error)) if error.code.as_deref() == Some("UNBLOCKED") => {
+                Err(Error::Cancelled)
+            }
+            Err(_) if stopped => Err(Error::Cancelled),
+            reply => reply,
+        }
+    }
+
     fn still_running(&self, seq: u64) -> bool {
         self.running
             .lock()

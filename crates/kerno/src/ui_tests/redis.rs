@@ -6,6 +6,7 @@
 //! `SKIPPED` line. Scratch keys are named `kerno_test:*`, in database 3, and
 //! removed by the test that made them, also when it fails.
 
+use kerno_core::TxState;
 use kerno_core::config::{TlsConfig, TlsMode};
 use kerno_core::keyvalue::{CommandClass, KeyKind, RespValue, cli_split};
 use kerno_core::testing::{
@@ -15,13 +16,18 @@ use kerno_core::testing::{
 use super::tool_wizards::paints;
 use super::*;
 use crate::navigator::view::Navigator;
+use crate::redis::READ_ONLY;
 use crate::redis::key_tab::{Body, KeyTab, Move, State};
 use crate::redis::tree::{KeyFilter, RedisTree};
 
-/// The Redis connection of `target` as `user`, on database 0.
+/// The Redis connection of `target` as `user`, on database 0, read-only:
+/// the tests of R2 and R3 ran on sessions forced read-only and keep their
+/// promise so (D-173 lifted the forced flag); [`writable`] makes one that
+/// writes.
 fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
     ConnectionConfig {
         name: target.name.into(),
+        read_only: true,
         host: "127.0.0.1".into(),
         port: target.params.port,
         user: user.into(),
@@ -61,6 +67,14 @@ fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: 
         with_tree(app, cx, |tree| !tree.databases().is_empty())
     });
     app
+}
+
+/// `config` with Read-only off.
+fn writable(config: ConnectionConfig) -> ConnectionConfig {
+    ConnectionConfig {
+        read_only: false,
+        ..config
+    }
 }
 
 fn id_of(app: &Fixture, cx: &mut TestAppContext) -> String {
@@ -257,7 +271,7 @@ fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
                 "Redis 8.12.0"
             };
             let status = app.status_bar(cx);
-            for said in ["db0", server, "read-only preview"] {
+            for said in ["db0", server, "read-only"] {
                 assert!(status.contains(&said.to_string()), "{name}: {status:?}");
             }
             drop(tab);
@@ -826,11 +840,15 @@ fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
 /// Refused").
 #[gpui_kit::test]
 fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
-    let _servers = shared();
+    // Alone: the recorder is the process's, and other tests write.
+    let _servers = alone();
     use crate::redis::record::{self, Sent};
     for target in testing::redis_targets() {
         let name = target.name;
-        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let before = record::all().len();
+        // A read-write connection (D-173): browsing still sends only reads.
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
         wait_scan(&app, cx, 0, name);
         on_navigator(&app, cx, |navigator, id, _, cx| {
             navigator.redis_load_more(id, 0, cx)
@@ -854,6 +872,8 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
             b"kerno:hll:visitors",
             b"kerno:json:user",
             b"kerno:vset:items",
+            b"kerno:bloom:seen",
+            b"kerno:ts:temperature",
         ] {
             let tab = open_key(&app, cx, 0, key);
             for to in [Move::Next, Move::Last, Move::Previous, Move::First] {
@@ -886,7 +906,7 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
             .join()
             .unwrap()
         };
-        let sent = record::all();
+        let sent = record::all().split_off(before);
         assert!(sent.len() > 50, "{name}: {} sent", sent.len());
         // Kerno's list of known writers never blocks a view (D-169): each
         // command the views send is still sent, and none is on the list.
@@ -922,14 +942,22 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                             .zip(&line)
                             .all(|(a, w)| a.eq_ignore_ascii_case(w))
                 }
-                Sent::Admin(..) | Sent::Confirmed(..) => false,
+                Sent::Admin(..) | Sent::Confirmed(..) | Sent::Written(..) => false,
             });
             assert!(reached, "{name}: no {view:?} was sent");
         }
         for sent in sent {
             match sent {
-                Sent::Command(to, _) | Sent::Confirmed(to, _) | Sent::Admin(to, _)
+                Sent::Command(to, _)
+                | Sent::Confirmed(to, _)
+                | Sent::Written(to, _)
+                | Sent::Admin(to, _)
                     if to != server => {}
+                // Browsing never writes.
+                Sent::Written(_, args) => panic!(
+                    "{name}: {} was written",
+                    kerno_core::keyvalue::cli_line(&args)
+                ),
                 Sent::Command(_, args) => {
                     let class = table.classify(&args, true);
                     assert!(
@@ -1136,8 +1164,10 @@ fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
         app.type_text(cx, &url);
         app.click(cx, "conn-url-apply");
         assert!(app.has(cx, "conn-redis-read-only"), "{name}");
+        // R4's sentence alone: the preview's "nothing writes" is gone (D-173).
         assert!(
-            paints(&app, cx, "nothing in this version of Kerno writes"),
+            paints(&app, cx, "connect as a user without write permission")
+                && !paints(&app, cx, "nothing in this version of Kerno writes"),
             "{name}"
         );
         app.click_label(cx, "SSL / TLS");
@@ -1356,9 +1386,7 @@ fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-use crate::redis::console::{
-    ConsoleTab, CopyAs, NO_KEYS_ON_PRODUCTION, NOT_OPEN, Outcome, READS_ONLY,
-};
+use crate::redis::console::{ConsoleTab, CopyAs, NO_KEYS_ON_PRODUCTION, NOT_OPEN, Outcome};
 
 /// A console on database `db` of the first connection.
 fn open_console(app: &Fixture, cx: &mut TestAppContext, db: u32) -> Entity<ConsoleTab> {
@@ -1413,7 +1441,7 @@ fn tree_of(cx: &mut TestAppContext, tab: &Entity<ConsoleTab>, index: usize) -> V
 fn sent_with(server: &str, needle: &[u8]) -> bool {
     use crate::redis::record::{self, Sent};
     record::all().iter().any(|sent| match sent {
-        Sent::Command(to, args) | Sent::Confirmed(to, args) => {
+        Sent::Command(to, args) | Sent::Confirmed(to, args) | Sent::Written(to, args) => {
             to == server
                 && args
                     .iter()
@@ -1485,7 +1513,7 @@ fn a_console_opens_from_each_entry_point(cx: &mut TestAppContext) {
             "kerno-redis" => "Valkey 9.2.1",
             _ => "Redis 8.12.0",
         };
-        for said in ["db0", server, "read-only preview"] {
+        for said in ["db0", server, "read-only"] {
             assert!(status.contains(&said.to_string()), "{name}: {status:?}");
         }
         // Each runs on the database it names.
@@ -1654,7 +1682,7 @@ fn a_write_is_refused_in_words_and_never_sent(cx: &mut TestAppContext) {
                     why.starts_with("Not sent: SET can change keys"),
                     "{name}: {why}"
                 );
-                assert!(why.ends_with(READS_ONLY), "{name}: {why}");
+                assert!(why.ends_with(READ_ONLY), "{name}: {why}");
             }
             other => panic!("{name}: {other:?}"),
         }
@@ -1696,8 +1724,8 @@ fn a_write_is_refused_in_words_and_never_sent(cx: &mut TestAppContext) {
             Outcome::Refused(why) => why.clone(),
             other => panic!("{other:?}"),
         };
-        assert!(!said(1).ends_with(READS_ONLY), "{name}: {}", said(1));
-        assert!(said(refused.len()).ends_with(READS_ONLY), "{name}");
+        assert!(!said(1).ends_with(READ_ONLY), "{name}: {}", said(1));
+        assert!(said(refused.len()).ends_with(READ_ONLY), "{name}");
         // The password of the AUTH line is not shown.
         assert!(
             done[1].0.contains("***") && !done[1].0.contains("kerno_test_pw"),
@@ -2220,5 +2248,1029 @@ fn the_keyboard_runs_a_line_the_selection_and_all(cx: &mut TestAppContext) {
         app.press(cx, &["secondary-shift-enter"]);
         wait_run(&app, cx, &tab, name);
         assert_eq!(lines(cx).len(), 5, "{name}: all");
+    }
+}
+
+// Writes (K90 part R4, D-173) ----------------------------------------------------------
+
+/// Every write `Written` to `server` whose arguments hold `needle`.
+fn written_with(server: &str, needle: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    use crate::redis::record::{self, Sent};
+    record::all()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Written(to, args)
+                if to == server
+                    && args
+                        .iter()
+                        .any(|arg| arg.windows(needle.len()).any(|w| w == needle)) =>
+            {
+                Some(args)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `key` of the scratch database exists, asked past the app.
+fn exists(target: &RedisTarget, key: &[u8]) -> bool {
+    on_redis(target, REDIS_SCRATCH_DB, vec![vec![b"EXISTS", key]]) == [RespValue::Int(1)]
+}
+
+/// The plan's R4: on a read-write connection a line that writes asks
+/// first, with the line as it will be sent (read back as the same bytes),
+/// what the server says the command does, and nothing is sent before the
+/// yes; a no sends nothing; `RENAME` over a key that exists says it
+/// replaces it; production asks twice, nothing sent after the first click;
+/// `kerno_readonly` gets the server's `NOPERM` in plain words; `KEYS` on a
+/// read-write production connection is refused before any write ask; a
+/// connection made read-only while the ask is open sends nothing at the
+/// yes. Seen failing: the door's read-write gate letting a `Write` run (no
+/// dialog: "asked"), and the confirmation not told it writes (production
+/// not said, one click).
+#[gpui_kit::test]
+fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let (a, b, binary): (&'static [u8], &'static [u8], &'static [u8]) = (
+            b"kerno_test:console:write:a",
+            b"kerno_test:console:write:b",
+            b"kerno_test:console:write:\xff bin",
+        );
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![a, b, binary],
+        };
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:a hello"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        assert!(
+            paints(&app, cx, "SET kerno_test:console:write:a hello"),
+            "{name}: the line shown"
+        );
+        assert!(!exists(&target, a), "{name}: nothing before the yes");
+        assert!(written_with(server, a).is_empty(), "{name}");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab)[0].1,
+            Outcome::Reply(RespValue::Okay),
+            "{name}"
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(got, [RespValue::Bulk(b"hello".to_vec())], "{name}");
+        assert_eq!(
+            written_with(server, a),
+            [cli_split("SET kerno_test:console:write:a hello").unwrap()],
+            "{name}: sent as shown"
+        );
+        // A binary key and value: shown quoted, sent as their bytes.
+        let line = "SET \"kerno_test:console:write:\\xff bin\" \"\\x00\\xfe\"";
+        start_lines(&app, cx, &tab, &[line]);
+        assert!(paints(&app, cx, line), "{name}: {line}");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", binary]]);
+        assert_eq!(got, [RespValue::Bulk(b"\x00\xfe".to_vec())], "{name}");
+        // A no: nothing sent, the run ends.
+        start_lines(&app, cx, &tab, &["DEL kerno_test:console:write:a", "PING"]);
+        app.click(cx, "sql-cancel");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Declined,
+            "{name}"
+        );
+        assert!(exists(&target, a), "{name}: declined, still there");
+        // RENAME over a key that exists says so.
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"SET", b, b"taken"]]);
+        start_lines(
+            &app,
+            cx,
+            &tab,
+            &["RENAME kerno_test:console:write:a kerno_test:console:write:b"],
+        );
+        app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+        assert!(
+            paints(&app, cx, "RENAME replaces it"),
+            "{name}: the taken name said"
+        );
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", b]]);
+        assert_eq!(got, [RespValue::Bulk(b"hello".to_vec())], "{name}");
+        // Made read-only while the ask is open: the yes sends nothing.
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:b stale"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}");
+        let id = id_of(&app, cx);
+        app.step(cx, |_, cx| {
+            app.connections.update(cx, |connections, cx| {
+                connections.set_read_only(&id, true, cx)
+            })
+        });
+        app.wait_until(cx, "the connection again", |app, cx| {
+            matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("read-only")),
+            "{name}: {:?}",
+            outcomes(cx, &tab).last()
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", b]]);
+        assert_eq!(
+            got,
+            [RespValue::Bulk(b"hello".to_vec())],
+            "{name}: not written"
+        );
+        assert!(written_with(server, b"stale").is_empty(), "{name}");
+
+        // Production: its run's ask, then the write asked twice, nothing
+        // sent before the last click.
+        let production = ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..writable(redis_config(&target, "kerno"))
+        };
+        let app = connected_redis(cx, production, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(
+            &app,
+            cx,
+            &tab,
+            &["SET kerno_test:console:write:a production"],
+        );
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-production"), "{name}: production said");
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked a second time");
+        assert!(!exists(&target, a), "{name}: nothing after the first click");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(got, [RespValue::Bulk(b"production".to_vec())], "{name}");
+        // KEYS on a read-write production connection: refused, no write ask.
+        start_lines(&app, cx, &tab, &["KEYS kerno_test:*"]);
+        app.click(cx, "sql-confirm");
+        assert!(!app.has(cx, "sql-confirm"), "{name}: no ask for KEYS");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Refused(format!("Not sent: {NO_KEYS_ON_PRODUCTION}")),
+            "{name}"
+        );
+
+        // A user the server allows no write: its NOPERM, in plain words.
+        let config = writable(redis_config(&target, REDIS_READONLY_USER));
+        let app = connected_redis(cx, config, REDIS_READONLY_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:a nope"]);
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        match &outcomes(cx, &tab)[0].1 {
+            Outcome::Failed { message, reading } => {
+                assert!(
+                    message.contains("NOPERM") || message.contains("permission"),
+                    "{name}: {message}"
+                );
+                let reading = reading.clone().unwrap_or_default();
+                assert!(reading.contains("permission"), "{name}: {reading}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(
+            got,
+            [RespValue::Bulk(b"production".to_vec())],
+            "{name}: refused by the server"
+        );
+    }
+}
+
+/// The plan's R4: `MULTI` opens a transaction kept in the console (the
+/// status bar says so), each line after it is queued and nothing is sent;
+/// `EXEC` asks once with `MULTI`, the queued commands and `EXEC`, then
+/// runs them in one round trip; `DISCARD` drops them; a key `WATCH`ed and
+/// changed by another client makes `EXEC` run nothing; closing the tab with
+/// an open transaction asks and discards. Seen failing: the lines after
+/// `MULTI` not kept in the tab (the `SET` asked as a write and the run
+/// never ended).
+#[gpui_kit::test]
+fn multi_and_exec_run_in_the_console(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let (key, watched): (&'static [u8], &'static [u8]) =
+            (b"kerno_test:console:multi", b"kerno_test:console:watched");
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![key, watched],
+        };
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &[
+                "MULTI",
+                "SET kerno_test:console:multi 1",
+                "INCR kerno_test:console:multi",
+                "GET kerno_test:console:multi",
+            ],
+        );
+        assert!(
+            outcomes(cx, &tab)
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, Outcome::Queued(_))),
+            "{name}: {:?}",
+            outcomes(cx, &tab)
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), Some(3), "{name}");
+        assert!(!exists(&target, key), "{name}: nothing sent yet");
+        assert!(written_with(server, key).is_empty(), "{name}");
+        let status = cx.update(|cx| tab.read(cx).status(cx).transaction);
+        assert_eq!(status, TxState::Open, "{name}");
+        start_lines(&app, cx, &tab, &["EXEC"]);
+        for line in [
+            "MULTI",
+            "SET kerno_test:console:multi 1",
+            "INCR kerno_test:console:multi",
+            "EXEC",
+        ] {
+            assert!(paints(&app, cx, line), "{name}: {line} shown");
+        }
+        assert!(!exists(&target, key), "{name}: nothing before the yes");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let exec = outcomes(cx, &tab).last().unwrap().1.clone();
+        assert_eq!(
+            exec,
+            Outcome::Reply(RespValue::Array(vec![
+                RespValue::Okay,
+                RespValue::Int(2),
+                RespValue::Bulk(b"2".to_vec()),
+            ])),
+            "{name}"
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), None, "{name}");
+        // DISCARD: nothing sent.
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &["MULTI", "DEL kerno_test:console:multi", "DISCARD"],
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), None, "{name}");
+        assert!(exists(&target, key), "{name}: discarded, not deleted");
+        // WATCH, a change by another client: EXEC runs nothing (nil).
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &[
+                "WATCH kerno_test:console:watched",
+                "MULTI",
+                "SET kerno_test:console:multi 99",
+            ],
+        );
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"SET", watched, b"x"]]);
+        start_lines(&app, cx, &tab, &["EXEC"]);
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Reply(RespValue::Nil),
+            "{name}"
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", key]]);
+        assert_eq!(got, [RespValue::Bulk(b"2".to_vec())], "{name}: not run");
+        // EXEC without MULTI: refused here, nothing sent.
+        run_lines(&app, cx, &tab, &["EXEC"]);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("without MULTI")),
+            "{name}"
+        );
+        // Closing the tab with an open transaction asks, then discards.
+        run_lines(&app, cx, &tab, &["MULTI", "DEL kerno_test:console:multi"]);
+        app.press(cx, &["secondary-w"]);
+        assert!(app.shows_label(cx, "Discard and close"), "{name}");
+        app.click(cx, "ok");
+        assert_eq!(
+            cx.update(|cx| app.workspace.read(cx).redis_console_tabs().len()),
+            0,
+            "{name}"
+        );
+        assert!(exists(&target, key), "{name}: the queued DEL never sent");
+    }
+}
+
+/// The plan's R4 (moved from R3): `BLPOP` pops, so it asks on a read-write
+/// connection; once sent, Stop releases it (`CLIENT UNBLOCK`) and the
+/// console is usable after. Seen failing: the driver not counting the pop
+/// as blocking (Stop said it cannot stop it; the pop never ended).
+#[gpui_kit::test]
+fn a_blocking_pop_is_stopped(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["BLPOP kerno_test:console:never 0"]);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the pop blocks", |_, cx| {
+            cx.update(|cx| tab.read(cx).command_in_flight())
+        });
+        app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.stop(cx)));
+        wait_run(&app, cx, &tab, name);
+        app.wait_until(cx, "the Stop's answer", |_, cx| {
+            cx.update(|cx| tab.read(cx).blocks[0].stop.is_some())
+        });
+        let stop = cx.update(|cx| tab.read(cx).blocks[0].stop_text().unwrap());
+        assert!(
+            stop.contains("released before it returned anything"),
+            "{name}: {stop}"
+        );
+        run_lines(&app, cx, &tab, &["PING"]);
+        assert_eq!(
+            outcomes(cx, &tab)[1].1,
+            Outcome::Reply(RespValue::Simple("PONG".into())),
+            "{name}"
+        );
+    }
+}
+
+// The key tab's edits (K90 part R4, D-173) ---------------------------------------------
+
+use crate::redis::edit::{EditForm, Mode, NO_REMOVE_BY_INDEX};
+use crate::redis::key_tab::Edit;
+
+/// Starts `edit` in `tab`; its form, when it opens one.
+fn start_edit(
+    app: &Fixture,
+    cx: &mut TestAppContext,
+    tab: &Entity<KeyTab>,
+    edit: Edit,
+) -> Option<Entity<EditForm>> {
+    app.step(cx, |window, cx| {
+        tab.update(cx, |tab, cx| tab.edit(edit, window, cx))
+    })
+}
+
+/// Fills `form` (field, text), reviews it, and checks the confirmation
+/// shows `line`, the exact command; nothing is sent yet.
+fn review(
+    app: &Fixture,
+    cx: &mut TestAppContext,
+    form: Entity<EditForm>,
+    fill: &[(usize, &str)],
+    line: &str,
+) {
+    app.step(cx, |window, cx| {
+        form.update(cx, |form, cx| {
+            for (at, text) in fill {
+                form.set_text(*at, text, window, cx);
+            }
+        })
+    });
+    app.click(cx, "redis-edit-review");
+    assert!(app.has(cx, "sql-confirm"), "asked: {line}");
+    assert!(paints(app, cx, line), "shown: {line}");
+}
+
+/// Says yes, and waits until `done` holds on the server and the tab read
+/// itself again.
+fn yes_until(
+    app: &Fixture,
+    cx: &mut TestAppContext,
+    tab: &Entity<KeyTab>,
+    what: &str,
+    done: impl Fn() -> bool,
+) {
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, what, |_, _| done());
+    wait_key(app, cx, tab, what);
+}
+
+/// The row of the page whose first part is `first`.
+fn row_of(cx: &mut TestAppContext, tab: &Entity<KeyTab>, first: &[u8]) -> usize {
+    match body(cx, tab) {
+        Body::Pairs(pairs) => pairs.iter().position(|(a, _)| a == first),
+        Body::Items(items) => items.iter().position(|item| item == first),
+        Body::Entries { entries, .. } => entries.iter().position(|(id, _)| id.as_bytes() == first),
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("no row {}", first.escape_ascii()))
+}
+
+/// A command run past the app in the scratch database.
+fn on_scratch(target: &RedisTarget, words: &[&[u8]]) -> RespValue {
+    on_redis(target, REDIS_SCRATCH_DB, vec![words.to_vec()]).remove(0)
+}
+
+/// The last write the door sent to `server` with `key`: what the
+/// confirmation allowed.
+fn last_written(server: &str, key: &[u8]) -> Vec<Vec<u8>> {
+    written_with(server, key).pop().expect("a write")
+}
+
+/// The plan's R4, every type: each edit sends exactly the command its
+/// confirmation shows (the recorder, against the line read back) and the
+/// server holds the new value (the typed read). Strings keep their TTL
+/// (`KEEPTTL`); a list is not offered removal by position, said why; the
+/// TTL set in seconds and removed; a key renamed with `RENAMENX`, over a
+/// taken name only after a second ask (`RENAME`); duplicated (`COPY`) and
+/// deleted (`UNLINK`); on Redis 8 a JSON document replaced. Seen failing:
+/// `set_string` without `KEEPTTL`, and the rename sent as `RENAME` at once
+/// (each time the confirmation's line was not the one expected).
+#[gpui_kit::test]
+fn each_edit_of_each_type_sends_the_command_it_shows(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let keys: [&'static [u8]; 10] = [
+            b"kerno_test:edit:string",
+            b"kerno_test:edit:hash",
+            b"kerno_test:edit:hash2",
+            b"kerno_test:edit:list",
+            b"kerno_test:edit:set",
+            b"kerno_test:edit:set:copy",
+            b"kerno_test:edit:zset",
+            b"kerno_test:edit:stream",
+            b"kerno_test:edit:json",
+            b"kerno_test:edit:taken",
+        ];
+        let _scratch = Scratch {
+            target: &target,
+            names: keys.to_vec(),
+        };
+        on_scratch(&target, &[b"SET", keys[0], b"hello", b"EX", b"600"]);
+        on_scratch(&target, &[b"HSET", keys[1], b"a", b"1", b"b", b"\xff"]);
+        on_scratch(&target, &[b"RPUSH", keys[3], b"x", b"y", b"z"]);
+        on_scratch(&target, &[b"SADD", keys[4], b"m1", b"m2"]);
+        on_scratch(&target, &[b"ZADD", keys[6], b"1", b"p", b"2", b"q"]);
+        on_scratch(&target, &[b"XADD", keys[7], b"1-0", b"f", b"v"]);
+        on_scratch(&target, &[b"SET", keys[9], b"taken"]);
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+
+        // A string, whole: its TTL kept.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[0]);
+        let form = start_edit(&app, cx, &tab, Edit::Value).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "world")],
+            "SET kerno_test:edit:string world KEEPTTL",
+        );
+        assert_eq!(
+            on_scratch(&target, &[b"GET", keys[0]]),
+            RespValue::Bulk(b"hello".to_vec()),
+            "{name}: nothing before the yes"
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"GET", keys[0]]) == RespValue::Bulk(b"world".to_vec())
+        });
+        assert!(
+            matches!(on_scratch(&target, &[b"PTTL", keys[0]]), RespValue::Int(ms) if ms > 0),
+            "{name}: the TTL kept"
+        );
+        assert_eq!(
+            last_written(server, keys[0]),
+            cli_split("SET kerno_test:edit:string world KEEPTTL").unwrap(),
+            "{name}"
+        );
+        // Its expiry: in seconds, then removed.
+        let form = start_edit(&app, cx, &tab, Edit::Ttl).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(1, "100")],
+            "EXPIRE kerno_test:edit:string 100",
+        );
+        yes_until(
+            &app,
+            cx,
+            &tab,
+            name,
+            || matches!(on_scratch(&target, &[b"TTL", keys[0]]), RespValue::Int(s) if s > 90 && s <= 100),
+        );
+        let form = start_edit(&app, cx, &tab, Edit::Ttl).expect("a form");
+        app.step(cx, |_, cx| {
+            form.update(cx, |form, cx| form.choose(0, 2, cx))
+        });
+        review(&app, cx, form, &[], "PERSIST kerno_test:edit:string");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"TTL", keys[0]]) == RespValue::Int(-1)
+        });
+
+        // A hash: a field added, one changed, one removed.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[1]);
+        let form = start_edit(&app, cx, &tab, Edit::Add).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "c"), (1, "3")],
+            "HSETNX kerno_test:edit:hash c 3",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"HGET", keys[1], b"c"]) == RespValue::Bulk(b"3".to_vec())
+        });
+        let row = row_of(cx, &tab, b"a");
+        let form = start_edit(&app, cx, &tab, Edit::Change(row)).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "10")],
+            "HSET kerno_test:edit:hash a 10",
+        );
+        assert!(
+            paints(&app, cx, "Kerno read “1” there"),
+            "{name}: the value read"
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"HGET", keys[1], b"a"]) == RespValue::Bulk(b"10".to_vec())
+        });
+        let row = row_of(cx, &tab, b"b");
+        assert!(start_edit(&app, cx, &tab, Edit::Remove(row)).is_none());
+        assert!(paints(&app, cx, "HDEL kerno_test:edit:hash b"), "{name}");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"HEXISTS", keys[1], b"b"]) == RespValue::Int(0)
+        });
+        // Renamed: RENAMENX; over a taken name, asked again as RENAME.
+        let form = start_edit(&app, cx, &tab, Edit::Rename).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "kerno_test:edit:hash2")],
+            "RENAMENX kerno_test:edit:hash kerno_test:edit:hash2",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"EXISTS", keys[2]]) == RespValue::Int(1)
+        });
+        assert_eq!(
+            cx.update(|cx| tab.read(cx).name().to_vec()),
+            keys[2],
+            "{name}"
+        );
+        let form = start_edit(&app, cx, &tab, Edit::Rename).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "kerno_test:edit:taken")],
+            "RENAMENX kerno_test:edit:hash2 kerno_test:edit:taken",
+        );
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the second ask", |app, cx| {
+            app.has(cx, "sql-confirm") && paints(app, cx, "RENAME kerno_test:edit:hash2")
+        });
+        assert_eq!(
+            on_scratch(&target, &[b"GET", keys[9]]),
+            RespValue::Bulk(b"taken".to_vec()),
+            "{name}: not replaced before the second yes"
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"TYPE", keys[9]]) == RespValue::Simple("hash".into())
+        });
+
+        // A list: pushed, an item set; no removal by position, said why.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[3]);
+        let form = start_edit(&app, cx, &tab, Edit::Add).expect("a form");
+        review(&app, cx, form, &[(1, "w")], "RPUSH kerno_test:edit:list w");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"LLEN", keys[3]]) == RespValue::Int(4)
+        });
+        let form = start_edit(&app, cx, &tab, Edit::Change(0)).expect("a form");
+        review(&app, cx, form, &[(0, "X")], "LSET kerno_test:edit:list 0 X");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"LINDEX", keys[3], b"0"]) == RespValue::Bulk(b"X".to_vec())
+        });
+        let why = cx.update(|cx| tab.read(cx).why_not(Edit::Remove(0), cx));
+        assert_eq!(why.as_deref(), Some(NO_REMOVE_BY_INDEX), "{name}");
+        // Deleted.
+        assert!(start_edit(&app, cx, &tab, Edit::Delete).is_none());
+        assert!(paints(&app, cx, "UNLINK kerno_test:edit:list"), "{name}");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"EXISTS", keys[3]]) == RespValue::Int(0)
+        });
+        assert_eq!(
+            cx.update(|cx| tab.read(cx).state.clone()),
+            State::Gone,
+            "{name}"
+        );
+
+        // A set: a member added, one removed, the key duplicated.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[4]);
+        let form = start_edit(&app, cx, &tab, Edit::Add).expect("a form");
+        review(&app, cx, form, &[(0, "m3")], "SADD kerno_test:edit:set m3");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"SISMEMBER", keys[4], b"m3"]) == RespValue::Int(1)
+        });
+        let row = row_of(cx, &tab, b"m1");
+        assert!(start_edit(&app, cx, &tab, Edit::Remove(row)).is_none());
+        assert!(paints(&app, cx, "SREM kerno_test:edit:set m1"), "{name}");
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"SISMEMBER", keys[4], b"m1"]) == RespValue::Int(0)
+        });
+        let form = start_edit(&app, cx, &tab, Edit::Duplicate).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[],
+            "COPY kerno_test:edit:set kerno_test:edit:set:copy",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"SCARD", keys[5]]) == RespValue::Int(2)
+        });
+
+        // A sorted set: added, its score changed, removed.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[6]);
+        let form = start_edit(&app, cx, &tab, Edit::Add).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "r"), (1, "3")],
+            "ZADD kerno_test:edit:zset NX 3 r",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"ZSCORE", keys[6], b"r"]) != RespValue::Nil
+        });
+        let row = row_of(cx, &tab, b"p");
+        let form = start_edit(&app, cx, &tab, Edit::Change(row)).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "5")],
+            "ZADD kerno_test:edit:zset XX 5 p",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            matches!(on_scratch(&target, &[b"ZSCORE", keys[6], b"p"]), RespValue::Double(s) if s == 5.0)
+                || on_scratch(&target, &[b"ZSCORE", keys[6], b"p"])
+                    == RespValue::Bulk(b"5".to_vec())
+        });
+        let row = row_of(cx, &tab, b"q");
+        assert!(start_edit(&app, cx, &tab, Edit::Remove(row)).is_none());
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"ZSCORE", keys[6], b"q"]) == RespValue::Nil
+        });
+
+        // A stream: an entry added, one deleted by its id.
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[7]);
+        let form = start_edit(&app, cx, &tab, Edit::Add).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(1, "g=h")],
+            "XADD kerno_test:edit:stream \"*\" g h",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"XLEN", keys[7]]) == RespValue::Int(2)
+        });
+        let row = row_of(cx, &tab, b"1-0");
+        assert!(start_edit(&app, cx, &tab, Edit::Remove(row)).is_none());
+        assert!(
+            paints(&app, cx, "XDEL kerno_test:edit:stream 1-0"),
+            "{name}"
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"XLEN", keys[7]]) == RespValue::Int(1)
+        });
+
+        // Redis 8: a JSON document replaced whole, checked as JSON first.
+        if name == "kerno-redis8" {
+            on_scratch(&target, &[b"JSON.SET", keys[8], b"$", b"{\"a\":1}"]);
+            let tab = open_key(&app, cx, REDIS_SCRATCH_DB, keys[8]);
+            let form = start_edit(&app, cx, &tab, Edit::Value).expect("a form");
+            app.step(cx, |window, cx| {
+                form.update(cx, |form, cx| form.set_text(0, "{not json", window, cx))
+            });
+            assert!(cx.update(|cx| form.read(cx).plan(cx).is_err()), "{name}");
+            review(
+                &app,
+                cx,
+                form,
+                &[(0, "{\"a\":2}")],
+                "JSON.SET kerno_test:edit:json \"$\" \"{\\\"a\\\":2}\"",
+            );
+            yes_until(&app, cx, &tab, name, || {
+                on_scratch(&target, &[b"JSON.GET", keys[8]])
+                    == RespValue::Bulk(b"{\"a\":2}".to_vec())
+            });
+        }
+    }
+}
+
+/// The plan's R4: the odd key (spaces, a newline, `\xff\xfe`) is edited,
+/// renamed and deleted by its bytes; a value that is not UTF-8 opens as
+/// hex and is sent as the bytes typed. Seen failing: the form's hex read
+/// as text (the confirmation's line held `"01 fe ff"`).
+#[gpui_kit::test]
+fn the_odd_key_is_edited_renamed_and_deleted_by_its_bytes(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let (odd, renamed): (&'static [u8], &'static [u8]) = (
+            b"kerno_test:edit:odd name\nand \xff\xfe",
+            b"kerno_test:edit:odd \xfe renamed",
+        );
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![odd, renamed],
+        };
+        on_scratch(&target, &[b"SET", odd, b"\x00\xff"]);
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, odd);
+        let form = start_edit(&app, cx, &tab, Edit::Value).expect("a form");
+        let mode = cx.update(|cx| form.read(cx).mode(0));
+        assert_eq!(
+            mode,
+            Mode::Hex,
+            "{name}: bytes that are not UTF-8 open as hex"
+        );
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "01 fe ff")],
+            "SET \"kerno_test:edit:odd name\\nand \\xff\\xfe\" \"\\x01\\xfe\\xff\" KEEPTTL",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"GET", odd]) == RespValue::Bulk(b"\x01\xfe\xff".to_vec())
+        });
+        let form = start_edit(&app, cx, &tab, Edit::Rename).expect("a form");
+        app.step(cx, |window, cx| {
+            form.update(cx, |form, cx| form.set_mode(0, Mode::Hex, window, cx))
+        });
+        let typed = crate::redis::edit::hex(renamed);
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, &typed)],
+            "RENAMENX \"kerno_test:edit:odd name\\nand \\xff\\xfe\" \"kerno_test:edit:odd \\xfe renamed\"",
+        );
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"EXISTS", renamed]) == RespValue::Int(1)
+        });
+        assert_eq!(
+            cx.update(|cx| tab.read(cx).name().to_vec()),
+            renamed,
+            "{name}"
+        );
+        assert!(start_edit(&app, cx, &tab, Edit::Delete).is_none());
+        yes_until(&app, cx, &tab, name, || {
+            on_scratch(&target, &[b"EXISTS", renamed]) == RespValue::Int(0)
+        });
+    }
+}
+
+/// The plan's R4 and CLAUDE.md §1: on a read-only connection opened as
+/// `kerno` (whose server would take any write) every edit of the key tab
+/// and of the tree is refused before any dialog, its entry says why, and
+/// nothing is sent (the recorder; the key unchanged). On production a
+/// delete asks twice and nothing is sent before the second click; a no
+/// sends nothing. Seen failing: `why_not` not reading the connection's
+/// switch (no reason for Add).
+#[gpui_kit::test]
+fn edits_are_refused_on_read_only_and_asked_twice_on_production(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let key: &'static [u8] = b"kerno_test:edit:guarded";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![key],
+        };
+        on_scratch(&target, &[b"HSET", key, b"f", b"v"]);
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, key);
+        for edit in [
+            Edit::Add,
+            Edit::Change(0),
+            Edit::Remove(0),
+            Edit::Rename,
+            Edit::Ttl,
+            Edit::Duplicate,
+            Edit::Delete,
+        ] {
+            let why = cx
+                .update(|cx| tab.read(cx).why_not(edit, cx))
+                .unwrap_or_default();
+            assert!(
+                why.contains("is a read-only connection"),
+                "{name}: {edit:?}: {why}"
+            );
+            assert!(
+                start_edit(&app, cx, &tab, edit).is_none(),
+                "{name}: {edit:?}"
+            );
+            assert!(!app.has(cx, "sql-confirm"), "{name}: {edit:?}");
+        }
+        assert!(
+            paints(&app, cx, "is a read-only connection"),
+            "{name}: said"
+        );
+        // The tree's entries too.
+        let id = id_of(&app, cx);
+        let navigator = navigator_of(&app, cx);
+        for what in [
+            crate::redis::browse::KeyEdit::Rename,
+            crate::redis::browse::KeyEdit::Delete,
+        ] {
+            let form = app.step(cx, |window, cx| {
+                navigator.update(cx, |navigator, cx| {
+                    navigator.redis_edit_key(&id, REDIS_SCRATCH_DB, key.to_vec(), what, window, cx)
+                })
+            });
+            assert!(form.is_none() && !app.has(cx, "sql-confirm"), "{name}");
+        }
+        let form = app.step(cx, |window, cx| {
+            navigator.update(cx, |navigator, cx| {
+                navigator.redis_new_key(&id, REDIS_SCRATCH_DB, Vec::new(), window, cx)
+            })
+        });
+        assert!(form.is_none(), "{name}");
+        assert!(
+            written_with(server, key).is_empty(),
+            "{name}: nothing written"
+        );
+        assert_eq!(
+            on_scratch(&target, &[b"HGET", key, b"f"]),
+            RespValue::Bulk(b"v".to_vec()),
+            "{name}"
+        );
+
+        // Production: a delete asks twice; a no sends nothing.
+        let production = ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..writable(redis_config(&target, "kerno"))
+        };
+        let app = connected_redis(cx, production, testing::DB_PASSWORD);
+        let tab = open_key(&app, cx, REDIS_SCRATCH_DB, key);
+        start_edit(&app, cx, &tab, Edit::Delete);
+        app.click(cx, "sql-cancel");
+        assert!(exists(&target, key), "{name}: declined");
+        start_edit(&app, cx, &tab, Edit::Delete);
+        assert!(app.has(cx, "sql-production"), "{name}: production said");
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked a second time");
+        assert!(
+            exists(&target, key),
+            "{name}: nothing after the first click"
+        );
+        yes_until(&app, cx, &tab, name, || !exists(&target, key));
+    }
+}
+
+/// The plan's R4: "New key…" of a database or a group makes a key of each
+/// type with its first value, the name started with the group's prefix; a
+/// name that is taken is refused before any ask (`EXISTS`), and the new
+/// key opens in its tab. Seen failing: the `EXISTS` read skipped (the ask
+/// opened for the taken name; the refusal never came).
+#[gpui_kit::test]
+fn a_new_key_of_each_type_is_made_from_the_tree(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let mut kinds: Vec<(usize, &'static [u8], &str, &str, &str)> = vec![
+            (
+                0,
+                b"kerno_test:new:string",
+                "",
+                "v",
+                "SET kerno_test:new:string v NX",
+            ),
+            (
+                1,
+                b"kerno_test:new:hash",
+                "f",
+                "v",
+                "HSET kerno_test:new:hash f v",
+            ),
+            (
+                2,
+                b"kerno_test:new:list",
+                "",
+                "i",
+                "RPUSH kerno_test:new:list i",
+            ),
+            (
+                3,
+                b"kerno_test:new:set",
+                "",
+                "m",
+                "SADD kerno_test:new:set m",
+            ),
+            (
+                4,
+                b"kerno_test:new:zset",
+                "1.5",
+                "m",
+                "ZADD kerno_test:new:zset 1.5 m",
+            ),
+            (
+                5,
+                b"kerno_test:new:stream",
+                "",
+                "f=v",
+                "XADD kerno_test:new:stream \"*\" f v",
+            ),
+        ];
+        if name == "kerno-redis8" {
+            kinds.push((
+                6,
+                b"kerno_test:new:json",
+                "",
+                "{\"a\":1}",
+                "JSON.SET kerno_test:new:json \"$\" \"{\\\"a\\\":1}\" NX",
+            ));
+        }
+        let _scratch = Scratch {
+            target: &target,
+            names: kinds.iter().map(|(_, key, ..)| *key).collect(),
+        };
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let id = id_of(&app, cx);
+        let navigator = navigator_of(&app, cx);
+        for (kind, key, second, value, line) in &kinds {
+            let form = app
+                .step(cx, |window, cx| {
+                    navigator.update(cx, |navigator, cx| {
+                        navigator.redis_new_key(
+                            &id,
+                            REDIS_SCRATCH_DB,
+                            b"kerno_test:new:".to_vec(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("a form");
+            let typed = String::from_utf8(key.to_vec()).unwrap();
+            app.step(cx, |window, cx| {
+                form.update(cx, |form, cx| {
+                    form.choose(1, *kind, cx);
+                    form.set_text(0, &typed, window, cx);
+                    form.set_text(2, second, window, cx);
+                    form.set_text(3, value, window, cx);
+                })
+            });
+            app.click(cx, "redis-edit-review");
+            app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+            assert!(paints(&app, cx, line), "{name}: {line}");
+            app.click(cx, "sql-confirm");
+            app.wait_until(cx, line, |_, _| exists(&target, key));
+        }
+        // The last one opened in its tab.
+        app.wait_until(cx, "the new key's tab", |app, cx| {
+            cx.update(|cx| app.workspace.read(cx).redis_key_tabs().len()) > 0
+        });
+        // A taken name: refused before any ask.
+        let form = app
+            .step(cx, |window, cx| {
+                navigator.update(cx, |navigator, cx| {
+                    navigator.redis_new_key(&id, REDIS_SCRATCH_DB, Vec::new(), window, cx)
+                })
+            })
+            .expect("a form");
+        app.step(cx, |window, cx| {
+            form.update(cx, |form, cx| {
+                form.set_text(0, "kerno_test:new:string", window, cx);
+                form.set_text(3, "other", window, cx);
+            })
+        });
+        use gpui_kit::component::WindowExt as _;
+        let before = app.step(cx, |window, cx| window.notifications(cx).len());
+        app.click(cx, "redis-edit-review");
+        app.wait_until(cx, "the refusal", |app, cx| {
+            app.step(cx, |window, cx| window.notifications(cx).len()) > before
+        });
+        assert!(!app.has(cx, "sql-confirm"), "{name}");
+        assert_eq!(
+            on_scratch(&target, &[b"GET", b"kerno_test:new:string"]),
+            RespValue::Bulk(b"v".to_vec()),
+            "{name}"
+        );
     }
 }

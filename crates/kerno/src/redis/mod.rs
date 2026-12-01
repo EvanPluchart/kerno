@@ -1,13 +1,17 @@
 //! Redis and Valkey in the app (K90): the key browser of the sidebar
-//! ([`tree`], part R2, D-164), a tab per key ([`key_tab`]) and the command
-//! console ([`console`], part R3, D-171). Nothing here writes: every command
-//! leaves through [`Reader`] (or the [`ConsoleDoor`] it opens), which sends
-//! only what the server's own command table counts as a read on a read-only
-//! connection, whatever the connection's switch says, and Kerno's fixed
-//! reads of the server ([`allowed_admin`]).
+//! ([`tree`], part R2, D-164), a tab per key ([`key_tab`]) with its edits
+//! ([`edit`], part R4, D-173) and the command console ([`console`], part
+//! R3, D-171). Every command leaves through [`Reader`] (or the
+//! [`ConsoleDoor`] it opens). A view's read is sent when the server's own
+//! command table counts it as one on a read-only connection, whatever the
+//! connection's switch says; anything else is sent only with a [`Yes`],
+//! which only [`ask`] makes, inside the app's confirmation, once the user
+//! said yes to the very commands it holds. A read-only connection never
+//! sends a write: its door refuses it before any dialog.
 
 pub mod browse;
 pub mod console;
+pub mod edit;
 mod filter_dialog;
 pub mod key_tab;
 pub mod tree;
@@ -17,6 +21,7 @@ use std::sync::Arc;
 
 use kerno_core::keyvalue::{
     AdminRead, CommandClass, CommandDocs, Console, KeyValue, RespValue, ScanPage, StopOutcome,
+    cli_line, cli_split, mask_secrets,
 };
 use kerno_core::{Error, Result, Session};
 
@@ -24,27 +29,169 @@ use kerno_core::{Error, Result, Session};
 /// key's values holds.
 pub const PAGE: u32 = 1000;
 
-/// What Kerno says where a user would look for a way to write: true of
-/// this version, no promise of the next.
-pub const BROWSE_ONLY: &str = "This version of Kerno only reads on Redis and Valkey: it has no \
-                               way to edit keys or to send a command that writes.";
+/// What a refusal on a read-only connection adds.
+pub const READ_ONLY: &str = "This connection is read-only: Kerno sends it nothing that writes. To \
+                             write, turn Read-only off in the connection's settings.";
 
-/// What the console's door does with a command before anything is sent.
+/// Whether `connection` is read-only, as its saved switch says (what its
+/// sessions are opened with): the status bar and the greyed entries.
+pub fn connection_read_only(
+    connections: &gpui_kit::Entity<crate::connections::manager::Connections>,
+    connection: &str,
+    cx: &gpui_kit::App,
+) -> bool {
+    connections
+        .read(cx)
+        .get(connection)
+        .is_some_and(|saved| saved.config.read_only)
+}
+
+/// What the door does with a command before anything is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
     /// A read, or a command about the connection: sent as it is.
     Runs,
-    /// Sent once the user said yes to this reason (a read-only script, a
-    /// read the server counts as dangerous).
-    Asks(String),
-    /// Never sent on a read-only connection, for this reason.
+    /// Sent only with a [`Yes`] to it, for this reason: a write (`writes`)
+    /// on a read-write connection, or a read the server counts as
+    /// dangerous (a read-only script, `KEYS`).
+    Asks { why: String, writes: bool },
+    /// Never sent on this connection, for this reason.
     Refused(String),
 }
 
-/// The only fixed administrative reads the preview sends: the keyspace's
-/// counts and the number of databases (`CONFIG GET databases`, which a user
-/// without `@admin` is refused: then 16 are listed). `MEMORY USAGE` and
-/// `OBJECT ENCODING` are reads of the command table and go as commands.
+pub use yes::{Yes, ask};
+
+/// What [`ask`] shows.
+pub struct Question {
+    /// The dialog's title ("Delete this key?").
+    pub title: String,
+    /// What the commands do, in plain sentences.
+    pub explanation: String,
+    /// The commands, as they will be sent.
+    pub commands: Vec<Vec<Vec<u8>>>,
+    /// The button's label ("Delete").
+    pub action: &'static str,
+    pub destructive: bool,
+    /// Whether they write: production asks a second time.
+    pub writes: bool,
+    /// The connection's name, environment id and role, as the
+    /// confirmation takes them.
+    pub connection: String,
+    pub environment: String,
+    pub role: Option<String>,
+}
+
+/// A command as the confirmation shows it: as `redis-cli` reads it back,
+/// its passwords masked (D-171).
+pub fn shown_line(args: &[Vec<u8>]) -> String {
+    match mask_secrets(args) {
+        Some(masked) => cli_line(&masked),
+        None => cli_line(args),
+    }
+}
+
+/// Whether `line`, shown for `args`, reads back as those very bytes (a
+/// masked line as its masked bytes): what is shown is what is sent.
+pub fn reads_back(args: &[Vec<u8>], line: &str) -> bool {
+    let shown = mask_secrets(args).unwrap_or_else(|| args.to_vec());
+    cli_split(line).is_ok_and(|read| read == shown)
+}
+
+/// The token and the one place that makes it: its fields and its making
+/// are private to this module, so that no other code of the app, the
+/// Redis views included, can build a yes the user did not give.
+mod yes {
+    use super::{Question, reads_back, shown_line};
+    use crate::sql_confirm::{self, Confirmation, Statement};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    use gpui_kit::{App, Window};
+
+    /// The user's yes, given in the app's confirmation, to these exact
+    /// commands: what a write needs to leave. Only [`ask`] makes one, in
+    /// the confirmation's callback, which runs after its last click; the
+    /// write it allows spends it.
+    #[derive(Debug)]
+    pub struct Yes {
+        commands: Vec<Vec<Vec<u8>>>,
+        writes: bool,
+    }
+
+    impl Yes {
+        /// Its commands, and whether they write: spent by the door.
+        pub(super) fn spent(self) -> (Vec<Vec<Vec<u8>>>, bool) {
+            (self.commands, self.writes)
+        }
+    }
+
+    /// Asks through the app's confirmation (`sql_confirm`: the commands
+    /// shown, the environment's band, production's second click), and
+    /// calls `on_yes` with the [`Yes`] once the user said it; `declined`
+    /// when the dialog goes away without it. A command that would not read
+    /// back as itself is not asked about: nothing is sent.
+    pub fn ask(
+        question: Question,
+        window: &mut Window,
+        cx: &mut App,
+        on_yes: impl Fn(Yes, &mut Window, &mut App) + 'static,
+        declined: impl FnOnce(&mut App) + 'static,
+    ) {
+        let lines: Vec<String> = question.commands.iter().map(|c| shown_line(c)).collect();
+        let exact =
+            (question.commands.iter().zip(&lines)).all(|(args, line)| reads_back(args, line));
+        if question.commands.is_empty() || !exact {
+            window.push_notification(
+                Notification::error(
+                    "Kerno could not show this command exactly as it would be sent, so it sent \
+                     nothing.",
+                ),
+                cx,
+            );
+            declined(cx);
+            return;
+        }
+        let Question {
+            title,
+            explanation,
+            commands,
+            action,
+            destructive,
+            writes,
+            connection,
+            environment,
+            role,
+        } = question;
+        let confirmation = Confirmation {
+            title,
+            explanation,
+            statement: Statement::Fixed(lines.join("\n")),
+            action,
+            destructive,
+            connection,
+            environment,
+            role,
+            writes,
+        };
+        sql_confirm::open_or_decline(
+            confirmation,
+            window,
+            cx,
+            move |_, window, cx| {
+                let yes = Yes {
+                    commands: commands.clone(),
+                    writes,
+                };
+                on_yes(yes, window, cx)
+            },
+            declined,
+        );
+    }
+}
+
+/// The fixed administrative reads Kerno sends: the keyspace's counts and
+/// the number of databases (`CONFIG GET databases`, which a user without
+/// `@admin` is refused: then 16 are listed). `MEMORY USAGE` and `OBJECT
+/// ENCODING` are reads of the command table and go as commands.
 pub fn allowed_admin(read: &AdminRead) -> bool {
     match read {
         AdminRead::Info(Some(section)) => section == "keyspace",
@@ -53,11 +200,10 @@ pub fn allowed_admin(read: &AdminRead) -> bool {
     }
 }
 
-/// The one door the preview's commands go through: a session's key-value
-/// side, sending a command only when the server's table counts it as a
-/// read on a read-only connection (or as one of the connection-local
-/// commands). The session itself is read-only too (the connection's
-/// connector opens Redis sessions read-only, D-164): two locks.
+/// The one door the app's commands go through: a session's key-value
+/// side. Its reads are what the server's table counts as reads on a
+/// read-only connection (or the connection-local commands), on every
+/// connection; anything else needs a [`Yes`].
 #[derive(Clone)]
 pub struct Reader {
     session: Arc<dyn Session>,
@@ -83,7 +229,8 @@ impl Reader {
     }
 
     /// Whether `args` is a read on a read-only connection by the server's
-    /// table, else why not: checked before anything is sent.
+    /// table, else why not: checked before anything is sent, on every
+    /// connection (a view's read can never write).
     fn check(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Result<()> {
         match kv.commands().classify(args, true) {
             CommandClass::Read | CommandClass::ConnectionLocal => {
@@ -91,29 +238,19 @@ impl Reader {
                 Ok(())
             }
             CommandClass::Refused(why) | CommandClass::Dangerous(why) => Err(Error::ReadOnly(why)),
-            CommandClass::Write => Err(Error::ReadOnly(BROWSE_ONLY.into())),
+            CommandClass::Write => Err(Error::ReadOnly(
+                "Kerno's views send only reads: a write needs the user's yes".into(),
+            )),
         }
     }
 
-    /// What the console's door does with `args`: the same read-only rule
-    /// as every other command of the app, said before anything is sent.
+    /// What the door does with `args` on this connection, said before
+    /// anything is sent.
     pub fn gate(&self, args: &[Vec<u8>]) -> Gate {
         match Self::kv(&self.session) {
             Ok(kv) => gate(kv, args),
             Err(error) => Gate::Refused(error.to_string()),
         }
-    }
-
-    /// Whether `args` is refused on every connection, read-write too
-    /// (`AUTH`, `SELECT`, `MONITOR`): its refusal is not about this version
-    /// reading only.
-    pub fn refused_everywhere(&self, args: &[Vec<u8>]) -> bool {
-        Self::kv(&self.session).is_ok_and(|kv| {
-            matches!(
-                kv.commands().classify(args, false),
-                CommandClass::Refused(_)
-            )
-        })
     }
 
     /// Whether `other` reads through the same session (a reconnect makes
@@ -164,7 +301,7 @@ impl Reader {
     }
 
     /// A console on database `db`, with its own connection: every command
-    /// it sends goes through the same check as this reader's.
+    /// it sends goes through the same door.
     pub fn open_console(
         &self,
         db: u32,
@@ -182,12 +319,18 @@ impl Reader {
         let kv = Self::kv(&self.session).map_err(|error| error.to_string())?;
         match kv.commands().classify(args, true) {
             CommandClass::Read | CommandClass::ConnectionLocal => Ok(()),
+            // The read-only words would be wrong on a read-write connection.
+            _ if !kv.read_only() && kerno_core::keyvalue::is_known_writer(args) => Err(format!(
+                "{} can change the key even when it reads (Kerno's own list), and Kerno's \
+                 views send only reads: the console sends it, once you said yes",
+                String::from_utf8_lossy(&args[0]).to_ascii_uppercase()
+            )),
             CommandClass::Refused(why) | CommandClass::Dangerous(why) => Err(why),
-            CommandClass::Write => Err(BROWSE_ONLY.into()),
+            CommandClass::Write => Err("it writes".into()),
         }
     }
 
-    /// One command in database `db`, once it is checked.
+    /// One read in database `db`, once it is checked.
     pub fn run(
         &self,
         db: u32,
@@ -201,7 +344,7 @@ impl Reader {
         }
     }
 
-    /// Several commands in one round trip, every one checked before any is
+    /// Several reads in one round trip, every one checked before any is
     /// sent; one reply each (a failed one is a [`RespValue::Error`]).
     pub fn run_many(
         &self,
@@ -215,6 +358,22 @@ impl Reader {
                 Self::check(kv, args)?;
             }
             kv.run_many(db, &commands, false).await
+        }
+    }
+
+    /// The one command a [`Yes`] allows, in database `db` on the connection
+    /// the app shares for it, the gate asked again first: a yes never
+    /// passes a refusal (a read-only connection sends no write).
+    pub fn write(
+        &self,
+        db: u32,
+        yes: Yes,
+    ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let session = self.session.clone();
+        async move {
+            let kv = Self::kv(&session)?;
+            let args = spend_one(kv, yes)?;
+            kv.run(db, &args, true).await
         }
     }
 
@@ -252,7 +411,9 @@ impl Reader {
         let session = self.session.clone();
         async move {
             if !allowed_admin(&read) {
-                return Err(Error::ReadOnly(BROWSE_ONLY.into()));
+                return Err(Error::Unsupported(
+                    "Kerno sends only its two fixed reads of the server here".into(),
+                ));
             }
             let kv = Self::kv(&session)?;
             record::admin(kv.server_kind().label(), &read);
@@ -261,14 +422,76 @@ impl Reader {
     }
 }
 
-/// What the door does with `args` on `kv`'s table: read-only, whatever the
-/// connection's switch says.
+/// What the door does with `args` on `kv`'s connection. A read-only one:
+/// the server's table read as an allow-list behind Kerno's list of writers
+/// (D-169), its asks only for reads (a read-only script, `KEYS`). A
+/// read-write one: a read runs, a refusal stays one, anything else asks,
+/// saying whether it writes (D-173).
 fn gate(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Gate {
-    match kv.commands().classify(args, true) {
-        CommandClass::Read | CommandClass::ConnectionLocal => Gate::Runs,
-        CommandClass::Dangerous(why) => Gate::Asks(why),
-        CommandClass::Refused(why) => Gate::Refused(why),
-        CommandClass::Write => Gate::Refused(BROWSE_ONLY.into()),
+    let table = kv.commands();
+    let as_read_only = table.classify(args, true);
+    if kv.read_only() {
+        return match as_read_only {
+            CommandClass::Read | CommandClass::ConnectionLocal => Gate::Runs,
+            CommandClass::Dangerous(why) => Gate::Asks { why, writes: false },
+            // What only read-only refuses says so (`AUTH`, refused on
+            // every connection, does not).
+            CommandClass::Refused(why) => match table.classify(args, false) {
+                CommandClass::Refused(_) => Gate::Refused(format!("{why}.")),
+                _ => Gate::Refused(format!("{why}. {READ_ONLY}")),
+            },
+            CommandClass::Write => Gate::Refused(READ_ONLY.into()),
+        };
+    }
+    match (table.classify(args, false), as_read_only) {
+        (CommandClass::Read | CommandClass::ConnectionLocal, _) => Gate::Runs,
+        (CommandClass::Refused(why), _) => Gate::Refused(format!("{why}.")),
+        // A read the server counts as dangerous (`KEYS`, `SORT_RO`): asked
+        // with its read-only reason, as no write.
+        (CommandClass::Dangerous(_), CommandClass::Dangerous(why)) => {
+            Gate::Asks { why, writes: false }
+        }
+        (CommandClass::Dangerous(why), _) => Gate::Asks { why, writes: true },
+        (CommandClass::Write, _) => Gate::Asks {
+            why: format!(
+                "{} writes on the server",
+                String::from_utf8_lossy(&args[0]).to_ascii_uppercase()
+            ),
+            writes: true,
+        },
+    }
+}
+
+/// The commands of `yes`, once the gate asked again refuses none of them
+/// (a read-only connection never sends a write, whatever was asked):
+/// recorded for the tests as they are sent.
+fn spend(kv: &dyn KeyValue, yes: Yes) -> Result<Vec<Vec<Vec<u8>>>> {
+    let (commands, writes) = yes.spent();
+    for args in &commands {
+        if let Gate::Refused(why) = gate(kv, args) {
+            return Err(match kv.read_only() {
+                true => Error::ReadOnly(why),
+                false => Error::Unsupported(why),
+            });
+        }
+    }
+    let server = kv.server_kind().label();
+    for args in &commands {
+        match writes {
+            true => record::written(server, args),
+            false => record::confirmed(server, args),
+        }
+    }
+    Ok(commands)
+}
+
+/// The one command of `yes`.
+fn spend_one(kv: &dyn KeyValue, yes: Yes) -> Result<Vec<Vec<u8>>> {
+    match <[_; 1]>::try_from(spend(kv, yes)?) {
+        Ok([args]) => Ok(args),
+        Err(_) => Err(Error::Unsupported(
+            "a yes to several commands is spent by a console's transaction".into(),
+        )),
     }
 }
 
@@ -292,25 +515,61 @@ impl ConsoleDoor {
         self.console.database()
     }
 
-    /// Runs `args` once the door let them through: a command it refuses is
-    /// never sent ([`Error::ReadOnly`]), one it asks about only when
-    /// `confirmed` ([`Error::Asks`]).
+    /// Runs `args` when the door lets them run as they are (a read, a
+    /// command about the connection); anything else is never sent from
+    /// here: [`ConsoleDoor::write`] takes the user's yes.
     pub fn run(
         &self,
         args: Vec<Vec<u8>>,
-        confirmed: bool,
     ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
         let (session, console) = (self.session.clone(), self.console.clone());
         async move {
             let kv = Reader::kv(&session)?;
-            let server = kv.server_kind().label().to_string();
             match gate(kv, &args) {
-                Gate::Runs => record::sent(&server, &args),
-                Gate::Asks(_) if confirmed => record::confirmed(&server, &args),
-                Gate::Asks(why) => return Err(Error::Asks(why)),
-                Gate::Refused(why) => return Err(Error::ReadOnly(why)),
+                Gate::Runs => record::sent(kv.server_kind().label(), &args),
+                Gate::Asks { why, .. } => return Err(Error::Asks(why)),
+                Gate::Refused(why) if kv.read_only() => return Err(Error::ReadOnly(why)),
+                Gate::Refused(why) => return Err(Error::Unsupported(why)),
             }
-            console.run(&args, confirmed).await
+            console.run(&args, false).await
+        }
+    }
+
+    /// Runs what `yes` allows, `MULTI`, the queued commands and `EXEC` as
+    /// the user saw them, in one round trip on the console's connection,
+    /// the gate asked again for each first; `EXEC`'s reply.
+    pub fn transaction(
+        &self,
+        yes: Yes,
+    ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let (session, console) = (self.session.clone(), self.console.clone());
+        async move {
+            let kv = Reader::kv(&session)?;
+            let commands = spend(kv, yes)?;
+            let word = |args: Option<&Vec<Vec<u8>>>, word: &[u8]| {
+                args.is_some_and(|args| args.len() == 1 && args[0].eq_ignore_ascii_case(word))
+            };
+            if commands.len() < 2
+                || !word(commands.first(), b"MULTI")
+                || !word(commands.last(), b"EXEC")
+            {
+                return Err(Error::Unsupported(
+                    "a transaction is MULTI, its commands and EXEC".into(),
+                ));
+            }
+            console
+                .transaction(&commands[1..commands.len() - 1], true)
+                .await
+        }
+    }
+
+    /// Runs the one command `yes` allows, the gate asked again first.
+    pub fn write(&self, yes: Yes) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let (session, console) = (self.session.clone(), self.console.clone());
+        async move {
+            let kv = Reader::kv(&session)?;
+            let args = spend_one(kv, yes)?;
+            console.run(&args, true).await
         }
     }
 
@@ -346,8 +605,9 @@ pub fn literal_pattern(text: &[u8]) -> Vec<u8> {
     pattern
 }
 
-/// What the preview sent, kept by the tests: every command and fixed read,
-/// so that a whole browsing session can be checked to have read only.
+/// What the door sent, kept by the tests: every command and fixed read,
+/// so that a browsing session can be checked to have read only, and every
+/// write to have had its yes.
 pub mod record {
     use kerno_core::keyvalue::AdminRead;
 
@@ -357,9 +617,11 @@ pub mod record {
     pub enum Sent {
         /// A command, to the server named so (`Valkey`, `Redis`).
         Command(String, Vec<Vec<u8>>),
-        /// A command the server's table makes ask, sent once the user said
+        /// A read the server's table makes ask, sent once the user said
         /// yes (a console's `EVAL_RO`, `KEYS`).
         Confirmed(String, Vec<Vec<u8>>),
+        /// A write, sent with the user's yes to it (D-173).
+        Written(String, Vec<Vec<u8>>),
         Admin(String, AdminRead),
     }
 
@@ -380,6 +642,15 @@ pub mod record {
         SENT.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Sent::Confirmed(server.to_string(), args.to_vec()));
+        #[cfg(not(test))]
+        let _ = (server, args);
+    }
+
+    pub(super) fn written(server: &str, args: &[Vec<u8>]) {
+        #[cfg(test)]
+        SENT.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Sent::Written(server.to_string(), args.to_vec()));
         #[cfg(not(test))]
         let _ = (server, args);
     }
@@ -417,8 +688,9 @@ mod tests {
 
     /// The one door (K90 review): no file of the app but this one reaches a
     /// session's key-value side or a console of it, so every command leaves
-    /// through [`Reader`] or its [`ConsoleDoor`] (widened in R3, D-171).
-    /// Tests may (they set up and check the servers).
+    /// through [`Reader`] or its [`ConsoleDoor`] (widened in R3, D-171), and
+    /// none makes a [`Yes`] (R4, D-173). Tests may (they set up and check
+    /// the servers).
     #[test]
     fn only_the_reader_reaches_the_key_value_side() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -455,7 +727,11 @@ mod tests {
                 || text.contains("dyn Console")
                 || text.contains("keyvalue::Console")
                 || text.contains(".console(");
-            if text.contains("key_value()") || text.contains("KeyValue") || console {
+            // A yes made anywhere but in `ask` (D-173): the compiler
+            // refuses the struct's private fields; this says it in words,
+            // and catches a second way of making one.
+            let yes = text.contains("Yes {") || text.contains("fn spent(");
+            if text.contains("key_value()") || text.contains("KeyValue") || console || yes {
                 reached.push(file.display().to_string());
             }
         }

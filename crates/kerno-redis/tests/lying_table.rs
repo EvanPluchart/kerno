@@ -2,8 +2,9 @@
 //! test's own, on 127.0.0.1, that flags `SET`, `DEL`, `FLUSHALL` and
 //! `CONFIG SET` `readonly @read` with read-only key specs. Through a
 //! read-only Kerno session and its console each is refused, and the
-//! listener never receives one; a `GET` it flags the same way reaches it
-//! (the control). Needs no test server.
+//! listener never receives one; through a read-write one each asks and is
+//! not sent without the yes (D-173); a `GET` it flags the same way reaches
+//! it (the control). Needs no test server.
 
 use std::sync::{Arc, Mutex};
 
@@ -141,6 +142,34 @@ async fn a_table_that_lies_cannot_make_a_writer_a_read() {
         match console.run(line, true).await {
             Err(Error::ReadOnly(_)) => {}
             other => panic!("{line:?} through the console: {other:?}"),
+        }
+    }
+    console.close().await;
+    session.close().await;
+    // A read-write session (D-173): the same writers ask, whatever the
+    // table says, and nothing is sent without the yes.
+    let params = kerno_core::config::ConnectParams {
+        read_only: false,
+        ..params
+    };
+    let session = RedisDriver.connect(&params).await.expect("connect");
+    let kv = session.key_value().unwrap();
+    for line in &writers {
+        let class = kv.classify(line);
+        assert!(
+            matches!(class, CommandClass::Write | CommandClass::Dangerous(_)),
+            "{line:?}: {class:?}"
+        );
+        match kv.run(0, line, false).await {
+            Err(Error::Asks(_)) => {}
+            other => panic!("{line:?} through the read-write session: {other:?}"),
+        }
+    }
+    let console = kv.console(0).await.expect("a console");
+    for line in &writers {
+        match console.run(line, false).await {
+            Err(Error::Asks(_)) => {}
+            other => panic!("{line:?} through the read-write console: {other:?}"),
         }
     }
     console.close().await;

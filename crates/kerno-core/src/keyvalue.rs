@@ -233,12 +233,13 @@ pub enum CommandClass {
     Read,
     /// One of [`CONNECTION_LOCAL`]: about the connection, no key.
     ConnectionLocal,
-    /// Not a read by the server's table, on a read-write connection: runs
-    /// without asking.
+    /// Not a read, on a read-write connection: sent once the user said yes
+    /// (D-173), as every write of Kerno.
     Write,
     /// Runs on this connection once the user said yes to its reason: the
-    /// commands of `@dangerous`, scripts, `DEL` of several keys; on a
-    /// read-only connection a read-only script or a dangerous read (`KEYS`).
+    /// commands of `@dangerous`, those of Kerno's list that change the
+    /// server, scripts, `DEL` of several keys; on a read-only connection a
+    /// read-only script or a dangerous read (`KEYS`).
     Dangerous(String),
     /// Never sent on this connection, for the reason given.
     Refused(String),
@@ -671,6 +672,55 @@ pub fn is_known_writer(args: &[Vec<u8>]) -> bool {
     listed(&top) || word(1).is_some_and(|sub| listed(&format!("{top}|{sub}")))
 }
 
+/// The commands of [`KNOWN_WRITERS`] (by their first word) that change
+/// the server rather than keys: its configuration, its other clients, its
+/// users, scripts and functions, modules, the cluster, replication,
+/// persistence, whole databases. Each asks on a read-write connection,
+/// whatever the server's table says (D-173). Upper case, sorted.
+const SERVER_WRITERS: &[&str] = &[
+    "ACL",
+    "BACKUP",
+    "BGREWRITEAOF",
+    "BGSAVE",
+    "CLIENT",
+    "CLUSTER",
+    "COMMANDLOG",
+    "CONFIG",
+    "DEBUG",
+    "FAILOVER",
+    "FLUSHALL",
+    "FLUSHDB",
+    "FUNCTION",
+    "HOTKEYS",
+    "LATENCY",
+    "MEMORY",
+    "MIGRATE",
+    "MODULE",
+    "PSYNC",
+    "PUBLISH",
+    "REPLCONF",
+    "REPLICAOF",
+    "SAVE",
+    "SCRIPT",
+    "SHUTDOWN",
+    "SLAVEOF",
+    "SLOWLOG",
+    "SPUBLISH",
+    "SWAPDB",
+    "SYNC",
+    "_FT.CONFIG",
+    "_FT.DEBUG",
+];
+
+/// Whether `args`, a command of [`KNOWN_WRITERS`], changes the server
+/// rather than keys ([`SERVER_WRITERS`]).
+fn changes_the_server(args: &[Vec<u8>]) -> bool {
+    args.first()
+        .and_then(|word| std::str::from_utf8(word).ok())
+        .map(str::to_ascii_uppercase)
+        .is_some_and(|top| SERVER_WRITERS.binary_search(&top.as_str()).is_ok())
+}
+
 /// One command of the server's table (or one subcommand, `client|list`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandInfo {
@@ -994,8 +1044,21 @@ impl CommandTable {
                 ))
             };
         }
-        if reads || read_only_script {
+        // `WATCH` and `UNWATCH` change only what this connection's next
+        // `EXEC` checks: nothing on the server.
+        if matches!(name.as_str(), "watch" | "unwatch") {
+            return CommandClass::ConnectionLocal;
+        }
+        // Kerno's own list, as on a read-only connection: a table that
+        // flags a writer as a read cannot make it run unasked (D-173).
+        let writer = is_known_writer(args);
+        if (reads || read_only_script) && !writer {
             CommandClass::Read
+        } else if writer && changes_the_server(args) {
+            CommandClass::Dangerous(format!(
+                "{shown} changes the server, its other clients, its users, replication or \
+                 persistence (Kerno's own list, whatever the server's command table says)"
+            ))
         } else if info.category("@dangerous") {
             CommandClass::Dangerous(format!(
                 "the server counts {shown} as dangerous (it can delete data, change the server or \
@@ -1102,6 +1165,14 @@ pub trait Console: Send + Sync {
     /// says the user said yes (else `Error::Asks`). The reply as the server
     /// sent it; an error answering the command is `Error::Db`.
     async fn run(&self, args: &[Vec<u8>], confirmed: bool) -> Result<RespValue>;
+
+    /// Sends `MULTI`, `commands` and `EXEC` in one round trip on the
+    /// console's connection, each checked as [`Console::run`] checks
+    /// (`confirmed`: the user's yes to them all), and returns `EXEC`'s
+    /// reply: one reply per command, or nil when a key the connection
+    /// `WATCH`ed changed (nothing ran). Refused, with nothing sent, when the
+    /// connection a `WATCH` was sent on is gone (its watch with it).
+    async fn transaction(&self, commands: &[Vec<Vec<u8>>], confirmed: bool) -> Result<RespValue>;
 
     /// Whether [`Console::run`] has a command in flight (from before it is
     /// sent until its reply came): what a Stop button follows.
@@ -1535,15 +1606,23 @@ mod tests {
         assert_eq!(table.classify(&read, true), CommandClass::Read);
     }
 
-    /// The list is upper case, sorted and without a double, as its binary
-    /// search needs.
+    /// The lists are upper case, sorted and without a double, as their
+    /// binary search needs; every server writer is a known writer.
     #[test]
     fn the_known_writers_are_sorted_upper_case_names() {
-        for pair in KNOWN_WRITERS.windows(2) {
-            assert!(pair[0] < pair[1], "{pair:?}");
+        for list in [KNOWN_WRITERS, SERVER_WRITERS] {
+            for pair in list.windows(2) {
+                assert!(pair[0] < pair[1], "{pair:?}");
+            }
+            for name in list {
+                assert_eq!(*name, name.to_ascii_uppercase());
+            }
         }
-        for name in KNOWN_WRITERS {
-            assert_eq!(*name, name.to_ascii_uppercase());
+        for name in SERVER_WRITERS {
+            let listed = KNOWN_WRITERS
+                .iter()
+                .any(|writer| writer.split('|').next() == Some(name));
+            assert!(listed, "{name}");
         }
     }
 
@@ -1592,8 +1671,20 @@ mod tests {
                     panic!("{line:?}: {class:?}");
                 };
                 assert!(why.contains("read-only"), "{why}");
-                assert_eq!(table.classify(&args(line), false), CommandClass::Read);
+                // On a read-write connection a known writer is never a read:
+                // it asks (D-173), whatever the table says.
+                let class = table.classify(&args(line), false);
+                assert!(
+                    matches!(class, CommandClass::Write | CommandClass::Dangerous(_)),
+                    "{line:?}: {class:?}"
+                );
             }
+            // What changes the server asks with its own reason.
+            let config = table.classify(&args(&["config", "set", "maxmemory", "1"]), false);
+            assert!(
+                matches!(&config, CommandClass::Dangerous(why) if why.contains("changes the server")),
+                "{config:?}"
+            );
         }
         // Neither the list nor a lying table makes `CONFIG GET` a writer.
         assert!(!is_known_writer(&args(&["CONFIG", "GET", "databases"])));
