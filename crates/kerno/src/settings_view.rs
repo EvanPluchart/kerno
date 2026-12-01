@@ -422,8 +422,8 @@ pub(crate) static ROWS: &[Row] = &[
         section: Section::Tools,
         key: "local-clients",
         label: "Local clients",
-        description: "The pg_dump, pg_restore, psql, mysqldump and mysql that backup, restore and \
-             Execute script run, and the default one per engine.",
+        description: "The pg_dump, pg_restore, psql, mysqldump, mysql and sqlcmd that backup, \
+             restore and Execute script run, and the default one per engine.",
         keywords: &[
             "pg_dump",
             "pg_dumpall",
@@ -432,6 +432,9 @@ pub(crate) static ROWS: &[Row] = &[
             "mysqldump",
             "mysql",
             "mariadb",
+            "sqlcmd",
+            "sqlpackage",
+            "bcp",
             "client",
             "tools",
             "backup",

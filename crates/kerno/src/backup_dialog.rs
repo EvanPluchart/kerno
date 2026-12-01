@@ -4489,6 +4489,7 @@ impl BackupDialog {
             (BackupFormat::Directory, _) => "Directory archive, restored by pg_restore",
             (BackupFormat::Tar, _) => "Tar archive, restored by pg_restore",
             (BackupFormat::Sql, Engine::Postgres) => "SQL script, run by psql",
+            (BackupFormat::Sql, Engine::SqlServer) => "SQL script, run by sqlcmd",
             (BackupFormat::Sql, _) => "SQL script, run by the mysql client",
         };
         let from = input
