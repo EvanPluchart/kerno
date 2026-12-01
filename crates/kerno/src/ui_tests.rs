@@ -244,9 +244,32 @@ impl Fixture {
         self.step(cx, |window, cx| window.input(text, cx));
     }
 
-    /// Clicks the element with this id.
+    /// Clicks the element with this id. A confirmation's armed button is
+    /// clicked as a person clicks it a second time, after its pause
+    /// (`sql_confirm::ARM_PAUSE`, D-180); the tests of the pause click past
+    /// this helper.
     fn click(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
+        let waited = self.has(cx, "sql-cooling");
+        if waited {
+            // Time passes for every dialog: with motion, one closed later
+            // would play an exit the clock never ends (the kit's dialogs
+            // otherwise open and close in one frame here, the clock still).
+            cx.update(|cx| cx.set_reduce_motion(true));
+            cx.executor().advance_clock(crate::sql_confirm::ARM_PAUSE);
+            cx.run_until_parked();
+        }
         self.step(cx, |window, cx| window.click(id, cx));
+        if waited {
+            self.settle_dialogs(cx);
+        }
+    }
+
+    /// Lets a dialog closed after time passed play its exit to the end (the
+    /// kit's 250 ms at most): one that opened and closed with the clock
+    /// still leaves at once.
+    fn settle_dialogs(&self, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        self.step(cx, |_, _| ());
     }
 
     fn has(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> bool {

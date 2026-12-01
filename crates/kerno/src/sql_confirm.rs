@@ -111,6 +111,12 @@ pub const REACH_WAIT: Duration = Duration::from_secs(10);
 /// Lines of the list drawn before "and N more".
 const REACH_SHOWN: usize = 8;
 
+/// How long the button takes no click once a write asked twice is armed
+/// (K90 review, D-180): a double-click, two clicks about 100 ms apart, or a
+/// key held, can no longer give both yeses. Past macOS's default
+/// double-click interval (0.5 s), short of a deliberate second click.
+pub const ARM_PAUSE: Duration = Duration::from_millis(600);
+
 enum Reached {
     Reading {
         slow: bool,
@@ -151,6 +157,9 @@ struct ConfirmView {
     /// twice): the title names it and the connection.
     asked_by: Option<String>,
     armed: bool,
+    /// Running from the moment the action was armed until [`ARM_PAUSE`]
+    /// has passed: the button takes no click meanwhile.
+    cooling: Option<Task<()>>,
     /// `run` was called: the confirmation was not declined.
     confirmed: bool,
     run: Rc<Run>,
@@ -257,6 +266,7 @@ impl ConfirmView {
         let disarm = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
                 this.armed = false;
+                this.cooling = None;
                 cx.notify();
             }
         };
@@ -294,6 +304,7 @@ impl ConfirmView {
             twice,
             asked_by,
             armed: false,
+            cooling: None,
             confirmed: false,
             run,
             _subscriptions: subscriptions,
@@ -357,11 +368,19 @@ impl ConfirmView {
         let Ok(sql) = self.statement(cx) else {
             return;
         };
-        if self.held() {
+        if self.held() || self.cooling.is_some() {
             return;
         }
         if self.twice.is_some() && !self.armed {
             self.armed = true;
+            // The gesture that armed it cannot also run it (D-180).
+            self.cooling = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ARM_PAUSE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.cooling = None;
+                    cx.notify();
+                });
+            }));
             cx.notify();
             return;
         }
@@ -530,10 +549,14 @@ impl Render for ConfirmView {
                                 }
                             })
                             .label(label)
-                            .disabled(statement.is_err() || self.held())
+                            .disabled(statement.is_err() || self.held() || self.cooling.is_some())
                             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )
+            // For the tests: the armed button is still in its pause.
+            .when(self.cooling.is_some(), |this| {
+                this.child(div().id("sql-cooling").test_support())
+            })
     }
 }
 

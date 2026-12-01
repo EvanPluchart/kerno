@@ -4612,3 +4612,69 @@ fn an_edit_of_a_value_changed_since_it_was_read_writes_nothing(cx: &mut TestAppC
         );
     }
 }
+
+/// Clicks the confirmation's button as one gesture, past the fixture's
+/// helper (which waits out the armed button's pause as a person would).
+fn click_at_once(app: &Fixture, cx: &mut TestAppContext) {
+    app.step(cx, |window, cx| window.click("sql-confirm", cx));
+}
+
+/// Clicks the confirmation until its write is armed (production's run ask,
+/// then the write's first click).
+fn arm(app: &Fixture, cx: &mut TestAppContext, what: &str) {
+    for _ in 0..3 {
+        if app.has(cx, "sql-cooling") {
+            return;
+        }
+        app.click(cx, "sql-confirm");
+    }
+    assert!(app.has(cx, "sql-cooling"), "{what}: armed");
+}
+
+/// D-180 (the review's open question 5): on production the gesture that
+/// arms a write cannot also send it. A second click at once (a
+/// double-click) is not taken, nor a key pressed at once, nor a click just
+/// short of the pause; a click once the pause is over sends it, once. Seen
+/// failing with the pause taken out (`cooling` never set: sent by the
+/// double-click's second click).
+#[gpui_kit::test]
+fn production_s_second_yes_takes_a_second_gesture(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let list: &'static [u8] = b"kerno_test:review:arm";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![list],
+        };
+        let length = || on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"LLEN", list]]);
+        let production = ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..writable(redis_config(&target, "kerno"))
+        };
+        let app = connected_redis(cx, production, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["RPUSH kerno_test:review:arm armed"]);
+        arm(&app, cx, name);
+        click_at_once(&app, cx);
+        app.press(cx, &["space"]);
+        app.press(cx, &["enter"]);
+        cx.executor()
+            .advance_clock(crate::sql_confirm::ARM_PAUSE - Duration::from_millis(50));
+        cx.run_until_parked();
+        click_at_once(&app, cx);
+        assert!(app.has(cx, "sql-confirm"), "{name}: still asked");
+        assert_eq!(length(), [RespValue::Int(0)], "{name}: nothing sent");
+        assert!(written_with(server, b"armed").is_empty(), "{name}");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        assert!(!app.has(cx, "sql-cooling"), "{name}: the pause is over");
+        click_at_once(&app, cx);
+        wait_run(&app, cx, &tab, name);
+        app.settle_dialogs(cx);
+        assert!(!app.has(cx, "sql-confirm"), "{name}: closed");
+        assert_eq!(length(), [RespValue::Int(1)], "{name}: sent once");
+        assert_eq!(written_with(server, b"armed").len(), 1, "{name}");
+    }
+}

@@ -365,6 +365,56 @@ fn confirm_execute_asks_before_every_run(cx: &mut TestAppContext) {
     });
 }
 
+/// D-180 (the K90 review's open question 5), for every engine through
+/// `sql_confirm`, here PostgreSQL: on production the gesture that arms a
+/// write cannot run it. A second click at once and a key pressed at once
+/// are not taken, nor a click 50 ms short of the pause; one after it runs
+/// the statement. Seen failing with the pause taken out (run by the
+/// double-click's second click).
+#[gpui_kit::test]
+fn production_s_second_click_needs_a_second_gesture(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) {
+        return;
+    }
+    let config = ConnectionConfig {
+        environment: PRODUCTION.into(),
+        auto_commit: Some(true),
+        ..testing::config(Engine::Postgres)
+    };
+    let app = connected_as(cx, config);
+    app.run_in_new_tab(
+        cx,
+        "create temp table kerno_ui_env_arm (x int)",
+        "secondary-enter",
+    );
+    for _ in 0..3 {
+        if app.has(cx, "sql-cooling") {
+            break;
+        }
+        app.click(cx, "sql-confirm");
+    }
+    assert!(app.has(cx, "sql-cooling"), "armed");
+    let at_once = |app: &Fixture, cx: &mut TestAppContext| {
+        app.step(cx, |window, cx| window.click("sql-confirm", cx))
+    };
+    at_once(&app, cx);
+    app.press(cx, &["space"]);
+    app.press(cx, &["enter"]);
+    cx.executor()
+        .advance_clock(crate::sql_confirm::ARM_PAUSE - Duration::from_millis(50));
+    cx.run_until_parked();
+    at_once(&app, cx);
+    assert!(app.has(cx, "sql-confirm"), "still asked");
+    assert!(app.outcomes(cx).is_empty(), "nothing ran");
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert!(!app.has(cx, "sql-cooling"), "the pause is over");
+    at_once(&app, cx);
+    app.wait_until(cx, "the statement", |app, cx| !app.outcomes(cx).is_empty());
+    app.settle_dialogs(cx);
+    assert!(!app.has(cx, "sql-confirm"));
+}
+
 #[gpui_kit::test]
 fn confirm_edits_asks_before_applying(cx: &mut TestAppContext) {
     let engine = Engine::Postgres;
