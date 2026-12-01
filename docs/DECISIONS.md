@@ -8400,3 +8400,91 @@ keys removed by the test that made them.
   `kerno-core` 885 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14, twice, both
   servers required; the app's whole test binary 1,145/1,145 (the Redis module 53 with its unit tests; the
   confirmation, query-tab, data-tab, tabs and toolbar tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.
+
+## D-175 — Redis and Valkey, part R5: the administration tab (K90; 2026-12-01)
+
+The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". Every fact below was asked of
+`kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by `ui_tests/redis.rs`, both servers required.
+
+- **One tab, a Redis server's sub-tabs.** The SQL administration tab (`admin/tab.rs`) takes a Redis connection with
+  five sub-tabs of its own (`REDIS_SECTIONS`): Server, Clients, Slow log, Configuration, Databases; its grid,
+  filter, sort, copy, refresh and auto-refresh (Server and Clients), notices and look are the SQL tab's. Its reads
+  and parsers are `redis/admin.rs`, which names no `KeyValue` (the door test). A Redis grid's columns named `…_us`,
+  `…_ms`, `…_seconds` show as spans of time (`duration_text`); the SQL lists keep theirs (`waited_seconds`
+  unchanged). Opened where SQL's is: the connection's menu (Open dashboard, on the menu itself since Tools ▸ is
+  hidden), the toolbar's dashboard, the status bar's Administration and the palette, each hidden for Redis since
+  D-164 (`StatusFacts::redis` is gone).
+- **The door: exact shapes.** `allowed_admin` grows by `INFO everything`, `CLIENT LIST`, `SLOWLOG GET 128`, Valkey's
+  `COMMANDLOG GET 128 slow|large-request|large-reply` and `CONFIG GET *`, beside D-164's `INFO keyspace` and
+  `CONFIG GET databases`; `INFO` alone, another section, another count or kind, `CONFIG GET requirepass` or `*pass*`
+  are refused (unit test, the near misses listed). `CLIENT ID` (this tab's connection) is a connection-local read
+  through `Reader::run`. **The one write** is `CLIENT KILL ID <number>`, built only by `redis::client_kill(u64)`:
+  `Reader::terminate` sends a `Yes` only when it holds exactly that one command (the id read back as itself: `007`
+  is refused), then spends it as any write (the gate asked again: a read-only connection never sends it, the
+  driver's lock behind). `allowed_admin` is not widened for it. The door test also fails on `"KILL"` or `b"kill"`
+  spelled outside `redis/mod.rs`. `SLOWLOG RESET` is not offered (it would be a second shape; the console asks it).
+- **Server.** `INFO everything` (the modules' sections included), kept as (section, field, value) lines in the
+  server's order, never a map (Redis 8 has one `module:` line per module), unknown fields as they are. On top:
+  server and mode (`HELLO`'s name and version, `server_mode` on Valkey, `redis_mode` on Redis), uptime, clients
+  (blocked ones said), memory used and peak, limit (`maxmemory 0` is "no limit") and eviction policy, operations
+  per second, hit rate (cut to a tenth, not rounded: the capture showed "100.0 %" with 804 misses), role and
+  replicas, last save ("none since the server started" when `rdb_saves` is 0, else its UTC time and status).
+- **Clients.** `CLIENT LIST`'s `field=value` pairs: id, address, name, user, database, age, idle, flags in words
+  (the servers' documented letters, an unknown one kept), the last command (`client|list` → `CLIENT LIST`), memory
+  (`tot-mem`). This tab's own connection (its `CLIENT ID`) is marked as the SQL tab marks its session and cannot be
+  terminated ("this tab's session"); a connection named `kerno` says "Kerno" under **Opened by**: any Kerno's (other
+  windows, other instances, tests), never claimed as this window's. Its ask says what happens to the view using it.
+  The ask: title, who (address, name, user), what the server does, `CLIENT KILL ID <id>` shown, `writes: true`
+  (production twice), refused before any dialog on a read-only connection; after it, the reply's count says
+  "Terminated client N." or "already gone", and the list is read again.
+- **Slow log.** By position, at least four fields: id, time, duration (or size for Valkey's large logs), arguments,
+  then address and name, then on Redis 8.10+ the original argument count and the CPU time (the plan said "8 on
+  Redis" for the address and name: corrected, both servers put them 5th and 6th; `COMMAND DOCS slowlog|get`'s
+  history names the two new fields). Each command is `mask_secrets` (the console's) then `cli_quote`; an argument
+  the server cut (`… (N more bytes)`, `… (N more arguments)`) shows its kept part quoted, then "…(N more bytes)".
+  Valkey (it has `COMMANDLOG`) reads `COMMANDLOG GET 128 <kind>`, a menu picks the kind; Redis `SLOWLOG GET 128`.
+- **Configuration.** `CONFIG GET *` (map or flat pairs), sorted; a parameter whose name holds `pass` or `auth`
+  (`names_a_secret`, now public: the console's one list) has a non-empty value replaced by `***` as it is parsed,
+  so no grid, copy (Cmd+C, the cell menu) or label ever holds it; `tls-auth-clients` is masked too (fail closed).
+  Read only: changing one is the console's `CONFIG SET`, asked.
+- **Refusals.** `NOPERM` on a list becomes a notice: the driver's sentence (the user and the command), then "A user
+  with +client|list, part of @admin sees this list: grant it to this user (ACL SETUSER <user> +client|list), or
+  connect as a user who has it." (`+slowlog|get`, `+commandlog|get`, `+config|get`, `+info`). `kerno_readonly` has
+  `+info` in the fixture, so its Server and Databases views are filled; the `+info` wording is unit-tested only. An
+  `Unsupported` read of a Redis list is a failure, never "this server does not list its …" (a missing release).
+- **Proof.** UI tests on both servers: `each_administration_view_is_filled_on_both_servers` (each entry point, each
+  view; `requirepass`, really set on both servers, read past the app, shows `***` in the list and in a copy, and no
+  recorded command or fixed read holds it), `each_refused_view_says_what_permission_gives_it` (`kerno_readonly`),
+  `a_client_the_test_opened_is_terminated_after_the_ask` (a RESP connection of the test's own, named, alive until the
+  yes and nothing recorded, then closed by the server and gone from the list; production asked twice and alive
+  after the first click; read-only refused with no dialog; this tab's own refused; a Kerno connection's ask),
+  `a_slow_command_shows_with_its_password_masked` (an `EVAL` of the test's own, its arguments ending `AUTH
+  <secret>`, past the server's threshold read and never changed; the script shown cut; the secret in no row, copy
+  or recorded command), `the_preview_sends_nothing_but_reads` (alone, read-write: every view and each of Valkey's
+  logs opened, each R5 fixed read sent and allowed, nothing written), `sql_surfaces_are_hidden_for_a_redis_connection`
+  (the four entries offered). Unit tests: `redis::admin::tests` (6: INFO and its figures, clients, slow log with
+  `HELLO … AUTH`, `ACL SETUSER >pw`, `MIGRATE … AUTH2`, a cut password, configuration with `masterauth`,
+  `primaryauth`, `tls-key-file-pass`, `tls-client-key-file-pass` set, keyspace, refusals),
+  `redis::tests::only_the_preview_s_fixed_reads_are_sent` (widened), `the_one_write_of_the_administration_is_a_client_kill`,
+  `only_the_reader_reaches_the_key_value_side` (widened).
+- **Mutations seen failing**: the configuration's mask off ("kerno_test_pw" shown, unit and UI); `mask_secrets` left
+  out of the slow log (the secret shown, unit and UI); `INFO` lines deduplicated as a map (1 module on Redis 8);
+  `allowed_admin` taking any `CONFIG GET` pattern; the kill's id not read back (`007` passed); `b"KILL"` in
+  `admin/tab.rs` (door test); the ask told it does not write (the kill recorded as a confirmed read, not a write);
+  the refusal words for one view only (the refused views read as failures); the Server view reading `INFO keyspace`
+  (the recorder test: no `INFO everything` sent).
+- **Found in the test**: a script that times itself with `TIME` holds the server for the whole busy threshold (5 s:
+  the time is frozen inside a script until then), and every other client got `BUSY` (two tests failed beside it).
+  The test now loops plain Lua, doubling until the run takes twice the threshold (tens of ms a try).
+- **Choices the owner could undo.** One tab for SQL and Redis rather than a Redis tab of its own; this tab's own
+  connection refused (as SQL refuses its session) while other Kerno connections are allowed with a warning;
+  "Kerno" from the client name only; `tls-auth-clients` masked by the shared rule; `SLOWLOG RESET` not offered;
+  128 log entries; the hit rate cut, not rounded; an empty secret parameter shown empty.
+- **Not done.** No `ACL LIST` view (M13 lists it "at most"); a key's memory stays in the key tab; no Redis 8 capture
+  (Valkey's are the plan's); hostile `CLIENT LIST`/`INFO` texts (a fake server) not tried beyond the unit tests'
+  hand-built replies; the pass by hand in the real window (wave 4).
+- **Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
+  `kerno-core` 894 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14, both servers
+  required; the app's Redis tests 64/64 (both servers required), the SQL administration and shared surfaces
+  (admin, sessions, toolbar, menus, tools menu, tabs, palette, status, sidebar) 112/112; `tests/cli.rs` 33/33,
+  `tests/mcp.rs` 19/19.

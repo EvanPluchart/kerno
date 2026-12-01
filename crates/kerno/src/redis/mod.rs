@@ -1,7 +1,8 @@
 //! Redis and Valkey in the app (K90): the key browser of the sidebar
 //! ([`tree`], part R2, D-164), a tab per key ([`key_tab`]) with its edits
-//! ([`edit`], part R4, D-173) and the command console ([`console`], part
-//! R3, D-171). Every command leaves through [`Reader`] (or the
+//! ([`edit`], part R4, D-173), the command console ([`console`], part R3,
+//! D-171) and what the administration tab reads ([`admin`], part R5,
+//! D-175). Every command leaves through [`Reader`] (or the
 //! [`ConsoleDoor`] it opens). A view's read is sent when the server's own
 //! command table counts it as one on a read-only connection, whatever the
 //! connection's switch says; anything else is sent only with a [`Yes`],

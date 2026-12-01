@@ -263,9 +263,10 @@ pub fn summary(lines: &[(String, String, String)], server: &str) -> Vec<(&'stati
             "Hit rate",
             match hits + misses {
                 0 => "no key read yet".to_string(),
+                // Cut, not rounded: 100.0 % only when nothing was missed.
                 all => format!(
                     "{:.1} % ({hits} hits, {misses} misses)",
-                    hits as f64 * 100.0 / all as f64
+                    (hits as f64 * 1000.0 / all as f64).floor() / 10.0
                 ),
             },
         ));
@@ -667,6 +668,16 @@ mod tests {
         assert!(figures.contains(&("Server", "Redis 8.12.0, standalone".into())));
         assert!(figures.contains(&("Memory limit", "1.0 GB, eviction policy noeviction".into())));
         assert!(figures.contains(&("Hit rate", "no key read yet".into())));
+        // A rate a hair under 100 % is not shown as 100 % (seen in the
+        // captures: 804 misses read "100.0 %").
+        let near = INFO
+            .replace("keyspace_hits:3", "keyspace_hits:7130652")
+            .replace("keyspace_misses:1", "keyspace_misses:804");
+        let near = super::summary(&info_lines(&near), "Valkey 9.2.1");
+        assert!(
+            near.contains(&("Hit rate", "99.9 % (7130652 hits, 804 misses)".into())),
+            "{near:?}"
+        );
         assert!(
             figures.contains(&("Last save", "2026-12-01 09:42:42 UTC, succeeded".into())),
             "{figures:?}"

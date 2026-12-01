@@ -2766,3 +2766,21 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 885; `kerno-redis` 8 + 1 + 1 + 14,
   twice; the app's whole test binary 1,145/1,145 (the Redis module 53 with its unit tests; the confirmation,
   query-tab, data-tab, tabs and toolbar tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.
+
+## 2026-12-01 — K90 R5: the administration of a Redis or Valkey server (D-175)
+
+- The administration tab opens on a Redis connection from the connection's menu, the toolbar's dashboard, the
+  status bar and the palette, with its own sub-tabs: Server (`INFO everything` by section, the figures read first
+  on top), Clients (Kerno's own marked; Terminate client asked, production twice, refused on read-only), Slow log
+  (Valkey's command log with its three kinds; passwords masked, cut arguments said), Configuration (secret
+  parameters masked on screen and in copies) and Databases. A user without `@admin` is told what the server
+  refused and which permission gives it.
+- The door's fixed reads grow by exact shapes only; its one write, `CLIENT KILL ID <number>`, has one maker and is
+  spent only in that shape. The plan's `SLOWLOG GET` fact corrected (address and name 5th and 6th on both servers).
+- 4 new UI tests on both servers and 2 widened, 7 new app unit tests and 2 widened, each seen failing under a named
+  mutation (D-175); captures `docs/screenshots/final/m14-redis-admin-*` light and dark, looked at: the hit rate
+  read "100.0 %" with 804 misses (fixed: cut, not rounded). A test script timed with `TIME` held the servers 5 s
+  (the time is frozen in a script): replaced by a plain loop.
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 894; `kerno-redis` 8 + 1 + 1 + 14; the
+  app's Redis tests 64/64 and the SQL administration and shared-surface tests 112/112; `tests/cli.rs` 33,
+  `tests/mcp.rs` 19.
