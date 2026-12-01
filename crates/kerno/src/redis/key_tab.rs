@@ -1639,7 +1639,15 @@ fn row_menu(
 /// a value that hides or reorders text, or looks like another, is escaped
 /// (a line feed reads `\n`, on its one line).
 fn cell(bytes: &[u8]) -> SharedString {
-    SharedString::from(KeyName(bytes[..bytes.len().min(400)].to_vec()).display())
+    let mut end = bytes.len().min(400);
+    // A character cut in two is left out whole, as the console's `cut_bytes`.
+    if let Err(error) = std::str::from_utf8(&bytes[..end])
+        && error.error_len().is_none()
+        && end < bytes.len()
+    {
+        end = error.valid_up_to();
+    }
+    SharedString::from(KeyName(bytes[..end].to_vec()).display())
 }
 
 impl Render for KeyTab {
@@ -2256,5 +2264,11 @@ mod tests {
         }
         assert_eq!(cell("clé".as_bytes()).as_ref(), "clé");
         assert_eq!(cell(b"two\nlines").as_ref(), "two\\nlines");
+        // Cut at 400 bytes between two characters, never inside one.
+        let long = format!("a{}", "é".repeat(300));
+        assert_eq!(
+            cell(long.as_bytes()).as_ref(),
+            format!("a{}", "é".repeat(199))
+        );
     }
 }

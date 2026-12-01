@@ -8655,6 +8655,12 @@ never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-red
 - **Secrets elsewhere**: the console logs no line; a reply goes to its block only (not to the history nor the
   restored tab; to the clipboard only on the user's copy). A connection's password and the URL forms: none of
   D-167's code changed.
+- **M13's "Safety rules"**, bullet by bullet: the read-only allow-list behind Kerno's list (D-169's tests and the
+  lying table, green); the commands refused on every connection (`always_refused`, unchanged, D-171's tests);
+  `MULTI`/`EXEC` only on a console's connection (the shared reader classifies as read-only: refused); the asks
+  (above, by each server's table); `KEYS` refused on production (D-173's test); no pending edits (each edit one
+  command). `ACL_WORDS` is the rule words of both servers' ACL documentation, not read from a server (`COMMAND
+  DOCS` lists no rule words): a word it lacks is masked, never shown, so a miss over-masks only.
 
 **Open product questions** (described, not decided):
 
@@ -8670,8 +8676,9 @@ never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-red
    masks by name. Options: mask `CONFIG GET` pairs by `names_a_secret` in the tree with a "show" toggle, or keep
    (the user asked). `CONFIG GET` on read-write also asks as a write ("Send this write?", production twice): it
    is `@admin @dangerous` and refused on read-only, so the gate gives `writes: true`.
-3. *`EVAL_RO`/`FCALL_RO` run unasked on a read-write connection* (asked on a read-only one for the busy-loop risk).
-   Options: ask on both, or keep.
+3. *`EVAL_RO`/`FCALL_RO` run unasked on a read-write connection*, as M13's "Safety rules" chose (the server refuses
+   their writes), while a read-only connection asks for the busy-loop risk, which is the same on both. Options:
+   ask on both, or keep.
 4. *An edit on a value that changed.* The ask says the value Kerno read; the edit is one command on the key as it
    is: `SET … KEEPTTL` replaces a key whose type another client changed meanwhile, `HSET`/`LSET` replace another
    client's change; the tab reads again after, the dialog's words then out of date. Options: `WATCH` + a read +

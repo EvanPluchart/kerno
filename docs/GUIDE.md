@@ -615,8 +615,9 @@ asks twice. Reads and read-only scripts run as they are. `AUTH`, `HELLO` with ar
 `SELECT`, `CLIENT REPLY`, `MONITOR` and the subscribe commands are refused on every connection, with why. `KEYS`
 asks, and on a connection whose environment asks twice before a write (production) it is refused: use the tree's
 filter, which scans. An environment that confirms every run asks before each run of the console as well. A
-password in a line is masked in the confirmation too: it is the one place the command shown is not byte for byte
-what is sent.
+password in a line is masked in the confirmation too, and there the command shown is not byte for byte what is
+sent: masking fails closed, so everything after a word `auth` is masked, even when it is a key or a value (`DEL
+auth k1` shows `DEL auth "***"`), and so is an `ACL SETUSER` argument that is no rule.
 
 **Transactions.** `MULTI` opens a transaction kept in the console: each line after it is checked and queued
 there, nothing sent, and the status bar says a transaction is open. `EXEC` asks once, showing `MULTI`, every
