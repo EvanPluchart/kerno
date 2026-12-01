@@ -37,6 +37,40 @@ const DEFAULT_PORT: u16 = 1433;
 /// UTF-8, `sqlcmd -f`'s code page.
 pub const UTF8_CODE_PAGE: u32 = 65001;
 
+/// The code pages a script may be read in: those whose bytes 0x00–0x7F are
+/// ASCII and whose other characters never use an ASCII byte, so the scan
+/// (which reads bytes) sees every line start and every command the way
+/// sqlcmd decodes them. UTF-8 (65001: a multibyte sequence is made of bytes
+/// 0x80–0xFF only), US-ASCII (20127), and single-byte pages, whose lower half
+/// is ASCII by definition: Windows 1250–1258, ISO 8859-1 to -9, -13 and -15
+/// (28591–28599, 28603, 28605: ISO/IEC 8859's G0 set is ASCII), and the DOS
+/// pages 437 and 850. Refused: UTF-16 and UTF-32 (1200, 1201, 12000, 12001),
+/// UTF-7 (65000, which spells `:` and `!` as `+ADo-`, `+ACE-`), and the
+/// double-byte pages (932, 936, 949, 950, 54936…), whose second bytes can be
+/// ASCII letters.
+pub const SCRIPT_CODE_PAGES: &[u32] = &[
+    65001, 20127, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 28591, 28592, 28593, 28594,
+    28595, 28596, 28597, 28598, 28599, 28603, 28605, 437, 850,
+];
+
+/// Refuses a name sqlcmd or its driver could split or read as something else:
+/// a host, an instance, a login, a database. ODBC builds a connection
+/// string from them (`;`, `=`, braces), sqlcmd splits a server on `,` and a
+/// list on `,`; a quote or a control character has no place in any.
+fn plain(what: &str, value: &str) -> Result<()> {
+    match value
+        .chars()
+        .find(|c| matches!(c, ';' | ',' | '=' | '{' | '}' | '"') || c.is_control())
+    {
+        Some(c) => Err(Error::Unsupported(format!(
+            "the {what} “{value}” holds “{}”, which the tool or its driver would read as part \
+             of its own syntax: Kerno does not pass it. Run the script from Kerno's editor",
+            c.escape_default()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The argument that `sqlcmd` reads the version from, by tool: the ODBC
 /// `sqlcmd` answers `--version` with "Unknown Option".
 pub(super) fn version_args(tool: Tool) -> &'static [&'static str] {
@@ -168,6 +202,11 @@ pub(super) fn sqlcmd_command(
         .get(INSTANCE_OPTION)
         .map(|name| name.trim())
         .filter(|name| !name.is_empty());
+    plain("host", &params.host)?;
+    plain("login", &params.user)?;
+    if let Some(instance) = instance {
+        plain("instance", instance)?;
+    }
     let server = match instance {
         Some(instance) if params.port == DEFAULT_PORT && params.tunnel.is_none() => {
             format!("tcp:{}\\{instance}", params.host)
@@ -219,8 +258,16 @@ pub(super) fn add_script(
             "\"{database}\" starts with '-' and would be read as an option by sqlcmd"
         )));
     }
+    plain("database", database)?;
     command.args.extend(["-d".into(), database.to_string()]);
     let code_page = code_page.unwrap_or(UTF8_CODE_PAGE);
+    if !SCRIPT_CODE_PAGES.contains(&code_page) {
+        return Err(Error::Unsupported(format!(
+            "code page {code_page} is not one Kerno reads a script in: in it, the commands that \
+             act on this computer could be spelt with bytes Kerno's check does not see. Save the \
+             script as UTF-8, or in a one-byte code page (Windows 1250–1258, ISO 8859)"
+        )));
+    }
     if go {
         if code_page != UTF8_CODE_PAGE {
             return Err(Error::Unsupported(format!(
@@ -229,9 +276,17 @@ pub(super) fn add_script(
                  ODBC sqlcmd with “Local client…”"
             )));
         }
-        command
-            .args
-            .extend(["-i".into(), input.display().to_string()]);
+        // The Go one reads `-i` as a list, split on commas, quotes read as
+        // in a CSV line: a path holding either would run other files.
+        let path = input.display().to_string();
+        if path.contains([',', '"']) {
+            return Err(Error::Unsupported(format!(
+                "the Go sqlcmd reads “{path}” as a list of files (it splits on commas): rename \
+                 the file or its folder without “,” or “\"”, or choose Microsoft's ODBC sqlcmd \
+                 with “Local client…”"
+            )));
+        }
+        command.args.extend(["-i".into(), path]);
     } else {
         command.args.extend(["-f".into(), code_page.to_string()]);
         command.stdin = Some(input.to_path_buf());
@@ -244,7 +299,9 @@ pub(super) fn add_script(
 /// input and output, the query, the TLS settings, the protections Kerno
 /// sets (`-X`, `-b`, `-x`), a DSN, the help. Case counts (`-x` and `-X`
 /// differ).
-const SQLCMD_REFUSED: &str = "SUPEGdioQqDXxzZNCFJbAvL?";
+/// `-f` (the code page: the scan reads the file in the one Kerno gives) and
+/// `-k` (control characters) too.
+const SQLCMD_REFUSED: &str = "SUPEGdioQqDXxzZNCFJbAvL?fk";
 
 /// Why `word` may not be an extra argument of `sqlcmd`, if it may not.
 /// Options are single-dash and take their value as the next word (`-l 30`),
@@ -279,7 +336,11 @@ enum Command {
 /// The sqlcmd command a line starts with (spaces before it skipped, any
 /// case), with its name as written.
 fn command_of(line: &str) -> Option<(Command, String)> {
-    let line = line.trim_start();
+    // sqlcmd 18.7 skips spaces and tabs only; anything else unusual before a
+    // command (a no-break space, a control character, a byte of another code
+    // page) is skipped too, so a command it hides is still seen.
+    let line =
+        line.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || !c.is_ascii());
     if line.starts_with("!!") {
         return Some((Command::Client, "!!".into()));
     }
@@ -365,12 +426,26 @@ pub(super) fn scan(
                 path.display()
             )));
         }
+        // A NUL byte: UTF-16 or UTF-32 without a byte-order mark, or not a
+        // text. sqlcmd stops reading there (checked with 18.7: nothing after
+        // it runs, and the run looks done); the scan would not see a command
+        // spelt in such a file.
+        if line.contains(&0) {
+            return Err(Error::Unsupported(format!(
+                "{}, line {number}, holds a NUL byte: it is not a text file Kerno can check (a \
+                 UTF-16 file without its byte-order mark looks so). Save it as UTF-8 and run it \
+                 again",
+                path.display()
+            )));
+        }
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         if pending_stop.is_some() && !text.trim().is_empty() {
             after_stop += 1;
         }
-        let Some((kind, written)) = command_of(text) else {
+        // A carriage return alone is no line end for sqlcmd (checked with
+        // 18.7), but reading one there costs only a refusal.
+        let Some((kind, written)) = text.split('\r').find_map(command_of) else {
             continue;
         };
         let finding = || Finding {
@@ -957,6 +1032,17 @@ pub fn bacpac_command(
         return Err(Error::Unsupported(
             "Kerno runs sqlpackage on direct connections only".into(),
         ));
+    }
+    // Each `/Name:value` is one word; a quote or `;` in a value is refused
+    // rather than left to sqlpackage's reading of it.
+    for (what, value) in [
+        ("database", options.database.as_str()),
+        ("host", &params.host),
+    ]
+    .into_iter()
+    .chain(options.tables.iter().map(|table| ("table", table.as_str())))
+    {
+        plain(what, value)?;
     }
     let (side, short) = match options.action {
         BacpacAction::Export => ("Source", "Export"),
@@ -1577,5 +1663,112 @@ mod tests {
             bacpac_command(tool, &none, &import),
             Err(Error::ReadOnly(_))
         ));
+    }
+
+    /// What sqlcmd reads is what the scan read: a code page whose bytes the
+    /// scan cannot follow is refused, and so is `-f` among the extra
+    /// arguments; a file with a NUL byte (UTF-16 without its mark: sqlcmd
+    /// 18.7 does not guess it, and stops there) is refused; a command hidden
+    /// behind a no-break space, a control character, a byte of another code
+    /// page or a lone carriage return is still seen.
+    #[test]
+    fn the_scan_reads_what_sqlcmd_will_read() {
+        let mut options = script(Some(odbc()));
+        for page in [1200, 1201, 12000, 12001, 65000, 932, 936, 949, 950, 54936] {
+            options.code_page = Some(page);
+            let refused = sqlcmd(&params(), &options).unwrap_err().to_string();
+            assert!(
+                refused.contains("is not one Kerno reads"),
+                "{page}: {refused}"
+            );
+        }
+        for page in [65001, 1252, 28591, 437] {
+            options.code_page = Some(page);
+            assert!(sqlcmd(&params(), &options).is_ok(), "{page}");
+        }
+        for extra in ["-f 1200", "-f i:1200,o:65001", "-k1"] {
+            assert!(
+                extract_refused(extra),
+                "{extra} must not change how the file is read"
+            );
+        }
+        let utf16: Vec<u8> = ":!! ls\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let refused = scan(
+            &utf16[..],
+            Path::new("/u.sql"),
+            true,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("NUL byte"), "{refused}");
+        for text in ["\u{a0}:r /x\n", "\x0b:r /x\n", "SELECT 1\r:r /x\n"] {
+            assert!(scanned(text, true).command.is_some(), "{text:?}");
+        }
+        let latin1 = scan(
+            &b"\xa0:r /x\n"[..],
+            Path::new("/l.sql"),
+            true,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(latin1.command.is_some());
+    }
+
+    fn extract_refused(extra: &str) -> bool {
+        extra_args(extra, ClientFamily::SqlServer).is_err()
+    }
+
+    /// Nothing of the user's is split by the tool: the Go sqlcmd reads `-i`
+    /// as a comma-separated list, and a host, login, instance or database
+    /// with a connection string's or a list's separator is refused, as a
+    /// BACPAC's table or database is.
+    #[test]
+    fn nothing_of_the_user_s_is_split_by_the_tool() {
+        for path in ["/s/a,b.sql", "/s/a\"b.sql"] {
+            let mut options = script(Some(go()));
+            options.input = path.into();
+            let refused = sqlcmd(&params(), &options).unwrap_err().to_string();
+            assert!(refused.contains("list of files"), "{path}: {refused}");
+            options.tool_version = Some(odbc());
+            assert!(
+                sqlcmd(&params(), &options).is_ok(),
+                "{path}: the ODBC one reads stdin"
+            );
+        }
+        let mut options = script(None);
+        options.database = "shop;x".into();
+        assert!(sqlcmd(&params(), &options).is_err());
+        for (host, user, instance) in [
+            ("h,1", "ada", None),
+            ("db.example.com", "ada;Server=evil", None),
+            ("db.example.com", "ada", Some("SALES;x")),
+        ] {
+            let mut connection = params();
+            connection.host = host.into();
+            connection.user = user.into();
+            if let Some(instance) = instance {
+                connection.port = 1433;
+                connection
+                    .options
+                    .insert("instance".into(), instance.into());
+            }
+            let refused = sqlcmd(&connection, &script(None)).unwrap_err().to_string();
+            assert!(refused.contains("its own syntax"), "{refused}");
+        }
+        let mut none = params();
+        none.password = None;
+        let options = BacpacOptions {
+            database: "shop".into(),
+            file: "/b/x.bacpac".into(),
+            tables: vec!["dbo.t;x".into()],
+            ..BacpacOptions::default()
+        };
+        assert!(bacpac_command(Path::new("/p"), &none, &options).is_err());
     }
 }
