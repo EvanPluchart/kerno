@@ -353,15 +353,46 @@ out, so it never brings a role in. `oracle://user@host:1521/service` URLs, JDBC 
 `jdbc:oracle:thin:@host:1521:SID`) and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`)
 fill the dialog and open from the shell. Kerno always connects to one address itself (through its own relay,
 for Stop, or an SSH tunnel), so a descriptor with several addresses, a failover list or a key Kerno does not read,
-and a JDBC URL holding a password, are refused in words. Wallets and `tnsnames.ora` aliases are not read: give
-the host, the port and the service name or SID. Nothing needs installing: Kerno speaks Oracle's protocol itself.
+and a JDBC URL holding a password, are refused in words. Nothing needs installing: Kerno speaks Oracle's protocol
+itself.
+
+**`tnsnames.ora` aliases.** The **tnsnames.ora** menu beside Host lists the aliases of the file Oracle's own
+client would read (`$TNS_ADMIN/tnsnames.ora`, then `$ORACLE_HOME/network/admin/tnsnames.ora`, then
+`~/.tnsnames.ora`; "Choose a tnsnames.ora…" reads another), with its `IFILE` includes, comments and entries over
+several lines; the line under the Service name / SID choice says which file and how many aliases. A picked
+alias fills host, port, service name or SID and TLS through the same reading as a pasted descriptor, so an alias
+with several addresses, a failover list or a key Kerno does not read is refused under Host in words, and changes
+nothing; so is an alias defined twice (both places named). `SSL_SERVER_DN_MATCH=yes` is read as what Kerno does
+anyway; `no` is refused. A file over 1 MiB is not read.
+
+**An expired password.** When Oracle refuses the login because the password has expired (ORA-28001), Kerno says
+so and asks for a new one; it sends it with the old one as it logs in (as Oracle's own clients do), Oracle
+changes it, and the connection keeps the new password where it kept the old. A password in its grace period
+(ORA-28002) still logs in: Kerno says once, after connecting, that it has expired and the day it stops working.
+
+**Users who log in.** On the database and on a schema, **Create user…** opens a form: name, password typed
+twice, default and temporary tablespace from the server's list, a quota, the usual privileges and roles (`CREATE
+SESSION` always), the account locked or the password expired. On a schema, **Change user…** gives it a new
+password, locks or unlocks it, expires its password, or sets a quota. The password is never shown: the form's
+preview and the confirmation write `IDENTIFIED BY "***"`; only the statement sent holds it, and it is in no
+history, log or notice. On production, or AS SYSDBA, it is asked twice. Dropping the user is the schema's **Drop
+with cascade…** (`DROP USER … CASCADE`). Create schema still makes a schema nobody logs in as (`NO
+AUTHENTICATION`).
 
 **TLS.** disable and prefer are plain TCP: statements and rows travel unencrypted (Oracle's TLS, TCPS, listens on
 a port of its own, often 2484, so there is nothing to try first). require, verify-ca and verify-full are TCPS,
-and all three check the certificate and the host name. A CA file (PEM) is added to the public authorities, it
-does not replace them; a client certificate and its key (PEM, the key unencrypted PKCS #8) go together, and an
-encrypted or RSA key is refused. TCPS through an SSH tunnel is not available. TCPS is not tested here (the test
-server has no TCPS listener).
+and all three check the certificate and the host name: a certificate for `localhost` is refused at
+`127.0.0.1`, a CA that signed nothing is refused, and without a CA file a server whose certificate no public
+authority signed is refused at every level (require is not "encrypt without checking" on Oracle). The TLS tab
+takes one of three: a CA file (PEM), added to the public authorities, it does not replace them; a client
+certificate and its key (PEM, the key unencrypted PKCS #8); or a **wallet folder** that holds `ewallet.pem`, given
+to Oracle's driver as it is (never copied), with its **wallet password** (kept in the system's secret store like
+any password) when its key is encrypted. Where a key is given, the driver checks the server's certificate against
+the public authorities only, so mutual TLS works with a server whose certificate a public authority signed (as
+Oracle's cloud databases), not with one of your own CA. `cwallet.sso` and `ewallet.p12` are not read: the folder is
+refused naming the file and the `openssl pkcs12 -in ewallet.p12 -out ewallet.pem` that writes the one it reads.
+TCPS through an SSH tunnel is not available: the driver checks the certificate against the address it dials,
+which would be the tunnel's. All of this is tested against a TCPS listener of Kerno's test server.
 
 **Read-only, and what it is worth.** A read-only Oracle connection is Kerno's refusal plus, on Oracle 23ai, the
 server's read-only session: a function already in the database can still write (an autonomous transaction),
@@ -506,10 +537,9 @@ key when Oracle always makes it (`GENERATED ALWAYS`): it says so and writes none
 
 **Not there yet**: backup, restore and Execute script (`sqlplus`, SQLcl, Data Pump: the Tools ▸ menu holds only
 the copy and the compare), a copy between Oracle and SQLite (SQLite's mapping is still to come for every engine),
-a `BLOB` value past 2,000 bytes into Oracle, a form to create a user who logs in (Create schema makes a schema
-nobody logs in as, `CREATE USER … NO AUTHENTICATION`), wallets, `tnsnames.ora`, an expired password changed at
-connect, a container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the
-connection's).
+a `BLOB` value past 2,000 bytes into Oracle, `cwallet.sso` and `ewallet.p12` wallets (convert them to
+`ewallet.pem`), mutual TLS with a server whose certificate your own CA signed, TCPS through an SSH tunnel, a
+container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the connection's).
 
 ## Redis and Valkey (preview)
 

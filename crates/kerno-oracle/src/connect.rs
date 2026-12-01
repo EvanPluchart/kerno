@@ -61,9 +61,12 @@ pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
                 }
             }
             WALLET_OPTION => {
-                options.wallet = Some(value.trim())
-                    .filter(|folder| !folder.is_empty())
-                    .map(std::path::PathBuf::from);
+                options.wallet =
+                    Some(value.trim())
+                        .filter(|folder| !folder.is_empty())
+                        .map(|folder| {
+                            kerno_core::home::expand(folder, kerno_core::home::dir().as_deref())
+                        });
             }
             _ => {
                 return Err(Error::Config(format!(
