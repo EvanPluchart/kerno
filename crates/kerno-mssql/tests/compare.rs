@@ -11,7 +11,9 @@ use std::sync::atomic::AtomicBool;
 
 use kerno_core::compare::{self, Item, State};
 use kerno_core::config::ConnectParams;
+use kerno_core::data_compare::{self, Limits, Outcome, Request, Shape};
 use kerno_core::exec;
+use kerno_core::schema::TableRef;
 use kerno_core::sql::{LexRules, split_statements};
 use kerno_core::{Driver, Engine, Session, testing};
 use kerno_mssql::MssqlDriver;
@@ -205,6 +207,210 @@ async fn the_t_sql_script_brings_the_target_to_the_source() {
             compare::script(&items, |_| true, true),
             "-- Nothing to change: the objects picked are the same on both sides.\n"
         );
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}
+
+// The data compare -----------------------------------------------------------------
+
+const ROWS_A: &str = "kerno_test_dcmp_ms_a";
+const ROWS_B: &str = "kerno_test_dcmp_ms_b";
+
+/// Both sides' tables: an identity key, a text key held unique, money, a
+/// 7-digit time, an offset, a bit, bytes, and the two columns the compare
+/// leaves out (a sql_variant and a row version).
+const ROWS_TABLES: &[&str] = &[
+    "CREATE TABLE dbo.items (id int IDENTITY(1, 1) NOT NULL CONSTRAINT items_pkey PRIMARY KEY, \
+     code nvarchar(20) NOT NULL, price money NOT NULL, at datetime2(7) NULL, \
+     at_tz datetimeoffset(7) NULL, flag bit NULL, data varbinary(8) NULL, v sql_variant NULL, \
+     rv rowversion)",
+    "CREATE TABLE dbo.words (word nvarchar(20) COLLATE Latin1_General_100_CI_AS_SC NOT NULL \
+     CONSTRAINT words_pkey PRIMARY KEY, \
+     n int NULL)",
+];
+
+/// The rows of side `a` (the source) or the target.
+fn rows_of(source: bool) -> Vec<String> {
+    let items = "INSERT INTO dbo.items (id, code, price, at, at_tz, flag, data, v) VALUES";
+    // The largest money, and one less on the target: the driver's float
+    // reads both as ≈922337203685477.6 (D-156).
+    let top = if source {
+        "922337203685477.5807"
+    } else {
+        "922337203685477.5806"
+    };
+    let mut rows = vec![
+        "SET IDENTITY_INSERT dbo.items ON".to_string(),
+        format!(
+            "{items} (1, N'one', {top}, '2024-01-01 10:00:00.1234567', \
+             '2024-01-01 10:00:00 +01:00', 1, 0x0001, CAST(1 AS sql_variant)), \
+             (2, N'two', -922337203685477.5808, NULL, NULL, 0, NULL, NULL)"
+        ),
+    ];
+    rows.push(if source {
+        format!(
+            "{items} (3, N'three', 3.5, '2024-01-01 10:00:00.1234567', NULL, NULL, NULL, \
+             CAST(N'x' AS sql_variant)), (4, N'four', 4, NULL, NULL, NULL, 0xFF, NULL)"
+        )
+    } else {
+        // Row 3 differs in price and by the last digit of its time (and in
+        // its sql_variant, which is not compared); 4 is missing; 6 is extra.
+        format!(
+            "{items} (3, N'three', 3.25, '2024-01-01 10:00:00.1234568', NULL, NULL, NULL, \
+             CAST(2 AS sql_variant)), (6, N'six', 6, NULL, NULL, 1, NULL, NULL)"
+        )
+    });
+    rows.push("SET IDENTITY_INSERT dbo.items OFF".into());
+    // Keys in UTF-8 byte order on both sides: B, Z, a, a (tab), "a ", é,
+    // U+FFFD, then the emoji; the target lacks the emoji and has its own.
+    let words = |extra: &str| {
+        format!(
+            "INSERT INTO dbo.words (word, n) VALUES (N'a', 1), (N'B', 2), (N'é', 3), (N'Z', 4), \
+             (N'a ' + N'x', 5), (N'a' + NCHAR(9), 6), (NCHAR(65533), 7), {extra}"
+        )
+    };
+    rows.push(if source {
+        words("(NCHAR(55357) + NCHAR(56832), 8)")
+    } else {
+        words("(N'zz', 9)")
+    });
+    rows
+}
+
+async fn rows_plan(
+    source: &Arc<dyn Session>,
+    target: &Arc<dyn Session>,
+    table: &str,
+) -> (data_compare::Plan, data_compare::Shape) {
+    let table = TableRef::new("dbo", table);
+    let a = source.table_structure(&table).await.unwrap();
+    let b = target.table_structure(&table).await.unwrap();
+    let shape = Shape::of(&a, &b).unwrap();
+    let request = Request {
+        source: table.clone(),
+        target: table,
+        key: shape.keys[0].clone(),
+        columns: shape
+            .shared
+            .iter()
+            .filter(|column| column.refused.is_none())
+            .map(|column| column.name.clone())
+            .collect(),
+    };
+    (data_compare::Plan::new(&request, &a, &b).unwrap(), shape)
+}
+
+async fn rows_compared(plan: &data_compare::Plan) -> Outcome {
+    let sessions = [open_on(ROWS_A).await, open_on(ROWS_B).await];
+    let outcome = data_compare::run(
+        sessions.clone(),
+        plan,
+        Limits::default(),
+        |_| {},
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}: {error}", plan.source.name));
+    for session in sessions {
+        session.close().await;
+    }
+    outcome
+}
+
+/// Each difference as `mark key changed-columns`.
+fn summary(plan: &data_compare::Plan, outcome: &Outcome) -> Vec<String> {
+    outcome
+        .rows
+        .iter()
+        .map(|row| {
+            let (side, at) = match row.source {
+                Some(at) => (0, at),
+                None => (1, row.target.expect("a row on one side")),
+            };
+            let changed: Vec<&str> = row
+                .changed
+                .iter()
+                .map(|&index| plan.columns[index as usize].name.as_str())
+                .collect();
+            format!(
+                "{} {} {}",
+                row.difference.mark().0,
+                outcome.kept[side].text(at, 0).unwrap(),
+                changed.join(",")
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect()
+}
+
+/// D-172: the rows of two SQL Server tables are compared by the target's
+/// key, in the UTF-8 byte order both sides are read in (a key of text, its
+/// trailing space and tab and a character outside the BMP included); money
+/// to its last digit and a time to its 7th; the three kinds of difference;
+/// the sql_variant and the row version left out and said; the script, run
+/// as the query tab runs it, makes a second compare empty (an identity key
+/// written under IDENTITY_INSERT). Mutations: the text key ordered by the
+/// column's collation (the merge stops: another order), money read as the
+/// driver's float (the largest money is `≈` and compared different),
+/// IDENTITY_INSERT left out of the script (544).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_of_two_sql_server_tables_are_compared_and_synced() {
+    if !testing::available(MS) {
+        return;
+    }
+    assert_eq!(data_compare::refusal(MS, MS), None);
+    in_scratch(&[ROWS_A, ROWS_B], async {
+        let (source, target) = (open_on(ROWS_A).await, open_on(ROWS_B).await);
+        for sql in ROWS_TABLES {
+            run(&source, sql).await;
+            run(&target, sql).await;
+        }
+        for sql in rows_of(true) {
+            run(&source, &sql).await;
+        }
+        for sql in rows_of(false) {
+            run(&target, &sql).await;
+        }
+
+        let (items, shape) = rows_plan(&source, &target, "items").await;
+        let left_out: Vec<(&str, &str)> = shape
+            .shared
+            .iter()
+            .filter_map(|column| Some((column.name.as_str(), column.refused.as_deref()?)))
+            .collect();
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        assert!(left_out[0].0 == "v" && left_out[0].1.contains("sql_variant"));
+        assert!(left_out[1].0 == "rv" && left_out[1].1.contains("row version"));
+        let found = rows_compared(&items).await;
+        assert_eq!(
+            summary(&items, &found),
+            ["≠ 1 price", "≠ 3 price,at", "+ 4", "− 6"],
+            "{found:?}"
+        );
+        assert_eq!(found.counts.same, 1);
+
+        let (words, _) = rows_plan(&source, &target, "words").await;
+        let found_words = rows_compared(&words).await;
+        assert_eq!(
+            summary(&words, &found_words),
+            ["− zz", "+ 😀"],
+            "{found_words:?}"
+        );
+        assert_eq!(found_words.counts.same, 7);
+
+        for (plan, outcome) in [(&items, &found), (&words, &found_words)] {
+            let script = data_compare::script(plan, outcome, target.dialect(), true).unwrap();
+            run_script(&target, &script).await;
+            let again = rows_compared(plan).await;
+            assert!(
+                again.rows.is_empty(),
+                "{script}\n{:?}",
+                summary(plan, &again)
+            );
+        }
         source.close().await;
         target.close().await;
     })

@@ -1440,20 +1440,20 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     });
     app.toggle(cx, &[database, "dbo", "Tables"]);
     let people = [database, "dbo", "Tables", "people"];
-    let compare = app.why_not(cx, Action::CompareWith, &[database, "dbo"]);
-    assert!(
-        compare.is_some_and(|why| why.contains("SQL Server")),
-        "{compare:?}"
+    // The compares and the copy of tables work here since D-172.
+    assert_eq!(
+        app.why_not(cx, Action::CompareWith, &[database, "dbo"]),
+        None
     );
-    let compare = app.why_not(cx, Action::CompareData, &people);
-    assert!(
-        compare.is_some_and(|why| why.contains("SQL Server")),
-        "{compare:?}"
-    );
+    assert_eq!(app.why_not(cx, Action::CompareData, &people), None);
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
-    assert!(tools.is_empty(), "no client tools yet (S5): {tools:?}");
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…"],
+        "no client tools yet (S5)"
+    );
     assert_eq!(app.why_not(cx, Action::GenerateTestData, &people), None);
     assert_eq!(
         app.why_not(cx, Action::ExportSchema, &[database, "dbo"]),
