@@ -383,8 +383,36 @@ pub(crate) fn db_error(code: &str, detail: &str) -> DbError {
             ..DbError::default()
         };
     }
+    // What a server in another role or state answers (K90 review, D-179):
+    // said in words, the server's own words kept. Kerno never sends a
+    // command again after one of these: a write may have been refused only.
+    let plain = match code {
+        "MOVED" | "ASK" => Some(format!(
+            "This server is part of a cluster, and the key is served by another node ({}): \
+             Kerno does not follow cluster redirects. Nothing was written here; connect to that \
+             node to work on this key.",
+            detail.split(' ').nth(1).unwrap_or("its address not given")
+        )),
+        "READONLY" => Some(
+            "This server is a read-only replica: it refused the write. Connect to its primary \
+             to write."
+                .to_string(),
+        ),
+        "LOADING" => Some(
+            "The server is still loading its data from disk and refused the command: try again \
+             in a moment."
+                .to_string(),
+        ),
+        "BUSY" => Some(
+            "The server is busy running a script and refused the command: try again when it \
+             ends, or stop the script (SCRIPT KILL)."
+                .to_string(),
+        ),
+        _ => None,
+    };
     DbError {
-        message: detail.to_string(),
+        detail: plain.is_some().then(|| detail.into()),
+        message: plain.unwrap_or_else(|| detail.to_string()),
         code: Some(code.into()),
         ..DbError::default()
     }

@@ -202,15 +202,30 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
 
 /// What a failed write says, plain words first.
 pub fn failed(error: &kerno_core::Error, window: &mut Window, cx: &mut App) {
-    let said = match error {
+    let said = failed_text(error);
+    window.push_notification(Notification::error(SharedString::from(said)), cx);
+}
+
+/// What a lost connection or an unreadable reply says of a write: the
+/// server may have run it (K90 review, D-179).
+pub const MAYBE_WRITTEN: &str = "Kerno cannot tell whether the server ran it: the connection was \
+                                 lost, or its reply could not be read. Read the key again before \
+                                 you try again";
+
+/// The words of [`failed`].
+pub fn failed_text(error: &kerno_core::Error) -> String {
+    match error {
         kerno_core::Error::Db(db) if db.code.as_deref() == Some("NOPERM") => format!(
             "The server refused it: this user may not run that command ({}). Ask the server's \
              administrator for this permission, or connect as a user who has it.",
             db.message
         ),
+        // Sent, perhaps run: never "not written".
+        kerno_core::Error::Closed(_) | kerno_core::Error::Protocol(_) => {
+            format!("{MAYBE_WRITTEN} ({}).", describe(error))
+        }
         other => format!("Not written: {}", describe(other)),
-    };
-    window.push_notification(Notification::error(SharedString::from(said)), cx);
+    }
 }
 
 // The form -------------------------------------------------------------------------
@@ -1264,6 +1279,34 @@ pub fn new_key(
 mod tests {
     use super::*;
     use kerno_core::keyvalue::cli_split;
+
+    /// The K90 review (D-179): a write whose connection is lost, or whose
+    /// reply cannot be read, may have run: the edit says it cannot tell,
+    /// never "not written"; a refusal still says not written. Seen failing
+    /// with the `Closed | Protocol` arm taken out ("Not written: …").
+    #[test]
+    fn a_write_cut_off_is_said_unknown_never_failed() {
+        use kerno_core::Error;
+        for error in [
+            Error::Closed("connection reset by peer".into()),
+            Error::Protocol("unexpected end of reply".into()),
+        ] {
+            let said = failed_text(&error);
+            assert!(said.starts_with(MAYBE_WRITTEN), "{said}");
+            assert!(!said.contains("Not written"), "{said}");
+        }
+        let refused = failed_text(&Error::ReadOnly("read-only".into()));
+        assert!(refused.starts_with("Not written"), "{refused}");
+    }
+
+    /// The console's words for the same (D-179). Seen failing with its
+    /// sentence as it was.
+    #[test]
+    fn a_console_line_cut_off_is_said_unknown() {
+        let error = kerno_core::Error::Closed("connection reset".into());
+        let (said, _) = super::super::console::reading_of(&error, None);
+        assert!(said.contains("cannot tell whether"), "{said}");
+    }
 
     /// Every plan's command reads back from its shown line as the same
     /// bytes, the odd key and every byte value included: what the

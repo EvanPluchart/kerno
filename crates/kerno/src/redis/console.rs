@@ -1554,9 +1554,11 @@ pub fn reading_of(
     config: Option<&kerno_core::config::ConnectionConfig>,
 ) -> (String, Option<String>) {
     let message = match error {
+        // A line that writes may have run (K90 review, D-179).
         Error::Closed(_) => format!(
-            "The connection to the server was lost ({}). The next line opens a new one; if the \
-             server is gone, reconnect it from its row in the sidebar.",
+            "The connection to the server was lost ({}). If this line writes, Kerno cannot tell \
+             whether the server ran it: read before you run it again. The next line opens a new \
+             connection; if the server is gone, reconnect it from its row in the sidebar.",
             describe(error)
         ),
         Error::ReadOnly(why) | Error::Unsupported(why) => format!("Not sent: {why}"),
