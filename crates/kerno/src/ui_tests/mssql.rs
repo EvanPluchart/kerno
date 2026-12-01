@@ -1483,10 +1483,15 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    // K88 S5b: a table's tools are the copy, the dashboard and the tasks;
+    // its backup is the database's, on the server.
     assert_eq!(
         tools,
-        ["Copy tables to another connection…"],
-        "no client tools yet (S5)"
+        [
+            "Copy tables to another connection…",
+            "Open dashboard, Session manager, Lock manager",
+            "Create new task…, Tasks"
+        ]
     );
     assert_eq!(app.why_not(cx, Action::GenerateTestData, &people), None);
     assert_eq!(

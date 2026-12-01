@@ -1,0 +1,445 @@
+//! SQL Server's tools against `kerno-mssql` (K88 S5b, D-176).
+//!
+//! - Execute script: Kerno's `sqlcmd` command is run by the ODBC sqlcmd
+//!   inside the container (`/opt/mssql-tools18/bin/sqlcmd`), reached through
+//!   a small wrapper this test writes into a temporary folder and gives to
+//!   Kerno as a local client. The wrapper only maps the host and port to the
+//!   container's own (`tcp:localhost,1433`) and passes the password by the
+//!   name of its variable (`docker exec -e SQLCMDPASSWORD`): the same code
+//!   path as a real install, from detection (`sqlcmd -?`) to the exit status.
+//! - The server's own backup and restore: T-SQL run by the server, no client;
+//!   the files are written under a scratch folder inside the container,
+//!   removed at the end.
+//! - sqlpackage is not in the container: its test runs only where the
+//!   program is found (GitHub's Ubuntu runner has it) and prints `SKIPPED`
+//!   otherwise.
+//!
+//! Scratch databases are `kerno_test_*`, dropped also when a check fails.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use kerno_core::config::{ConnectParams, Secret};
+use kerno_core::tools::mssql::{self, ServerBackupOptions, ServerRestoreOptions};
+use kerno_core::tools::{self, ClientFamily, ScriptOptions, Tool};
+use kerno_core::{Driver, Engine, Session, exec, testing};
+use kerno_mssql::MssqlDriver;
+
+const MS: Engine = Engine::SqlServer;
+/// `sa`'s password in `docker-compose.yml`: the server's backup needs a
+/// login with the right to back up and to create databases.
+const SA_PASSWORD: &str = "Kerno_sa_test_pw1";
+/// The container's own tools.
+const CONTAINER_SQLCMD: &str = "/opt/mssql-tools18/bin/sqlcmd";
+
+async fn open(params: ConnectParams) -> Arc<dyn Session> {
+    MssqlDriver
+        .connect(&params)
+        .await
+        .expect("connect to kerno-mssql")
+}
+
+fn as_sa(database: &str) -> ConnectParams {
+    ConnectParams {
+        user: "sa".into(),
+        password: Some(Secret::new(SA_PASSWORD)),
+        database: Some(database.into()),
+        ..testing::params(MS)
+    }
+}
+
+async fn run(session: &Arc<dyn Session>, sql: &str) {
+    exec::collect(session.clone(), sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+async fn rows(session: &Arc<dyn Session>, sql: &str) -> Vec<Vec<Option<String>>> {
+    exec::collect(session.clone(), sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .results[0]
+        .rows()
+}
+
+fn drop_sql(name: &str) -> String {
+    assert!(name.starts_with("kerno_test_"), "{name}");
+    format!(
+        "IF DB_ID(N'{name}') IS NOT NULL BEGIN \
+         ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         DROP DATABASE [{name}]; END"
+    )
+}
+
+/// Drops `names`, creates `create` of them, runs `checks`, then drops them
+/// all whether the checks passed or panicked (a panic is raised again).
+async fn in_scratch(
+    names: &[&str],
+    create: &[&str],
+    checks: impl Future<Output = ()> + Send + 'static,
+) {
+    let admin = open(as_sa("master")).await;
+    for name in names {
+        run(&admin, &drop_sql(name)).await;
+    }
+    for name in create {
+        run(&admin, &format!("CREATE DATABASE [{name}]")).await;
+    }
+    let outcome = tokio::spawn(checks).await;
+    for name in names {
+        run(&admin, &drop_sql(name)).await;
+    }
+    admin.close().await;
+    if let Err(failed) = outcome {
+        std::panic::resume_unwind(failed.into_panic());
+    }
+}
+
+/// Whether `docker exec` reaches the container's sqlcmd; prints `SKIPPED`
+/// when it does not.
+fn container_tools() -> bool {
+    let reached = Command::new("docker")
+        .args(["exec", "kerno-mssql", "test", "-x", CONTAINER_SQLCMD])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !reached {
+        eprintln!("SKIPPED: docker exec does not reach {CONTAINER_SQLCMD} in kerno-mssql");
+    }
+    reached
+}
+
+/// A folder of its own under the system's temporary folder, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(std::fs::canonicalize(&dir).unwrap())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The wrapper: `sqlcmd` in `dir`, running the container's sqlcmd with the
+/// server mapped to the container's own port, its arguments written to
+/// `dir/args.log`.
+#[cfg(unix)]
+fn wrapper(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("sqlcmd");
+    let log = dir.join("args.log");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             # Kerno's test wrapper: the container's ODBC sqlcmd, its server mapped.\n\
+             echo \"$@\" >> '{log}'\n\
+             for arg do\n  shift\n  case \"$arg\" in tcp:*) arg=tcp:localhost,1433 ;; esac\n  \
+             set -- \"$@\" \"$arg\"\ndone\n\
+             exec docker exec -i -e SQLCMDPASSWORD kerno-mssql {CONTAINER_SQLCMD} \"$@\"\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Runs a script with Kerno's command; its output lines and exit status.
+async fn run_script(
+    path: &Path,
+    params: &ConnectParams,
+    options: &ScriptOptions,
+) -> kerno_core::Result<(std::process::ExitStatus, Vec<String>, u64)> {
+    let command = tools::script_command(path, params, options)?;
+    let sent = command.sent.clone();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = lines.clone();
+    let status = tools::run(
+        command,
+        move |line| kept.lock().unwrap().push(line),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await?;
+    let lines = lines.lock().unwrap().clone();
+    Ok((status, lines, sent.load(Ordering::Relaxed)))
+}
+
+const SCRIPT_DB: &str = "kerno_test_sqlcmd";
+
+/// A script runs to its end in the database chosen, non-ASCII text intact
+/// (`-f 65001`), a `:setvar` variable substituted; a failed statement stops
+/// the run with sqlcmd's exit status (`-b`) and nothing after it runs; a
+/// file that reads another file (`:r`) is refused before anything runs; the
+/// password never appears in sqlcmd's arguments. Mutations: `-b` left out
+/// (the run goes on past the failure and exits 0), `-f 65001` left out
+/// (the text arrives mangled under the container's default code page).
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_script_runs_through_sqlcmd() {
+    if !testing::available(MS) || !container_tools() {
+        return;
+    }
+    in_scratch(&[SCRIPT_DB], &[SCRIPT_DB], async {
+        let dir = Scratch::new("kerno_test_sqlcmd");
+        wrapper(&dir.0);
+        // Found and read as a local client, version and all.
+        let install = tools::probe_client(&dir.0, ClientFamily::SqlServer).expect("the wrapper");
+        let version = install.version.clone().expect("its version");
+        assert!(version.text.starts_with("sqlcmd (ODBC) 18."), "{version:?}");
+        assert!(!version.go);
+        let sqlcmd = install.path(Tool::Sqlcmd).unwrap().to_path_buf();
+
+        let params = as_sa(SCRIPT_DB);
+        let script = dir.0.join("load.sql");
+        std::fs::write(
+            &script,
+            "CREATE TABLE t (id int PRIMARY KEY, name nvarchar(20));\nGO\n\
+             INSERT INTO t VALUES (1, N'café €');\nGO\n:setvar Two 2\n\
+             INSERT INTO t VALUES ($(Two), N'deux');\nGO\n",
+        )
+        .unwrap();
+        let mut options = ScriptOptions::new(MS, SCRIPT_DB, &script);
+        options.tool_version = Some(version.clone());
+        let (status, lines, sent) = run_script(&sqlcmd, &params, &options).await.unwrap();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(sent, std::fs::metadata(&script).unwrap().len());
+        let session = open(as_sa(SCRIPT_DB)).await;
+        assert_eq!(
+            rows(&session, "SELECT id, name FROM t ORDER BY id").await,
+            [
+                [Some("1".into()), Some("café €".into())],
+                [Some("2".into()), Some("deux".into())]
+            ]
+        );
+
+        // The first error stops the run, with sqlcmd's status.
+        let failing = dir.0.join("failing.sql");
+        std::fs::write(
+            &failing,
+            "INSERT INTO t VALUES (3, N'x');\nGO\nSELECT 1/0;\nGO\nINSERT INTO t VALUES (4, \
+             N'y');\nGO\n",
+        )
+        .unwrap();
+        options.input = failing;
+        let (status, lines, _) = run_script(&sqlcmd, &params, &options).await.unwrap();
+        assert!(!status.success(), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Divide by zero")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            rows(&session, "SELECT id FROM t WHERE id > 2").await,
+            [[Some("3".into())]]
+        );
+
+        // A client command: refused before anything runs.
+        let reading = dir.0.join("reading.sql");
+        std::fs::write(
+            &reading,
+            "INSERT INTO t VALUES (5, N'z');\nGO\n:r /etc/hosts\n",
+        )
+        .unwrap();
+        options.input = reading;
+        let refused = run_script(&sqlcmd, &params, &options).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("is a sqlcmd client command"),
+            "{refused}"
+        );
+        assert!(
+            rows(&session, "SELECT id FROM t WHERE id = 5")
+                .await
+                .is_empty()
+        );
+        session.close().await;
+
+        // No password in any argument sqlcmd was given.
+        let log = std::fs::read_to_string(dir.0.join("args.log")).unwrap();
+        assert!(!log.contains(SA_PASSWORD), "{log}");
+        assert!(
+            log.contains("-X1 -b -I -d kerno_test_sqlcmd -f 65001"),
+            "{log}"
+        );
+    })
+    .await;
+}
+
+const SOURCE_DB: &str = "kerno_test_srvbak_src";
+const COPY_DB: &str = "kerno_test_srvbak_copy";
+/// The scratch folder inside the container.
+const SERVER_FOLDER: &str = "/tmp/kerno_test_srvbak";
+
+fn in_container(args: &[&str]) {
+    let status = Command::new("docker")
+        .args(["exec", "kerno-mssql"])
+        .args(args)
+        .status()
+        .expect("docker");
+    assert!(status.success(), "{args:?}");
+}
+
+/// The server's own backup, then its restore into a new database (its files
+/// moved to the server's default folders under the new name) and over that
+/// database again (`REPLACE`), from the newest of two sets the file holds.
+/// Mutations: the moves left out (the restore under a new name collides with
+/// the source's files), `NOINIT` taken for `INIT` (one set, not two).
+#[tokio::test]
+async fn the_server_s_own_backup_and_restore() {
+    if !testing::available(MS) || !container_tools() {
+        return;
+    }
+    in_container(&["rm", "-rf", SERVER_FOLDER]);
+    in_container(&["mkdir", "-p", SERVER_FOLDER]);
+    in_scratch(&[SOURCE_DB, COPY_DB], &[SOURCE_DB], async {
+        let source = open(as_sa(SOURCE_DB)).await;
+        run(&source, "CREATE TABLE t (id int PRIMARY KEY)").await;
+        run(&source, "INSERT INTO t VALUES (1)").await;
+        let path = format!("{SERVER_FOLDER}/src.bak");
+        let backup = |extra: Option<u32>| {
+            let path = path.clone();
+            async move {
+                if let Some(id) = extra {
+                    let session = open(as_sa(SOURCE_DB)).await;
+                    run(&session, &format!("INSERT INTO t VALUES ({id})")).await;
+                    session.close().await;
+                }
+                let sql = mssql::server_backup_sql(&ServerBackupOptions {
+                    database: SOURCE_DB.into(),
+                    path,
+                    ..ServerBackupOptions::default()
+                })
+                .unwrap();
+                let percents = Arc::new(Mutex::new(Vec::new()));
+                let seen = percents.clone();
+                mssql::run_on_server(
+                    open(as_sa("master")).await,
+                    open(as_sa("master")).await,
+                    sql,
+                    move |percent| seen.lock().unwrap().push(percent),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .unwrap();
+                percents.lock().unwrap().clone()
+            }
+        };
+        let percents = backup(None).await;
+        assert!(
+            percents.iter().all(|p| (0.0..=100.0).contains(p)),
+            "{percents:?}"
+        );
+        backup(Some(2)).await;
+
+        let master = open(as_sa("master")).await;
+        let plan = mssql::restore_plan(&master, &path, None, COPY_DB)
+            .await
+            .unwrap();
+        assert_eq!(plan.sets.len(), 2, "{plan:?}");
+        assert!(!plan.exists);
+        let set = plan.set(None).unwrap().clone();
+        assert_eq!((set.position, set.database.as_str()), (2, SOURCE_DB));
+        let moves = plan.moves(&set, COPY_DB);
+        assert_eq!(moves.len(), 2, "{plan:?}");
+        assert!(moves.iter().all(|m| m.to.contains(COPY_DB)), "{moves:?}");
+        let restore = ServerRestoreOptions {
+            database: COPY_DB.into(),
+            path: path.clone(),
+            set: None,
+            replace: false,
+            checksum: false,
+            moves: moves.clone(),
+        };
+        let sql = mssql::server_restore_sql(&restore, set.position).unwrap();
+        mssql::run_on_server(
+            open(as_sa("master")).await,
+            open(as_sa("master")).await,
+            sql,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        let copy = open(as_sa(COPY_DB)).await;
+        assert_eq!(
+            rows(&copy, "SELECT id FROM t ORDER BY id").await,
+            [[Some("1".into())], [Some("2".into())]]
+        );
+        run(&copy, "DELETE FROM t").await;
+        copy.close().await;
+
+        // Over the existing copy: refused without REPLACE, done with it,
+        // from the first set this time.
+        let plan = mssql::restore_plan(&master, &path, Some(1), COPY_DB)
+            .await
+            .unwrap();
+        assert!(plan.exists);
+        let first = ServerRestoreOptions {
+            set: Some(1),
+            ..restore.clone()
+        };
+        let refused = mssql::run_on_server(
+            open(as_sa("master")).await,
+            open(as_sa("master")).await,
+            mssql::server_restore_sql(&first, 1).unwrap(),
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert!(refused.is_err());
+        let replace = ServerRestoreOptions {
+            replace: true,
+            ..first
+        };
+        mssql::run_on_server(
+            open(as_sa("master")).await,
+            open(as_sa("master")).await,
+            mssql::server_restore_sql(&replace, 1).unwrap(),
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        let copy = open(as_sa(COPY_DB)).await;
+        assert_eq!(rows(&copy, "SELECT id FROM t").await, [[Some("1".into())]]);
+        copy.close().await;
+        master.close().await;
+        source.close().await;
+    })
+    .await;
+    in_container(&["rm", "-rf", SERVER_FOLDER]);
+}
+
+/// sqlpackage, where it is installed: Kerno refuses to run it with a
+/// password (it would be on its command line), so what runs here is the
+/// refusal and the version read; the export itself needs a login without a
+/// password, which no test server has.
+#[tokio::test]
+async fn sqlpackage_where_it_is_installed() {
+    let Some(path) = tools::find(Tool::SqlPackage) else {
+        eprintln!("SKIPPED: no sqlpackage on this computer (GitHub's Ubuntu runner has one)");
+        return;
+    };
+    let version = tools::version(&path);
+    assert!(
+        version
+            .as_ref()
+            .is_some_and(|v| v.text.starts_with("sqlpackage ")),
+        "{version:?}"
+    );
+    let options = mssql::BacpacOptions {
+        database: "kerno".into(),
+        file: std::env::temp_dir().join("kerno_test.bacpac"),
+        ..mssql::BacpacOptions::default()
+    };
+    let refused = mssql::bacpac_command(&path, &testing::params(MS), &options).unwrap_err();
+    assert!(refused.to_string().contains("list of running programs"));
+}

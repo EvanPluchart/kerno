@@ -109,6 +109,10 @@ pub fn mode_of(settings: &TaskSettings) -> Mode {
 
 /// The tools a task can be made of on `engine`, with their names.
 pub fn task_tools(engine: Engine) -> Vec<(Mode, &'static str)> {
+    // SQL Server's task is its script, run by sqlcmd (D-176).
+    if engine == Engine::SqlServer {
+        return vec![(Mode::ExecuteScript, "Execute script")];
+    }
     let mut tools = vec![(Mode::Backup, "Backup")];
     if engine == Engine::Postgres {
         tools.push((Mode::GlobalBackup, "Global backup"));

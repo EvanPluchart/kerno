@@ -231,6 +231,7 @@ impl LocalClientsView {
                             Button::new(match family {
                                 ClientFamily::Postgres => "local-clients-newest-postgres",
                                 ClientFamily::MySql => "local-clients-newest-mysql",
+                                ClientFamily::SqlServer => "local-clients-newest-mssql",
                             })
                             .small()
                             .ghost()

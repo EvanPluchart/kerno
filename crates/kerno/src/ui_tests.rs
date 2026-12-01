@@ -84,6 +84,7 @@ mod k87;
 mod legacy;
 mod menus;
 mod mssql;
+mod mssql_tools;
 mod multi_run;
 mod mysql_folder;
 mod open_url;

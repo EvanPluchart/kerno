@@ -454,10 +454,11 @@ pub fn open(
     cx: &mut App,
     on_restored: impl Fn(&str, &str, &mut Window, &mut App) + 'static,
 ) -> Option<Entity<BackupDialog>> {
-    let checked = {
-        let manager = connections.read(cx);
-        let connected = matches!(manager.status(&target.connection), Status::Connected { .. });
-        match (
+    let checked =
+        {
+            let manager = connections.read(cx);
+            let connected = matches!(manager.status(&target.connection), Status::Connected { .. });
+            match (
             manager.get(&target.connection),
             manager.meta_session(&target.connection),
         ) {
@@ -481,6 +482,11 @@ pub fn open(
                     ))
                 } else if family.is_none() {
                     Err(format!("{}.", tools::NO_CLIENT_TOOLS))
+                } else if config.engine == Engine::SqlServer && mode != Mode::ExecuteScript {
+                    Err("SQL Server has no dump tool: its backup is the server's own. \
+                         Right-click the database and choose Tools ▸ Back up on the server… or \
+                         Restore on the server…"
+                        .into())
                 } else if mode == Mode::GlobalBackup && config.engine != Engine::Postgres {
                     Err("The global backup is PostgreSQL's pg_dumpall.".into())
                 } else if let Some(problem) = route_problem(config) {
@@ -506,7 +512,7 @@ pub fn open(
                     .into(),
             ),
         }
-    };
+        };
     let (config, database, server_version, meta, family) = match checked {
         Ok(checked) => checked,
         Err(refusal) => {
@@ -554,7 +560,7 @@ pub fn open(
 
 /// Why the tools cannot reach this connection's server, if they cannot.
 fn route_problem(config: &ConnectionConfig) -> Option<&'static str> {
-    let mysql = config.engine != Engine::Postgres;
+    let mysql = matches!(config.engine, Engine::MySql | Engine::MariaDb);
     (mysql && config.ssh.is_some() && config.tls.mode == TlsMode::VerifyFull).then_some(
         "Through an SSH tunnel the MySQL and MariaDB client tools reach the server at \
          127.0.0.1, the tunnel's end on this computer, and verify-full would check the \
@@ -616,7 +622,15 @@ impl BackupDialog {
         let pattern = input(pattern_default, "${database}-${timestamp}");
         let extra = input(String::new(), "--name=value …");
         let compression = input(String::new(), "default");
-        let encoding = input(String::new(), "the server's");
+        // SQL Server's script: the field is sqlcmd's code page (K88 S5b).
+        let encoding = input(
+            String::new(),
+            if config.engine == Engine::SqlServer {
+                "65001 (UTF-8)"
+            } else {
+                "the server's"
+            },
+        );
         let jobs = input(String::new(), "1");
         let auth_user = input(String::new(), "user");
         let file_field = input(String::new(), "Type or paste a path, or choose the file");
@@ -1297,6 +1311,8 @@ impl BackupDialog {
                 self.load_input(input, window, cx);
             }
             TaskSettings::ExecuteScript(options) => {
+                let page = options.code_page.map(|n| n.to_string()).unwrap_or_default();
+                set(&self.encoding, page, window, cx);
                 let input = options.input.clone();
                 self.script = options;
                 self.load_input(input, window, cx);
@@ -1338,6 +1354,7 @@ impl BackupDialog {
                 let mut options = self.script.clone();
                 options.database = self.database.clone();
                 options.input = file()?;
+                options.code_page = self.code_page(cx)?;
                 options.extra_args = self.extra_value(cx);
                 options.auth_user = self.auth_user_value(cx);
                 TaskSettings::ExecuteScript(options)
@@ -1543,7 +1560,7 @@ impl BackupDialog {
             (ClientFamily::Postgres, false) => {
                 (selection.schemas.iter().cloned().collect(), Vec::new())
             }
-            (ClientFamily::MySql, false) => (Vec::new(), Vec::new()),
+            (ClientFamily::MySql | ClientFamily::SqlServer, false) => (Vec::new(), Vec::new()),
         })
     }
 
@@ -1665,6 +1682,15 @@ impl BackupDialog {
                 "“{text}” is not an encoding name (UTF8, LATIN1, WIN1252…)."
             ))
         }
+    }
+
+    /// SQL Server's script: sqlcmd's code page, from the encoding field;
+    /// `None` (UTF-8) when empty or on another engine.
+    fn code_page(&self, cx: &App) -> Result<Option<u32>, String> {
+        if self.engine != Engine::SqlServer {
+            return Ok(None);
+        }
+        Self::number(&self.encoding, "Code page", 1..65536, cx)
     }
 
     fn auth_user_value(&self, cx: &App) -> Option<String> {
@@ -1949,6 +1975,7 @@ impl BackupDialog {
                 let mut options = self.script.clone();
                 options.database = self.database.clone();
                 options.input = input.path.clone();
+                options.code_page = self.code_page(cx)?;
                 options.extra_args = self.extra_value(cx);
                 options.auth_user = self.auth_user_value(cx);
                 options.allow_client_commands = self.allow_commands;
@@ -3744,6 +3771,35 @@ fn examine(job: Job) -> Examined {
                 .is_some_and(|first| DumpHead::read(&file.join(first)).utf8mb4);
             input.naming = [true, false].map(|fold| mysql_folder::naming(&file, &manifest, fold));
             input.manifest = Some(Arc::new(manifest));
+        } else if job.engine == Engine::SqlServer {
+            // sqlcmd's own commands, read once (K88 S5b): what it never lets
+            // through blocks the run with its words.
+            let mut options = ScriptOptions::new(job.engine, job.database, file.clone());
+            options.tool_version = install.version.clone();
+            let found =
+                tools::script_command(path, &job.params, &options).and_then(
+                    |command| match &command.script_check {
+                        Some(check) => tools::examine_script(check, &AtomicBool::new(false)),
+                        None => Ok(tools::ScriptFindings::default()),
+                    },
+                );
+            let found = match found {
+                Ok(found) => match &found.never {
+                    Some(never) => Err(tools::mssql::never_text(&file, never)),
+                    None => Ok(found),
+                },
+                Err(error) => Err(error_text(&error)),
+            };
+            match found {
+                Ok(found) => (input.refusal, input.stop) = (found.command, found.stop),
+                Err(problem) => {
+                    return Examined {
+                        tool: state,
+                        detected,
+                        input: Some(Err(problem)),
+                    };
+                }
+            }
         } else if format == BackupFormat::Sql {
             if job.engine != Engine::Postgres {
                 let head = DumpHead::read(&file);
@@ -4124,6 +4180,10 @@ fn restore_explanation(about: &Explained) -> String {
             " MySQL and MariaDB apply it statement by statement: a failed or cancelled run \
              keeps what was already applied."
         }
+        ClientFamily::SqlServer => {
+            " sqlcmd runs it batch by batch and stops at the first failed statement: what ran \
+             before it, or before a cancel, is kept."
+        }
     });
     text
 }
@@ -4133,6 +4193,7 @@ fn refusal_text(found: &Finding, family: ClientFamily, database: &str) -> String
     let client = match family {
         ClientFamily::Postgres => "psql",
         ClientFamily::MySql => "mysql",
+        ClientFamily::SqlServer => "sqlcmd",
     };
     let mut text = format!(
         "Line {} of this file holds {}, a {client} client command: the client tool would run \
@@ -5543,6 +5604,9 @@ impl BackupDialog {
                 }
                 options
             }
+            // No restore wizard opens on SQL Server: its restore is the
+            // server's own (D-176).
+            ClientFamily::SqlServer => Vec::new(),
         };
         rows.push(Self::group("Settings", options));
         rows.push(self.render_advanced(cx));
@@ -5554,7 +5618,16 @@ impl BackupDialog {
         if self.input.is_none() {
             return rows;
         }
-        if self.engine != Engine::Postgres {
+        if self.engine == Engine::SqlServer {
+            rows.push(Self::group(
+                "Settings",
+                vec![Self::field(
+                    "Code page",
+                    Self::small_input("script-code-page", &self.encoding, 120.),
+                    cx,
+                )],
+            ));
+        } else if self.engine != Engine::Postgres {
             let s = &self.script;
             let levels: Vec<(ScriptLogLevel, &'static str)> = ScriptLogLevel::ALL
                 .iter()

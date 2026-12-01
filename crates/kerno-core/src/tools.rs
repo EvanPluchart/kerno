@@ -103,6 +103,7 @@ use crate::schema::TableRef;
 use crate::ssh::Tunnel;
 
 mod archive;
+pub mod mssql;
 pub mod mysql_folder;
 mod roles;
 mod stops;
@@ -133,6 +134,12 @@ pub enum Tool {
     MysqlDump,
     /// `mysql`, or MariaDB's `mariadb`.
     Mysql,
+    /// SQL Server's `sqlcmd`: Microsoft's ODBC one or the Go one (K88 S5b).
+    Sqlcmd,
+    /// SQL Server's `bcp`: found and shown, not run (D-176).
+    Bcp,
+    /// `sqlpackage`, SQL Server's BACPAC tool.
+    SqlPackage,
 }
 
 impl Tool {
@@ -145,6 +152,9 @@ impl Tool {
             Self::Psql => &["psql"],
             Self::MysqlDump => &["mysqldump", "mariadb-dump"],
             Self::Mysql => &["mysql", "mariadb"],
+            Self::Sqlcmd => &["sqlcmd"],
+            Self::Bcp => &["bcp"],
+            Self::SqlPackage => &["sqlpackage"],
         }
     }
 
@@ -158,6 +168,7 @@ impl Tool {
         match self {
             Self::PgDump | Self::PgDumpall | Self::PgRestore | Self::Psql => ClientFamily::Postgres,
             Self::MysqlDump | Self::Mysql => ClientFamily::MySql,
+            Self::Sqlcmd | Self::Bcp | Self::SqlPackage => ClientFamily::SqlServer,
         }
     }
 }
@@ -171,21 +182,24 @@ pub enum ClientFamily {
     Postgres,
     /// `mysqldump`, `mysql` and MariaDB's `mariadb-dump`, `mariadb`.
     MySql,
+    /// `sqlcmd`, `sqlpackage`, `bcp`: each usually in a folder of its own,
+    /// so one install of this family holds one or two of them (D-176).
+    SqlServer,
 }
 
 impl ClientFamily {
-    /// Both families, in the order the settings list them.
-    pub const ALL: [ClientFamily; 2] = [Self::Postgres, Self::MySql];
+    /// Every family, in the order the settings list them.
+    pub const ALL: [ClientFamily; 3] = [Self::Postgres, Self::MySql, Self::SqlServer];
 
     /// The family whose tools reach `engine`; `None` for SQLite, whose
-    /// files Kerno opens itself, and for SQL Server and Oracle until Kerno
-    /// runs their tools (`sqlcmd`, `bcp`, `sqlpackage`: K88's part S5;
-    /// `sqlplus`, SQLcl, Data Pump: K89's part O5).
+    /// files Kerno opens itself, Redis, and Oracle until Kerno runs its
+    /// tools (`sqlplus`, SQLcl, Data Pump: K89's part O5).
     pub fn of(engine: Engine) -> Option<Self> {
         match engine {
             Engine::Postgres => Some(Self::Postgres),
             Engine::MySql | Engine::MariaDb => Some(Self::MySql),
-            Engine::Sqlite | Engine::SqlServer | Engine::Oracle | Engine::Redis => None,
+            Engine::SqlServer => Some(Self::SqlServer),
+            Engine::Sqlite | Engine::Oracle | Engine::Redis => None,
         }
     }
 
@@ -201,6 +215,7 @@ impl ClientFamily {
         match self {
             Self::Postgres => &[Tool::PgDump, Tool::Psql, Tool::PgRestore, Tool::PgDumpall],
             Self::MySql => &[Tool::MysqlDump, Tool::Mysql],
+            Self::SqlServer => &[Tool::Sqlcmd, Tool::SqlPackage, Tool::Bcp],
         }
     }
 
@@ -208,6 +223,7 @@ impl ClientFamily {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL and MariaDB",
+            Self::SqlServer => "SQL Server",
         }
     }
 
@@ -230,6 +246,10 @@ impl ClientFamily {
             Self::MySql => {
                 "with “brew install mysql-client” (or “mariadb”) on macOS, or the \
                  default-mysql-client or mariadb-client package of the Linux distribution"
+            }
+            Self::SqlServer => {
+                "with “brew install sqlcmd” (the Go sqlcmd) or Microsoft's mssql-tools18 \
+                 (the ODBC sqlcmd and bcp), and sqlpackage from Microsoft's download page"
             }
         }
     }
@@ -292,10 +312,33 @@ impl ClientInstall {
 
     /// `PostgreSQL 18.6 · Homebrew` or `MariaDB 11.8.3 · PATH`.
     pub fn label(&self) -> String {
+        if self.family == ClientFamily::SqlServer {
+            // `sqlcmd (ODBC) 18.7.0001.1`, then the other tools of the folder.
+            let first = self.version.as_ref().map_or_else(
+                || {
+                    let name = self.tools.first().map_or("sqlcmd", |(tool, _)| tool.name());
+                    format!("{name} (version unknown)")
+                },
+                |version| version.text.clone(),
+            );
+            let others: Vec<&str> = self
+                .tools
+                .iter()
+                .skip(1)
+                .map(|(tool, _)| tool.name())
+                .collect();
+            let others = if others.is_empty() {
+                String::new()
+            } else {
+                format!(" + {}", others.join(", "))
+            };
+            return format!("{first}{others} · {}", self.source.label());
+        }
         let product = match (&self.version, self.family) {
             (Some(version), _) if version.mariadb => "MariaDB",
             (_, ClientFamily::Postgres) => "PostgreSQL",
             (_, ClientFamily::MySql) => "MySQL",
+            (_, ClientFamily::SqlServer) => "SQL Server",
         };
         let version = self.version.as_ref().map_or("version unknown".into(), |v| {
             let (major, minor, patch) = v.number;
@@ -371,7 +414,16 @@ impl ClientRoots {
 }
 
 /// The Homebrew formulas that hold client tools, by name or prefix.
-const HOMEBREW_FORMULAS: [&str; 5] = ["libpq", "postgresql", "mysql-client", "mysql", "mariadb"];
+const HOMEBREW_FORMULAS: [&str; 8] = [
+    "libpq",
+    "postgresql",
+    "mysql-client",
+    "mysql",
+    "mariadb",
+    "sqlcmd",
+    "mssql-tools18",
+    "mssql-tools",
+];
 
 /// Every client installed (DBeaver's `findLocalClients` of
 /// `PostgreDataSourceProvider` and `MySQLDataSourceProvider`, which look in
@@ -650,10 +702,17 @@ pub fn client_for<'a>(
     let Some(family) = ClientFamily::of(wanted.engine) else {
         return Err(ClientMissing { family: None });
     };
+    // SQL Server's tools live in folders of their own (sqlcmd in
+    // mssql-tools18, sqlpackage elsewhere): an install without the tool
+    // asked for is no choice.
+    let has_tool = move |install: &ClientInstall| {
+        family != ClientFamily::SqlServer
+            || wanted.tool.is_none_or(|tool| install.path(tool).is_some())
+    };
     let in_family = || {
         detected
             .iter()
-            .filter(move |install| install.family == family)
+            .filter(move |install| install.family == family && has_tool(install))
     };
     let mut ignored = None;
     for dir in [wanted.connection_dir, wanted.default_dir]
@@ -784,10 +843,18 @@ pub fn compatibility(
                 }
             }
         }
-        // No client tools: no version to compare.
-        Engine::Sqlite | Engine::SqlServer | Engine::Oracle | Engine::Redis => {
-            Compatibility::Unknown
+        // sqlcmd and bcp read every server Kerno connects to; sqlpackage
+        // (`170.x` for SQL Server 2025, `162.x` for 2022) knows the servers
+        // released before it.
+        Engine::SqlServer if client_major >= 100 && client_major / 10 < server_major => {
+            Compatibility::OtherVersion {
+                client_major: client_major / 10,
+                server_major,
+            }
         }
+        Engine::SqlServer => Compatibility::Ok,
+        // No client tools: no version to compare.
+        Engine::Sqlite | Engine::Oracle | Engine::Redis => Compatibility::Unknown,
     }
 }
 
@@ -956,17 +1023,36 @@ pub struct ToolVersion {
     pub number: (u32, u32, u32),
     /// Whether the tool is MariaDB's.
     pub mariadb: bool,
+    /// Whether a `sqlcmd` is the Go one (go-sqlcmd), whose options differ
+    /// from the ODBC one's.
+    pub go: bool,
 }
 
 /// The version of the tool at `path`, by running `path --version`
 /// (blocking: call it off the UI thread). `None` when it does not run or
 /// prints no version.
 pub fn version(path: &Path) -> Option<ToolVersion> {
+    let tool = mssql_tool(path);
     let mut command = std::process::Command::new(path);
-    command.arg("--version").stdin(Stdio::null());
+    command
+        .args(tool.map_or(&["--version"][..], mssql::version_args))
+        .stdin(Stdio::null());
     no_console(&mut command);
     let output = command.output().ok()?;
-    parse_version(&String::from_utf8_lossy(&output.stdout))
+    let text = String::from_utf8_lossy(&output.stdout);
+    match tool {
+        Some(tool) => mssql::parse_version(tool, &text),
+        None => parse_version(&text),
+    }
+}
+
+/// SQL Server's tool at `path`, by its file name: each prints its version
+/// its own way.
+fn mssql_tool(path: &Path) -> Option<Tool> {
+    let name = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    [Tool::Sqlcmd, Tool::Bcp, Tool::SqlPackage]
+        .into_iter()
+        .find(|tool| tool.name() == name)
 }
 
 /// Reads `psql (PostgreSQL) 18.6`, `mysql  Ver 8.0.36 for Linux …`,
@@ -1002,6 +1088,7 @@ fn parse_version(output: &str) -> Option<ToolVersion> {
         text: text.to_string(),
         number: (major, next(), next()),
         mariadb: text.contains("MariaDB"),
+        go: false,
     })
 }
 
@@ -1050,8 +1137,11 @@ pub struct TunnelHop {
     pub host: String,
     /// The database port.
     pub port: u16,
-    /// Index in [`ToolCommand::args`] of the `--port=` argument.
+    /// Index in [`ToolCommand::args`] of the argument that names the port.
     pub port_arg: usize,
+    /// That argument before the port: `--port=`, or sqlcmd's
+    /// `tcp:127.0.0.1,`.
+    pub prefix: &'static str,
 }
 
 /// A tool invocation, ready to [`run`]. Its `Debug` output and
@@ -1134,7 +1224,7 @@ impl ToolCommand {
             .iter()
             .enumerate()
             .map(|(index, arg)| match &self.tunnel {
-                Some(hop) if hop.port_arg == index => "--port=<SSH tunnel>".to_string(),
+                Some(hop) if hop.port_arg == index => format!("{}<SSH tunnel>", hop.prefix),
                 _ => quote(arg),
             });
         let stdin = self
@@ -1183,7 +1273,10 @@ pub fn restore_tool(engine: Engine, format: BackupFormat) -> Option<Tool> {
 
 /// The tool that runs a SQL script on `engine`; `None` without client tools.
 pub fn script_tool(engine: Engine) -> Option<Tool> {
-    restore_tool(engine, BackupFormat::Sql)
+    match engine {
+        Engine::SqlServer => Some(Tool::Sqlcmd),
+        _ => restore_tool(engine, BackupFormat::Sql),
+    }
 }
 
 /// How a backup is written (DBeaver's `PostgreBackupRestoreSettings.ExportFormat`).
@@ -1656,6 +1749,10 @@ pub struct ScriptOptions {
     /// MySQL / MariaDB: foreign-key checks off for the session.
     #[serde(default)]
     pub disable_foreign_keys: bool,
+    /// SQL Server: the script's code page (`sqlcmd -f`); `None` is UTF-8
+    /// (65001). A file with a UTF-8 byte-order mark is read as UTF-8 anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_page: Option<u32>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -1676,8 +1773,10 @@ impl ScriptOptions {
             database: database.into(),
             input: input.into(),
             log_level: ScriptLogLevel::Normal,
-            no_beep: engine != Engine::Postgres,
+            // MySQL's and MariaDB's client only.
+            no_beep: matches!(engine, Engine::MySql | Engine::MariaDb),
             disable_foreign_keys: false,
+            code_page: None,
             extra_args: String::new(),
             auth_user: None,
             allow_client_commands: false,
@@ -1968,6 +2067,9 @@ const MYSQL_NOTHING_RUN: &[&str] = &["print-defaults", "version", "help"];
 const MYSQL_NOTHING_RUN_LETTERS: &str = "V?I";
 
 fn refused_arg(word: &str, family: ClientFamily) -> Option<&'static str> {
+    if family == ClientFamily::SqlServer {
+        return mssql::refused_arg(word);
+    }
     let connection = "the server, the user, the database, the TLS settings and the password are \
                       the connection's own";
     let nothing = "it makes the tool print something and stop without running anything, and the run \
@@ -1995,7 +2097,9 @@ fn refused_arg(word: &str, family: ClientFamily) -> Option<&'static str> {
         }
     }
     let (refused, families, short) = match family {
-        ClientFamily::Postgres => (PG_REFUSED_OPTIONS, PG_REFUSED_FAMILIES, PG_REFUSED_LETTERS),
+        ClientFamily::Postgres | ClientFamily::SqlServer => {
+            (PG_REFUSED_OPTIONS, PG_REFUSED_FAMILIES, PG_REFUSED_LETTERS)
+        }
         ClientFamily::MySql => (
             MYSQL_REFUSED_OPTIONS,
             MYSQL_REFUSED_FAMILIES,
@@ -2549,6 +2653,42 @@ fn script_command_for(
     }
     let family = ClientFamily::required(params.engine)?;
     let extra = extra_args(&options.extra_args, family)?;
+    if options.code_page.is_some() && family != ClientFamily::SqlServer {
+        return Err(Error::Unsupported(task_file::other_engine(
+            "code_page",
+            ClientFamily::SqlServer,
+            params.engine,
+        )));
+    }
+    if family == ClientFamily::SqlServer {
+        if options.disable_foreign_keys {
+            return Err(Error::Unsupported(task_file::other_engine(
+                "disable_foreign_keys",
+                ClientFamily::MySql,
+                params.engine,
+            )));
+        }
+        let params = with_user(params, &options.auth_user);
+        let version = options.tool_version.as_ref();
+        let go = version.is_some_and(|version| version.go);
+        let mut command = mssql::sqlcmd_command(tool_path, &params, version)?;
+        mssql::add_script(
+            &mut command,
+            &options.database,
+            options.code_page,
+            &options.input,
+            go,
+        )?;
+        command.script_check = Some(ScriptCheck {
+            tool: Tool::Sqlcmd,
+            path: options.input.clone(),
+            version: options.tool_version.clone(),
+            client_commands: !options.allow_client_commands,
+            stops: true,
+        });
+        command.args.extend(extra);
+        return Ok(command);
+    }
     // MySQL's beep and log level change nothing psql does: ignored there.
     // Foreign-key checks off would change what the script does (K91).
     if params.engine == Engine::Postgres && options.disable_foreign_keys {
@@ -2785,6 +2925,7 @@ fn connection_command(tool_path: &Path, params: &ConnectParams) -> Result<ToolCo
             host: params.host.clone(),
             port: params.port,
             port_arg,
+            prefix: "--port=",
         }),
         script_check: None,
         files: Vec::new(),
@@ -2885,7 +3026,8 @@ fn is_database_variable(name: &OsStr) -> bool {
     if cfg!(windows) {
         name.make_ascii_uppercase();
     }
-    ["PG", "MYSQL", "MARIADB"]
+    // sqlcmd reads SQLCMDPASSWORD, SQLCMDSERVER, OSQLPASSWORD… (K88 S5b).
+    ["PG", "MYSQL", "MARIADB", "SQLCMD", "OSQL"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
@@ -2954,7 +3096,7 @@ pub async fn run(
     let mut args = command.args;
     if let Some(hop) = &command.tunnel {
         let local = hop.tunnel.forward_once(&hop.host, hop.port).await?;
-        args[hop.port_arg] = format!("--port={}", local.port());
+        args[hop.port_arg] = format!("{}{}", hop.prefix, local.port());
     }
     let mut child = tokio::process::Command::new(&command.program);
     child.args(&args).kill_on_drop(true);
@@ -3243,9 +3385,15 @@ fn emit(read: std::io::Result<usize>, line: &mut Vec<u8>, on_line: &impl Fn(Stri
 /// miss leaves the old hole, a false refusal would block a good backup.
 pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
     let path = &check.path;
-    let psql = check.tool == Tool::Psql;
-    let client = if psql { "psql" } else { "mysql" };
+    let client = match check.tool {
+        Tool::Psql => "psql",
+        Tool::Sqlcmd => "sqlcmd",
+        _ => "mysql",
+    };
     let found = examine_script(check, cancel)?;
+    if let Some(never) = &found.never {
+        return Err(Error::Config(mssql::never_text(path, never)));
+    }
     if let Some(found) = found.command {
         return Err(Error::Config(format!(
             "{}, line {}: {} is a {client} client command, run on this computer rather than on \
@@ -3282,6 +3430,9 @@ pub struct ScriptFindings {
     /// A command that stops the client before the end, when `check`
     /// refuses one.
     pub stop: Option<Stop>,
+    /// sqlcmd: a command refused even with client commands allowed
+    /// (`:on error ignore`, `:connect`; K88 S5b).
+    pub never: Option<Finding>,
 }
 
 /// Everything [`check_script`] refuses in `check`'s script, read once in
@@ -3290,11 +3441,22 @@ pub struct ScriptFindings {
 /// thread. The dialog shows both findings before the run.
 pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<ScriptFindings> {
     let path = &check.path;
-    if !check.client_commands && !check.stops {
+    // sqlcmd's file is always read: what it never lets through is refused
+    // with or without the opt-in.
+    if !check.client_commands && !check.stops && check.tool != Tool::Sqlcmd {
         return Ok(ScriptFindings::default());
     }
     let file = std::fs::File::open(path)
         .map_err(|error| Error::io(format!("could not open {}", path.display()), error))?;
+    if check.tool == Tool::Sqlcmd {
+        return mssql::scan(
+            std::io::BufReader::with_capacity(SCAN_CHUNK, file),
+            path,
+            check.client_commands,
+            check.stops,
+            cancel,
+        );
+    }
     let psql = check.tool == Tool::Psql;
     let glued = psql && !check.version.as_ref().is_some_and(psql_needs_a_space);
     scan(
