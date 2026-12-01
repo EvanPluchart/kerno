@@ -104,6 +104,18 @@ impl Reader {
         }
     }
 
+    /// Whether `args` is refused on every connection, read-write too
+    /// (`AUTH`, `SELECT`, `MONITOR`): its refusal is not about this version
+    /// reading only.
+    pub fn refused_everywhere(&self, args: &[Vec<u8>]) -> bool {
+        Self::kv(&self.session).is_ok_and(|kv| {
+            matches!(
+                kv.commands().classify(args, false),
+                CommandClass::Refused(_)
+            )
+        })
+    }
+
     /// Whether `other` reads through the same session (a reconnect makes
     /// a new one).
     pub fn same_session(&self, other: &Reader) -> bool {

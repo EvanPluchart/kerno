@@ -1655,6 +1655,14 @@ fn a_write_is_refused_in_words_and_never_sent(cx: &mut TestAppContext) {
             matches!(done.last().unwrap().1, Outcome::Reply(RespValue::Int(_))),
             "{name}"
         );
+        // Refused everywhere, AUTH says nothing of this version; BLPOP (a
+        // write) does.
+        let said = |at: usize| match &done[at].1 {
+            Outcome::Refused(why) => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!said(1).ends_with(READS_ONLY), "{name}: {}", said(1));
+        assert!(said(refused.len()).ends_with(READS_ONLY), "{name}");
         // The password of the AUTH line is not shown.
         assert!(
             done[1].0.contains("***") && !done[1].0.contains("kerno_test_pw"),

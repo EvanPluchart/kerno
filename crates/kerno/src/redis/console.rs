@@ -20,9 +20,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -208,6 +206,10 @@ impl ConsoleTab {
             editor.lsp_mut().completion_provider =
                 Some(Rc::new(ConsoleCompletion { tab }) as Rc<dyn CompletionProvider>);
         });
+        // A text set from outside (the history, a restore) emits no change:
+        // the marks follow the editor's every notification, set only when
+        // they differ.
+        let marks = cx.observe(&editor, |this: &mut Self, _, cx| this.mark_words(cx));
         let edits = cx.subscribe(&editor, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.mark_words(cx);
@@ -240,7 +242,7 @@ impl ConsoleTab {
             reading_docs: None,
             scroll: ScrollHandle::new(),
             ticking: None,
-            _subscriptions: vec![edits, status],
+            _subscriptions: vec![edits, status, marks],
         };
         tab.mark_words(cx);
         tab.read_docs(cx);
@@ -578,7 +580,12 @@ impl ConsoleTab {
         match reader.gate(&args) {
             Gate::Runs => self.send(reader, args, shown, false, window, cx),
             Gate::Refused(why) => {
-                let said = format!("Not sent: {why}. {READS_ONLY}");
+                // What this version does not do is said only where it is the
+                // reason: `AUTH` or `SELECT` are refused on every connection.
+                let said = match reader.refused_everywhere(&args) {
+                    true => format!("Not sent: {why}."),
+                    false => format!("Not sent: {why}. {READS_ONLY}"),
+                };
                 self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
                 self.push(Block::new(shown, Outcome::Refused(said)), cx);
                 self.after_line(true, window, cx);
@@ -1850,17 +1857,12 @@ impl Render for ConsoleTab {
         let toolbar = h_flex()
             .gap_1()
             .flex_wrap()
+            // The tab's title names the connection: here, its database.
             .child(
                 div()
-                    .font_semibold()
-                    .id("console-title")
-                    .test_support()
                     .text_sm()
-                    .child(SharedString::from(format!(
-                        "Console — {}",
-                        self.connection_name(cx)
-                    )))
-                    .test_text(self.title(cx).to_string()),
+                    .text_color(theme.muted_foreground)
+                    .child("Database"),
             )
             .child(picker)
             .child(
