@@ -8781,27 +8781,34 @@ never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-red
    confirms keys and values they cannot see. Options: (a) in the confirmation, mask only the commands that take a
    password (`AUTH`, `HELLO`, `MIGRATE`, `CLUSTER MIGRATESLOTS`, `ACL SETUSER`, `CONFIG SET`, `SENTINEL`), what is
    kept staying fail closed; (b) show the confirmation unmasked (it is on screen only), mask only what is kept;
-   (c) keep it.
+   (c) keep it. *Decided (D-180):* masks by each command's shape, everywhere (confirmation, history, stored text);
+   fail closed only where Kerno cannot know the shape; the dialog says when it hides a password. Built.
 2. *A console reply holds secrets.* `CONFIG GET requirepass`, `ACL LIST`/`ACL GETUSER` (hashes), `INFO` (a module's
    settings), `HELLO`: the reply tree shows them and Copy puts them on the clipboard, while the administration
    masks by name. Options: mask `CONFIG GET` pairs by `names_a_secret` in the tree with a "show" toggle, or keep
    (the user asked). `CONFIG GET` on read-write also asks as a write ("Send this write?", production twice): it
-   is `@admin @dangerous` and refused on read-only, so the gate gives `writes: true`.
+   is `@admin @dangerous` and refused on read-only, so the gate gives `writes: true`. *Decided (D-180):* replies
+   keep what the server sent (the user asked); a dangerous command that changes nothing asks as what it is, never
+   as a write, and is recorded as a read. Built; the console's proof against the servers not run (Docker down).
 3. *`EVAL_RO`/`FCALL_RO` run unasked on a read-write connection*, as M13's "Safety rules" chose (the server refuses
    their writes), while a read-only connection asks for the busy-loop risk, which is the same on both. Options:
-   ask on both, or keep.
+   ask on both, or keep. *Decided (D-180):* ask on both. Built.
 4. *An edit on a value that changed.* The ask says the value Kerno read; the edit is one command on the key as it
    is: `SET … KEEPTTL` replaces a key whose type another client changed meanwhile, `HSET`/`LSET` replace another
    client's change; the tab reads again after, the dialog's words then out of date. Options: `WATCH` + a read +
-   `MULTI`/`EXEC` (refuse when changed), a Lua compare-and-set (a script: asked as such), or keep.
+   `MULTI`/`EXEC` (refuse when changed), a Lua compare-and-set (a script: asked as such), or keep. *Decided
+   (D-180):* `WATCH`, the read, `MULTI`/`EXEC`, on a connection of its own. Built.
 5. *Production's two clicks can be one double-click* (two clicks about 100 ms apart, a frame between): arm, then
    run. Options: ignore a run-click within some ms of arming, move the button, type the connection's name, or keep.
+   *Decided (D-180):* the armed button takes no click for 600 ms, drawn disabled, every engine. Built.
 6. *`CONFIG SET dir` / `dbfilename`*, the classic way to write a file on the server, is asked (twice on
-   production), not refused. Options: refuse both in Kerno, or keep.
+   production), not refused. Options: refuse both in Kerno, or keep. *Decided (D-180):* kept as asked, with a
+   sentence on what the server does on its machine (a fixed list). Built.
 7. *Look-alike letters* (`user:а` Cyrillic and `user:a`) show alike. Options: escape a name that mixes scripts
-   (`unicode-script` is in the lock), a "show bytes" toggle in the tree, or keep.
+   (`unicode-script` is in the lock), a "show bytes" toggle in the tree, or keep. *Decided (D-180):* kept as
+   letters, said in the guide.
 8. *The scrolling preview draws no scrollbar*: the user may not see there is more. Options: the kit's `Scrollbar`,
-   or a line "N lines: scroll to read them all".
+   or a line "N lines: scroll to read them all". *Decided (D-180):* both, every engine. Built.
 
 **A slow server** (held, D-167's "not tried"): `a_slow_server_never_holds_the_window` runs the app against a RESP
 listener of the test's own whose `GET` takes 2 s: running the line returns at once with the line in flight, Stop
@@ -8826,3 +8833,99 @@ D-173's tests; 10,000 queued lines; the app quitting with a dialog open (by read
 `tests/mcp.rs` 19/19. One run of the administration tests failed once in SQL Server's
 `the_admin_tab_lists_and_terminates_sessions` (another agent works on that server); it passed alone and in the
 whole binary: no code of this change runs there.
+
+## D-180 — Redis and Valkey after the review: D-179's eight questions decided and built (K90; 2026-12-01)
+
+The owner's delegation decided D-179's eight open questions (he can veto); each answer is written under its
+question in D-179. What was built, how it was proved, and what could not be: **the Docker daemon hung at about
+20:16** (no container answered and both Redis seeds were gone; only the owner may restart it), so every proof
+against `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) dates from before then, and what came
+after was proved without a server or is said "not run".
+
+1. **The confirmation shows the command as it is sent.** `mask_secrets` reads each command's shape: `AUTH` (all),
+   `HELLO` (after its `AUTH`, from its first argument), `MIGRATE` (by its shape only when port, database and
+   time-out are numbers, then after `AUTH`/`AUTH2` up to `KEYS`, the password itself hidden whatever it is; else
+   after its first `AUTH` word), Valkey's `CLUSTER MIGRATESLOTS` (the two words after `AUTH`, whatever they are,
+   then up to the next `SLOTSRANGE`), `ACL SETUSER` (as D-179, its user's position too), `CONFIG SET`, `SENTINEL`
+   and `FT.CONFIG SET` (the word after any argument naming a password, without pairing; only the reading
+   subcommands left alone), a script body naming `auth` or `pass` (`EVAL`, `EVAL_RO`, `SCRIPT LOAD`, `FUNCTION
+   LOAD`) masked whole. Every other command both servers list (`KNOWN_COMMANDS`, 477 names, both servers'
+   `COMMAND LIST`) is shown as typed; a command neither lists, `MODULE` and a script's own arguments stay fail
+   closed. `COMMAND DOCS` is not read at run time: a test checks that the commands whose documented arguments
+   name a password are exactly `AUTH`, `HELLO`, `MIGRATE` (and `CLUSTER MIGRATESLOTS` on Valkey). The dialog adds
+   "The password is hidden here; it is sent as you typed it." One D-171 expectation and one D-175 one changed by
+   design: the keys after `MIGRATE … KEYS` are no longer masked. Tests: core
+   `only_a_command_that_takes_a_password_is_masked`, `a_malformed_line_of_a_password_command_stays_masked` (the
+   coordinator's review: 15 of its 19 lines shown by the first version), every D-171/D-179 masking test green;
+   driver `the_masks_know_every_command_and_every_password_argument` (both servers, before 20:16); UI
+   `the_confirmation_shows_the_command_as_it_is_sent` (both servers, before 20:16; seen failing with the shape's
+   match taken out).
+2. **A read is never asked as a write.** `CommandTable::changes_nothing` (no known writer, no script, no `write`
+   flag or `@write`, keys only read): the gate asks such a dangerous command (`CONFIG GET`, `ACL LIST`, `ACL
+   GETUSER`, `SLOWLOG GET`, `KEYS`) as an administration command, `writes: false` (one ask on production,
+   recorded as `Confirmed`). Replies stay as the server sent them; a reply goes to no history, stored text or log
+   (by reading: the history and `stored_text` take the masked line; the console logs no line). Test:
+   `what_changes_nothing_and_what_the_server_does_on_its_machine` (recorded tables, no server; seen failing with
+   `changes_nothing` reading Kerno's list alone). **Not run:** the app's ask and the reply's absence from the
+   history against the servers.
+3. **`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO` ask on read-write too**, with the busy-loop reason, as no write. Tests:
+   the classifier's table and `refusals_say_why_and_shared_connections_stay_free` (seen failing with the arm
+   taken out). Not run in the app against the servers.
+4. **An edit writes only if the value is still the one shown.** `Reader::write_if_unchanged` opens a console
+   connection of its own: `WATCH` the key(s), the guard's reads (type, then `GET`, `HGET`, `LINDEX`, `ZSCORE`
+   compared as a number, `SISMEMBER`, `XRANGE id id`, `EXISTS`), `UNWATCH` and "Changed since Kerno read it, so
+   nothing was written: it now holds “…”" when one differs, else `MULTI`, the one command, `EXEC`; a nil `EXEC`
+   is the same refusal, never the command's reply; the connection is closed on every way out. On set a string,
+   change or remove a hash field, set a list item, change a score, remove a set or sorted-set member or a stream
+   entry, rename (and `RENAME` over a taken name, both keys watched), TTL, delete, the JSON document, from the tab
+   and the tree; a new key's `EXISTS` inside the lock. The recorder has `Sent::Lock`. Tests: UI
+   `an_edit_of_a_value_changed_since_it_was_read_writes_nothing` and `each_edit_of_each_type_sends_the_command_
+   it_shows` (both servers, before 20:16); unit `a_nil_exec_is_a_change_never_the_command_s_reply` (seen failing
+   with the nil arm made `Written(Nil)`), `a_guard_compares_what_the_dialog_showed`,
+   `a_changed_key_is_said_with_what_it_holds_now`. **Not run:** the UI test's own mutation (the comparison made
+   true): its first attempt ran when the servers were already gone (skipped), so it proves nothing.
+5. **Production's second yes needs a second gesture**, every engine: `sql_confirm::ARM_PAUSE` 600 ms (macOS's
+   default double-click interval is 0.5 s), the button drawn disabled and `confirm` refusing meanwhile. Tests:
+   `production_s_second_click_needs_a_second_gesture` (PostgreSQL) and `production_s_second_yes_takes_a_second_
+   gesture` (both Redis servers): a click at once, Space, Enter and a click 50 ms short are not taken, one after
+   runs once (seen failing with the guard and the disabled state taken out). The fixture's click waits out the
+   pause and turns motion off once time has passed (a dialog closed later would otherwise linger in its exit).
+   The confirmation-heavy UI modules passed with it before 20:16.
+6. **What makes the server write a file or load code** (`CONFIG SET dir`/`dbfilename`/`appendfilename`/
+   `appenddirname`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `DEBUG`, `MODULE LOAD`/`LOADEX`, `REPLICAOF`/`SLAVEOF` a
+   host): still asked, one sentence more (`server_side_effect`). Tested by the same classifier test; not run in
+   the app.
+7. **Look-alike letters**: kept as letters, said in the guide.
+8. **A confirmation taller than its box shows that it scrolls**, every engine: the kit's scrollbar always drawn,
+   and "N more lines below: scroll to read them all" from the scroll position (by the lines' average height: a
+   long wrapped line makes it count fewer). Test: `a_confirmation_taller_than_its_box_says_it_scrolls` (no
+   server; seen failing with its condition false). Captures, headless, looked at:
+   `docs/screenshots/final/m14-redis-safe-scroll-*`, `-armed-*` (the button in its pause), `-armed-ready-*`.
+
+**The attacks D-179 did not try:**
+
+- *A scan whose cursor never moves* (the server answering the cursor sent): broke by reading (the tree would read
+  the same page for ever, Stop the only way out); fixed in `RedisTree::page`: stopped, said, the keys kept.
+  Unit test `a_scan_whose_cursor_does_not_move_stops` (seen failing with the check out). A cursor that moves
+  through empty pages for ever still reads on, with Stop between pages (a `MATCH` on a large database does
+  that legitimately). Not driven through a GPUI test with a fake server.
+- *A 512 MB string*: held by reading (the key tab reads `STRLEN`, then 64 KiB `GETRANGE` pages; an edit is
+  offered only when the whole value is on the page, and its guard's `GET` is then at most 64 KiB). Not proved
+  by a fake server.
+- **Not done** (Docker down, or time): the rest of the hostile server (0 keys per page for ever beyond the
+  above, a 10 MiB page, a cursor that is not a number, a reply of the wrong shape to each command); the memory
+  proofs of a 1,000,000-field hash, a 10,000,000-item list and a 1,000,000-item console reply, and the bound on
+  a console reply (the reply is still received whole; only its drawing is cut); a key whose type changes between
+  `TYPE` and the read or between pages (an edit's own change is now caught by item 4); `MOVED` and the refusals
+  through the UI's edit path; `AUTH` inside a transaction or a script in the slow log; the table of every
+  `CONFIG GET *` parameter and `INFO` field of both servers against the masks, and Redis 8's modules'
+  configuration; paste, drag and drop, the palette and every shortcut on a read-only connection; 10,000 queued
+  lines in a `MULTI`.
+
+**Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets) after each commit;
+`cargo deny check` (clean); `kerno-core`'s `keyvalue` unit tests 20/20; `kerno-redis` unit tests 9/9 and
+`lying_table` 2/2 (its fake server); the app's unit tests of `redis::` and `sql_confirm::` and the scroll test
+35/35; before 20:16, `ui_tests::redis` (with the new tests), `environments`, `backup_simple` and the
+confirmation-heavy modules (257 of 258 then: the one `backup_simple` failure fixed and re-run). **Not run:** the
+`kerno-core` and `kerno-redis` suites twice, the whole app binary, `tests/cli.rs`, `tests/mcp.rs`: the servers
+they need are behind the hung Docker daemon.
