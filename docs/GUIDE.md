@@ -632,9 +632,43 @@ with its text and its database; a line that holds a password comes back masked (
 disk), and a line redis-cli cannot read that may hold one comes back as `***`. The status bar names the server,
 the database, "read-only" on a read-only connection and an open transaction.
 
-**Not there yet**: the server's administration (clients, slow log, configuration), publish/subscribe, Redis
-Cluster and Sentinel, removing a list item by its position, binary stream fields from the form (the console takes
-them with `\xff`). The command line and `kerno mcp` speak SQL and refuse a Redis connection in words.
+**Administration.** The connection's menu (**Open dashboard**), the toolbar's dashboard, the status bar's
+connection menu (**Administration**) and the palette (**Server Administration**) open the server's administration
+tab, read on a connection of its own, with five sub-tabs:
+
+- **Server**: everything `INFO everything` says, by section (a field Kerno does not know is shown as it is, Redis
+  8's modules included; a field whose name says `pass` or `auth`, such as a module's setting, shows as `***`, its
+  counters `cmdstat_auth` and `errorstat_WRONGPASS` too), searchable, and on top what a person reads first: the
+  server and its mode (from the
+  server's own `HELLO`: "Valkey 9.2.1", not `INFO`'s `redis_version`), how long it has run, its clients, the
+  memory used and its peak, the limit and the eviction policy, operations per second, the hit rate (cut, not
+  rounded: 100 % only when nothing was missed), the role and its replicas, the last save and whether it
+  succeeded ("none since the server started" without persistence).
+- **Clients**: `CLIENT LIST` as a list (id, address, name, user, database, age, idle, flags in words, the command
+  it ran last, memory). This tab's own connection has a dot and "this tab"; a connection named `kerno` says
+  "Kerno" in **Opened by** (this window's tree or a console, or another Kerno). **Terminate client** sends `CLIENT
+  KILL ID <id>`: shown and asked first, twice on production, refused on a read-only connection, refused for this
+  tab's own connection; for a Kerno connection the ask says what happens to the view using it.
+- **Slow log**: Redis's `SLOWLOG GET 128`; on Valkey 8.1 and later its command log, with a choice between slow
+  commands, large requests and large replies (`COMMANDLOG GET 128 …`). Each command reads as redis-cli would write
+  it; an argument the server cut shows what it kept, then "…(52 more bytes)"; every password is masked as the
+  console masks one (a slow `AUTH`, `CONFIG SET requirepass`, `ACL SETUSER … >pw`, anything after an `AUTH` word).
+  Duration, time in UTC, the client's address and name, and on Redis 8.10 and later the original argument count
+  and the CPU time. The log is not cleared from here (`SLOWLOG RESET` in the console, asked).
+- **Configuration**: `CONFIG GET *`, sorted and searchable, read only (the console's `CONFIG SET` changes a
+  parameter, asked). The value of any parameter whose name says `pass` or `auth` (`requirepass`, `masterauth`,
+  `primaryauth`, `tls-key-file-pass`, a module's) shows as `***`, on screen and in a copy; an empty one stays empty.
+  `tls-auth-clients` is masked too: the rule is the console's, and it errs on the side of hiding.
+- **Databases**: keys, keys with an expiry and their average time to live, from `INFO keyspace`.
+
+Refresh reads the sub-tab again; the Server and Clients sub-tabs refresh on their own every 5 or 30 s while shown.
+A user the server does not let read a list (no `@admin`) gets, in place of it, what the server refused and the
+permission that gives it: `+client|list`, `+slowlog|get` (Valkey's `+commandlog|get`), `+config|get`, `+info`.
+
+**Not there yet**: publish/subscribe, Redis Cluster and Sentinel, removing a list item by its position, binary
+stream fields from the form (the console takes them with `\xff`), clearing the slow log from the administration,
+a key's memory in the administration (the key tab's header has it). The command line and `kerno mcp` speak SQL and
+refuse a Redis connection in words.
 
 ## SSH
 

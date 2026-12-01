@@ -2163,17 +2163,7 @@ impl Workspace {
                 );
                 None
             }
-            // Redis's administration is R5's (D-164).
-            Some(connection) if !self.is_sql_connection(&connection, cx) => {
-                window.push_notification(
-                    Notification::warning(
-                        "Server Administration: Redis's administration comes in a later version \
-                         of Kerno.",
-                    ),
-                    cx,
-                );
-                None
-            }
+            // A Redis server's has sub-tabs of its own (R5, D-175).
             Some(connection) => Some(self.open_admin(&connection, window, cx)),
             None => {
                 window.push_notification(
@@ -2599,7 +2589,6 @@ impl Workspace {
             manual_commit: query.is_some_and(|tab| tab.manual_commit()),
             running: status.is_some_and(|status| status.running),
             open_connections: self.connections.read(cx).connected_count(),
-            redis: connection.is_some_and(|id| !self.is_sql_connection(&id, cx)),
         }
     }
 
@@ -7877,7 +7866,8 @@ pub(crate) fn hidden_for_redis(command: &actions::Command) -> bool {
             command.id,
             "refresh_object" | "copy_object_name" | "collapse_schema_tree"
         ),
-        "Server" => command.id != "show_tasks",
+        // A Redis server's administration is its own (D-175).
+        "Server" => !matches!(command.id, "show_tasks" | "open_admin"),
         _ => matches!(
             command.id,
             "quick_open"

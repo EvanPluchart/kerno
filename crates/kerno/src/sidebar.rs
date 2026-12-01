@@ -568,8 +568,20 @@ impl Sidebar {
         };
         // Redis speaks no SQL (K90, D-164): no SQL editor, scripts, tools or
         // MCP block; its keys are in the tree.
+        // Its administration is its own (R5, D-175): Tools ▸ Open dashboard
+        // of a SQL connection, on the menu itself.
         if !engine.is_sql() {
-            return without_sql(entries);
+            let mut entries = without_sql(entries);
+            let connected = matches!(status, Status::Connected { .. });
+            let dashboard = Entry::Item(
+                SidebarAction::Tool(crate::navigator::actions::ToolEntry::Dashboard),
+                (!connected).then_some("not connected"),
+            );
+            let at = (entries.iter())
+                .position(|entry| matches!(entry, Entry::Separator))
+                .map_or(entries.len(), |at| at + 1);
+            entries.splice(at..at, [dashboard, Entry::Separator]);
+            return entries;
         }
         let connected = matches!(status, Status::Connected { .. });
         let tools = crate::navigator::actions::tool_entries(None, engine, &[]);
