@@ -2006,7 +2006,9 @@ fn a_busy_script_is_stopped_at_the_threshold(cx: &mut TestAppContext) {
 /// its status and duration, searchable; a line holding a password is kept
 /// masked, its error left out, and the tab's stored text is masked too.
 /// Seen failing: `mask_line` returning the line as typed (`hunter2` in the
-/// history).
+/// history); the review's (D-179) lines with a no-break space or a vertical
+/// tab, which the split takes for one word and the server for no command,
+/// with `odd_space_secret` false (`hunter2` in the history).
 #[gpui_kit::test]
 fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
     let _servers = shared();
@@ -2025,13 +2027,33 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
                 "DBSIZE",
                 "CONFIG SET requirepass hunter2",
                 "ACL SETUSER kerno_test_user on >hunter2",
+                // Pasted with a no-break space, typed with a vertical tab
+                // (the review, D-179): one word to the console's split, and
+                // refused as no command, yet the user's password.
+                "AUTH\u{a0}kerno\u{a0}hunter2",
+                "AUTH\u{b}kerno hunter2",
+                // A password typed without its `>` (refused here: read-only).
+                "ACL SETUSER kerno_test_user on hunter2",
+                // A second password glued by a no-break space to the value
+                // of the first (the coordinator's review of D-179).
+                "CONFIG SET requirepass a\u{a0}masterauth hunter2",
             ],
         );
         let id = id_of(&app, cx);
         let storage = app.storage.clone();
         app.wait_until(cx, "the history", |_, _| {
-            storage.history(Some(&id), "", 50).unwrap().len() >= 3
+            storage.history(Some(&id), "", 50).unwrap().len() >= 7
         });
+        // The server does not read such a line as AUTH either: an unknown
+        // command (asked past Kerno, on a connection of the test's own,
+        // never with a real password).
+        let mut raw = Raw::open(&target, "kerno_test_odd_space");
+        let odd = raw.send(&["AUTH\u{a0}kerno\u{a0}nope".as_bytes()]);
+        assert!(
+            odd.as_ref()
+                .is_some_and(|reply| reply[0].contains("unknown command")),
+            "{name}: {odd:?}"
+        );
         let history = storage.history(Some(&id), "", 50).unwrap();
         let dbsize = (history.iter())
             .find(|entry| entry.sql == "DBSIZE")
@@ -2075,6 +2097,13 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
             kept.ends_with("AUTH \"***\" \"***\"") && !kept.contains("hunter2"),
             "{name}: {kept}"
         );
+        app.step(cx, |window, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.append_line("AUTH\u{a0}kerno\u{a0}hunter2", window, cx)
+            })
+        });
+        let kept = cx.update(|cx| tab.read(cx).stored_text(cx));
+        assert!(!kept.contains("hunter2"), "{name}: {kept}");
     }
 }
 
@@ -3932,4 +3961,478 @@ fn a_slow_command_shows_with_its_password_masked(cx: &mut TestAppContext) {
         );
         assert!(!sent_with(server_of(&target), secret.as_bytes()), "{name}");
     }
+}
+
+// The review of R3 to R5 (D-179) ----------------------------------------------------------
+
+/// The K90 review (D-179): a yes is spent once, and only under what it was
+/// given for. Two clicks that reach the button before the dialog is drawn
+/// again send the write once (held by GPUI: the closed dialog's button
+/// answers no second click, also without a guard in `ConfirmView`); a write
+/// asked once is not sent when its connection's environment came to ask
+/// twice while the dialog was open (here the rules of its environment,
+/// edited in Settings); the administration's kill is not sent on a session
+/// opened while it was asked (the connection opened again, which could be
+/// another server after its host was edited). Seen failing: without the
+/// twice rule in `settings_changed` (sent after one click: `Int(2)`), and
+/// with `terminate_client` spending the yes on the session `turn` opened
+/// (the test's own client killed: "Terminated client N.").
+#[gpui_kit::test]
+fn a_yes_is_spent_once_and_only_where_it_was_given(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let pid = std::process::id();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let list: &'static [u8] = b"kerno_test:review:twice";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![list],
+        };
+        let length = || on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"LLEN", list]]);
+        let config = writable(redis_config(&target, "kerno"));
+        let environment = config.environment.clone();
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+
+        // Two clicks in one frame: one write.
+        start_lines(&app, cx, &tab, &["RPUSH kerno_test:review:twice once"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        app.step(cx, |window, cx| {
+            use gpui_kit::{InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+            let at = window.try_find("sql-confirm").unwrap().bounds().center();
+            // No frame drawn between the two clicks.
+            for _ in 0..2 {
+                let down = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+                let up = MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                };
+                window.dispatch_event(up.to_platform_input(), cx);
+            }
+        });
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(length(), [RespValue::Int(1)], "{name}: sent once");
+        assert_eq!(written_with(server, b"once").len(), 1, "{name}");
+
+        // The environment's rules ask twice now: the one click sends nothing.
+        start_lines(&app, cx, &tab, &["RPUSH kerno_test:review:twice stricter"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        assert!(!app.has(cx, "sql-production"), "{name}: asked once");
+        cx.update(|cx| {
+            AppState::update_settings(cx, |settings| {
+                for def in &mut settings.environments {
+                    if def.id == environment {
+                        def.rules.confirm_writes_twice = true;
+                    }
+                }
+            })
+        });
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("asks twice")),
+            "{name}: {:?}",
+            outcomes(cx, &tab).last()
+        );
+        assert_eq!(length(), [RespValue::Int(1)], "{name}: not sent");
+        assert!(written_with(server, b"stricter").is_empty(), "{name}");
+
+        // The administration's kill, asked on one session, the connection
+        // opened again before the yes: nothing sent, the client alive.
+        let victim = format!("kerno_test_kill_again_{pid}_{}", target.params.port);
+        let mut client = Raw::open(&target, &victim);
+        let app = connected_redis(
+            cx,
+            writable(redis_config(&target, "kerno")),
+            testing::DB_PASSWORD,
+        );
+        open_admin(&app, cx);
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        let rows = app.admin_rows_until(cx, Pane::RedisClients, &victim, |rows| {
+            rows.iter().any(|row| row[2] == victim)
+        });
+        let row = rows.iter().position(|row| row[2] == victim).unwrap();
+        app.click(cx, ("admin-redis-clients-cell", row << 12));
+        app.click(cx, "admin-terminate");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        let id = id_of(&app, cx);
+        app.step(cx, |_, cx| {
+            app.connections.update(cx, |connections, cx| {
+                connections.disconnect(&id, cx);
+                connections.connect(&id, cx);
+            })
+        });
+        app.wait_until(cx, "the connection again", |app, cx| {
+            matches!(app.status(cx, 0), Status::Connected { .. })
+        });
+        admin_section(&app, cx, REDIS_CLIENTS, Pane::RedisClients);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the end", |app, cx| app.admin_message(cx).is_some());
+        assert_eq!(
+            app.admin_message(cx),
+            Some((
+                true,
+                format!("Client {}: {}", client.id, crate::redis::edit::REOPENED)
+            )),
+            "{name}"
+        );
+        assert!(client.alive(), "{name}: not killed");
+        let line = crate::redis::client_kill(client.id as u64);
+        assert!(
+            !crate::redis::record::all().iter().any(|sent| {
+                matches!(sent, crate::redis::record::Sent::Written(to, args)
+                    if to == server && *args == line)
+            }),
+            "{name}: nothing written"
+        );
+    }
+}
+
+/// The K90 review (D-179): what the confirmation shows can all be read. A
+/// transaction of 40 commands is taller than the preview (240 px): its last
+/// lines, `EXEC` included, are reached by scrolling the preview, never cut
+/// out of sight. Declined, then discarded: nothing sent. Seen failing with
+/// the preview's `overflow_hidden` as it was (the scroll moved nothing).
+#[gpui_kit::test]
+fn a_long_confirmation_scrolls_to_its_last_line(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let Some(target) = testing::redis_targets().into_iter().next() else {
+        return;
+    };
+    let config = writable(redis_config(&target, "kerno"));
+    let app = connected_redis(cx, config, testing::DB_PASSWORD);
+    let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+    let mut lines = vec!["MULTI".to_string()];
+    lines.extend((0..40).map(|i| format!("SET kerno_test:review:long:{i} v")));
+    lines.push("EXEC".into());
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    start_lines(&app, cx, &tab, &lines);
+    assert!(app.has(cx, "sql-confirm"), "asked");
+    // The statement's bottom against the preview's: below it is out of sight.
+    let below = |app: &Fixture, cx: &mut TestAppContext| {
+        app.step(cx, |window, _| {
+            let preview = window.try_find("sql-preview").unwrap().bounds();
+            let text = (gpui_kit::base::test_support::texts(window).into_iter())
+                .find(|text| text.text().starts_with("MULTI\n"))
+                .expect("the statement");
+            text.bounds().bottom() - preview.bottom()
+        })
+    };
+    assert!(
+        below(&app, cx) > gpui_kit::px(100.),
+        "taller than the preview"
+    );
+    app.step(cx, |window, cx| {
+        let delta =
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-5000.)));
+        window.scroll("sql-preview", delta, cx)
+    });
+    assert!(
+        below(&app, cx) <= gpui_kit::px(0.),
+        "the last line in sight: {:?}",
+        below(&app, cx)
+    );
+    app.click(cx, "sql-cancel");
+    run_lines(&app, cx, &tab, &["DISCARD"]);
+    assert!(!sent_with(server_of(&target), b"kerno_test:review:long"));
+}
+
+/// The K90 review (D-179, D-167's "not tried"): "Copy as redis-cli
+/// commands" read back by `cli_split` and run under another name makes the
+/// same key: the same `DUMP` (string, hash, list, set; a sorted set by its
+/// members and scores), its time to live kept. Odd bytes in names, fields
+/// and values; scores `inf`, `-inf`, `0.1`, `1e300`. Held.
+#[gpui_kit::test]
+fn a_key_copied_as_commands_comes_back_the_same(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let originals: [&'static [u8]; 5] = [
+            b"kerno_test:rt:string",
+            b"kerno_test:rt:hash",
+            b"kerno_test:rt:list",
+            b"kerno_test:rt:set",
+            b"kerno_test:rt:zset",
+        ];
+        let copies: [&'static [u8]; 5] = [
+            b"kerno_test:rt2:string",
+            b"kerno_test:rt2:hash",
+            b"kerno_test:rt2:list",
+            b"kerno_test:rt2:set",
+            b"kerno_test:rt2:zset",
+        ];
+        let mut names = originals.to_vec();
+        names.extend(copies);
+        let _scratch = Scratch {
+            target: &target,
+            names,
+        };
+        let string: &[u8] = b"\x00\xff \"q\" \\ \n\xe2\x80\xae end";
+        on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![
+                vec![b"SET", originals[0], string, b"PX", b"600000"],
+                vec![
+                    b"HSET",
+                    originals[1],
+                    b"f\xff",
+                    b"v\x00",
+                    b"auth",
+                    b"x",
+                    b"",
+                    b"empty",
+                ],
+                vec![b"RPUSH", originals[2], b"a", b"a", b"\xff\xfe", b""],
+                vec![b"SADD", originals[3], b"1", b"2", b"x\ny"],
+                vec![
+                    b"ZADD",
+                    originals[4],
+                    b"inf",
+                    b"top",
+                    b"-inf",
+                    b"bottom",
+                    b"0.1",
+                    b"tenth",
+                    b"1e300",
+                    b"huge",
+                ],
+            ],
+        );
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        for (original, copy) in originals.into_iter().zip(copies) {
+            let tab = open_key(&app, cx, REDIS_SCRATCH_DB, original);
+            let commands = cx.update(|cx| tab.read(cx).page_commands());
+            let commands = commands.unwrap_or_else(|| panic!("{name}: {original:?}"));
+            let lines: Vec<Vec<Vec<u8>>> = (commands.lines())
+                .map(|line| {
+                    let mut args = cli_split(line).unwrap();
+                    assert_eq!(args[1], original, "{name}: {line}");
+                    args[1] = copy.to_vec();
+                    args
+                })
+                .collect();
+            let run = (lines.iter())
+                .map(|args| args.iter().map(Vec::as_slice).collect())
+                .collect();
+            on_redis(&target, REDIS_SCRATCH_DB, run);
+            let read = |words: &[&[u8]], key: &[u8]| {
+                let mut words = words.to_vec();
+                words.insert(1, key);
+                on_scratch(&target, &words)
+            };
+            let compare: &[&[u8]] = match original.ends_with(b"zset") {
+                true => &[b"ZRANGE", b"0", b"-1", b"WITHSCORES"],
+                false => &[b"DUMP"],
+            };
+            assert_eq!(
+                read(compare, original),
+                read(compare, copy),
+                "{name}: {original:?}\n{commands}"
+            );
+            let ttl = |key: &[u8]| match read(&[b"PTTL"], key) {
+                RespValue::Int(ms) => ms,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ttl(original) > 0, ttl(copy) > 0, "{name}: {original:?}");
+        }
+    }
+}
+
+/// A slow server of the test's own (D-179, D-167's "not tried"): a RESP
+/// listener on 127.0.0.1 port 0 that answers Kerno's connect, its tree's
+/// reads and a `GET` that takes 2 s. What it received, and how many of its
+/// connections were closed.
+struct Slow {
+    port: u16,
+    received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+    closed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Slow {
+    fn start() -> Self {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>> = Arc::default();
+        let closed: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        // One entry of `COMMAND`: a read, with read-only key specs when it
+        // has a key.
+        let entry = |name: &str, keys: bool| {
+            let (specs, first) = match keys {
+                true => ("*1\r\n%1\r\n+flags\r\n*2\r\n+RO\r\n+access\r\n", 1),
+                false => ("*0\r\n", 0),
+            };
+            format!(
+                "*10\r\n${}\r\n{name}\r\n:-1\r\n*1\r\n+readonly\r\n:{first}\r\n:{first}\r\n\
+                 :{first}\r\n*1\r\n+@read\r\n*0\r\n{specs}*0\r\n",
+                name.len()
+            )
+        };
+        let table = format!(
+            "*5\r\n{}{}{}{}{}",
+            entry("get", true),
+            entry("scan", false),
+            entry("type", true),
+            entry("pttl", true),
+            entry("dbsize", false)
+        );
+        let answer = move |command: &[Vec<u8>]| -> String {
+            let word = |at: usize| {
+                command
+                    .get(at)
+                    .map(|w| String::from_utf8_lossy(w).to_ascii_uppercase())
+            };
+            match (word(0).as_deref(), word(1).as_deref()) {
+                (Some("HELLO"), _) => {
+                    "%3\r\n+server\r\n+redis\r\n+version\r\n+8.0.0\r\n+mode\r\n+standalone\r\n"
+                        .into()
+                }
+                (Some("CLIENT"), Some("ID")) => ":7\r\n".into(),
+                (Some("COMMAND"), Some("COUNT")) => ":5\r\n".into(),
+                (Some("COMMAND"), Some("DOCS")) => "%0\r\n".into(),
+                (Some("COMMAND"), None) => table.clone(),
+                (Some("INFO"), _) => "$12\r\n# Keyspace\r\n\r\n".into(),
+                (Some("CONFIG"), Some("GET")) => "%1\r\n$9\r\ndatabases\r\n$2\r\n16\r\n".into(),
+                (Some("SCAN"), _) => "*2\r\n$1\r\n0\r\n*0\r\n".into(),
+                (Some("DBSIZE"), _) => ":0\r\n".into(),
+                (Some("GET"), _) => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    "$4\r\nslow\r\n".into()
+                }
+                _ => "+OK\r\n".into(),
+            }
+        };
+        let answer = Arc::new(answer);
+        let (kept, ended) = (received.clone(), closed.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (kept, ended, answer) = (kept.clone(), ended.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                        let count: usize =
+                            line.trim_end().trim_start_matches('*').parse().unwrap_or(0);
+                        let mut command = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            let _ = reader.read_line(&mut line);
+                            let len: usize =
+                                line.trim_end().trim_start_matches('$').parse().unwrap_or(0);
+                            let mut arg = vec![0; len + 2];
+                            let _ = reader.read_exact(&mut arg);
+                            arg.truncate(len);
+                            command.push(arg);
+                        }
+                        kept.lock().unwrap().push(command.clone());
+                        let reply = answer(&command);
+                        if writer.write_all(reply.as_bytes()).is_err() {
+                            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            received,
+            closed,
+        }
+    }
+}
+
+/// The K90 review (D-179, D-167's "not tried"): against a server that takes
+/// 2 s to answer a `GET`, the window never waits: running the line returns
+/// at once with the line in flight and Stop shown, Stop ends the run with
+/// what Redis allows said, and closing the tab with a line in flight closes
+/// the console's connection. Held.
+#[gpui_kit::test]
+fn a_slow_server_never_holds_the_window(cx: &mut TestAppContext) {
+    let slow = Slow::start();
+    let config = ConnectionConfig {
+        name: "slow".into(),
+        read_only: true,
+        host: "127.0.0.1".into(),
+        port: slow.port,
+        user: "kerno".into(),
+        database: Some("0".into()),
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    let app = connected_redis(cx, config, "any");
+    let tab = open_console(&app, cx, 0);
+    let gets = || {
+        (slow.received.lock().unwrap().iter())
+            .filter(|c| c.first().is_some_and(|w| w.eq_ignore_ascii_case(b"GET")))
+            .count()
+    };
+    // The window answers while the server takes its 2 s.
+    let started = std::time::Instant::now();
+    start_lines(&app, cx, &tab, &["GET kerno_test:slow"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    app.wait_until(cx, "the GET in flight", |_, cx| {
+        cx.update(|cx| tab.read(cx).command_in_flight())
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(cx.update(|cx| tab.read(cx).running()));
+    // Stop: the run ends, said; nothing after the line.
+    app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.stop(cx)));
+    wait_run(&app, cx, &tab, "the stop");
+    assert!(
+        !matches!(outcomes(cx, &tab).last().unwrap().1, Outcome::Running),
+        "{:?}",
+        outcomes(cx, &tab).last()
+    );
+    // Closed with a line in flight: its connection goes.
+    let closed = slow.closed.load(std::sync::atomic::Ordering::SeqCst);
+    start_lines(&app, cx, &tab, &["GET kerno_test:slow"]);
+    app.wait_until(cx, "the second GET in flight", |_, cx| {
+        cx.update(|cx| tab.read(cx).command_in_flight())
+    });
+    let started = std::time::Instant::now();
+    app.press(cx, &["secondary-w"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        cx.update(|cx| app.workspace.read(cx).redis_console_tabs().len()),
+        0
+    );
+    app.wait_until(cx, "the console's connection closed", |_, _| {
+        std::thread::sleep(Duration::from_millis(50));
+        slow.closed.load(std::sync::atomic::Ordering::SeqCst) > closed
+    });
+    assert_eq!(gets(), 2, "each line sent once");
 }

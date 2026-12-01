@@ -406,6 +406,62 @@ async fn every_writer_the_server_flags_is_on_kerno_s_list() {
     }
 }
 
+/// The K90 review (D-179): on a READ-WRITE connection, by each server's own
+/// table, every command the review named as one that must ask does
+/// (`Write` or `Dangerous`: the app asks before either), the classic way to
+/// write a file on the server (`CONFIG SET dir`, then `SAVE`) included;
+/// `OBJECT FREQ` is a read. Only the table is read: nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_command_the_review_named_asks_on_a_read_write_connection() {
+    use kerno_core::keyvalue::CommandClass;
+    let _server = shared().await;
+    for target in targets() {
+        let session = connect(&target.params).await;
+        let table = kv(&session).commands().clone();
+        session.close().await;
+        for line in [
+            "COPY kerno_test:a kerno_test:b REPLACE",
+            "RESTORE kerno_test:a 0 x REPLACE",
+            "SORT kerno_test:a STORE kerno_test:b",
+            "GEORADIUS kerno_test:a 0 0 1 m STORE kerno_test:b",
+            "BITOP AND kerno_test:a kerno_test:b",
+            "MOVE kerno_test:a 1",
+            "RENAME kerno_test:a kerno_test:b",
+            "FUNCTION LOAD REPLACE x",
+            "FUNCTION FLUSH",
+            "EVAL \"return redis.call('FLUSHALL')\" 0",
+            "SCRIPT FLUSH",
+            "ACL SETUSER kerno_test_user on",
+            "REPLICAOF NO ONE",
+            "SLAVEOF NO ONE",
+            "FAILOVER",
+            "SHUTDOWN NOSAVE",
+            "DEBUG SLEEP 0",
+            "CONFIG SET dir /tmp",
+            "CONFIG SET dbfilename x",
+            "SAVE",
+            "BGSAVE",
+            "FLUSHALL",
+            "SWAPDB 0 1",
+            "CLIENT KILL ID 1",
+            "PUBLISH c m",
+        ] {
+            let class = table.classify(&kerno_core::keyvalue::cli_split(line).unwrap(), false);
+            assert!(
+                matches!(class, CommandClass::Write | CommandClass::Dangerous(_)),
+                "{}: {line} is {class:?}",
+                target.name
+            );
+        }
+        let freq = table.classify(&args(&["OBJECT", "FREQ", "kerno_test:a"]), false);
+        assert!(
+            matches!(freq, CommandClass::Read),
+            "{}: {freq:?}",
+            target.name
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dangerous_command_runs_only_once_the_user_said_yes() {
     let _server = shared().await;

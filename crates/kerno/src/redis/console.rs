@@ -31,8 +31,8 @@ use gpui_kit::{
 };
 use kerno_core::environment;
 use kerno_core::error::{FailureKind, explain};
+use kerno_core::keyvalue::mask_text;
 use kerno_core::keyvalue::{CommandDocs, KeyName, RespValue, cli_line, cli_quote, cli_split};
-use kerno_core::keyvalue::{mask_secrets, mask_text};
 use kerno_core::storage::{HistoryEntry, HistoryStatus};
 use kerno_core::{Error, TxState, describe};
 use lsp_types::{
@@ -624,7 +624,7 @@ impl ConsoleTab {
             Err(why) => {
                 self.push(
                     Block::new(
-                        unreadable_line(&line),
+                        mask_line(&line),
                         Outcome::Unreadable(format!(
                             "This line cannot be read as redis-cli reads it: {why}. Nothing was sent."
                         )),
@@ -868,6 +868,7 @@ impl ConsoleTab {
         let view = cx.entity().downgrade();
         let declined = view.clone();
         let refused = shown.clone();
+        let asked_twice = edit::asks_twice(&self.place(), cx);
         super::ask(
             question,
             window,
@@ -875,7 +876,9 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                    let place = this.place();
+                    if let Some(why) = edit::changed_since(&place, &reader, asked_twice, writes, cx)
+                    {
                         this.multi = None;
                         return this.refuse(shown, format!("Not sent: {why}"), window, cx);
                     }
@@ -963,6 +966,7 @@ impl ConsoleTab {
         let view = cx.entity().downgrade();
         let declined = view.clone();
         let refused = shown.clone();
+        let asked_twice = edit::asks_twice(&self.place(), cx);
         super::ask(
             question,
             window,
@@ -970,8 +974,11 @@ impl ConsoleTab {
             move |yes, window, cx| {
                 let (reader, shown) = (reader.clone(), shown.clone());
                 let _ = view.update(cx, |this, cx| {
-                    // The connection may have changed while the dialog was open.
-                    if let Some(why) = edit::changed_since(&this.place(), &reader, writes, cx) {
+                    // The connection or its environment may have changed
+                    // while the dialog was open.
+                    let place = this.place();
+                    if let Some(why) = edit::changed_since(&place, &reader, asked_twice, writes, cx)
+                    {
                         return this.refuse(shown, format!("Not sent: {why}"), window, cx);
                     }
                     this.send(reader, Outgoing::Write(yes), shown, window, cx)
@@ -1508,20 +1515,9 @@ fn command_words(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-/// A line as it is shown and stored: its passwords masked.
+/// A line as it is shown and stored, read or not: its passwords masked, by
+/// the one rule the tab's stored text follows too (`mask_text`, D-179).
 fn mask_line(line: &str) -> String {
-    match cli_split(line) {
-        Ok(args) => match mask_secrets(&args) {
-            Some(masked) => cli_line(&masked),
-            None => line.trim().to_string(),
-        },
-        Err(_) => unreadable_line(line),
-    }
-}
-
-/// A line that cannot be read, as it may be shown: cut to its command when
-/// that command may hold a password.
-fn unreadable_line(line: &str) -> String {
     mask_text(line.trim())
 }
 
@@ -1558,9 +1554,11 @@ pub fn reading_of(
     config: Option<&kerno_core::config::ConnectionConfig>,
 ) -> (String, Option<String>) {
     let message = match error {
+        // A line that writes may have run (K90 review, D-179).
         Error::Closed(_) => format!(
-            "The connection to the server was lost ({}). The next line opens a new one; if the \
-             server is gone, reconnect it from its row in the sidebar.",
+            "The connection to the server was lost ({}). If this line writes, Kerno cannot tell \
+             whether the server ran it: read before you run it again. The next line opens a new \
+             connection; if the server is gone, reconnect it from its row in the sidebar.",
             describe(error)
         ),
         Error::ReadOnly(why) | Error::Unsupported(why) => format!("Not sent: {why}"),
@@ -1690,16 +1688,20 @@ pub fn summary(value: &RespValue) -> String {
         RespValue::Nil => "(nil)".into(),
         RespValue::Int(number) => format!("(integer) {number}"),
         RespValue::Bulk(bytes) => cut_bytes(bytes),
-        RespValue::Simple(text) => text.clone(),
+        // A server's own words may quote a user's bytes (D-179).
+        RespValue::Simple(text) => KeyName(text.as_bytes().to_vec()).display(),
         RespValue::Okay => "OK".into(),
         RespValue::Double(number) => format!("(double) {}", double(*number)),
         RespValue::Boolean(true) => "(true)".into(),
         RespValue::Boolean(false) => "(false)".into(),
         RespValue::BigNumber(digits) => format!("(big number) {digits}"),
-        RespValue::Error { code, message } => match code {
-            Some(code) => format!("(error) {code} {message}"),
-            None => format!("(error) {message}"),
-        },
+        RespValue::Error { code, message } => {
+            let message = KeyName(message.as_bytes().to_vec()).display();
+            match code {
+                Some(code) => format!("(error) {code} {message}"),
+                None => format!("(error) {message}"),
+            }
+        }
         RespValue::Verbatim { format, text } if text.contains('\n') => {
             format!(
                 "(verbatim {format}) {}",

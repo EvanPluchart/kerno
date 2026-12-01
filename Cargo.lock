@@ -4521,6 +4521,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "iana-time-zone",
+ "icu_normalizer",
+ "icu_properties",
  "kerno-core",
  "keyring",
  "kurbo 0.13.1",

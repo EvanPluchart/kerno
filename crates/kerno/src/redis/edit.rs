@@ -91,21 +91,51 @@ pub fn short(why: &str) -> &str {
     why[..end].trim_end_matches('.')
 }
 
-/// Why a yes given in a dialog no longer holds, when it does not: the
-/// connection was made read-only, closed or opened again (a new session)
-/// while the dialog was open. Asked at the yes, before anything is sent;
-/// the read-only switch only for a write (a read asked about still runs).
-pub fn changed_since(at: &Where, asked: &Reader, writes: bool, cx: &App) -> Option<String> {
+/// What a yes given after the connection was closed or opened again says.
+pub const REOPENED: &str = "The connection was closed or opened again while you were asked: \
+                            nothing was sent. Try again.";
+
+/// Whether a write on `at` asks twice now (its environment, that
+/// environment's rules, its role): read when a dialog opens and again at its
+/// yes (K90 review, D-179).
+pub fn asks_twice(at: &Where, cx: &App) -> bool {
+    let environments = &crate::state::AppState::get(cx).settings.environments;
+    (at.connections.read(cx).get(&at.connection))
+        .is_some_and(|saved| saved.config.rules(environments).confirm_writes_twice)
+}
+
+/// Why a yes no longer holds for what was asked, its session aside: the
+/// connection was made read-only (only for a write: a read asked about
+/// still runs), or a write asked once would now be asked twice
+/// (production, a stricter rule, a role) and was not.
+pub fn settings_changed(at: &Where, asked_twice: bool, writes: bool, cx: &App) -> Option<String> {
     if let Some(why) = at.read_only_reason(cx).filter(|_| writes) {
+        return Some(why);
+    }
+    (writes && !asked_twice && asks_twice(at, cx)).then(|| {
+        "The connection's environment now asks twice before a write, and you were asked once: \
+         nothing was sent. Try again."
+            .into()
+    })
+}
+
+/// Why a yes given in a dialog no longer holds, when it does not: what
+/// [`settings_changed`] says, or the connection closed or opened again (a
+/// new session, perhaps to another server) while the dialog was open.
+/// Asked at the yes, before anything is sent.
+pub fn changed_since(
+    at: &Where,
+    asked: &Reader,
+    asked_twice: bool,
+    writes: bool,
+    cx: &App,
+) -> Option<String> {
+    if let Some(why) = settings_changed(at, asked_twice, writes, cx) {
         return Some(why);
     }
     match at.reader(cx) {
         Some(live) if live.same_session(asked) => None,
-        _ => Some(
-            "The connection was closed or opened again while you were asked: nothing was sent. \
-             Try again."
-                .into(),
-        ),
+        _ => Some(REOPENED.into()),
     }
 }
 
@@ -147,13 +177,13 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
             .unwrap_or_default(),
         role: saved.and_then(|c| c.role()),
     };
-    let (db, at) = (at.db, at.clone());
+    let (db, at, asked_twice) = (at.db, at.clone(), asks_twice(at, cx));
     super::ask(
         question,
         window,
         cx,
         move |yes, window, cx| {
-            if let Some(why) = changed_since(&at, &reader, true, cx) {
+            if let Some(why) = changed_since(&at, &reader, asked_twice, true, cx) {
                 window.push_notification(Notification::warning(SharedString::from(why)), cx);
                 return;
             }
@@ -172,15 +202,30 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
 
 /// What a failed write says, plain words first.
 pub fn failed(error: &kerno_core::Error, window: &mut Window, cx: &mut App) {
-    let said = match error {
+    let said = failed_text(error);
+    window.push_notification(Notification::error(SharedString::from(said)), cx);
+}
+
+/// What a lost connection or an unreadable reply says of a write: the
+/// server may have run it (K90 review, D-179).
+pub const MAYBE_WRITTEN: &str = "Kerno cannot tell whether the server ran it: the connection was \
+                                 lost, or its reply could not be read. Read the key again before \
+                                 you try again";
+
+/// The words of [`failed`].
+pub fn failed_text(error: &kerno_core::Error) -> String {
+    match error {
         kerno_core::Error::Db(db) if db.code.as_deref() == Some("NOPERM") => format!(
             "The server refused it: this user may not run that command ({}). Ask the server's \
              administrator for this permission, or connect as a user who has it.",
             db.message
         ),
+        // Sent, perhaps run: never "not written".
+        kerno_core::Error::Closed(_) | kerno_core::Error::Protocol(_) => {
+            format!("{MAYBE_WRITTEN} ({}).", describe(error))
+        }
         other => format!("Not written: {}", describe(other)),
-    };
-    window.push_notification(Notification::error(SharedString::from(said)), cx);
+    }
 }
 
 // The form -------------------------------------------------------------------------
@@ -1234,6 +1279,34 @@ pub fn new_key(
 mod tests {
     use super::*;
     use kerno_core::keyvalue::cli_split;
+
+    /// The K90 review (D-179): a write whose connection is lost, or whose
+    /// reply cannot be read, may have run: the edit says it cannot tell,
+    /// never "not written"; a refusal still says not written. Seen failing
+    /// with the `Closed | Protocol` arm taken out ("Not written: …").
+    #[test]
+    fn a_write_cut_off_is_said_unknown_never_failed() {
+        use kerno_core::Error;
+        for error in [
+            Error::Closed("connection reset by peer".into()),
+            Error::Protocol("unexpected end of reply".into()),
+        ] {
+            let said = failed_text(&error);
+            assert!(said.starts_with(MAYBE_WRITTEN), "{said}");
+            assert!(!said.contains("Not written"), "{said}");
+        }
+        let refused = failed_text(&Error::ReadOnly("read-only".into()));
+        assert!(refused.starts_with("Not written"), "{refused}");
+    }
+
+    /// The console's words for the same (D-179). Seen failing with its
+    /// sentence as it was.
+    #[test]
+    fn a_console_line_cut_off_is_said_unknown() {
+        let error = kerno_core::Error::Closed("connection reset".into());
+        let (said, _) = super::super::console::reading_of(&error, None);
+        assert!(said.contains("cannot tell whether"), "{said}");
+    }
 
     /// Every plan's command reads back from its shown line as the same
     /// bytes, the odd key and every byte value included: what the

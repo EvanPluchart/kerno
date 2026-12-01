@@ -60,6 +60,20 @@ fn answer(command: &[Vec<u8>]) -> String {
         (Some("COMMAND"), Some("COUNT")) => ":5\r\n".into(),
         (Some("COMMAND"), None) => table(),
         (Some("GET"), _) => "$5\r\nvalue\r\n".into(),
+        // What a server in another role or state answers a write (D-179);
+        // `cut` closes the connection without a reply (see `serve`).
+        (Some("SET"), Some("KERNO_TEST:CUT")) => String::new(),
+        (Some("SET"), Some("KERNO_TEST:MOVED")) => "-MOVED 3999 127.0.0.1:7001\r\n".into(),
+        (Some("SET"), Some("KERNO_TEST:ASK")) => "-ASK 3999 127.0.0.1:7002\r\n".into(),
+        (Some("SET"), Some("KERNO_TEST:READONLY")) => {
+            "-READONLY You can't write against a read only replica.\r\n".into()
+        }
+        (Some("SET"), Some("KERNO_TEST:LOADING")) => {
+            "-LOADING Redis is loading the dataset in memory\r\n".into()
+        }
+        (Some("SET"), Some("KERNO_TEST:BUSY")) => {
+            "-BUSY Redis is busy running a script.\r\n".into()
+        }
         _ => "+OK\r\n".into(),
     }
 }
@@ -87,6 +101,9 @@ async fn serve(stream: tokio::net::TcpStream, received: Received) -> std::io::Re
         }
         let reply = answer(&command);
         received.lock().unwrap().push(command);
+        if reply.is_empty() {
+            return Ok(());
+        }
         writer.write_all(reply.as_bytes()).await?;
     }
 }
@@ -191,5 +208,62 @@ async fn a_table_that_lies_cannot_make_a_writer_a_read() {
             !["SET", "DEL", "FLUSHALL", "CONFIG"].contains(&first.as_str()),
             "the listener received {command:?}"
         );
+    }
+}
+
+/// The K90 review (D-179): a confirmed write that a server answers with a
+/// redirect or a refusal of its role or state (`MOVED`, `ASK`, `READONLY`,
+/// `LOADING`, `BUSY`) fails in plain words, and one whose connection is cut
+/// before any reply fails as a lost connection; each is sent once, never
+/// again by the driver. Seen failing with `db_error`'s plain words taken out
+/// (the server's raw message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_refused_or_cut_off_is_sent_once_and_said() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received: Received = Arc::default();
+    let server = {
+        let received = received.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(stream, received.clone()));
+            }
+        })
+    };
+    let params = kerno_core::config::ConnectParams {
+        database: None,
+        read_only: false,
+        ..testing::redis_params(port)
+    };
+    let session = RedisDriver.connect(&params).await.expect("connect");
+    let kv = session.key_value().unwrap();
+    for (key, words) in [
+        ("kerno_test:moved", "another node (127.0.0.1:7001)"),
+        ("kerno_test:ask", "another node (127.0.0.1:7002)"),
+        ("kerno_test:readonly", "read-only replica"),
+        ("kerno_test:loading", "still loading its data"),
+        ("kerno_test:busy", "busy running a script"),
+    ] {
+        match kv.run(0, &args(&["SET", key, "v"]), true).await {
+            Err(Error::Db(db)) => assert!(db.message.contains(words), "{key}: {db:?}"),
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    match kv
+        .run(0, &args(&["SET", "kerno_test:cut", "v"]), true)
+        .await
+    {
+        Err(Error::Closed(_)) => {}
+        other => panic!("cut: {other:?}"),
+    }
+    session.close().await;
+    server.abort();
+    let received = received.lock().unwrap().clone();
+    for key in ["moved", "ask", "readonly", "loading", "busy", "cut"] {
+        let key = format!("kerno_test:{key}");
+        let sent = (received.iter())
+            .filter(|command| command.get(1).is_some_and(|word| *word == key.as_bytes()))
+            .count();
+        assert_eq!(sent, 1, "{key} sent once");
     }
 }

@@ -55,8 +55,17 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     }
     if word(0, "acl") && word(1, "setuser") {
         for (at, rule) in args.iter().enumerate().skip(3) {
-            if matches!(rule.first(), Some(b'>' | b'<' | b'#' | b'!')) {
-                hide(at, 1);
+            match rule.first() {
+                Some(b'>' | b'<' | b'#' | b'!') => hide(at, 1),
+                // Patterns, commands, selectors, and the rules' own words.
+                Some(b'~' | b'%' | b'&' | b'+' | b'-' | b'(') => {}
+                _ if ACL_WORDS
+                    .iter()
+                    .any(|w| rule.eq_ignore_ascii_case(w.as_bytes())) => {}
+                // Anything else is no rule: a password typed without its
+                // `>`, or with it inside one argument ("on >pw"), which the
+                // server's error quotes back (K90 review, D-179).
+                _ => hide(at, 0),
             }
         }
     }
@@ -77,6 +86,25 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     }
     (masked != args).then_some(masked)
 }
+
+/// The rules of `ACL SETUSER` that are words, on both servers: any other
+/// argument that starts with none of the rules' marks is masked.
+const ACL_WORDS: [&str; 14] = [
+    "on",
+    "off",
+    "nopass",
+    "resetpass",
+    "reset",
+    "allkeys",
+    "resetkeys",
+    "allchannels",
+    "resetchannels",
+    "allcommands",
+    "nocommands",
+    "skip-sanitize-payload",
+    "sanitize-payload",
+    "clearselectors",
+];
 
 /// The words of a line that may hold a password, beside a parameter name
 /// that says so ([`names_a_secret`]).
@@ -113,12 +141,26 @@ fn may_hold_a_secret(line: &str) -> bool {
     })
 }
 
+/// Whether a line holds a space the console's split does not split on (a
+/// no-break space pasted from a page, a vertical tab: one word to it, and no
+/// command the server knows) around a word that may be a password's command
+/// or parameter: what the user meant may hold a password (K90 review,
+/// D-179).
+fn odd_space_secret(line: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() && !c.is_ascii_whitespace();
+    line.contains(odd) && may_hold_a_secret(&line.replace(odd, " "))
+}
+
 /// A console's text as it may be kept (the tab's text stored for the next
 /// launch, a line shown): each line that holds a password masked, and a
-/// line that cannot be read but may hold one replaced whole by [`MASK`].
+/// line that cannot be read, or holds a space the split does not take,
+/// that may hold one replaced whole by [`MASK`].
 pub fn mask_text(text: &str) -> String {
     text.split('\n')
         .map(|line| match cli_split(line) {
+            // First, whatever `mask_secrets` finds: an odd space can glue a
+            // parameter to the value before it and hide a second password.
+            _ if odd_space_secret(line) => MASK.to_string(),
             Ok(args) => match mask_secrets(&args) {
                 Some(masked) => cli_line(&masked),
                 None => line.to_string(),
@@ -395,6 +437,66 @@ mod tests {
             assert!(!kept.contains("hunter2"), "{unreadable}: {kept}");
         }
         assert_eq!(mask_text("GET \"open"), "GET \"open");
+    }
+
+    /// The K90 review (D-179): a line whose spaces are not the split's (a
+    /// no-break space pasted from a page, a vertical tab, an em space) is
+    /// one word, no command, refused, yet the user's password: masked whole
+    /// when a word of it may be a password's command or parameter. Seen
+    /// failing with `odd_space_secret` false (`hunter2` kept).
+    #[test]
+    fn a_password_behind_an_odd_space_is_masked() {
+        for line in [
+            "AUTH\u{a0}kerno\u{a0}hunter2",
+            "AUTH\u{b}kerno hunter2",
+            "CONFIG\u{2003}SET requirepass hunter2",
+            "ACL\u{a0}SETUSER ada on >hunter2",
+            "HELLO\u{a0}3 AUTH kerno hunter2",
+        ] {
+            assert!(cli_split(line).is_ok(), "{line:?}");
+            let kept = mask_text(line);
+            assert!(!kept.contains("hunter2"), "{line:?}: {kept}");
+        }
+        for clean in ["GET\u{a0}key", "SET k \"a\u{a0}b\""] {
+            assert_eq!(mask_text(clean), clean, "{clean:?}");
+        }
+    }
+
+    /// The coordinator's review of D-179: an odd space beside a password
+    /// that `mask_secrets` masks hides a second one from it (a parameter
+    /// glued to the value before it is read as a value): such a line is
+    /// masked whole, whatever `mask_secrets` found. Seen failing with the
+    /// odd-space rule consulted only when `mask_secrets` found nothing.
+    #[test]
+    fn an_odd_space_beside_a_masked_password_masks_the_line() {
+        for line in [
+            "CONFIG SET requirepass a\u{a0}masterauth hunter2",
+            "CONFIG SET masterauth x maxmemory 1mb\u{a0}requirepass hunter2",
+            "ACL SETUSER ada >x ~*\u{a0}>hunter2",
+        ] {
+            assert_eq!(mask_text(line), MASK, "{line:?}");
+        }
+    }
+
+    /// The K90 review (D-179): an `ACL SETUSER` argument that is no rule is
+    /// masked: a password typed without its `>`, or with it inside one
+    /// argument, which the server's error quotes back ("Error in ACL
+    /// SETUSER modifier '…'"). The rules themselves stay. Seen failing with
+    /// the last arm kept as it was (`hunter2` shown).
+    #[test]
+    fn an_acl_argument_that_is_no_rule_is_masked() {
+        for (line, shown) in [
+            ("ACL SETUSER ada on hunter2", "ACL SETUSER ada on ***"),
+            ("ACL SETUSER ada \"on >hunter2\"", "ACL SETUSER ada ***"),
+            (
+                "acl setuser ada ON resetpass allkeys ~app:* %R~r:* &ch +@all -flushall \"(~x +get)\" hunter2",
+                "acl setuser ada ON resetpass allkeys ~app:* %R~r:* &ch +@all -flushall \"(~x +get)\" ***",
+            ),
+        ] {
+            let got = masked(line).unwrap_or_else(|| panic!("{line}: not masked"));
+            assert_eq!(args(&got), args(shown), "{line}");
+        }
+        assert_eq!(masked("ACL SETUSER ada on nopass ~* +@all"), None);
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable
