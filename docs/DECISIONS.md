@@ -8166,7 +8166,7 @@ below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0
   no to an ask ends the run. The command word of each line is tinted (a fill decoration, the editor's text kept
   as typed; set again on every change, a text set from outside included). Completion: command names with their
   arguments and summary, a container's subcommands, from `COMMAND DOCS` read once per session (through the
-  reader, connection-local; cached by session; a server without it completes the table's names only), and key
+  reader, connection-local; cached by connection and session; a server without it completes the table's names only), and key
   names the tree has read in that database (`Database::names`), offered only where the table's key positions say
   a key goes; never a `KEYS` or a `SCAN` of its own. The line under the editor gives the cursor's command and its
   arguments.
@@ -8183,7 +8183,12 @@ below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0
   `Console::stop`'s outcome said under its block: released (`XREAD BLOCK 0` as `kerno`), the connection closed
   (as `kerno_readonly`, refused `CLIENT UNBLOCK`; the next line opens a new one), a script killed at the busy
   threshold (a looping `EVAL_RO`, under 10 s on both), "cannot be stopped". The tree's connection answers while
-  the console blocks (proved in the same test).
+  the console blocks (proved in the same test). A read released before it returned anything says "Stopped: nothing
+  came back" and "The blocked command was released before it returned anything" (the core's sentence, which points
+  to a reply, is kept for a command that did return). The console's connection is gone from the server's `CLIENT
+  LIST` once its tab is closed with Cmd+W, also while `XREAD BLOCK 0` waits on it, and after the database picker
+  moved it (`the_console_s_connection_is_closed_with_its_tab`); Cmd+Enter runs the cursor's line or the selection's
+  lines and Cmd+Shift+Enter all, from the focused editor (`the_keyboard_runs_a_line_the_selection_and_all`).
 - **History and passwords.** Each line run (refused ones too, with their reason) goes to the connection's history
   (`Storage::add_history`, the SQL tab's table) with status and duration; Cmd+Y or History narrows the library
   to the console's connection, and a Redis line picked there goes to that connection's console (the active one,
