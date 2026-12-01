@@ -1879,6 +1879,7 @@ fn no_client(run: &Run) -> bool {
             "has no pg_",
             "has no mysql",
             "found no",
+            "No SQL Server client",
         ]
         .iter()
         .any(|said| run.stderr.contains(said));
@@ -2342,8 +2343,14 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
     for (file, engine) in [
         ("postgres.json", Engine::Postgres),
         ("mysql.json", Engine::MySql),
+        ("mssql.json", Engine::SqlServer),
     ] {
-        if !servers().contains(&engine) {
+        // SQL Server is not among the servers every command test runs on.
+        let up = match engine {
+            Engine::SqlServer => testing::available(engine),
+            _ => servers().contains(&engine),
+        };
+        if !up {
             continue;
         }
         let home = Home::new();
@@ -2404,7 +2411,9 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
         }
         for task in json["tasks"].as_array().unwrap() {
             let name = task["name"].as_str().unwrap();
-            if name == "Restore shop, faster" {
+            // A folder restore needs a real folder; a restore on the server
+            // reads its file's sets, which only the server holds.
+            if name == "Restore shop, faster" || name == "Restore shop on the server" {
                 continue;
             }
             let run = home.run(&["task", "run", name, "--write", "--dry-run"]);
@@ -2417,6 +2426,41 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
                 run.stderr.contains("dry run: nothing was run"),
                 "{name}: {run:?}"
             );
+        }
+        if engine == Engine::SqlServer {
+            // D-176: a server backup that is not copy only, or that replaces
+            // the sets its file holds, writes: --write, as the server's own
+            // restore. All refused before connecting; the path is one the
+            // server cannot open, should a refusal ever be missed.
+            let backup = json["tasks"][0].clone();
+            let mut tasks = Vec::new();
+            for (name, copy_only, replace_sets) in [
+                ("Back up shop over", true, true),
+                ("Back up shop, the chain's base", false, false),
+            ] {
+                let mut task = backup.clone();
+                task["name"] = name.into();
+                let settings = &mut task["settings"]["settings"];
+                settings["path"] = "/kerno_test_missing/shop.bak".into();
+                settings["copy_only"] = copy_only.into();
+                settings["replace_sets"] = replace_sets.into();
+                tasks.push(task);
+            }
+            tasks.push(json["tasks"][1].clone());
+            json["tasks"] = Value::Array(tasks);
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            for name in [
+                "Back up shop over",
+                "Back up shop, the chain's base",
+                "Restore shop on the server",
+            ] {
+                let refused = home.run(&["task", "run", name]);
+                assert!(
+                    refused.code != 0 && refused.stderr.contains("add --write"),
+                    "{name}: {refused:?}"
+                );
+            }
         }
     }
 }

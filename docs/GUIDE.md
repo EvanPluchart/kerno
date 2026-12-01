@@ -131,8 +131,8 @@ work as on the other engines, with these differences:
 ## SQL Server (preview)
 
 SQL Server is in the engine picker with a **Preview** tag: connecting, browsing, querying, plans, editing data
-and tables, and the administration tab work; the client tools and a few other parts are still to come, listed
-below. Kerno shows a plain database cylinder where other engines have their logo: Microsoft allows its logo only
+and tables, the administration tab, Execute script through `sqlcmd` and the server's own backup and restore work;
+a few other parts are still to come, listed below. Kerno shows a plain database cylinder where other engines have their logo: Microsoft allows its logo only
 under a licence.
 
 **Connecting.** Host, port (1433), an optional **Instance** (a named instance: `host\INSTANCE` typed in Host is
@@ -274,10 +274,61 @@ before each statement (production, or a careful one), the schema compare's scrip
 procedures and functions included: the server lists a module's body after it, which Kerno's check of one
 statement no longer takes for a second statement.
 
-**Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu holds only
-the copy and the compare), a copy between SQL Server and SQLite (SQLite's mapping is still to come for every
-engine), the server's `PRINT` messages, importing SQL Server connections from DBeaver, and Windows
-authentication.
+**Tools.** Tools ▸ on a database holds **Execute script…**, **Back up on the server…** and **Restore on the
+server…** beside the copy and the compare, then the dashboard, sessions, locks and tasks.
+
+- **Local clients.** Settings ▸ Local clients lists SQL Server's tools found on this computer: `sqlcmd` (two
+  programs go by that name, Microsoft's ODBC one of mssql-tools18 and the Go one Homebrew installs: the list says
+  which, "sqlcmd (ODBC) 18.7" or "sqlcmd (Go) 1.8.2"), `bcp` and `sqlpackage`, each with its version, in the
+  folders Kerno looks in (Homebrew, `/opt/mssql-tools18/bin`, PATH) and the ones you add. A connection can name
+  its own (Advanced tab), as for the other engines.
+- **Execute script** runs a file with `sqlcmd`, in the database chosen, stopping at the first failed statement
+  (`-b`, its exit status reported), with quoted identifiers on (`-I`) and `sqlcmd`'s commands that act on this
+  computer turned off (`-X1`: `!!` and `ED`). The password goes to `sqlcmd` in its environment
+  (`SQLCMDPASSWORD`), never on its command line, and the command shown has it as `•••`. **Code page** (the
+  Settings group) is the file's: UTF-8 (65001) when empty; Windows 1250–1258, ISO 8859 and DOS 437 and 850 are
+  taken too, and other code pages (UTF-16, UTF-7, the Asian double-byte pages) are refused, because in them a
+  command could be spelt with bytes Kerno's check does not see; the Go `sqlcmd` reads UTF-8 only. Before the run
+  Kerno reads the file: a line that reads or writes a file of this computer, starts a program or lists servers or
+  variables (`:r`, `:out`, `:error`, `:perftrace`, `:serverlist`, `:listvar`, `!!`, `ED`) needs "Run it anyway",
+  as psql's and mysql's client commands do; `:exit` or `quit` before the end of the file, `:on error ignore`
+  (the run would go on past a failure and look done) and `:connect` (another server, with this login) are
+  refused whatever is ticked; so are a file with a NUL byte (UTF-16 without its mark) and, for the Go `sqlcmd`,
+  a path with a comma (it reads `-i` as a list). `GO`, `:setvar` and `$(variables)` the file sets work. Extra
+  arguments are `-l`, `-t`, `-a` with a number and `-e`. TLS follows the connection: disable is `-No` (ODBC)
+  or `-Ndisable` (Go), prefer and require `-Nm -C` (encrypted, any certificate), verify-ca and verify-full `-Nm`
+  without `-C` (checked against this computer's certificate authorities, and the host name: through an SSH
+  tunnel `-F` keeps the server's name). Neither `sqlcmd` takes a CA file or a client certificate: a connection
+  with one is refused in words, as is an Entra ID token connection (the ODBC `sqlcmd` reads a token only from a
+  file). Refused on a read-only connection, asked twice on production, as on the other engines.
+- **The server's own backup and restore.** SQL Server has no dump tool: its backup is the server's own
+  (`BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`), and **the file is written and read on the
+  server's disk, by the account the SQL Server service runs as**, not on this computer: the dialog says so first,
+  and takes a path as the server names it (it starts in the server's default backup folder); a network share
+  (`\\host\share`, `//host/share`) is refused, as it is another computer. Backup options:
+  **Copy only** (on: the server's own backup plan is left as it was), compression, checksum, and **Replace the
+  backups the file already holds** (off: the new one is added after them). A backup copy only and added runs as
+  any backup does; without copy only, or replacing the file's backups, it is a write: asked twice on production,
+  and every server backup is refused on a read-only connection (it writes a file on the server). The
+  restore reads the file first ("Read the file": its backup sets, the newest full one chosen, and its files), and
+  restores into a new database (its files made under the new name in the server's default folders) or, ticked,
+  over an existing one (`REPLACE`, everything it holds is lost: asked twice). A database name with `/`, `\`, `:`,
+  a leading `.` or a control character is refused: its files are named after it, and each must stay in the
+  server's own folders. The statement is shown, then asked;
+  it runs in `master` on a session of Kerno's own, the percent done read from another (a login without VIEW
+  SERVER STATE sees no percent, only "The server is working…"), and Cancel sends the server a cancel (a restore
+  cancelled may leave the database "restoring": restore it again or drop it). A database in use cannot be
+  restored over: close Kerno's tabs on it and end the other sessions first.
+- **BACPAC** (`sqlpackage`, a database's schema and data in one file on this computer) is not offered:
+  `sqlpackage` takes a password or a token only on its command line, where any user of this computer can read
+  it in the list of running programs, and Kerno never puts one there. `bcp` is listed, not run: Kerno's own export
+  and CSV import move a table's rows.
+- **Tasks.** Execute script and the server's backup and restore are saved as tasks ("Save as task…"), run from
+  Tools ▸ Tasks (a server task opens its dialog on its settings: press its button to run it) and with `kerno task
+  run` (below).
+
+**Not there yet**: BACPAC, a copy between SQL Server and SQLite (SQLite's mapping is still to come for every
+engine), the server's `PRINT` messages, and Windows authentication.
 
 ## Oracle (preview)
 
@@ -996,7 +1047,12 @@ is off and the dialog says why (so does a connections file whose items are all h
 jump servers come as its jump hosts (through the system's OpenSSH). Under each connection the preview says what
 was left out and what to check ("To check: certificate pasted in DBeaver, not in a file: save it to a file and
 choose it on the SSL tab"), and the report after the import lists them again, connection by connection. A
-PostgreSQL connection shows the databases DBeaver showed (see the next section).
+PostgreSQL connection shows the databases DBeaver showed (see the next section). A SQL Server connection keeps
+its instance (`host\INSTANCE` or the driver's `instanceName`) and its TLS as DBeaver set Microsoft's driver:
+encrypted with the certificate checked is verify-full, with "Trust server certificate" require, and DBeaver's
+default (only the login encrypted) prefer, said; a Java trust store is left out, said (Kerno reads a PEM or DER
+file). A connection that logs in with Windows authentication, NTLM, Kerberos or Microsoft Entra ID (other than a
+token) is imported with a note: Kerno cannot log in that way, enter a SQL Server login.
 
 ## Which databases a PostgreSQL connection shows
 
@@ -1621,11 +1677,11 @@ left out) with an `id` (a UUID) that the tasks name. A task is:
 
 - `name`: unique; an import replaces the task of the same name.
 - `connection_id`: the id of its connection, in the file or saved here.
-- `engine`: that connection's engine, `postgres`, `mysql` or `mariadb`. A task whose engine is not its
-  connection's is refused. SQLite, SQL Server, Oracle and Redis have no client tools in Kerno yet: a task on
-  one of them is refused.
+- `engine`: that connection's engine, `postgres`, `mysql`, `mariadb` or `sqlserver`. A task whose engine is not
+  its connection's is refused. SQLite, Oracle and Redis have no client tools in Kerno yet: a task on one of them
+  is refused.
 - `settings`: `{"kind": …, "settings": {…}}`, the kind one of `backup`, `restore`, `global_backup`,
-  `execute_script`.
+  `execute_script`, and on SQL Server `execute_script`, `server_backup`, `server_restore`.
 
 A field left out takes the value Kerno's own dialogs give it **on the task's engine**. Up to Kerno 2026.11.6 it took
 one value for every engine, and a PostgreSQL script task that left `no_beep` out got MySQL's beep and could not
@@ -1844,6 +1900,73 @@ the restore of a dump, the "Faster" restore of a folder, a script with foreign-k
 }
 ```
 
+**SQL Server**: the server's own backup of `shop` into a file on the server's disk (copy only, checksum), its
+restore into a new database `shop_copy` (the newest full backup the file holds, its files moved under the new
+name), and a script run by `sqlcmd` in UTF-8.
+
+<!-- tests/fixtures/tasks/mssql.json -->
+```json
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "name": "Local SQL Server",
+      "engine": "sqlserver",
+      "host": "localhost",
+      "port": 1433,
+      "user": "app",
+      "database": "shop"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Back up shop on the server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "server_backup",
+        "settings": {
+          "database": "shop",
+          "path": "/var/opt/mssql/backup/shop.bak",
+          "copy_only": true,
+          "compression": false,
+          "checksum": true,
+          "replace_sets": false
+        }
+      }
+    },
+    {
+      "name": "Restore shop on the server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "server_restore",
+        "settings": {
+          "database": "shop_copy",
+          "path": "/var/opt/mssql/backup/shop.bak",
+          "replace": false
+        }
+      }
+    },
+    {
+      "name": "Seed shop",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40003",
+      "engine": "sqlserver",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "shop",
+          "input": "/srv/shop/seed.sql",
+          "code_page": 65001,
+          "no_beep": false
+        }
+      }
+    }
+  ]
+}
+```
+
 The fields of each kind, their value when left out, and the engine they belong to ("both" for every engine):
 
 | Kind | Field | Left out | Engine |
@@ -1870,6 +1993,13 @@ The fields of each kind, their value when left out, and the engine they belong t
 | `execute_script` | `no_beep` | on for MySQL and MariaDB, off for PostgreSQL | MySQL and MariaDB (ignored on PostgreSQL) |
 | `execute_script` | `log_level` | `normal` (`verbose`) | MySQL and MariaDB (ignored on PostgreSQL) |
 | `execute_script` | `disable_foreign_keys` | off | MySQL and MariaDB |
+| `execute_script` | `code_page` | UTF-8 (65001) | SQL Server |
+| `server_backup` | `database`, `path` (on the server's disk, whole) | required | SQL Server |
+| `server_backup` | `copy_only`, `checksum` | on | SQL Server |
+| `server_backup` | `compression`, `replace_sets` | off | SQL Server |
+| `server_restore` | `database` (restored into), `path` | required | SQL Server |
+| `server_restore` | `set` | the newest full backup the file holds | SQL Server |
+| `server_restore` | `replace`, `checksum` | off (without `replace`, a database that exists is refused) | SQL Server |
 
 `leave_out_missing` (PostgreSQL archives): before the run, Kerno reads the archive's list and asks the server
 what it lacks; the extensions it does not offer are left out with their comments, and when the backup gives its
@@ -1887,9 +2017,13 @@ kerno task run "Restore yesterday's production backup" --write
 kerno tasks export --connection "Local PostgreSQL" --with-connections > kerno-tasks.json
 ```
 
-`kerno task run` streams the tool's output and ends with its exit status. A backup runs on any connection,
+`kerno task run` streams the tool's output and ends with its exit status (a SQL Server backup or restore on the
+server: its statement, then its percent done). A backup runs on any connection,
 production included, and never replaces a file unless `--overwrite` is given (a folder never: change the name).
-A restore, a script, or a MySQL folder backup that blocks writes ("lock all tables") needs `--write`, and is
+A SQL Server backup on the server that is not copy only (it resets the server's differential base) or replaces
+the backups its file holds (`replace_sets`) is a write, and is refused on a read-only connection even copy only.
+A restore (SQL Server's on the server too), such a backup, a script, or a MySQL folder backup that blocks writes
+("lock all tables") needs `--write`, and is
 refused on a read-only connection and wherever the connection's environment asks before statements run
 (production does): run those in Kerno, which shows them and asks. No flag lifts that. Before a write runs,
 standard error says the database it changes and the file it reads. `--leave-out-missing` sets

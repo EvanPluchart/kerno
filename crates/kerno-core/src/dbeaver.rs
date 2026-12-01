@@ -444,9 +444,12 @@ fn engine(provider: &str, driver: &str) -> Result<Engine, String> {
         ("mysql", "mysql8" | "mysql5" | "mysql3") => Ok(Engine::MySql),
         ("mysql", "mariaDB") => Ok(Engine::MariaDb),
         ("sqlite" | "generic", "sqlite_jdbc") => Ok(Engine::Sqlite),
+        // DBeaver's SQL Server provider (Microsoft's JDBC driver, jTDS) and
+        // its older generic one (K88 S5b, `ext.mssql/plugin.xml`).
+        ("sqlserver" | "mssql", _) => Ok(Engine::SqlServer),
         ("postgresql" | "mysql", driver) => Err(format!(
             "The driver “{driver}” is not one Kerno knows: Kerno speaks to PostgreSQL, MySQL, \
-             MariaDB and SQLite."
+             MariaDB, SQLite and SQL Server."
         )),
         (provider, _) => Err(format!(
             "{}: not an engine Kerno has.",
@@ -633,6 +636,8 @@ fn map_connection(
     }
     let handlers = object(cfg, "handlers");
     let mut jumps = None;
+    // SQL Server: DBeaver's SSL handler turns `encrypt` on.
+    let mut mssql_ssl = false;
     for (handler, settings) in &handlers {
         if !flag(settings, "enabled").unwrap_or(false) {
             continue;
@@ -728,10 +733,29 @@ fn map_connection(
                     }
                 };
             }
+            "mssql_ssl" if engine == Engine::SqlServer => {
+                mssql_ssl = true;
+                if text(props, "ssl.keystore").is_some() || text(props, "sslKeyStore").is_some() {
+                    not_mapped.push(
+                        "Java trust store left out: Kerno reads a certificate file (PEM or DER); \
+                         export the server's authority from it and choose it on the SSL tab"
+                            .into(),
+                    );
+                }
+                if let Some(name) = text(props, "sslKeyStoreHostname") {
+                    not_mapped.push(format!(
+                        "certificate host name “{name}” left out: Kerno checks the certificate \
+                         against the host it connects to"
+                    ));
+                }
+            }
             other => not_mapped.push(format!(
                 "network setting “{other}” left out: Kerno has no such setting"
             )),
         }
+    }
+    if engine == Engine::SqlServer {
+        map_sql_server(cfg, mssql_ssl, &mut config, not_mapped);
     }
     if let Some(hops) = jumps {
         apply_jumps(&mut config, hops, not_mapped);
@@ -745,6 +769,93 @@ fn map_connection(
         Err(error) => Err(format!("Its settings are incomplete: {error}.")),
     };
     connection
+}
+
+/// A SQL Server connection's named instance, TLS and way of logging in, as
+/// DBeaver's `SQLServerDataSource` sets Microsoft's JDBC driver (K88 S5b):
+/// `encrypt` on with the SSL handler or the driver property, the certificate
+/// trusted with `sslTrustServerCertificate` (or `trustServerCertificate`),
+/// else checked. Windows, NTLM and Kerberos logins, and Entra ID ones other
+/// than a token, are imported with a note: Kerno cannot log in that way.
+fn map_sql_server(
+    cfg: &Map<String, Value>,
+    ssl_handler: bool,
+    config: &mut ConnectionConfig,
+    not_mapped: &mut Vec<String>,
+) {
+    let empty = Map::new();
+    let driver = cfg
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let provider = cfg
+        .get("provider-properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    // `host\INSTANCE`, or the driver's `instanceName`.
+    let instance = match config.host.split_once('\\') {
+        Some((host, instance)) => {
+            let instance = instance.to_string();
+            config.host = host.to_string();
+            Some(instance)
+        }
+        None => text(driver, "instanceName"),
+    };
+    if let Some(instance) = instance.filter(|name| !name.trim().is_empty()) {
+        config
+            .options
+            .insert("instance".into(), instance.trim().to_string());
+    }
+    let encrypt = text(driver, "encrypt").map(|value| value.to_ascii_lowercase());
+    let encrypted = ssl_handler
+        || matches!(
+            encrypt.as_deref(),
+            Some("true" | "mandatory" | "strict" | "yes")
+        );
+    let trusted = [
+        flag(provider, "sslTrustServerCertificate"),
+        flag(driver, "trustServerCertificate"),
+    ]
+    .contains(&Some(true));
+    config.tls.mode = match (encrypted, trusted) {
+        (true, false) => TlsMode::VerifyFull,
+        (true, true) => TlsMode::Require,
+        (false, _) => {
+            not_mapped.push(
+                "DBeaver encrypted the login only (encrypt off): Kerno encrypts the whole session \
+                 without checking the certificate (prefer); choose verify-full on the SSL tab to \
+                 check it"
+                    .into(),
+            );
+            TlsMode::Prefer
+        }
+    };
+    if text(driver, "hostNameInCertificate").is_some() {
+        not_mapped.push(
+            "hostNameInCertificate left out: Kerno checks the certificate against the host it \
+             connects to"
+                .into(),
+        );
+    }
+    let model = text(cfg, "auth-model").unwrap_or_default();
+    let windows = flag(driver, "integratedSecurity") == Some(true);
+    let way = match model.as_str() {
+        "" | "native" | "sqlserver_database" if !windows => None,
+        "sqlserver_windows" | "sqlserver_ntlm" | "" | "native" | "sqlserver_database" => {
+            Some("Windows authentication (NTLM or Kerberos)")
+        }
+        "sqlserver_ad_password" => Some("a Microsoft Entra ID password"),
+        "sqlserver_ad_integrated" => Some("Microsoft Entra ID integrated authentication"),
+        "sqlserver_mfa" => Some("Microsoft Entra ID with multi-factor authentication"),
+        "sqlserver_msi" => Some("a managed identity"),
+        _ => Some("a way of logging in Kerno does not have"),
+    };
+    if let Some(way) = way {
+        not_mapped.push(format!(
+            "it logs in with {way} in DBeaver, which Kerno cannot: Kerno logs in with a SQL \
+             Server login, or an Entra ID token from a command (the General tab); enter one"
+        ));
+    }
 }
 
 /// A jump server of an SSH tunnel (K58, D-124).
@@ -1254,6 +1365,116 @@ mod tests {
         assert_eq!(shop.secrets.ssh_password, None);
         // Debug never shows them.
         assert!(!format!("{export:?}").contains("pg-secret"));
+    }
+
+    /// K88 S5b: SQL Server connections are imported, DBeaver's settings for
+    /// Microsoft's JDBC driver mapped (encrypt and trust to Kerno's TLS
+    /// levels, `host\INSTANCE` and `instanceName` to the instance), the
+    /// password as for the other engines (only when asked), and a login
+    /// Kerno cannot make said. Mutations: the provider left out of `engine`,
+    /// the trust flag read from the driver's properties only.
+    #[test]
+    fn sql_server_connections_are_imported() {
+        let sources = serde_json::json!({
+            "connections": {
+                "ms-1": {
+                    "provider": "sqlserver", "driver": "mssql_jdbc_ms_new", "name": "Sales",
+                    "configuration": {
+                        "host": "db.example.com\\SALES", "port": "1433", "database": "shop",
+                        "auth-model": "sqlserver_database",
+                        "properties": {"encrypt": "true"},
+                        "provider-properties": {"sslTrustServerCertificate": "true"}
+                    }
+                },
+                "ms-2": {
+                    "provider": "sqlserver", "driver": "mssql_jdbc_ms_new", "name": "Checked",
+                    "configuration": {
+                        "host": "sql.example.com", "port": "51433", "user": "app",
+                        "handlers": {"mssql_ssl": {"enabled": true, "properties": {
+                            "ssl.keystore": "/certs/trust.jks",
+                            "sslKeyStoreHostname": "*.example.com"}}}
+                    }
+                },
+                "ms-3": {
+                    "provider": "sqlserver", "driver": "mssql_jdbc_ms_new", "name": "Office",
+                    "configuration": {"host": "office", "user": "me",
+                        "auth-model": "sqlserver_windows"}
+                },
+                "ms-4": {
+                    "provider": "mssql", "driver": "mssql_jdbc_jtds", "name": "Old",
+                    "configuration": {"host": "old", "user": "me",
+                        "auth-model": "sqlserver_ad_password",
+                        "properties": {"instanceName": "LEGACY", "encrypt": "false"}}
+                }
+            }
+        });
+        let credentials = serde_json::json!({
+            "ms-1": {"#connection": {"user": "sales_app", "password": "ms-secret"}}
+        });
+        let credentials = encrypt(credentials.to_string().as_bytes(), [3; 16]);
+        let bytes = archive(
+            "General",
+            &[
+                (".dbeaver/data-sources.json", sources.to_string().as_bytes()),
+                (".dbeaver/credentials-config.json", &credentials),
+            ],
+        );
+        let export = read(&bytes, true, &envs(), &PALETTE).unwrap();
+        let sales = find(&export, "Sales");
+        assert_eq!(sales.engine, "SQL Server");
+        let config = sales.config.as_ref().unwrap();
+        assert_eq!(
+            (
+                config.engine,
+                config.host.as_str(),
+                config.port,
+                config.user.as_str()
+            ),
+            (Engine::SqlServer, "db.example.com", 1433, "sales_app")
+        );
+        assert_eq!(
+            config.options.get("instance").map(String::as_str),
+            Some("SALES")
+        );
+        assert_eq!(config.tls.mode, TlsMode::Require);
+        assert_eq!(
+            sales.secrets.password.as_ref().map(Secret::expose),
+            Some("ms-secret")
+        );
+        assert!(sales.not_mapped.is_empty(), "{:?}", sales.not_mapped);
+        let without = read(&bytes, false, &envs(), &PALETTE).unwrap();
+        assert_eq!(find(&without, "Sales").secrets, Secrets::default());
+
+        let checked = find(&export, "Checked");
+        let config = checked.config.as_ref().unwrap();
+        assert_eq!((config.port, config.tls.mode), (51433, TlsMode::VerifyFull));
+        assert_eq!(checked.not_mapped.len(), 2, "{:?}", checked.not_mapped);
+        assert!(checked.not_mapped[0].starts_with("Java trust store left out"));
+
+        let office = find(&export, "Office");
+        assert_eq!(office.config.as_ref().unwrap().tls.mode, TlsMode::Prefer);
+        assert!(
+            office
+                .not_mapped
+                .iter()
+                .any(|note| note.contains("Windows authentication (NTLM or Kerberos)")),
+            "{:?}",
+            office.not_mapped
+        );
+
+        let old = find(&export, "Old");
+        let config = old.config.as_ref().unwrap();
+        assert_eq!(
+            config.options.get("instance").map(String::as_str),
+            Some("LEGACY")
+        );
+        assert!(
+            old.not_mapped
+                .iter()
+                .any(|note| note.contains("a Microsoft Entra ID password")),
+            "{:?}",
+            old.not_mapped
+        );
     }
 
     /// A user's report of 2026-11-23: a tunnel on port 2222 was imported

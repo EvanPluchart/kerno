@@ -47,6 +47,7 @@ mod quick_open;
 mod redis;
 mod save_panel;
 mod schema_export_dialog;
+mod server_backup_dialog;
 mod settings;
 mod settings_ui;
 mod settings_view;

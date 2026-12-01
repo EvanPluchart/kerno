@@ -97,18 +97,24 @@ pub fn task_menu(
         .collect()
 }
 
-/// The wizard of a task's kind.
-pub fn mode_of(settings: &TaskSettings) -> Mode {
+/// The wizard of a task's kind; `None` for SQL Server's own backup and
+/// restore, which open their own dialog (D-176).
+pub fn mode_of(settings: &TaskSettings) -> Option<Mode> {
     match settings {
-        TaskSettings::Backup(_) => Mode::Backup,
-        TaskSettings::GlobalBackup(_) => Mode::GlobalBackup,
-        TaskSettings::Restore(_) => Mode::Restore,
-        TaskSettings::ExecuteScript(_) => Mode::ExecuteScript,
+        TaskSettings::Backup(_) => Some(Mode::Backup),
+        TaskSettings::GlobalBackup(_) => Some(Mode::GlobalBackup),
+        TaskSettings::Restore(_) => Some(Mode::Restore),
+        TaskSettings::ExecuteScript(_) => Some(Mode::ExecuteScript),
+        TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => None,
     }
 }
 
 /// The tools a task can be made of on `engine`, with their names.
 pub fn task_tools(engine: Engine) -> Vec<(Mode, &'static str)> {
+    // SQL Server's task is its script, run by sqlcmd (D-176).
+    if engine == Engine::SqlServer {
+        return vec![(Mode::ExecuteScript, "Execute script")];
+    }
     let mut tools = vec![(Mode::Backup, "Backup")];
     if engine == Engine::Postgres {
         tools.push((Mode::GlobalBackup, "Global backup"));
@@ -375,7 +381,35 @@ impl TasksView {
             database: task.settings.database().map(str::to_string),
             schema: None,
         };
-        let Some(dialog) = (self.open_wizard)(target, mode_of(&task.settings), window, cx) else {
+        let Some(mode) = mode_of(&task.settings) else {
+            // The server's own backup or restore: its dialog on the task's
+            // settings, run with its button after its confirmation.
+            let mode = match task.settings {
+                TaskSettings::ServerBackup(_) => crate::server_backup_dialog::ServerMode::Backup,
+                _ => crate::server_backup_dialog::ServerMode::Restore,
+            };
+            let view = cx.entity().downgrade();
+            if let Some(dialog) = crate::server_backup_dialog::open(
+                self.connections.clone(),
+                target,
+                mode,
+                window,
+                cx,
+            ) {
+                dialog.update(cx, |dialog, cx| {
+                    dialog.apply_task(
+                        task,
+                        move |cx| {
+                            let _ = view.update(cx, |this, cx| this.reload(cx));
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            }
+            return;
+        };
+        let Some(dialog) = (self.open_wizard)(target, mode, window, cx) else {
             return;
         };
         self.opened = Some(dialog.downgrade());
@@ -1019,7 +1053,7 @@ mod tests {
             ]
         );
         let script = TaskSettings::ExecuteScript(ScriptOptions::new(Engine::MySql, "shop", "/s"));
-        assert_eq!(mode_of(&script), Mode::ExecuteScript);
+        assert_eq!(mode_of(&script), Some(Mode::ExecuteScript));
         let names = |engine| {
             task_tools(engine)
                 .into_iter()

@@ -8562,3 +8562,111 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   required; the app's Redis tests 65/65 (both servers required), the SQL administration and shared surfaces
   (admin, sessions, toolbar, menus, tools menu, tabs, palette, status, sidebar) 112/112; `tests/cli.rs` 33/33,
   `tests/mcp.rs` 19/19.
+
+## D-176 — SQL Server's client tools: sqlcmd, the server's own backup and restore, tasks, the DBeaver import (K88 S5b; 2026-12-01)
+
+Wave 3 of M13's "From preview to complete" for SQL Server (`docs/plans/M13.md`, row S5): its tools built as
+PostgreSQL's and MySQL's are (the wizards, the local clients, D-165's tasks). Microsoft's documentation of
+`sqlcmd` (both programs), `sqlpackage` and `BACKUP`/`RESTORE` was read; DBeaver's `ext.mssql/plugin.xml` and
+`SQLServerDataSource` for the import (Apache-2.0, read for which settings mean what; no code ported). What is
+"verified" below was run against `kerno-mssql`'s ODBC sqlcmd 18.7.0001.1; the Go sqlcmd and sqlpackage are not
+installed here and are written from their documentation only.
+
+- **Local clients.** `ClientFamily::SqlServer` with `Tool::Sqlcmd`, `Tool::SqlPackage`, `Tool::Bcp`. Its tools
+  are rarely in one folder (sqlcmd in mssql-tools18, sqlpackage alone): an install is one folder holding one or
+  more of them, and `client_for` takes only an install that has the tool asked for. Each tool's version is read
+  its own way (`tools::mssql::version_args`): the ODBC sqlcmd answers `--version` with "Unknown Option" (seen) and
+  prints "Microsoft (R) SQL Server Command Line Tool" then "Version 18.7…" for `-?`; the Go one "Version: 1.8.2";
+  `bcp -v`, `sqlpackage /Version`. The two sqlcmds are told apart by that line (`ToolVersion::go`) and the command
+  is built for the one found. Homebrew's `sqlcmd` and `mssql-tools18` formulas, `/opt/mssql-tools18/bin` and PATH
+  are looked in; Settings ▸ Local clients lists the family. A sqlpackage older than the server (its major / 10)
+  is "another version" (a warning); sqlcmd and bcp read every server.
+- **Execute script through sqlcmd.** `-S tcp:host,port` (`tcp:host\INSTANCE` through SQL Browser), `-U`, the TLS
+  arguments below, then always `-X1` (no `!!`, no `ED`, no startup script, no environment variable in the script:
+  verified that `$(SQLCMDPASSWORD)` is no longer substituted under it, while `$(HOME)` was without it), `-b` (stop
+  at the first error with its exit status: verified, and that `:on error ignore` undoes it), `-I` (quoted
+  identifiers, as SSMS; the Go one has them always), `-d database`, and the file: the ODBC one reads it on its
+  standard input, fed and counted as psql's (verified; `-b` keeps its status there), the Go one by `-i` and the
+  path as two words (its known issue). **The password** goes in `SQLCMDPASSWORD`, never `-P` (verified read under
+  `-X1`); `SQLCMD*` and `OSQL*` variables of Kerno's own environment are removed from the child's. **Code page**:
+  `-f`, UTF-8 by default; only pages whose bytes 0x00–0x7F are ASCII and whose other characters never use an ASCII
+  byte (UTF-8, US-ASCII, Windows 1250–1258, ISO 8859-1 to -9, -13, -15, DOS 437 and 850), so the scan sees what
+  sqlcmd decodes; the Go one reads UTF-8 only. **The scan** (`tools::mssql::scan`, every line, inside strings and
+  comments too): `:r`, `:out`, `:error`, `:perftrace`, `:serverlist`, `:listvar`, `!!`, `ED` need the opt-in;
+  `:exit`/`quit` before the end is refused (K85's rule; verified that `:EXIT` ends the run with status 0);
+  `:on error ignore` and `:connect` are refused even with the opt-in; a NUL byte refuses the file (verified: 18.7
+  does not guess UTF-16 without its mark and stops at the NUL, its standard-input run exiting 0); anything unusual
+  before a command (a no-break space, a control character, another page's byte) is skipped, and each piece of a
+  line cut by a lone carriage return is read (18.7 does neither: fail closed). **Extra arguments are an
+  allow-list**: `-l`, `-t`, `-a` with a number as the next word, and `-e`; every other word is refused naming it
+  (a `/` option, a Go long option, a cluster, a glued value, `-V` and `-m`, which change what counts as an error).
+  A host, login, instance or database holding `; , = { } "` or a control character is refused (ODBC builds a
+  connection string, sqlcmd splits lists), and a Go `-i` path with `,` or `"` (it reads a CSV list).
+
+  | Kerno's TLS | ODBC sqlcmd | Go sqlcmd |
+  |---|---|---|
+  | disable | `-No` (its weakest: the login may still be encrypted) | `-Ndisable` |
+  | prefer, require | `-Nm -C` (encrypted, any certificate) | `-Nm -C` |
+  | verify-ca, verify-full | `-Nm` (the system's authorities and the host name; `-F host` through a tunnel) | `-Nm` (same) |
+  | a CA file, a client certificate | refused in words (no CA option; `-J` pins the server's own certificate) | refused |
+
+  An Entra ID token connection is refused (the ODBC sqlcmd reads a token only from a file). Refused on a
+  read-only connection, asked twice on production (the wizard's existing rules).
+- **The server's own backup and restore** (`server_backup_dialog.rs`, Tools ▸ "Back up on the server…" and
+  "Restore on the server…" on a database): `BACKUP DATABASE [db] TO DISK = N'…' WITH [COPY_ONLY,] COMPRESSION |
+  NO_COMPRESSION[, CHECKSUM], INIT | NOINIT, STATS = 5` and `RESTORE DATABASE [db] FROM DISK = N'…' WITH FILE = n[,
+  MOVE N'…' TO N'…'…][, REPLACE][, CHECKSUM], RECOVERY, STATS = 5`: names bracketed, paths `N'…'` with quotes
+  doubled, options from a fixed list. The dialog says first, in a framed sentence, that the file is written and
+  read **on the server's disk, by the account the service runs as**; a path must be whole, and a network share
+  (`\\host\share`, `//host/share`) is refused (another computer, which the service account would also send its
+  login; a copy-only backup runs without `--write`, so a task file could otherwise send a database there). Defaults: copy only (a
+  full backup would become the base of the server's own differential backups), checksum, added after the file's
+  sets (`NOINIT`). **A copy-only backup that adds its set changes no backup chain and destroys nothing: it runs as
+  a backup does; one that is not copy only, or replaces the file's sets, is a write** (confirmed as one, twice on
+  production or under D-168's role; `--write` on the command line). Every server backup is refused on a read-only
+  connection (it writes on the server): allowing the copy-only kind there is an option the owner could take, not
+  taken. The restore reads `RESTORE HEADERONLY` (the newest full set taken, the others pickable), `FILELISTONLY`
+  and the server's `InstanceDefaultDataPath`/`LogPath`; under another name than the set's database every file is
+  moved there under the new name, each path checked to stay in its folder (separators either way, without case
+  for a Windows path), and a name with `/`, `\`, `:`, a leading `.` or a control character is refused. An existing
+  database needs "Replace" (`REPLACE`, destructive, asked twice on production). It runs on a session of Kerno's
+  own in `master` (outside any transaction, never a query tab's); the driver gives no `STATS` message, so another
+  session reads `sys.dm_exec_requests.percent_complete` every half second (a login without VIEW SERVER STATE sees
+  only its own session there: no percent, "working…" shown; the test backups ended before the first reading, so a
+  percent was never seen here); Cancel sends the driver's cancel (tested on a 30-second `WAITFOR`, ended as
+  cancelled at once; a cancelled backup or restore itself was not). "In
+  use" is said with what to do (close Kerno's tabs, end other sessions with the session manager): Kerno never sets
+  `SINGLE_USER` on its own.
+- **BACPAC is not offered.** sqlpackage takes a password or a token only on its command line (`/SourcePassword`,
+  `/TargetPassword`, a connection string, `/AccessToken`; no environment variable and no response file in its
+  documentation), where any local user reads it in the process list. `tools::mssql::bacpac_command` refuses every
+  login with a password in words (tested), turns its usage data off (`DACFX_TELEMETRY_OPTOUT=1`: nothing leaves
+  the computer) and refuses a value it would read as its own syntax; no wizard page is built on it. The owner
+  could prefer an explicit opt-in.
+- **bcp is detected, not run**: Kerno's export and CSV import already move a table's rows, with their checks.
+- **Tasks and the command line** (D-165's shape): `execute_script` (its `code_page`, a SQL Server option refused
+  elsewhere), `server_backup` (`database` and `path` required; `copy_only` and `checksum` on, `compression` and
+  `replace_sets` off) and `server_restore` (`database` and `path` required; `set` the newest full one; `replace`
+  and `checksum` off); a restore's moves are never kept, worked out at each run. The dump tools' kinds on SQL
+  Server and the server kinds elsewhere are refused by name. `kerno task run` runs the server kinds in `master`
+  with their percent lines and Ctrl-C; the guide's `tests/fixtures/tasks/mssql.json` is read by the plain reader
+  and the engine-aware one, imported and dry-run by the command-line test. In the window a server task opens its
+  dialog on its settings, run with its button (its confirmation); "Save as task…" and "Save task" there.
+- **DBeaver import of SQL Server connections** (`dbeaver::map_sql_server`): providers `sqlserver` and `mssql`,
+  any driver; `host\INSTANCE` or `instanceName` to the instance; TLS as `SQLServerDataSource` sets Microsoft's
+  driver: encrypt (the SSL handler or the `encrypt` property) with `sslTrustServerCertificate` or
+  `trustServerCertificate` is require, without it verify-full, encrypt off (DBeaver's default: the login only) is
+  prefer with a note; a Java trust store and `hostNameInCertificate` are left out with a note; the password as for
+  the other engines (only with "Also import the saved passwords"); Windows, NTLM, Kerberos (`integratedSecurity`)
+  and the Entra ID models are imported with a note that Kerno cannot log in that way.
+- **Not built**: BACPAC and `bcp` (above); maintenance entries (`UPDATE STATISTICS`, index rebuild: no dialect
+  entry exists for SQL Server and the brief made them optional); a cancelled restore's "restoring" database is
+  said, not cleaned.
+- **Proved**: core unit tests for every builder (the whole argv and environment of each program and TLS level, the
+  password only in `SQLCMDPASSWORD`, the scan, the allow-list, the code pages, detection from fake folders, the
+  statements, the restore's paths) and the task file; `kerno-mssql/tests/tools.rs` runs the container's ODBC
+  sqlcmd through a wrapper given to Kerno as a local client (the same path as an install: detection, command,
+  standard-input feed, exit status) and the server's own backup and restore as `sa`; UI tests of the script wizard
+  and of both server dialogs (`ui_tests/mssql_tools.rs`); each seen failing under a named mutation. **Only CI
+  proves** the Go sqlcmd (not installed here) and sqlpackage's version on GitHub's Ubuntu runner
+  (`sqlpackage_where_it_is_installed` prints `SKIPPED` here).

@@ -2895,7 +2895,7 @@ mod tests {
     fn the_guide_s_task_files_import_today_and_now() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guide = std::fs::read_to_string(root.join("docs/GUIDE.md")).unwrap();
-        for name in ["postgres.json", "mysql.json"] {
+        for name in ["postgres.json", "mysql.json", "mssql.json"] {
             let text =
                 std::fs::read_to_string(root.join("tests/fixtures/tasks").join(name)).unwrap();
             let marker = format!("<!-- tests/fixtures/tasks/{name} -->\n```json\n");
@@ -2967,13 +2967,15 @@ mod tests {
             ),
             "{error}"
         );
-        let error = import_connections_file(&file("sqlserver", script))
+        // Oracle has no client tools yet (SQL Server's are D-176's).
+        let error = import_connections_file(&file("oracle", script))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("no task runs on a SQL Server connection"),
+            error.contains("no task runs on a Oracle connection"),
             "{error}"
         );
+        assert!(import_connections_file(&file("sqlserver", script)).is_ok());
 
         // The connection of the file, or the saved one, decides.
         let mut mysql = ConnectionConfig::new(Engine::MySql);

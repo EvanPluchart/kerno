@@ -64,15 +64,26 @@ const RESTORE_FIELDS: [&str; 14] = [
     "extra_args",
     "auth_user",
 ];
-const SCRIPT_FIELDS: [&str; 7] = [
+const SCRIPT_FIELDS: [&str; 8] = [
     "database",
     "input",
     "log_level",
     "no_beep",
     "disable_foreign_keys",
+    "code_page",
     "extra_args",
     "auth_user",
 ];
+/// SQL Server's own backup and restore (D-176).
+const SERVER_BACKUP_FIELDS: [&str; 6] = [
+    "database",
+    "path",
+    "copy_only",
+    "compression",
+    "checksum",
+    "replace_sets",
+];
+const SERVER_RESTORE_FIELDS: [&str; 5] = ["database", "path", "set", "replace", "checksum"];
 /// `pg_dump`'s options in a backup's `engine` block.
 const PG_DUMP_FIELDS: [&str; 9] = [
     "compression",
@@ -117,12 +128,19 @@ const MYSQL_ONLY: [(&str, &str); 2] = [
     ("restore", "disable_foreign_keys"),
     ("execute_script", "disable_foreign_keys"),
 ];
+/// sqlcmd's code page (K88 S5b).
+const MSSQL_ONLY: [(&str, &str); 1] = [("execute_script", "code_page")];
+
+/// What SQL Server's tasks are, for a kind it has none of.
+const MSSQL_KINDS: &str = "SQL Server's tasks are execute_script (sqlcmd), server_backup and \
+     server_restore (the server's own, on its disk)";
 
 /// The family whose tools a field belongs to, as words.
 fn owner(family: ClientFamily) -> &'static str {
     match family {
         ClientFamily::Postgres => "a PostgreSQL option",
         ClientFamily::MySql => "a MySQL and MariaDB option",
+        ClientFamily::SqlServer => "a SQL Server option",
     }
 }
 
@@ -160,15 +178,21 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             engine.label()
         )
     })?;
-    let kind = task
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or("the task needs \"kind\": backup, global_backup, restore or execute_script")?;
+    let kind = task.get("kind").and_then(Value::as_str).ok_or(
+        "the task needs \"kind\": backup, global_backup, restore, execute_script, \
+             server_backup or server_restore",
+    )?;
     let given = match task.get("settings") {
         Some(Value::Object(given)) => given,
         _ => return Err("the task needs \"settings\", an object".into()),
     };
     let (fields, defaults): (&[&str], Value) = match kind {
+        "backup" | "global_backup" | "restore" if family == ClientFamily::SqlServer => {
+            return Err(format!(
+                "\"kind\": \"{kind}\" runs pg_dump or mysqldump, and this task runs on SQL \
+                 Server: {MSSQL_KINDS}"
+            ));
+        }
         "backup" => (&BACKUP_FIELDS, to_value(BackupOptions::new(engine, ""))?),
         "global_backup" if family == ClientFamily::Postgres => {
             (&GLOBAL_FIELDS, to_value(GlobalBackupOptions::default())?)
@@ -194,10 +218,24 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             &SCRIPT_FIELDS,
             to_value(ScriptOptions::new(engine, "", ""))?,
         ),
+        "server_backup" | "server_restore" if family != ClientFamily::SqlServer => {
+            return Err(format!(
+                "\"kind\": \"{kind}\" is SQL Server's own backup, and this task runs on {}",
+                engine.label()
+            ));
+        }
+        "server_backup" => (
+            &SERVER_BACKUP_FIELDS,
+            to_value(super::mssql::ServerBackupOptions::default())?,
+        ),
+        "server_restore" => (
+            &SERVER_RESTORE_FIELDS,
+            to_value(super::mssql::ServerRestoreOptions::default())?,
+        ),
         other => {
             return Err(format!(
                 "\"kind\": \"{other}\" is not a task Kerno knows: backup, global_backup, \
-                 restore or execute_script"
+                 restore, execute_script, server_backup or server_restore"
             ));
         }
     };
@@ -212,6 +250,8 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             ClientFamily::Postgres
         } else if MYSQL_ONLY.contains(&(kind, field.as_str())) {
             ClientFamily::MySql
+        } else if MSSQL_ONLY.contains(&(kind, field.as_str())) {
+            ClientFamily::SqlServer
         } else {
             continue;
         };
@@ -223,7 +263,7 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
         return Err("Kerno could not read its own defaults".into());
     };
     // The fields a task must name: never filled in.
-    for required in ["database", "input"] {
+    for required in ["database", "input", "path"] {
         merged.remove(required);
     }
     for (field, value) in given {
@@ -267,6 +307,9 @@ fn engine_block(
             ClientFamily::Postgres,
             &PG_DUMP_FIELDS[..],
         ),
+        ClientFamily::SqlServer => {
+            return Err(format!("SQL Server has no dump tool: {MSSQL_KINDS}"));
+        }
     };
     if let Some(named) = given.get("engine")
         && named.as_str() != Some(tag)
@@ -367,6 +410,15 @@ impl TaskSettings {
             _ => Ok(()),
         };
         match self {
+            Self::Backup(_) | Self::GlobalBackup(_) | Self::Restore(_)
+                if family == ClientFamily::SqlServer =>
+            {
+                Err(format!(
+                    "a {} runs pg_dump or mysqldump, and this task runs on SQL Server: \
+                     {MSSQL_KINDS}",
+                    self.label().to_lowercase()
+                ))
+            }
             Self::Backup(options) => {
                 format_of(options.format)?;
                 refuse(
@@ -392,7 +444,7 @@ impl TaskSettings {
             }
             Self::GlobalBackup(_) => match family {
                 ClientFamily::Postgres => Ok(()),
-                ClientFamily::MySql => Err(format!(
+                ClientFamily::MySql | ClientFamily::SqlServer => Err(format!(
                     "a global backup is PostgreSQL's pg_dumpall, and this task runs on {}",
                     engine.label()
                 )),
@@ -416,11 +468,26 @@ impl TaskSettings {
                     ClientFamily::MySql,
                 )
             }
-            Self::ExecuteScript(options) => refuse(
-                options.disable_foreign_keys,
-                "disable_foreign_keys",
-                ClientFamily::MySql,
-            ),
+            Self::ServerBackup(_) | Self::ServerRestore(_) => match family {
+                ClientFamily::SqlServer => Ok(()),
+                _ => Err(format!(
+                    "a {} is SQL Server's own, and this task runs on {}",
+                    self.label().to_lowercase(),
+                    engine.label()
+                )),
+            },
+            Self::ExecuteScript(options) => {
+                refuse(
+                    options.code_page.is_some(),
+                    "code_page",
+                    ClientFamily::SqlServer,
+                )?;
+                refuse(
+                    options.disable_foreign_keys,
+                    "disable_foreign_keys",
+                    ClientFamily::MySql,
+                )
+            }
         }
     }
 }
@@ -567,12 +634,7 @@ mod tests {
             .contains("database")
         );
         // No client tools: no task.
-        for engine in [
-            Engine::Sqlite,
-            Engine::SqlServer,
-            Engine::Oracle,
-            Engine::Redis,
-        ] {
+        for engine in [Engine::Sqlite, Engine::Oracle, Engine::Redis] {
             let why = refused(
                 json!({"kind": "backup", "settings": {"database": "a"}}),
                 engine,
@@ -582,6 +644,98 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// SQL Server's task is a script run by sqlcmd (K88 S5b): its code page
+    /// is its own option, refused elsewhere; the dump tools' kinds and the
+    /// other engines' options are refused on it by name.
+    #[test]
+    fn sql_server_runs_script_tasks_only() {
+        let task = json!({"kind": "execute_script", "settings": {"database": "shop",
+            "input": "/s.sql", "code_page": 1252, "extra_args": "-l 30"}});
+        let Ok(TaskSettings::ExecuteScript(options)) = read(task.clone(), Engine::SqlServer) else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                options.code_page,
+                options.no_beep,
+                options.extra_args.as_str()
+            ),
+            (Some(1252), false, "-l 30")
+        );
+        assert_eq!(
+            read(task, Engine::Postgres).unwrap_err(),
+            "remove \"code_page\": it is a SQL Server option, and this task runs on PostgreSQL"
+        );
+        let mysql_only = json!({"kind": "execute_script", "settings": {"database": "a",
+            "input": "/s", "disable_foreign_keys": true}});
+        assert!(
+            read(mysql_only, Engine::SqlServer)
+                .unwrap_err()
+                .contains("MySQL and MariaDB option")
+        );
+        for kind in ["backup", "restore", "global_backup"] {
+            let why = read(
+                json!({"kind": kind, "settings": {"database": "a", "input": "/r"}}),
+                Engine::SqlServer,
+            )
+            .unwrap_err();
+            assert!(why.contains("SQL Server's tasks are"), "{why}");
+        }
+        let backup = TaskSettings::Backup(BackupOptions::new(Engine::SqlServer, "a"));
+        assert!(backup.fits(Engine::SqlServer).is_err());
+        let script = TaskSettings::ExecuteScript(ScriptOptions::new(Engine::SqlServer, "a", "/s"));
+        let file = serde_json::to_value(&script).unwrap();
+        assert_eq!(read(file, Engine::SqlServer), Ok(script));
+    }
+
+    /// SQL Server's own backup and restore as tasks (D-176): read with their
+    /// defaults (copy only and checksum on), their statements built, refused
+    /// on another engine, a restore's file moves never kept.
+    #[test]
+    fn the_server_s_own_backup_and_restore_are_tasks() {
+        let backup = json!({"kind": "server_backup", "settings": {"database": "shop",
+            "path": "/var/opt/mssql/backup/shop.bak"}});
+        let Ok(TaskSettings::ServerBackup(options)) = read(backup.clone(), Engine::SqlServer)
+        else {
+            panic!()
+        };
+        assert!(options.copy_only && options.checksum && !options.replace_sets);
+        assert!(
+            read(backup, Engine::Postgres)
+                .unwrap_err()
+                .contains("SQL Server's own backup")
+        );
+        let restore = json!({"kind": "server_restore", "settings": {"database": "copy",
+            "path": "/b/shop.bak", "set": 2, "replace": true}});
+        let Ok(settings @ TaskSettings::ServerRestore(_)) = read(restore, Engine::SqlServer) else {
+            panic!()
+        };
+        assert!(settings.writes());
+        let file = serde_json::to_value(&settings).unwrap();
+        assert!(file["settings"].get("moves").is_none(), "{file}");
+        assert_eq!(read(file, Engine::SqlServer), Ok(settings));
+        // A path is always named; a relative one is refused.
+        assert!(
+            read(
+                json!({"kind": "server_backup", "settings": {"database": "shop"}}),
+                Engine::SqlServer
+            )
+            .is_err()
+        );
+        let relative = json!({"kind": "server_backup", "settings": {"database": "shop",
+            "path": "shop.bak"}});
+        let settings = read(relative, Engine::SqlServer).unwrap();
+        assert!(settings.check(Engine::SqlServer).is_err());
+        // What the other kinds hold is no field of these.
+        let foreign = json!({"kind": "server_backup", "settings": {"database": "shop",
+            "path": "/b/x.bak", "output_folder": "/tmp"}});
+        assert!(
+            read(foreign, Engine::SqlServer)
+                .unwrap_err()
+                .contains("no such field")
+        );
     }
 
     /// The files people have today: the other engine's options at the

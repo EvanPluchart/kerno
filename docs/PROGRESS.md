@@ -2801,3 +2801,26 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 894; `kerno-redis` 8 + 1 + 1 + 14; the
   app's Redis tests 65/65 and the SQL administration and shared-surface tests 112/112; `tests/cli.rs` 33,
   `tests/mcp.rs` 19.
+
+## 2026-12-01 — K88 S5b: SQL Server's client tools (D-176)
+
+- `sqlcmd` (the ODBC one and the Go one, told apart), `sqlpackage` and `bcp` are local clients; Execute script
+  runs a file through `sqlcmd` with the password in its environment, `-X1 -b -I`, the file's code page and the
+  connection's TLS, the file read first for what sqlcmd would run on this computer or past an error.
+- The server's own backup and restore: Tools ▸ "Back up on the server…" and "Restore on the server…", the file
+  on the server's disk (said first), copy only by default, a restore's sets read and its files moved under a new
+  name inside the server's folders, percent done and Cancel; a backup that is not copy only, or replaces sets, is
+  a write.
+- Tasks `server_backup`, `server_restore` and SQL Server's `execute_script`, run by `kerno task run`; the guide's
+  `tests/fixtures/tasks/mssql.json`. SQL Server connections import from DBeaver with their instance and TLS.
+- Not built: BACPAC (sqlpackage takes a password only on its command line), `bcp` runs.
+- Three reviews during the work, each fix with a test seen failing first: the scan reads what sqlcmd will read
+  (code pages, NUL bytes, names and paths the tool would split), the extra arguments are an allow-list, every
+  piece of a line is read; the server backup's write gate and the restore's paths.
+- Proved against `kerno-mssql` (its own sqlcmd through a wrapper, the server's backup and restore as `sa`); headless
+  captures light and dark, looked at: the script wizard named "the mysql client" (fixed: sqlcmd), Settings ▸ Local
+  clients did not name sqlcmd (fixed): `docs/screenshots/final/m14-mssql-tools-*`.
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 922 (+ its integration tests 7, 15,
+  2, 47, 11, 3); `kerno-mssql` 31 + 2 + 10 + 5 + 17 + 4; `kerno-postgres` and `kerno-mysql` tools 7 and 5; the app's
+  touched modules (tool wizards, backup, tasks, SQL Server, tools menu, menus, DBeaver, navigator, restores, MySQL
+  folder, local clients, portability: 170 tests); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19.

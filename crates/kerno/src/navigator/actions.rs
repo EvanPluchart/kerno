@@ -421,8 +421,12 @@ pub enum ToolEntry {
     /// `pg_dumpall`: the whole server.
     GlobalBackup,
     Restore,
-    /// A SQL file run by `psql` / `mysql`.
+    /// A SQL file run by `psql` / `mysql` / `sqlcmd`.
     ExecuteScript,
+    /// SQL Server's own `BACKUP DATABASE`, on the server's disk (D-176).
+    ServerBackup,
+    /// SQL Server's own `RESTORE DATABASE`, from the server's disk.
+    ServerRestore,
     /// A maintenance tool at its default options.
     Maintain(Maintenance),
     /// PostgreSQL's foreign servers, user mappings and imported schemas.
@@ -452,6 +456,8 @@ impl ToolEntry {
             Self::GlobalBackup => "Global backup…".into(),
             Self::Restore => "Restore…".into(),
             Self::ExecuteScript => "Execute script…".into(),
+            Self::ServerBackup => "Back up on the server…".into(),
+            Self::ServerRestore => "Restore on the server…".into(),
             Self::Maintain(Maintenance::RefreshMaterializedView(_)) => {
                 "Refresh materialized view…".into()
             }
@@ -473,7 +479,7 @@ impl ToolEntry {
     pub fn writes(&self) -> bool {
         matches!(
             self,
-            Self::Restore | Self::ExecuteScript | Self::Maintain(_)
+            Self::Restore | Self::ExecuteScript | Self::ServerRestore | Self::Maintain(_)
         )
     }
 }
@@ -514,6 +520,9 @@ pub fn tool_entries(
         return Vec::new();
     }
     let has_schemas = family == Some(kerno_core::tools::ClientFamily::Postgres);
+    // SQL Server has no dump tool: its backup and restore are the server's
+    // own, its script runs in sqlcmd (D-176).
+    let mssql = family == Some(kerno_core::tools::ClientFamily::SqlServer);
     let object = match node.map(|node| &node.kind) {
         None => None,
         Some(NodeKind::Object(
@@ -528,16 +537,19 @@ pub fn tool_entries(
         object,
         None | Some(ObjectRef::Database(_) | ObjectRef::Schema(_))
     );
+    let database = matches!(object, Some(ObjectRef::Database(_)));
     let backup = match object {
         Some(ObjectRef::Relation(_, kind)) => kind.is_table(),
         Some(ObjectRef::Trigger { .. }) => false,
         _ => true,
     };
     let client_tools = [
-        (Backup, backup),
+        (Backup, backup && !mssql),
         (GlobalBackup, has_schemas),
-        (Restore, whole),
+        (Restore, whole && !mssql),
         (ExecuteScript, whole),
+        (ServerBackup, mssql && database),
+        (ServerRestore, mssql && (database || object.is_none())),
         // It reads here and writes on the other connection: on an object
         // of the tree only, never greyed by this one being read-only.
         (CopyTables, backup && object.is_some()),

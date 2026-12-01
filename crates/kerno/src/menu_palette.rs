@@ -215,6 +215,8 @@ fn tool_entry(object: bool, entry: &ToolEntry) -> Palette {
         ToolEntry::GlobalBackup => Command("global_backup"),
         ToolEntry::Restore => Command("restore_database"),
         ToolEntry::ExecuteScript => Command("execute_script"),
+        ToolEntry::ServerBackup => Command("backup_database"),
+        ToolEntry::ServerRestore => Command("restore_database"),
         ToolEntry::Maintain(_) => Command("maintenance_tools"),
         ToolEntry::ForeignDataWrappers => Command("foreign_data_wrappers"),
         ToolEntry::Dashboard | ToolEntry::SessionManager => Command("open_admin"),

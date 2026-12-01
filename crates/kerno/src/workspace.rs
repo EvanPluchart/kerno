@@ -4576,6 +4576,20 @@ impl Workspace {
                 self.open_extensions(target, None, window, cx);
             }
             ToolEntry::CompareSchemas => self.compare_schemas(Some(target), window, cx),
+            ToolEntry::ServerBackup | ToolEntry::ServerRestore => {
+                let mode = if entry == ToolEntry::ServerBackup {
+                    crate::server_backup_dialog::ServerMode::Backup
+                } else {
+                    crate::server_backup_dialog::ServerMode::Restore
+                };
+                crate::server_backup_dialog::open(
+                    self.connections.clone(),
+                    target,
+                    mode,
+                    window,
+                    cx,
+                );
+            }
             ToolEntry::Backup
             | ToolEntry::GlobalBackup
             | ToolEntry::Restore
