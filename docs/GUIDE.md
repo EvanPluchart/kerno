@@ -44,7 +44,7 @@ PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MyS
 5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
 CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). Oracle, as a
 preview, is tested on Oracle AI Database Free 23.26 (23ai); its driver reads 12c and later, untested here
-([Oracle (preview)](#oracle-preview)). Redis and Valkey, as a preview that only reads, are tested on Redis 8.12
+([Oracle (preview)](#oracle-preview)). Redis and Valkey, as a preview, are tested on Redis 8.12
 and Valkey 9.2 and need Redis 7 or later (or any Valkey)
 ([Redis and Valkey (preview)](#redis-and-valkey-preview)). There is one
 MySQL engine to pick, whatever the
@@ -314,9 +314,9 @@ rights check stay on the connection's).
 
 One card in the engine picker, **Redis** ("Redis and Valkey", tagged **Preview**), connects to both servers:
 they speak the same protocol, and Kerno reads which one answers (the status bar says "Valkey 9.2.1" or "Redis
-8.12.0"). This version **browses keys, reads values and runs commands that read; it writes nothing**: no
-edit, no delete, no TTL change, no command that writes. The app says so where you would look for them (a key's
-menu and its tab, the console).
+8.12.0"). It browses keys, reads values, edits keys and runs commands in a console. **Every write is shown
+as the command it sends and asked first**, as SQL edits are: Redis has no undo, so there are no pending edits, and
+production asks a second time. A read-only connection sends no write at all.
 
 **Connecting.** Host, port (6379 by default), user and password. Leave the user empty for the server's
 `default` user (a server with only `requirepass` takes the password alone). The database is a number, 0 by
@@ -327,15 +327,22 @@ which is not its plain port; verify-ca checks the certificate's authority, verif
 SSH tunnel works as for the other engines. There are no bootstrap statements, query tabs or client tools for a
 Redis connection. Redis Cluster and Sentinel are refused in words: connect to one server.
 
-**Read-only, whatever the switch says.** Every session of a Redis connection is opened read-only: Kerno sends a
-command only when the server's own command table (`COMMAND`) counts it as a read (flagged `readonly`, in `@read`,
-in neither `@admin` nor `@dangerous`, and every key it names only read), or when it is about the connection
-(`PING`, `INFO`, `DBSIZE`). The server's table is not the only judge: Kerno keeps its own list of about 300
-commands that change keys, the server, other clients, scripts, users or replication (`SET`, `DEL`, `FLUSHALL`,
-`CONFIG SET`, `TOUCH`, `PFCOUNT`, …), and a read-only connection never sends one of them, even when a server's
-table calls it a read. It also keeps `CLIENT NO-TOUCH` on, so that reading a key leaves its last-access time
-alone. For the server to refuse writes too, connect as a user without write permission (an ACL user with
-`+@read -@write`): Kerno's refusal is then not the only guard.
+**Read-only and writes.** A Redis connection is read-only as its **Read-only** switch says, as a SQL one. On
+a read-only connection Kerno sends a command only when the server's own command table (`COMMAND`) counts it as a
+read (flagged `readonly`, in `@read`, in neither `@admin` nor `@dangerous`, and every key it names only read), or
+when it is about the connection (`PING`, `INFO`, `DBSIZE`). The server's table is not the only judge: Kerno keeps
+its own list of about 300 commands that change keys, the server, other clients, scripts, users or replication
+(`SET`, `DEL`, `FLUSHALL`, `CONFIG SET`, `TOUCH`, `PFCOUNT`, …), and a read-only connection never sends one of
+them, even when a server's table calls it a read; every edit is greyed there with the reason. It also keeps
+`CLIENT NO-TOUCH` on, so that reading a key leaves its last-access time alone. For the server to refuse writes
+too, connect as a user without write permission (an ACL user with `+@read -@write`): Kerno's refusal is then not
+the only guard.
+
+On a read-write connection the views still send only reads; a write leaves only once you said yes to it in the
+confirmation, which shows the exact command as `redis-cli` would read it back (a binary name quoted with `\xff`),
+what it does, and on production asks twice. What changes the server rather than keys (`CONFIG SET`, `CLIENT KILL`,
+`ACL SETUSER`, `FLUSHALL`, `SAVE`, `REPLICAOF`, …) asks with that reason, whatever the server's table says. A user
+the server refuses a command gets its `NOPERM` in plain words.
 
 **The tree.** Under the connection, its databases: as many as the server has (`CONFIG GET databases`; 16 when
 your user may not run `CONFIG`), each with its number of keys from `INFO keyspace`; empty ones are muted and
@@ -355,8 +362,10 @@ reads many pages, each shown as it comes.
 
 Key names are bytes: a name that is not printable text is shown escaped (`odd\nname \xff`) and opened by its
 exact bytes. A key's menu: Open, Copy name, Copy name for redis-cli (quoted so that `redis-cli` reads the same
-bytes back), Copy value (a string up to 1 MiB), Refresh. A database's: Refresh, Filter keys…, Load more keys,
-Copy name; a group's: Refresh, Load more keys, Copy prefix.
+bytes back), Copy value (a string up to 1 MiB), Refresh, then Rename…, Set or remove the expiry…, Duplicate… and
+Delete (F2 and Delete do the same on a key's row). A database's: Refresh, Filter keys…, Load more keys, Copy name,
+New console, New key…; a group's: Refresh, Load more keys, Copy prefix, New key here… (its name starts with the
+prefix).
 
 **A key's tab** (double click or Enter) shows its type, length, encoding (`OBJECT ENCODING`), memory
 (`MEMORY USAGE`) and TTL, counting down; once it expires, or if the key was deleted, the tab says so. The value
@@ -379,6 +388,35 @@ is read a page at a time, never whole when it is large:
 A double click on a row opens its value whole in the value viewer. **Copy** copies the page as text, as JSON, or
 as the `redis-cli` commands that would recreate the key (its TTL included): a text to copy, never run, offered
 only when the whole key is on the page.
+
+**Editing a key.** The tab's **Edit** menu and each row's right-click menu hold the key's edits. Each is
+**one command**, built from a small form (a name, a value, a score) whose box shows the command as it will be
+sent; **Review…** opens the confirmation, and nothing is sent before its last yes. A value is typed as Text, as
+Hex (any bytes; a value that is not UTF-8 opens as hex and is never re-encoded) or as JSON (checked before
+Review). By type:
+
+- a string: **Edit the value** replaces it whole (`SET … KEEPTTL`: its time to live is kept), offered when the
+  whole value is on the page (up to 64 KiB; a larger one is changed in the console);
+- a hash: **Add a field** (`HSETNX`: a field that exists is left as it is, and said), and on a row **Edit the
+  value** (`HSET`) and **Remove the field** (`HDEL`);
+- a list: **Add an item** at the head or the tail (`LPUSH`, `RPUSH`), and on a row **Edit the item** (`LSET` at
+  its index). Removing an item by its position is not offered: Redis has no command for it, and the usual `LSET`
+  then `LREM` takes two; remove by value with `LREM` in the console;
+- a set: **Add a member** (`SADD`), **Remove the member** (`SREM`);
+- a sorted set: **Add a member** with its score (`ZADD NX`), **Change the score** (`ZADD XX`), **Remove the
+  member** (`ZREM`); a score is a number, `inf` or `-inf`;
+- a stream: **Add an entry** (`XADD`, id `*` for the next one, fields typed `field=value` one per line, as text),
+  **Delete the entry** by its id (`XDEL`); trimming is a console job;
+- a JSON document (Redis 8): **Replace the document** (`JSON.SET` at the root), checked as JSON first;
+- every key: **Rename…** (`RENAMENX`; when the new name is taken, a second confirmation asks whether to replace
+  that key with `RENAME`), **Set or remove the expiry…** (in seconds, at a date in UTC, or `PERSIST`),
+  **Duplicate…** (`COPY`, nothing written when the name is taken), **Delete the key** (`UNLINK`).
+
+An edit is one command on the value as it is on the server when it arrives: where another client's change could
+be replaced (a field's value, a list item at an index) the confirmation says the value Kerno read. After a write
+the tab reads the key again, and the tree its database when the key itself changed (renamed, deleted, its
+expiry). **New key…** makes a key of any type with its first value; the name is checked with `EXISTS` when you
+review it, and a taken name is refused before any confirmation.
 
 **When things go wrong.** A lost connection is said in the tree and the tab, with the way back (reconnect from
 the sidebar, then Refresh); the tab never errors on a key that is gone. A command the server refuses your user
@@ -404,22 +442,36 @@ received whole). Click a node to fold it; right-click a line of a reply to copy 
 `redis-cli` arguments that read back as the same bytes. Each line says how long it took; **Clear** empties the
 results. A server error shows its message and, when Kerno knows it, what it means.
 
-**What the console sends.** The same rule as the rest of the app, checked before anything leaves Kerno: a
-command that writes is refused, with the reason ("Not sent: SET can change keys, the server or other clients, so
-this read-only connection does not send it …") and "This version of Kerno only reads on Redis and Valkey:
-editing keys and commands that write are not in it." `AUTH`, `HELLO` with arguments, `RESET`, `QUIT`, `SELECT`,
-`CLIENT REPLY`, `MONITOR` and the subscribe commands are refused on every connection, with why. A read-only script
-(`EVAL_RO`, `FCALL_RO`) asks first, showing the command: the server refuses its writes, but a script that loops
-holds the whole server. `KEYS` asks too, and on a connection whose environment asks twice before a write
-(production) it is refused: use the tree's filter, which scans. An environment that confirms every run asks
-before each run of the console as well.
+**What the console sends.** The same rule as the rest of the app, checked before anything leaves Kerno. On a
+read-only connection a command that writes is refused, with the reason ("Not sent: SET can change keys, the server
+or other clients, so this read-only connection does not send it …") and how to write ("To write, turn Read-only
+off in the connection's settings"); a read-only script (`EVAL_RO`, `FCALL_RO`) asks first, showing the command:
+the server refuses its writes, but a script that loops holds the whole server. On a read-write connection **each
+line that writes asks**, showing the line as it will be sent, what the server's documentation says the command
+does, and why it asks (`RENAME` over a key that exists says so); a no sends nothing and ends the run; production
+asks twice. Reads and read-only scripts run as they are. `AUTH`, `HELLO` with arguments, `RESET`, `QUIT`,
+`SELECT`, `CLIENT REPLY`, `MONITOR` and the subscribe commands are refused on every connection, with why. `KEYS`
+asks, and on a connection whose environment asks twice before a write (production) it is refused: use the tree's
+filter, which scans. An environment that confirms every run asks before each run of the console as well. A
+password in a line is masked in the confirmation too: it is the one place the command shown is not byte for byte
+what is sent.
+
+**Transactions.** `MULTI` opens a transaction kept in the console: each line after it is checked and queued
+there, nothing sent, and the status bar says a transaction is open. `EXEC` asks once, showing `MULTI`, every
+queued command and `EXEC`, then sends them in one go on the console's connection: the server runs them one after
+the other, no other client's command between them. `DISCARD` drops them (nothing was sent). `WATCH` is sent at
+once: if a watched key changed before `EXEC`, the server runs none of the commands (the reply is nil); if the
+console's connection was lost after `WATCH`, the transaction is refused, since the watch went with it. A command
+refused inside the transaction discards it, as the server's `EXECABORT` would. Closing the tab, its connection or
+Kerno with a transaction open asks first, and discards it.
 
 **Stop** (Cmd+.) shows while a command runs, ends the run after it, and stops it as Redis allows, saying what
 happened: a command that waits (`XREAD BLOCK`) is released; for a user the server does not let release it
 (`CLIENT UNBLOCK` is `@admin`), Kerno closes the console's connection instead (the server may still finish the
 command; the next line opens a new connection); a script is stopped at the server's busy threshold (5 s by
 default), or "cannot be stopped" when it has already written; any other command "Redis runs one command at a time:
-this one cannot be stopped". `BLPOP` and the other pops write, so they are refused here.
+this one cannot be stopped". `BLPOP` and the other pops write: they ask first, and Stop releases them as any
+command that waits.
 
 **History.** Each line run goes to the connection's history with its status and duration (Cmd+Y, or **History**
 in the console): search it, and a line picked there goes into the console of that connection (a new one when
@@ -428,11 +480,11 @@ none is shown). A password in a line (`AUTH`, `HELLO … AUTH`, `MIGRATE … AUT
 kept as `***`, and the server's message about such a line is not kept. The console comes back after a restart
 with its text and its database; a line that holds a password comes back masked (a password is never written to
 disk), and a line redis-cli cannot read that may hold one comes back as `***`. The status bar names the server,
-the database and "read-only preview".
+the database, "read-only" on a read-only connection and an open transaction.
 
-**Not there yet**: editing keys, TTLs and deletes (with the command shown and a confirmation), commands that
-write in the console, the server's administration (clients, slow log, configuration), publish/subscribe, Redis
-Cluster and Sentinel. The command line and `kerno mcp` speak SQL and refuse a Redis connection in words.
+**Not there yet**: the server's administration (clients, slow log, configuration), publish/subscribe, Redis
+Cluster and Sentinel, removing a list item by its position, binary stream fields from the form (the console takes
+them with `\xff`). The command line and `kerno mcp` speak SQL and refuse a Redis connection in words.
 
 ## SSH
 
