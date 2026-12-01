@@ -612,7 +612,7 @@ impl Render for ConfirmView {
             )
             // For the tests: the armed button is still in its pause.
             .when(self.cooling.is_some(), |this| {
-                this.child(div().id("sql-cooling").test_support())
+                this.child(div().id("sql-cooling").test_support().absolute())
             })
     }
 }
