@@ -8222,3 +8222,66 @@ below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0
   required); the app's whole test binary 1,134/1,134 (the Redis UI module 27, the toolbar, tabs, palette and
   query-tab tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19. The toolbar's tests count 16 items and
   read the reasons of drawn items only; the menu bar holds New Console (`every_command_is_in_a_menu`).
+
+## D-172 — SQL Server: copy of tables both ways, schema compare, data compare (K88 S5a; 2026-12-01)
+
+Wave 1 of M13's "From preview to complete" for SQL Server (`docs/plans/M13.md`). The types' ranges and
+precisions are Microsoft's documentation of each type, PostgreSQL's and MySQL's of theirs; DBeaver's
+`DBStructUtils.mapTargetDataType` principles as D-063 (same engine keeps the type); nothing was ported.
+
+- **The mapping** (`transfer::map_type`: `from_sql_server`, `to_sql_server`, `sql_server_to_itself`; the tables
+  in `docs/GUIDE.md` ▸ SQL Server) keeps each type's range: SQL Server's `tinyint` is unsigned (MySQL `tinyint
+  unsigned`, PostgreSQL `smallint`) and MySQL's signed `tinyint` becomes `smallint`; `money` is read exactly
+  (the dialect's `select_column`, D-157) and is `numeric(19,4)`; a time keeps its precision up to the 6 digits
+  the others hold. Text becomes `nvarchar`/`nchar` (every character whatever the target's collation), and a
+  `varchar(n)` of characters `nvarchar(2n)`: SQL Server counts a character outside the BMP as two UTF-16 units
+  (a `varchar(4)` of four emoji failed with 2628 in `nvarchar(4)`, the mutation of the test). JSON is
+  `nvarchar(max)` with a note (SQL Server before 2025 has no JSON type; 2022 is the test server); unbounded
+  `numeric` is `decimal(38,10)` with a note. **Refused in words**: `sql_variant` (D-170: each value's own
+  type), `geometry` and `geography` (their WKT leaves out the SRID; PostgreSQL has no such type without
+  PostGIS), PostgreSQL and MySQL bit strings (SQL Server's `bit` is a boolean), numerics past 38 digits, a scale
+  past 30 towards MySQL, an alias type's columns other than text and integers (only its kind is known), and
+  what PostgreSQL and MySQL already refused. `hierarchyid` goes as its text (`.ToString()`, which
+  `hierarchyid::Parse` reads back); between two SQL Server databases its bytes, and `geography`'s, are copied
+  as they are (tested). A row version is skipped like a computed column; both are listed in the report.
+- **Values never changed without a word.** With SQL Server on a side, `fitted` checks each text value against
+  its target column before it is written: a fraction of a second is **cut** to the column's digits (rounding
+  turned `9999-12-31 23:59:59.9999999` into year 10000 on PostgreSQL, seen under the mutation); a `bit` target
+  refuses anything but 0 and 1 (SQL Server stores 2 as 1); a `decimal` refuses digits past its scale (SQL Server
+  rounds them); a `varchar`, `char` or `text` column in a code page refuses non-ASCII text unless it comes from a
+  column of the same collation (SQL Server stores `?`); a single float's shortest text is written as its exact
+  double for MySQL (`3.4028235e38` reads past `FLT_MAX`, 1264). A refused value fails its batch, the batches
+  before it stay, as a failed batch. The report lists each conversion ("Converted: …"); into an existing table
+  the lines are worked out from its columns (a cut, `datetime`'s 1/300 s, `smalldatetime`'s minute). A MySQL
+  `FLOAT` going to SQL Server is read as `+ 0e0` (D-126). `ANSI_WARNINGS` is on in Kerno's sessions (the
+  driver logs in as an ODBC client): an over-long text is refused by the server, never truncated (tested).
+- **Writes.** Identities are written under `SET IDENTITY_INSERT … ON`, turned off after the table and also
+  after a failure; SQL Server moves the identity past them. A created table keeps one identity (the first
+  column that numbers rows). Kerno writes literals, not parameters, so the 2,100 parameters of a statement do
+  not apply; SQL Server's limit is 1,000 row values per `INSERT` (10738): a larger batch is several `INSERT`s in
+  its one transaction. The confirmation shows `IDENTITY_INSERT` on and off around the table it applies to.
+- **Not built: a copy between SQL Server and SQLite.** The brief named SQLite; SQLite has no mapping to any
+  other engine yet (D-102), so its copies are refused for every engine. Building one for SQL Server only would
+  be a mapping of its own (declared types are free text, NUMERIC affinity would turn decimals into REAL): the
+  owner may want it, for every engine at once.
+- **Compares.** `compare::Family::SqlServer`: SQL Server compares with SQL Server only, as PostgreSQL and MySQL
+  do with their own (D-103, D-126). Names compare without case (the default collation; a `_CS_` database is a
+  `ponytail:` comment). The schema script ends every statement with `GO` and adds no `;` (a module keeps the
+  text of its batch, `;` included: a second compare saw it); a trigger changed is dropped, `GO`, created. A
+  foreign key's referenced table is spelled as the target spells it. The data compare orders a text key by the
+  bytes of its UTF-8 text: `CAST(CAST(CONVERT(nvarchar(max), k, 121) COLLATE Latin1_General_100_BIN2_UTF8 AS
+  varchar(max)) AS varbinary(max))` (style 121 is the driver's form of a time; a collation order failed with
+  "another order" under the mutation; SQL Server's default collation holds an emoji equal to U+FFFD, so the
+  test's key column has an `_SC` collation). Money is read exactly, the identity key is written under
+  `IDENTITY_INSERT` in the script, `rowversion` and `sql_variant` columns are left out and said
+  (`data_compare::left_out`: D-170's predicate, written in the core where no dialect is at hand). Binary keys
+  that differ only by trailing zero bytes compare equal on SQL Server: such a pair would stop the compare.
+- **Found, not fixed** (D-160's ground): on a connection that asks before a statement (production, careful),
+  the one-statement check refuses a `CREATE VIEW` ("The server reads this as several statements…"): the
+  schema compare's script with a view must be run on a connection that does not ask. The data compare's
+  script (INSERT, UPDATE, DELETE) runs there, asked twice (tested).
+- **Proved** against `kerno-mssql` with `kerno-postgres`, `kerno-mysql`, `kerno-mariadb`: extremes (min, max,
+  NULL, empty, emoji, year 1, 7-digit fractions) round-trip PostgreSQL → SQL Server → PostgreSQL, MySQL and
+  MariaDB → SQL Server → back, SQL Server → each engine → back and SQL Server → SQL Server, compared on a
+  server value for value; the T-SQL schema script and the sync script run back and a second compare is empty.
+  Each test was seen failing under a named mutation (K88 S5a's report).

@@ -2024,13 +2024,14 @@ impl Navigator {
             (Action::CompareData, _) if saved.config.engine.is_file() => {
                 Some("comparing the rows of SQLite tables is not supported yet")
             }
-            // Nor a SQL Server side (D-158: refused by the compare's family).
+            // Nor an Oracle side (D-163: refused by the compare's family; SQL
+            // Server has one since D-172).
             (Action::CompareWith, _)
                 if kerno_core::compare::Family::of(saved.config.engine).is_none() =>
             {
                 Some(match saved.config.engine {
                     Engine::Oracle => "comparing Oracle schemas is not supported yet",
-                    _ => "comparing SQL Server schemas is not supported yet",
+                    _ => "comparing these schemas is not supported yet",
                 })
             }
             (Action::CompareData, _)
@@ -2038,7 +2039,7 @@ impl Navigator {
             {
                 Some(match saved.config.engine {
                     Engine::Oracle => "comparing the rows of Oracle tables is not supported yet",
-                    _ => "comparing the rows of SQL Server tables is not supported yet",
+                    _ => "comparing the rows of these tables is not supported yet",
                 })
             }
             // PostgreSQL cannot drop the database a session is in.

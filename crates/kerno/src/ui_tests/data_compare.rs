@@ -742,3 +742,107 @@ fn a_source_without_a_key_is_checked_while_it_is_read(cx: &mut TestAppContext) {
     app.click(cx, "data-compare-open-script");
     assert_eq!(app.titles(cx).len(), titles);
 }
+
+/// D-172: the rows of two SQL Server tables (a database each) compare in
+/// the tab, money to its last digit and a time to its 7th; the script,
+/// with its identity key under IDENTITY_INSERT, opens on the target, asks
+/// twice there (production), and once run leaves nothing to change.
+/// Mutation: `Family::of` without SQL Server (no IDENTITY_INSERT in the script).
+#[gpui_kit::test]
+fn the_rows_of_two_sql_server_tables_compare_and_sync(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let (a, b) = ("kerno_test_dc_ui_ms_a", "kerno_test_dc_ui_ms_b");
+    let table = "CREATE TABLE dbo.t (id int IDENTITY(1, 1) NOT NULL CONSTRAINT t_pkey PRIMARY KEY, \
+                 name nvarchar(20) NULL, price money NULL, at datetime2(7) NULL, \
+                 v sql_variant NULL, rv rowversion)";
+    let insert = |rows: &str| {
+        format!(
+            "SET IDENTITY_INSERT dbo.t ON; INSERT INTO dbo.t (id, name, price, at) VALUES {rows}; \
+             SET IDENTITY_INSERT dbo.t OFF"
+        )
+    };
+    let _a = super::mssql::scratch_database(
+        a,
+        &[
+            table,
+            &insert(
+                "(1, N'a 😀', 922337203685477.5807, '2024-01-01 00:00:00.1234567'), \
+                 (2, N'b', 2, NULL), (3, N'c', 3, NULL)",
+            ),
+        ],
+    );
+    let _b = super::mssql::scratch_database(
+        b,
+        &[
+            table,
+            &insert(
+                "(1, N'a 😀', 922337203685477.5806, '2024-01-01 00:00:00.1234568'), \
+                 (2, N'b', 2, NULL), (4, N'd', 4, NULL)",
+            ),
+        ],
+    );
+    let mut config = super::mssql::on_scratch(a);
+    config.environment = kerno_core::environment::PRODUCTION.into();
+    config.auto_commit = Some(true);
+    let app = connected_as(cx, config);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |database: &str| Target {
+        connection: connection.clone(),
+        database: Some(database.into()),
+        schema: Some("dbo".into()),
+    };
+    let spec = Spec {
+        source: side(a),
+        target: side(b),
+        request: Request {
+            source: TableRef::new("dbo", "t"),
+            target: TableRef::new("dbo", "t"),
+            key: vec!["id".into()],
+            columns: vec!["name".into(), "price".into(), "at".into()],
+        },
+    };
+    let tab = app.data_compare_tab(cx, spec);
+    let counts = cx.update(|cx| tab.read(cx).counts());
+    assert_eq!(
+        (
+            counts.only_in_source,
+            counts.only_in_target,
+            counts.different,
+            counts.same
+        ),
+        (1, 1, 1, 1)
+    );
+    let rows = app.diff_rows(cx, &tab);
+    assert_eq!(rows[0][..2], ["different", "1"]);
+    assert_eq!(rows[0][3], "922337203685477.5807 → 922337203685477.5806");
+    app.click(cx, "data-compare-deletes");
+    let script = app.data_script(cx, &tab);
+    assert!(
+        script.contains("SET IDENTITY_INSERT [dbo].[t] ON;"),
+        "{script}"
+    );
+    app.click(cx, "data-compare-open-script");
+    app.press(cx, &["secondary-shift-enter"]);
+    assert!(app.has(cx, "sql-production"));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?}",
+        app.outcomes(cx)
+    );
+    app.on_data_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    let counts = cx.update(|cx| tab.read(cx).counts());
+    assert_eq!(counts.differences(), 0, "{:?}", app.diff_rows(cx, &tab));
+    assert_eq!(counts.same, 3);
+}

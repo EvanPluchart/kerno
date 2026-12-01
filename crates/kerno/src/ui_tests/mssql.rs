@@ -895,7 +895,7 @@ fn a_session_the_server_killed_is_said_and_replaced(cx: &mut TestAppContext) {
 
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
-fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
+pub(super) fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
     assert!(name.starts_with("kerno_test_"), "{name}");
     let drop = format!(
         "IF DB_ID(N'{name}') IS NOT NULL BEGIN \
@@ -911,7 +911,7 @@ fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
 }
 
 /// A connection to the test server opened on `database`.
-fn on_scratch(database: &str) -> ConnectionConfig {
+pub(super) fn on_scratch(database: &str) -> ConnectionConfig {
     ConnectionConfig {
         database: Some(database.into()),
         ..testing::config(Engine::SqlServer)
@@ -1440,20 +1440,20 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     });
     app.toggle(cx, &[database, "dbo", "Tables"]);
     let people = [database, "dbo", "Tables", "people"];
-    let compare = app.why_not(cx, Action::CompareWith, &[database, "dbo"]);
-    assert!(
-        compare.is_some_and(|why| why.contains("SQL Server")),
-        "{compare:?}"
+    // The compares and the copy of tables work here since D-172.
+    assert_eq!(
+        app.why_not(cx, Action::CompareWith, &[database, "dbo"]),
+        None
     );
-    let compare = app.why_not(cx, Action::CompareData, &people);
-    assert!(
-        compare.is_some_and(|why| why.contains("SQL Server")),
-        "{compare:?}"
-    );
+    assert_eq!(app.why_not(cx, Action::CompareData, &people), None);
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
-    assert!(tools.is_empty(), "no client tools yet (S5): {tools:?}");
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…"],
+        "no client tools yet (S5)"
+    );
     assert_eq!(app.why_not(cx, Action::GenerateTestData, &people), None);
     assert_eq!(
         app.why_not(cx, Action::ExportSchema, &[database, "dbo"]),

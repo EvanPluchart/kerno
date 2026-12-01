@@ -204,9 +204,79 @@ collation (`…_UTF8`), for text beyond that code page.
   `kerno query`) works; `kerno query` without `--write` runs only what Kerno reads as one read and says that
   nothing on the server enforces it; `kerno mcp` gives an agent the schema only.
 
-**Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu is absent),
-copying tables to or from another connection, the schema and data compares, the server's `PRINT` messages,
-importing SQL Server connections from DBeaver, and Windows authentication.
+- Copy tables, compare schemas, compare rows: Tools ▸ on a database, a schema or a table holds "Copy tables to
+  another connection…" and "Compare schemas…"; a table's menu holds "Compare data with…". The copy goes to and
+  from PostgreSQL, MySQL, MariaDB and another SQL Server database, with the mapping below; both compares take a
+  SQL Server database on each side (not against another engine, as for the others).
+
+**Copying tables to or from SQL Server.** The mapping page shows each column's target type, editable, and what
+the copy changes in a note under it; the report repeats those notes ("Converted: …") and the columns left out.
+Nothing is changed without a word: a value SQL Server or the other engine would change on its own is refused,
+and the batch with it is not written (the batches before it stay).
+
+| SQL Server | PostgreSQL | MySQL, MariaDB | Said |
+|---|---|---|---|
+| `tinyint` (0 to 255), `smallint`, `int`, `bigint` | `smallint`, `smallint`, `integer`, `bigint` | `tinyint unsigned`, `smallint`, `int`, `bigint` | |
+| `bit` | `boolean` | `tinyint(1)` | |
+| `decimal(p, s)`, `numeric(p, s)` | `numeric(p,s)` | `decimal(p,s)`; more than 30 digits after the point is refused | |
+| `money`, `smallmoney` | `numeric(19,4)`, `numeric(10,4)` | `decimal(19,4)`, `decimal(10,4)` | read exactly, to the last digit |
+| `real`, `float` | `real`, `double precision` | `float`, `double` | |
+| `char(n)`, `nchar(n)` | `char(n)` | `char(n)` (over 255: `varchar(n)`) | |
+| `varchar(n)`, `nvarchar(n)` | `varchar(n)` | `varchar(n)` | |
+| `(max)`, `text`, `ntext` | `text` | `longtext` (`varchar(255)` in a key) | |
+| `binary(n)`, `varbinary(n)`, `(max)`, `image` | `bytea` | `binary(n)`, `varbinary(n)`, `longblob` | |
+| `date` | `date` | `date` | |
+| `time(n)`, `datetime2(n)` | `time(n)`, `timestamp(n)`, at most 6 | `time(n)`, `datetime(n)`, at most 6 | a 7th digit is cut, never rounded |
+| `datetime`, `smalldatetime` | `timestamp(3)`, `timestamp(0)` | `datetime(3)`, `datetime(0)` | |
+| `datetimeoffset(n)` | `timestamptz(n)` | `datetime(n)` at UTC | the instant is kept, not the offset |
+| `uniqueidentifier` | `uuid` | `char(36)` (MariaDB: `uuid`) | |
+| `xml` | `xml` | `longtext` | |
+| `hierarchyid` | `varchar(4000)` | `varchar(4000)` | its text (`/1/3/`), which `hierarchyid::Parse` reads back |
+| identity | identity, moved past the copied values | `AUTO_INCREMENT` (first key column) | |
+| computed column, `rowversion` | left out | left out | said; tick it to copy its values |
+| `sql_variant`, `geometry`, `geography` | refused | refused | each value's own type; the text leaves out the SRID |
+
+| PostgreSQL | MySQL, MariaDB | SQL Server | Said |
+|---|---|---|---|
+| `smallint`, `integer`, `bigint` | signed `tinyint`, `smallint`, `mediumint`, `int`, `bigint` | `smallint`, `int`, `bigint` (`tinyint unsigned`: `tinyint`; other unsigned: the next size; `bigint unsigned`: `decimal(20,0)`) | |
+| `boolean` | `tinyint(1)` | `bit` | another value than 0 or 1 is refused |
+| `numeric(p,s)`, up to 38 digits | `decimal(p,s)`, up to 38 | `decimal(p,s)` | past 38 digits refused |
+| `numeric` | | `decimal(38,10)` | more than 10 digits after the point refused |
+| `money` | | `decimal(19,2)` | without its currency |
+| `real`, `double precision` | `float`, `double` | `real`, `float` | |
+| `varchar(n)` | `varchar(n)` | `nvarchar(2n)`, over 4000 `nvarchar(max)` | SQL Server counts an emoji as two |
+| `char(n)`, `text` | `char(n)`, the `text` types | `nchar(n)`, `nvarchar(max)` (`nvarchar(450)` in a key) | |
+| `bytea` | `binary(n)`, `varbinary(n)`, blobs | `varbinary(max)`, `binary(n)`, `varbinary(n)` | |
+| `date`, `time(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime2(n)` | MySQL's `TIMESTAMP` as the source session's wall clock |
+| `timestamptz(n)` | | `datetimeoffset(n)` at +00:00 | |
+| `uuid` | MariaDB `uuid` | `uniqueidentifier` | |
+| `json`, `jsonb` | `json` | `nvarchar(max)` | SQL Server before 2025 has no JSON type |
+| `xml` | | `xml` | |
+| enum | `enum`, `set` | `nvarchar(longest label)`, `nvarchar(max)` | |
+| arrays, ranges, `interval`, `timetz`, network and bit-string types | `bit(n)`, spatial types | refused | |
+
+Identities are written as they are, under `SET IDENTITY_INSERT … ON` (shown in the confirmation, turned off also
+after a failure); SQL Server then numbers new rows after them. A batch of more than 1,000 rows is written as
+several `INSERT`s in its transaction (SQL Server's limit for one `VALUES`). Appending into an existing table says
+what its columns change: a fraction cut to their digits, SQL Server's `datetime` (to 1/300 s) and `smalldatetime`
+(to the minute) rounding. A value that is not plain ASCII going into a `varchar`, `char` or `text` column of a
+code page (a collation that is not UTF-8) is refused unless it comes from a column of the same collation: SQL
+Server would store `?` for a character the code page lacks. A text value a column cannot hold (`nchar(n)` filled
+with characters outside the BMP) is refused by SQL Server itself, which stops the batch.
+
+**Comparing SQL Server databases.** Names compare without case, as the default collation holds them (a
+case-sensitive database is not read as such yet). The schema compare's script ends each statement with `GO`, as
+a view, a routine or a trigger must start its batch. The data compare reads keys of text in the byte order of
+their UTF-8 text (style 121 for dates and times), money exactly and times to their 7th digit; a `rowversion` and
+a `sql_variant` column are left out and said (each database numbers its own row versions; a `sql_variant` keeps
+the type of each value). Its script writes an identity key under `IDENTITY_INSERT`. On a connection that asks
+before each statement (production, or a careful one), Kerno's check that the server reads one statement refuses
+a `CREATE VIEW` of the schema compare's script: run that one on a connection that does not ask.
+
+**Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu holds only
+the copy and the compare), a copy between SQL Server and SQLite (SQLite's mapping is still to come for every
+engine), the server's `PRINT` messages, importing SQL Server connections from DBeaver, and Windows
+authentication.
 
 ## Oracle (preview)
 
@@ -1703,7 +1773,7 @@ Server ▸ Tools ▸ Compare Schemas… (or the palette, or "Compare with…" an
 schema or a database of the tree) asks for two sides: the **source**, the model, and the **target**, what the
 script will change. Each is a saved connection (a click connects it), its database and its schema; on MySQL and
 MariaDB the database is the schema. ⇄ exchanges them. Both must be of the same kind: two PostgreSQL schemas, or
-two MySQL or MariaDB databases; another pairing is refused before anything is read.
+two MySQL or MariaDB databases, or two SQL Server ones; another pairing is refused before anything is read.
 
 The compare tab reads both at once (each side's progress shows, Cancel stops it) and lists tables, views,
 materialized views, functions, procedures, sequences, types and triggers, grouped by kind, each marked `+` only
@@ -1728,7 +1798,8 @@ Right-click a table in the tree (or the tab of its data) and choose "Compare dat
 **source**, the model, and the **target**, what the script will change, each a saved connection, its database,
 its schema (not on MySQL and MariaDB) and the table, typed or picked from Tables ▾. Both start on the table you
 asked from: change the target's schema, database or connection. ⇄ exchanges them. Both must be of the same
-kind: two PostgreSQL tables, or MySQL and MariaDB tables; another pairing is refused, and so is SQLite for now.
+kind: two PostgreSQL tables, MySQL and MariaDB tables, or two SQL Server tables; another pairing is refused,
+and so is SQLite for now.
 
 Once both tables are read, the dialog shows the **key** the rows are matched by (the target's primary key, or a
 unique key of the target on columns that never hold NULL; pick another when there are several) and the

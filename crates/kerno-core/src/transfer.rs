@@ -37,6 +37,11 @@ pub const DEFAULT_BATCH_ROWS: usize = 1_000;
 /// Characters of a failing batch's first row kept in the report.
 const FIRST_ROW_CHARS: usize = 300;
 
+/// Rows SQL Server takes in one `INSERT … VALUES` (error 10738 past it).
+/// Kerno writes literals, not parameters: the 2,100 parameters of a
+/// statement do not apply.
+const SQL_SERVER_ROWS: usize = 1_000;
+
 /// A target type found for a source column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapped {
@@ -140,13 +145,8 @@ fn longest_label(column: &ColumnInfo) -> usize {
 /// and other types that have no counterpart.
 pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> {
     match (from, to) {
-        // ponytail: no copy to or from SQL Server yet, between two of them
-        // neither (identity columns, its types): K88's part S5 maps them.
-        (Engine::SqlServer, _) | (_, Engine::SqlServer) => Err(Unmapped(
-            "copying tables to or from SQL Server is still to come in Kerno".into(),
-        )),
-        // ponytail: the same for Oracle (`NUMBER`, a `DATE` that holds a
-        // time, `''` stored as NULL): K89's part O5 maps them.
+        // ponytail: no copy to or from Oracle yet (`NUMBER`, a `DATE` that
+        // holds a time, `''` stored as NULL): K89's part O5 maps them.
         (Engine::Oracle, _) | (_, Engine::Oracle) => Err(Unmapped(
             "copying tables to or from Oracle is still to come in Kerno".into(),
         )),
@@ -154,6 +154,7 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
         (Engine::Redis, _) | (_, Engine::Redis) => Err(Unmapped(
             "Redis has no tables: nothing can be copied to or from it as a table".into(),
         )),
+        (Engine::SqlServer, Engine::SqlServer) => sql_server_to_itself(column),
         _ if from == to => match column.kind {
             TypeKind::Enum if to == Engine::Postgres => noted(
                 column.data_type.clone(),
@@ -167,6 +168,8 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
             "copying tables between SQLite and {} is still to come in Kerno",
             if from == Engine::Sqlite { to } else { from }.label()
         ))),
+        (Engine::SqlServer, _) => from_sql_server(to, column),
+        (_, Engine::SqlServer) => to_sql_server(from, column),
         (Engine::Postgres, _) => postgres_to_mysql(to, column),
         (_, Engine::Postgres) => mysql_to_postgres(column),
         (Engine::MySql | Engine::MariaDb, Engine::MySql | Engine::MariaDb) => {
@@ -335,6 +338,334 @@ fn mysql_to_postgres(column: &ColumnInfo) -> Result<Mapped, Unmapped> {
     }
 }
 
+/// `text` when the column is not in the primary key; `keyed` (with a note)
+/// when it is: a long text or binary type cannot be a key there.
+fn keyable(key: bool, text: &str, keyed: &str, why: &str) -> Result<Mapped, Unmapped> {
+    if key {
+        noted(keyed, format!("in the primary key: {why}"))
+    } else {
+        mapped(text)
+    }
+}
+
+/// The note of a fraction of a second SQL Server holds to 7 digits and
+/// the other engine to 6.
+const CUT_TO_SIX: &str = "fractions of a second cut to 6 digits: SQL Server keeps 7";
+
+/// SQL Server's `sql_variant` (D-170): each value keeps its own base type,
+/// which a copy through text would change.
+fn variant_refused(column: &ColumnInfo) -> Result<Mapped, Unmapped> {
+    Err(Unmapped(format!(
+        "`{} sql_variant` is not copied: each value keeps its own type (int, datetime2, \
+         varbinary…), which a copy would change to text; skip the column, or copy it on the \
+         server with INSERT … SELECT",
+        column.name
+    )))
+}
+
+/// A type of a SQL Server database's own (`[shop].[email]`): its base type
+/// is not in the column's description, only its kind.
+fn is_alias_type(column: &ColumnInfo) -> bool {
+    column.data_type.trim_start().starts_with('[')
+}
+
+/// Between two SQL Server databases: the type as the server prints it, but
+/// for those a copy cannot write back. A `rowversion`, set by the server at
+/// every write, is copied (when the user asks) as its 8 bytes.
+fn sql_server_to_itself(column: &ColumnInfo) -> Result<Mapped, Unmapped> {
+    match split_type(&column.data_type).0.as_str() {
+        "sql_variant" => variant_refused(column),
+        "rowversion" | "timestamp" => noted(
+            "binary(8)",
+            "a row version's 8 bytes: SQL Server sets a rowversion itself",
+        ),
+        _ if is_alias_type(column) => noted(
+            column.data_type.clone(),
+            "a type of the database's own: it must exist on the target",
+        ),
+        _ => mapped(column.data_type.clone()),
+    }
+}
+
+/// From SQL Server to PostgreSQL, MySQL or MariaDB (D-172). Each type
+/// keeps its range and precision; a fraction of a second of 7 digits is
+/// cut to the 6 the others hold (said); what has no faithful form there
+/// is refused: `sql_variant` (each value's own type), `geometry` and
+/// `geography` (their text leaves out the SRID).
+fn from_sql_server(to: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> {
+    let (name, args, _) = split_type(&column.data_type);
+    let postgres = to == Engine::Postgres;
+    let key = column.primary_key_position.is_some();
+    let max = column.data_type.to_ascii_lowercase().contains("(max)");
+    let pick = |pg: &str, my: &str| {
+        if postgres {
+            pg.to_string()
+        } else {
+            my.to_string()
+        }
+    };
+    // A time of `digits` (SQL Server's default 7) on a 6-digit engine.
+    let fraction = |base: &str, suffix: &str| {
+        let digits = args.first().copied().unwrap_or(7);
+        let data_type = format!("{base}({}){suffix}", digits.min(6));
+        if digits > 6 {
+            noted(data_type, CUT_TO_SIX)
+        } else {
+            mapped(data_type)
+        }
+    };
+    let long_text = || {
+        if postgres {
+            mapped("text")
+        } else {
+            keyable(
+                key,
+                "longtext",
+                "varchar(255)",
+                "MySQL cannot key a TEXT column, longer values are refused",
+            )
+        }
+    };
+    if is_alias_type(column) {
+        // The base type is not known here, only its kind: the widest
+        // type of that kind, or a refusal.
+        return match column.kind {
+            TypeKind::Text => long_text().map(|found| Mapped {
+                note: Some("a SQL Server alias type, copied as text".into()),
+                ..found
+            }),
+            TypeKind::Integer => noted("bigint", "a SQL Server alias type, copied as bigint"),
+            _ => Err(Unmapped(format!(
+                "`{} {}` is a type of the SQL Server database's own: type a target type",
+                column.name, column.data_type
+            ))),
+        };
+    }
+    let size = args.first().copied().unwrap_or(1);
+    match name.as_str() {
+        "sql_variant" => variant_refused(column),
+        "geometry" | "geography" => Err(Unmapped(format!(
+            "`{} {name}` has no faithful form on {}: its text (WKT) leaves out the SRID; skip \
+             the column",
+            column.name,
+            to.label()
+        ))),
+        "hierarchyid" => noted(
+            "varchar(4000)",
+            "its text form (/1/3/), which hierarchyid::Parse reads back",
+        ),
+        "tinyint" => mapped(pick("smallint", "tinyint unsigned")),
+        "smallint" => mapped("smallint"),
+        "int" => mapped(pick("integer", "int")),
+        "bigint" => mapped("bigint"),
+        "bit" => mapped(pick("boolean", "tinyint(1)")),
+        "decimal" | "numeric" => match args.as_slice() {
+            [p, s] if postgres => mapped(format!("numeric({p},{s})")),
+            [p, s] if *s <= 30 => mapped(format!("decimal({p},{s})")),
+            _ => Err(Unmapped(format!(
+                "`{} {}`: {} keeps at most 30 digits after the point; type a target type",
+                column.name,
+                column.data_type,
+                to.label()
+            ))),
+        },
+        "money" => mapped(pick("numeric(19,4)", "decimal(19,4)")),
+        "smallmoney" => mapped(pick("numeric(10,4)", "decimal(10,4)")),
+        "real" => mapped(pick("real", "float")),
+        "float" => mapped(pick("double precision", "double")),
+        "char" | "nchar" if postgres => mapped(format!("char({size})")),
+        "char" | "nchar" if size <= 255 => mapped(format!("char({size})")),
+        "char" | "nchar" => mapped(format!("varchar({size})")),
+        "varchar" | "nvarchar" if !max => mapped(format!("varchar({size})")),
+        "varchar" | "nvarchar" | "text" | "ntext" => long_text(),
+        "sysname" => mapped("varchar(128)"),
+        "binary" if postgres => mapped("bytea"),
+        "binary" if size <= 255 => mapped(format!("binary({size})")),
+        "binary" => mapped(format!("varbinary({size})")),
+        "varbinary" if !max && !postgres => mapped(format!("varbinary({size})")),
+        "varbinary" | "image" if postgres => mapped("bytea"),
+        "varbinary" | "image" => keyable(
+            key,
+            "longblob",
+            "varbinary(255)",
+            "MySQL cannot key a BLOB column, longer values are refused",
+        ),
+        "rowversion" | "timestamp" => noted(
+            pick("bytea", "binary(8)"),
+            "a row version's 8 bytes: SQL Server sets a rowversion itself",
+        ),
+        "date" => mapped("date"),
+        "time" => fraction("time", ""),
+        "datetime" => mapped(pick("timestamp(3)", "datetime(3)")),
+        "datetime2" if postgres => fraction("timestamp", ""),
+        "datetime2" => fraction("datetime", ""),
+        "smalldatetime" => mapped(pick("timestamp(0)", "datetime(0)")),
+        "datetimeoffset" => {
+            let (base, suffix, why) = if postgres {
+                (
+                    "timestamp",
+                    " with time zone",
+                    "the instant is kept, not its offset: PostgreSQL shows it in the \
+                     session's time zone",
+                )
+            } else {
+                ("datetime", "", "converted to UTC: MySQL keeps no time zone")
+            };
+            fraction(base, suffix).map(|found| Mapped {
+                note: Some(match found.note {
+                    Some(cut) => format!("{why}; {cut}"),
+                    None => why.into(),
+                }),
+                ..found
+            })
+        }
+        "uniqueidentifier" if to == Engine::MySql => noted("char(36)", "UUID as its text"),
+        "uniqueidentifier" => mapped("uuid"),
+        "xml" if postgres => mapped("xml"),
+        "xml" => noted("longtext", "XML as text"),
+        _ => refused(column, to),
+    }
+}
+
+/// From PostgreSQL, MySQL or MariaDB to SQL Server (D-172). Text becomes
+/// `nvarchar`/`nchar` (every character, whatever the target's collation),
+/// JSON `nvarchar(max)` (SQL Server before 2025 has no JSON type), a
+/// timestamp `datetime2` of the same precision, a number the type of its
+/// range: MySQL's signed `tinyint` is `smallint` there (SQL Server's
+/// `tinyint` is 0 to 255).
+fn to_sql_server(from: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> {
+    let (name, args, unsigned) = split_type(&column.data_type);
+    let to = Engine::SqlServer;
+    let postgres = from == Engine::Postgres;
+    let key = column.primary_key_position.is_some();
+    if !postgres && SPATIAL.contains(&name.as_str()) {
+        return refused(column, to);
+    }
+    let long_text = || {
+        keyable(
+            key,
+            "nvarchar(max)",
+            "nvarchar(450)",
+            "SQL Server keys at most 900 bytes, longer values are refused",
+        )
+    };
+    let long_binary = || {
+        keyable(
+            key,
+            "varbinary(max)",
+            "varbinary(900)",
+            "SQL Server keys at most 900 bytes, longer values are refused",
+        )
+    };
+    // PostgreSQL's times default to 6 digits, MySQL's to 0.
+    let precision = args
+        .first()
+        .copied()
+        .unwrap_or(if postgres { 6 } else { 0 })
+        .min(7);
+    match column.kind {
+        TypeKind::Integer => mapped(match (name.as_str(), unsigned) {
+            ("smallint" | "int2", _) if postgres => "smallint",
+            ("integer" | "int" | "int4", _) if postgres => "int",
+            _ if postgres => "bigint",
+            ("tinyint", true) => "tinyint",
+            ("tinyint" | "year", _) | ("smallint", false) => "smallint",
+            ("smallint", true) | ("mediumint", _) | ("int" | "integer", false) => "int",
+            ("bigint", true) => {
+                return noted("decimal(20,0)", "SQL Server has no unsigned 64-bit integer");
+            }
+            _ => "bigint",
+        }),
+        TypeKind::Boolean if postgres => mapped("bit"),
+        TypeKind::Boolean => noted(
+            "bit",
+            "a bit holds 0 and 1: another value of the source is refused",
+        ),
+        TypeKind::Decimal if name == "money" => {
+            noted("decimal(19,2)", "money as a number, without its currency")
+        }
+        TypeKind::Decimal => match args.as_slice() {
+            [p, s] if *p <= 38 => mapped(format!("decimal({p},{s})")),
+            [p] if *p <= 38 => mapped(format!("decimal({p},0)")),
+            [] => noted(
+                "decimal(38,10)",
+                "numeric without a precision: a value with more than 28 digits before the \
+                 point or 10 after it is refused",
+            ),
+            _ => Err(Unmapped(format!(
+                "`{} {}`: SQL Server keeps at most 38 digits; type a target type",
+                column.name, column.data_type
+            ))),
+        },
+        TypeKind::Float => mapped(match name.as_str() {
+            "real" | "float4" | "float" => "real",
+            _ => "float",
+        }),
+        TypeKind::Text => match name.as_str() {
+            // A length in characters; SQL Server's in UTF-16 units, two for
+            // a character outside the BMP (an emoji).
+            "character varying" | "varchar" => match args.first() {
+                Some(n) if *n <= 2000 => noted(
+                    format!("nvarchar({})", n * 2),
+                    "twice the length: SQL Server counts a character outside the BMP (an \
+                     emoji) as two",
+                ),
+                _ => long_text(),
+            },
+            "character" | "char" | "bpchar" => match args.first().copied().unwrap_or(1) {
+                n if n <= 4000 => mapped(format!("nchar({n})")),
+                _ => long_text(),
+            },
+            "name" => mapped("nvarchar(63)"),
+            "\"char\"" => mapped("nchar(1)"),
+            "xml" => mapped("xml"),
+            _ => long_text(),
+        },
+        TypeKind::Binary => match (name.as_str(), args.first()) {
+            ("binary", Some(n)) if *n <= 8000 => mapped(format!("binary({n})")),
+            ("varbinary", Some(n)) if *n <= 8000 => mapped(format!("varbinary({n})")),
+            _ => long_binary(),
+        },
+        TypeKind::Date => mapped("date"),
+        TypeKind::Time if name.contains("with time zone") => refused(column, to),
+        TypeKind::Time if postgres => mapped(format!("time({precision})")),
+        TypeKind::Time => noted(
+            format!("time({precision})"),
+            "a SQL Server time is a time of day: MySQL's past 24 hours or negative is refused",
+        ),
+        TypeKind::DateTime if name == "timestamp" && !postgres => noted(
+            format!("datetime2({precision})"),
+            "the wall-clock time in the source session's time zone",
+        ),
+        TypeKind::DateTime => mapped(format!("datetime2({precision})")),
+        TypeKind::DateTimeTz => noted(
+            format!("datetimeoffset({precision})"),
+            "stored at UTC (+00:00): PostgreSQL keeps no offset",
+        ),
+        TypeKind::Uuid => mapped("uniqueidentifier"),
+        TypeKind::Json if name == "jsonb" => noted(
+            "nvarchar(max)",
+            "JSON as text (SQL Server before 2025 has no JSON type), as jsonb prints it: keys \
+             sorted, spaces normalised",
+        ),
+        TypeKind::Json => noted(
+            "nvarchar(max)",
+            "JSON as text: SQL Server before 2025 has no JSON type",
+        ),
+        TypeKind::Enum if name == "set" => {
+            noted("nvarchar(max)", "set values as comma-separated text")
+        }
+        TypeKind::Enum => noted(
+            format!("nvarchar({})", longest_label(column)),
+            format!(
+                "enum ({}): the target column takes any text",
+                labels(column)
+            ),
+        ),
+        _ => refused(column, to),
+    }
+}
+
 /// One source column and what it becomes on the target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnMapping {
@@ -354,12 +685,18 @@ pub struct ColumnMapping {
 
 impl ColumnMapping {
     /// The default mapping of `column` from `from` to `to`. A generated
-    /// column is skipped: its value is computed, not stored.
+    /// column is skipped: its value is computed, not stored; so is a row
+    /// version (SQL Server's `rowversion`), which the server sets itself.
     pub fn new(from: Engine, to: Engine, column: &ColumnInfo) -> Self {
-        let generated = matches!(
-            column.generation,
-            Some(ColumnGeneration::Stored(_) | ColumnGeneration::Virtual(_))
-        );
+        let skipped = match column.generation {
+            Some(ColumnGeneration::Stored(_) | ColumnGeneration::Virtual(_)) => {
+                Some("generated column: computed, not copied")
+            }
+            Some(ColumnGeneration::RowVersion) => {
+                Some("row version: the server sets it at every write, not copied")
+            }
+            _ => None,
+        };
         let (target_type, note, unmapped) = match map_type(from, to, column) {
             Ok(found) => (found.data_type, found.note, None),
             Err(why) => (String::new(), None, Some(why.0)),
@@ -368,12 +705,8 @@ impl ColumnMapping {
             source: column.clone(),
             target_name: column.name.clone(),
             target_type,
-            skip: generated,
-            note: if generated {
-                Some("generated column: computed, not copied".into())
-            } else {
-                note
-            },
+            skip: skipped.is_some(),
+            note: skipped.map(String::from).or(note),
             unmapped,
         }
     }
@@ -498,6 +831,22 @@ impl TableTransfer {
     /// The columns copied.
     pub fn copied(&self) -> impl Iterator<Item = &ColumnMapping> {
         self.columns.iter().filter(|column| !column.skip)
+    }
+
+    /// The copied columns with a note on their conversion, for the report:
+    /// `` `c` datetime2(7) → timestamp(6): fractions of a second cut… ``.
+    pub fn converted(&self) -> Vec<String> {
+        self.copied()
+            .filter_map(|column| {
+                let note = column.note.as_deref()?;
+                Some(format!(
+                    "`{}` {} → {}: {note}",
+                    column.source.name,
+                    column.source.data_type,
+                    column.target_type.trim()
+                ))
+            })
+            .collect()
     }
 
     /// The target table, in `schema`.
@@ -684,7 +1033,7 @@ fn draft(table: &TableTransfer, schema: &str, to: Engine) -> TableDraft {
                 nullable: column.source.nullable,
                 default: None,
                 comment: None,
-                auto_increment: if numbers_rows_on(column, to) {
+                auto_increment: if numbers_rows_on(table, column, to) {
                     AutoIncrement::On
                 } else {
                     AutoIncrement::Off
@@ -699,10 +1048,19 @@ fn draft(table: &TableTransfer, schema: &str, to: Engine) -> TableDraft {
     }
 }
 
-/// Whether the created column numbers its rows on a `to` server.
-fn numbers_rows_on(column: &ColumnMapping, to: Engine) -> bool {
+/// Whether the created column numbers its rows on a `to` server: on
+/// PostgreSQL every such column, on MySQL and MariaDB the first column of
+/// the key, on SQL Server the first such column (one identity a table).
+fn numbers_rows_on(table: &TableTransfer, column: &ColumnMapping, to: Engine) -> bool {
     column.numbers_rows()
-        && (to == Engine::Postgres || column.source.primary_key_position == Some(1))
+        && match to {
+            Engine::Postgres => true,
+            Engine::SqlServer => table
+                .copied()
+                .find(|c| c.numbers_rows())
+                .is_some_and(|first| std::ptr::eq(first, column)),
+            _ => column.source.primary_key_position == Some(1),
+        }
 }
 
 /// `INSERT INTO schema.table (columns) VALUES `: what every batch starts
@@ -732,7 +1090,7 @@ pub fn sequence_statements(
     let target = dialect.table_name(&table.target(schema));
     table
         .copied()
-        .filter(|column| numbers_rows_on(column, Engine::Postgres))
+        .filter(|column| numbers_rows_on(table, column, Engine::Postgres))
         .map(|column| {
             let name = column.target_name.trim();
             format!(
@@ -746,10 +1104,30 @@ pub fn sequence_statements(
         .collect()
 }
 
+/// `SET IDENTITY_INSERT … ON` (or `OFF`): SQL Server writes a value into an
+/// identity column only under it, for one table of a session at a time, and
+/// moves the identity past the values written.
+pub fn identity_insert_sql(target: &TableRef, dialect: &dyn Dialect, on: bool) -> String {
+    format!(
+        "SET IDENTITY_INSERT {} {}",
+        dialect.table_name(target),
+        if on { "ON" } else { "OFF" }
+    )
+}
+
+/// Whether a column of a SQL Server table numbers its rows (an identity).
+fn is_identity(column: &ColumnInfo) -> bool {
+    matches!(
+        column.generation,
+        Some(ColumnGeneration::IdentityAlways | ColumnGeneration::IdentityByDefault)
+    )
+}
+
 /// Every statement the copy runs on the target, as the confirmation shows
 /// it: the `CREATE TABLE`s of the tables that do not exist (`existing`
 /// holds the target's table names), one `INSERT` with its rows elided, and
-/// the identity updates.
+/// the identity updates (SQL Server: `IDENTITY_INSERT` around the rows of a
+/// created table with an identity).
 pub fn statements(
     plan: &TransferPlan,
     dialect: &dyn Dialect,
@@ -762,21 +1140,40 @@ pub fn statements(
     };
     let mut sql = Vec::new();
     let mut identities = Vec::new();
-    let mut sample = None;
+    let (mut sample, mut sampled) = (None, false);
     for table in &plan.tables {
         let creates = plan.mode == TransferMode::Create && !exists(table);
         let written =
             creates || plan.mode == TransferMode::Append || plan.if_exists == IfExists::Append;
+        // SQL Server: `IDENTITY_INSERT` on around the rows of a created
+        // table with an identity, one table at a time, as the copy runs it.
+        let to = dialect.engine();
+        let identity = creates
+            && to == Engine::SqlServer
+            && table.copied().any(|c| numbers_rows_on(table, c, to));
+        let target = table.target(&plan.target_schema);
         if creates {
             sql.extend(create_statements(table, &plan.target_schema, dialect)?);
             identities.extend(sequence_statements(table, &plan.target_schema, dialect));
         }
-        if written && sample.is_none() {
+        if identity {
+            sql.push(identity_insert_sql(&target, dialect, true));
+        }
+        if written && !sampled {
             // The rows elided; the confirmation says how many per batch.
-            sample = Some(format!(
+            let insert = format!(
                 "{}(…), (…)",
                 insert_head(table, &plan.target_schema, dialect)
-            ));
+            );
+            sampled = true;
+            if identity {
+                sql.push(insert);
+            } else {
+                sample = Some(insert);
+            }
+        }
+        if identity {
+            sql.push(identity_insert_sql(&target, dialect, false));
         }
     }
     sql.extend(sample);
@@ -831,6 +1228,9 @@ pub struct TableOutcome {
     pub status: TableStatus,
     /// What was not copied with it.
     pub not_copied: Vec<String>,
+    /// The copied columns whose values change on the way, and how (the
+    /// mapping's notes: a fraction of a second cut, a time zone dropped).
+    pub converted: Vec<String>,
 }
 
 /// How a copy ended.
@@ -890,6 +1290,12 @@ impl TransferReport {
             if !table.not_copied.is_empty() {
                 lines.push(format!("  Not copied: {}.", table.not_copied.join(", ")));
             }
+            lines.extend(
+                table
+                    .converted
+                    .iter()
+                    .map(|line| format!("  Converted: {line}.")),
+            );
         }
         lines.join("\n")
     }
@@ -946,7 +1352,19 @@ pub async fn run(
                 written: 0,
                 elapsed: Duration::ZERO,
                 status: TableStatus::NotStarted,
-                not_copied: table.not_copied.clone(),
+                // The columns left out, and why (a computed column, a row
+                // version), then what the table brings no more.
+                not_copied: table
+                    .columns
+                    .iter()
+                    .filter(|column| column.skip)
+                    .map(|column| match &column.note {
+                        Some(note) => format!("column {} ({note})", column.source.name),
+                        None => format!("column {}", column.source.name),
+                    })
+                    .chain(table.not_copied.iter().cloned())
+                    .collect(),
+                converted: table.converted(),
             })
             .collect(),
     };
@@ -1093,52 +1511,42 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                 }
             }
         }
-        let head = insert_head(table, &plan.target_schema, dialect);
-        let select = select_sql(table, self.source.dialect(), dialect.engine());
-        // Dropping the execution (a return below) stops the source's
-        // statement on the server.
-        let mut execution = exec::run(
-            self.source.clone(),
-            select,
-            RowLimit::Rows(plan.batch_rows as u64),
-        );
-        let mut binary: Vec<bool> = Vec::new();
-        let mut rows: Vec<String> = Vec::with_capacity(plan.batch_rows);
-        while let Some(event) = execution.next().await {
-            if self.cancel.load(Ordering::Acquire) {
-                return (TableStatus::Cancelled, true);
-            }
-            match event {
-                ExecEvent::Columns(read) => {
-                    binary = read
-                        .iter()
-                        .map(|column| column.kind == TypeKind::Binary)
-                        .collect();
-                }
-                ExecEvent::Rows(batch) => {
-                    for row in 0..batch.row_count() {
-                        rows.push(tuple(&batch, row, &binary, &targets, dialect));
-                        outcome.read += 1;
-                        if rows.len() >= plan.batch_rows
-                            && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
-                        {
-                            return ended;
-                        }
-                    }
-                    execution.request_rows(batch.row_count() as u64);
-                }
-                ExecEvent::Finished(Err(error)) => {
-                    return (
-                        failed(format!("reading the source: {}", message(&error))),
-                        false,
-                    );
-                }
-                _ => {}
-            }
+        // Into a table that was there, the mapping's notes do not describe
+        // its columns: what they change is worked out from them.
+        if !creates {
+            let from = self.source.engine();
+            outcome.converted = table
+                .copied()
+                .zip(&targets)
+                .filter_map(|(column, target)| {
+                    let why = appended_change(from, dialect.engine(), &column.source, target)?;
+                    Some(format!(
+                        "`{}` {} → {}: {why}",
+                        column.source.name, column.source.data_type, target.data_type
+                    ))
+                })
+                .collect();
         }
-        if !rows.is_empty()
-            && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
+        // SQL Server writes into an identity only under `IDENTITY_INSERT`,
+        // turned off again whatever happens (one table a session).
+        let identity = dialect.engine() == Engine::SqlServer && targets.iter().any(is_identity);
+        if identity
+            && let Err(error) =
+                run_sql(&self.target, &identity_insert_sql(&target, dialect, true)).await
         {
+            return (failed(message(&error)), false);
+        }
+        let ended = self.fill(index, table, outcome, &targets).await;
+        if identity
+            && let Err(error) =
+                run_sql(&self.target, &identity_insert_sql(&target, dialect, false)).await
+        {
+            if ended.is_none() {
+                return (failed(message(&error)), false);
+            }
+            tracing::warn!(%error, "IDENTITY_INSERT could not be turned off");
+        }
+        if let Some(ended) = ended {
             return ended;
         }
         if creates {
@@ -1151,8 +1559,82 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         (TableStatus::Copied, false)
     }
 
+    /// Reads the source rows of `table` and writes them into the `targets`
+    /// columns; how the table ended when it could not go on.
+    async fn fill(
+        &self,
+        index: usize,
+        table: &TableTransfer,
+        outcome: &mut TableOutcome,
+        targets: &[ColumnInfo],
+    ) -> Option<(TableStatus, bool)> {
+        let plan = self.plan;
+        let dialect = self.target.dialect();
+        let (from, to) = (self.source.engine(), dialect.engine());
+        let fits = from == Engine::SqlServer || to == Engine::SqlServer;
+        let columns: Vec<(&ColumnInfo, ColumnInfo)> = table
+            .copied()
+            .map(|column| &column.source)
+            .zip(targets.iter().cloned())
+            .collect();
+        let head = insert_head(table, &plan.target_schema, dialect);
+        let select = select_sql(table, self.source.dialect(), to);
+        // Dropping the execution (a return below) stops the source's
+        // statement on the server.
+        let mut execution = exec::run(
+            self.source.clone(),
+            select,
+            RowLimit::Rows(plan.batch_rows as u64),
+        );
+        let mut binary: Vec<bool> = Vec::new();
+        let mut rows: Vec<String> = Vec::with_capacity(plan.batch_rows);
+        while let Some(event) = execution.next().await {
+            if self.cancel.load(Ordering::Acquire) {
+                return Some((TableStatus::Cancelled, true));
+            }
+            match event {
+                ExecEvent::Columns(read) => {
+                    binary = read
+                        .iter()
+                        .map(|column| column.kind == TypeKind::Binary)
+                        .collect();
+                }
+                ExecEvent::Rows(batch) => {
+                    for row in 0..batch.row_count() {
+                        outcome.read += 1;
+                        match tuple(&batch, row, &binary, &columns, dialect, fits) {
+                            Ok(tuple) => rows.push(tuple),
+                            // Refused before it is written: the batches
+                            // before it stay, as after a failed batch.
+                            Err(error) => return Some((failed(error), false)),
+                        }
+                        if rows.len() >= plan.batch_rows
+                            && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
+                        {
+                            return Some(ended);
+                        }
+                    }
+                    execution.request_rows(batch.row_count() as u64);
+                }
+                ExecEvent::Finished(Err(error)) => {
+                    return Some((
+                        failed(format!("reading the source: {}", message(&error))),
+                        false,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        self.write(&head, &mut rows, index, outcome).await
+    }
+
     /// Writes `rows` in one transaction and empties them; how the table
-    /// ended when it cannot go on.
+    /// ended when it cannot go on. SQL Server takes at most 1,000 rows in
+    /// one `VALUES` (error 10738): a larger batch is several `INSERT`s in
+    /// its transaction.
     async fn write(
         &self,
         head: &str,
@@ -1163,10 +1645,15 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         if self.cancel.load(Ordering::Acquire) {
             return Some((TableStatus::Cancelled, true));
         }
-        let insert = format!("{head}{}", rows.join(", "));
+        let per_insert = match self.target.engine() {
+            Engine::SqlServer => SQL_SERVER_ROWS,
+            _ => rows.len().max(1),
+        };
         let written = async {
             run_sql(&self.target, self.target.dialect().begin_sql()).await?;
-            run_sql(&self.target, &insert).await?;
+            for chunk in rows.chunks(per_insert) {
+                run_sql(&self.target, &format!("{head}{}", chunk.join(", "))).await?;
+            }
             run_sql(&self.target, "COMMIT").await
         }
         .await;
@@ -1218,18 +1705,37 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
 /// `to` server reads: a PostgreSQL timestamp with zone in UTC, money as a
 /// number.
 fn select_sql(table: &TableTransfer, source: &dyn Dialect, to: Engine) -> String {
-    let crossing = source.engine() == Engine::Postgres && to != Engine::Postgres;
+    let from = source.engine();
+    let crossing = from == Engine::Postgres && to != Engine::Postgres;
+    // SQL Server: money read exactly (the dialect's own reading, D-157); to
+    // another engine a hierarchyid as its text and, to MySQL and MariaDB,
+    // a datetimeoffset as its UTC time.
+    let sql_server = from == Engine::SqlServer;
+    let leaving = sql_server && to != Engine::SqlServer;
     let columns: Vec<String> = table
         .copied()
         .map(|column| {
             let name = source.quote_ident(&column.source.name);
+            let type_name = split_type(&column.source.data_type).0;
             match column.source.kind {
                 TypeKind::DateTimeTz if crossing => format!("({name} AT TIME ZONE 'UTC')"),
-                TypeKind::Decimal
-                    if crossing && split_type(&column.source.data_type).0 == "money" =>
-                {
+                TypeKind::Decimal if crossing && type_name == "money" => {
                     format!("({name})::numeric")
                 }
+                // MySQL and MariaDB print a FLOAT to 6 digits (D-126): read
+                // as a DOUBLE, which SQL Server's real takes back exactly.
+                TypeKind::Float
+                    if matches!(from, Engine::MySql | Engine::MariaDb)
+                        && to == Engine::SqlServer
+                        && type_name == "float" =>
+                {
+                    format!("({name} + 0e0)")
+                }
+                TypeKind::DateTimeTz if leaving && to != Engine::Postgres => {
+                    format!("CAST(SWITCHOFFSET({name}, '+00:00') AS datetime2(7))")
+                }
+                _ if leaving && type_name == "hierarchyid" => format!("{name}.ToString()"),
+                _ if sql_server => source.select_column(&column.source).unwrap_or(name),
                 _ => name,
             }
         })
@@ -1242,28 +1748,202 @@ fn select_sql(table: &TableTransfer, source: &dyn Dialect, to: Engine) -> String
 }
 
 /// `(v1, v2, …)`: one row of `batch` as the target writes it, each value a
-/// literal of the target's column.
+/// literal of the target's column. With SQL Server on a side (`fits`),
+/// each text value is first [`fitted`] to its target column, or refused.
 fn tuple(
     batch: &RowBatch,
     row: usize,
     binary: &[bool],
-    targets: &[ColumnInfo],
+    columns: &[(&ColumnInfo, ColumnInfo)],
     dialect: &dyn Dialect,
-) -> String {
+    fits: bool,
+) -> Result<String, String> {
     let mut tuple = String::from("(");
-    for (column, target) in targets.iter().enumerate() {
+    for (column, (source, target)) in columns.iter().enumerate() {
         if column > 0 {
             tuple.push_str(", ");
         }
         let value = match batch.cell(row, column) {
             None => CellValue::Null,
             Some(bytes) if binary.get(column) == Some(&true) => CellValue::Bytes(bytes.to_vec()),
+            Some(bytes) if fits => CellValue::Text(fitted(
+                String::from_utf8_lossy(bytes).into_owned(),
+                source,
+                target,
+                dialect.engine(),
+            )?),
             Some(bytes) => CellValue::Text(String::from_utf8_lossy(bytes).into_owned()),
         };
         tuple.push_str(&dialect.literal(&value, target));
     }
     tuple.push(')');
-    tuple
+    Ok(tuple)
+}
+
+/// The digits of a fraction of a second a time column `data_type` of a
+/// `to` server holds: its precision, or the engine's default.
+fn fraction_digits(to: Engine, data_type: &str) -> usize {
+    let (name, args, _) = split_type(data_type);
+    if let Some(digits) = args.first() {
+        return *digits as usize;
+    }
+    match (to, name.as_str()) {
+        (Engine::SqlServer, "datetime") => 3,
+        (Engine::SqlServer, "smalldatetime") => 0,
+        (Engine::SqlServer, _) => 7,
+        (Engine::Postgres, _) => 6,
+        _ => 0,
+    }
+}
+
+/// `text` with the fraction of a second of its time cut to `digits`
+/// (`12:34:56.1234567` to 6 digits is `12:34:56.123456`; to 0, `12:34:56`),
+/// whatever follows it (an offset) kept.
+fn cut_fraction(text: &str, digits: usize) -> String {
+    let bytes = text.as_bytes();
+    let dot = (3..bytes.len()).find(|&at| {
+        bytes[at] == b'.'
+            && bytes[at - 3] == b':'
+            && bytes[at - 2].is_ascii_digit()
+            && bytes[at - 1].is_ascii_digit()
+    });
+    let Some(dot) = dot else {
+        return text.to_string();
+    };
+    let run = bytes[dot + 1..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if run <= digits {
+        return text.to_string();
+    }
+    let keep = if digits == 0 { dot } else { dot + 1 + digits };
+    format!("{}{}", &text[..keep], &text[dot + 1 + run..])
+}
+
+/// What a copy into the existing column `target` does to the values of
+/// `source`, when SQL Server is on a side: a fraction of a second cut, or
+/// SQL Server's `datetime` and `smalldatetime` rounding.
+fn appended_change(
+    from: Engine,
+    to: Engine,
+    source: &ColumnInfo,
+    target: &ColumnInfo,
+) -> Option<String> {
+    let timed = |column: &ColumnInfo| {
+        matches!(
+            column.kind,
+            TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz
+        )
+    };
+    if !(from == Engine::SqlServer || to == Engine::SqlServer) || !timed(source) || !timed(target) {
+        return None;
+    }
+    let (kept, target_name) = (
+        fraction_digits(to, &target.data_type),
+        split_type(&target.data_type).0,
+    );
+    let same_type = from == to && source.data_type.eq_ignore_ascii_case(&target.data_type);
+    match target_name.as_str() {
+        _ if same_type => None,
+        "datetime" if to == Engine::SqlServer => {
+            Some("SQL Server's datetime rounds to 1/300 of a second".into())
+        }
+        "smalldatetime" if to == Engine::SqlServer => {
+            Some("SQL Server's smalldatetime rounds to the minute".into())
+        }
+        _ if fraction_digits(from, &source.data_type) > kept => {
+            Some(format!("fractions of a second cut to {kept} digits"))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a SQL Server text column stores its characters in a code page:
+/// `char`, `varchar` or `text` in a collation that is not UTF-8.
+fn in_code_page(column: &ColumnInfo) -> bool {
+    let name = split_type(&column.data_type).0;
+    matches!(name.as_str(), "char" | "varchar" | "text")
+        && !column
+            .collation
+            .as_deref()
+            .is_some_and(|collation| collation.to_ascii_uppercase().contains("UTF8"))
+}
+
+/// A source value as the `target` column of a `to` server holds it, when
+/// SQL Server is on a side of the copy (D-172): a time's fraction of a
+/// second cut to the column's digits (the report says so); a value SQL
+/// Server would change without a word refused instead: a `bit` takes any
+/// number as 1, a `decimal` rounds digits past its scale, a `varchar` in a
+/// code page stores a character it lacks as `?` (refused unless the value
+/// comes from a column of the same collation).
+fn fitted(
+    text: String,
+    source: &ColumnInfo,
+    target: &ColumnInfo,
+    to: Engine,
+) -> Result<String, String> {
+    let refuse = |why: String| Err(format!("column `{}`: {why}", target.name));
+    if to == Engine::SqlServer
+        && target.kind == TypeKind::Text
+        && in_code_page(target)
+        && !text.is_ascii()
+        && !(in_code_page(source)
+            && source.collation.is_some()
+            && source.collation == target.collation)
+    {
+        return refuse(format!(
+            "{} holds characters in a code page ({}): one it lacks would be stored as ?; \
+             copy into an nvarchar column",
+            target.data_type,
+            target
+                .collation
+                .as_deref()
+                .unwrap_or("the database's collation")
+        ));
+    }
+    // A single-precision float's shortest text (3.4028235e38 for the
+    // largest) reads past FLT_MAX as a double, which MySQL's FLOAT refuses:
+    // its exact value as a double reads back as the same float.
+    if matches!(to, Engine::MySql | Engine::MariaDb)
+        && target.kind == TypeKind::Float
+        && split_type(&target.data_type).0 == "float"
+        && let Ok(single) = text.trim().parse::<f32>()
+    {
+        return Ok(format!("{:e}", f64::from(single)));
+    }
+    match target.kind {
+        TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz => {
+            Ok(cut_fraction(&text, fraction_digits(to, &target.data_type)))
+        }
+        TypeKind::Boolean
+            if to == Engine::SqlServer
+                && !["0", "1", "t", "f", "true", "false"]
+                    .iter()
+                    .any(|spelling| text.trim().eq_ignore_ascii_case(spelling)) =>
+        {
+            refuse(format!(
+                "the value {text} is not 0 or 1: a SQL Server bit would store it as 1"
+            ))
+        }
+        TypeKind::Decimal if to == Engine::SqlServer => {
+            let (name, args, _) = split_type(&target.data_type);
+            let scale = match (name.as_str(), args.as_slice()) {
+                ("money" | "smallmoney", _) => 4,
+                (_, [_, scale]) => *scale as usize,
+                _ => 0,
+            };
+            let fraction = text.trim().split_once('.').map_or("", |(_, f)| f);
+            if fraction.chars().skip(scale).any(|digit| digit != '0') {
+                return refuse(format!(
+                    "the value {text} has more than {scale} digits after the point: SQL \
+                     Server would round it"
+                ));
+            }
+            Ok(text)
+        }
+        _ => Ok(text),
+    }
 }
 
 #[cfg(test)]
@@ -1441,21 +2121,6 @@ mod tests {
         );
     }
 
-    /// No copy reaches or leaves SQL Server before its mapping exists (K88's
-    /// part S5): never the MySQL mapping by default.
-    #[test]
-    fn sql_server_is_refused_both_ways_and_to_itself() {
-        use Engine::{MySql, Postgres, SqlServer};
-        for (from, to) in [
-            (Postgres, SqlServer),
-            (SqlServer, MySql),
-            (SqlServer, SqlServer),
-        ] {
-            let refused = map(from, to, "int", TypeKind::Integer).unwrap_err();
-            assert!(refused.contains("SQL Server is still to come"), "{refused}");
-        }
-    }
-
     /// Nor Oracle before its mapping exists (K89's part O5).
     #[test]
     fn oracle_is_refused_both_ways_and_to_itself() {
@@ -1468,11 +2133,11 @@ mod tests {
 
     #[test]
     fn the_same_engine_keeps_the_type() {
-        // SQL Server's and Oracle's copies are refused until parts S5 and O5
-        // (the tests above).
-        for engine in Engine::ALL.into_iter().filter(|engine| {
-            !matches!(engine, Engine::SqlServer | Engine::Oracle) && engine.is_sql()
-        }) {
+        // Oracle's copies are refused until part O5 (the test above).
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|engine| *engine != Engine::Oracle && engine.is_sql())
+        {
             assert_eq!(
                 map(engine, engine, "text[]", TypeKind::Array),
                 Ok("text[]".into())
@@ -1736,6 +2401,7 @@ mod tests {
                         first_row: Some("(4001, 'x')".into()),
                     },
                     not_copied: vec!["index orders_total".into()],
+                    converted: vec!["`at` datetime2(7) → timestamp(6): cut".into()],
                 },
                 TableOutcome {
                     source: TableRef::new("shop", "lines"),
@@ -1745,6 +2411,7 @@ mod tests {
                     elapsed: Duration::ZERO,
                     status: TableStatus::NotStarted,
                     not_copied: Vec::new(),
+                    converted: Vec::new(),
                 },
             ],
         };
@@ -1754,8 +2421,558 @@ mod tests {
             report.text(),
             "shop.orders → copy.orders: failed: duplicate key. 5000 rows read, 4000 written in \
              2.0 s, 2000 rows/s.\n  First row of the failing batch: (4001, 'x')\n  Not copied: \
-             index orders_total.\nshop.lines → copy.lines: not started. 0 rows read, 0 written \
-             in 0.0 s."
+             index orders_total.\n  Converted: `at` datetime2(7) → timestamp(6): cut.\n\
+             shop.lines → copy.lines: not started. 0 rows read, 0 written in 0.0 s."
+        );
+    }
+
+    /// D-172: every SQL Server type, to PostgreSQL, MySQL and MariaDB; a
+    /// 7-digit fraction of a second cut to 6 and said; `tinyint` (0 to 255)
+    /// unsigned on MySQL.
+    #[test]
+    fn sql_server_types_map_to_postgres_mysql_and_mariadb() {
+        use Engine::{MariaDb, MySql, Postgres, SqlServer};
+        // (SQL Server, PostgreSQL, MySQL and MariaDB, a note expected)
+        let cases: [(&str, TypeKind, &str, &str, bool); 37] = [
+            (
+                "tinyint",
+                TypeKind::Integer,
+                "smallint",
+                "tinyint unsigned",
+                false,
+            ),
+            ("smallint", TypeKind::Integer, "smallint", "smallint", false),
+            ("int", TypeKind::Integer, "integer", "int", false),
+            ("bigint", TypeKind::Integer, "bigint", "bigint", false),
+            ("bit", TypeKind::Boolean, "boolean", "tinyint(1)", false),
+            (
+                "decimal(38, 30)",
+                TypeKind::Decimal,
+                "numeric(38,30)",
+                "decimal(38,30)",
+                false,
+            ),
+            (
+                "numeric(10, 2)",
+                TypeKind::Decimal,
+                "numeric(10,2)",
+                "decimal(10,2)",
+                false,
+            ),
+            (
+                "money",
+                TypeKind::Decimal,
+                "numeric(19,4)",
+                "decimal(19,4)",
+                false,
+            ),
+            (
+                "smallmoney",
+                TypeKind::Decimal,
+                "numeric(10,4)",
+                "decimal(10,4)",
+                false,
+            ),
+            ("real", TypeKind::Float, "real", "float", false),
+            (
+                "float",
+                TypeKind::Float,
+                "double precision",
+                "double",
+                false,
+            ),
+            ("char(10)", TypeKind::Text, "char(10)", "char(10)", false),
+            (
+                "nchar(300)",
+                TypeKind::Text,
+                "char(300)",
+                "varchar(300)",
+                false,
+            ),
+            (
+                "varchar(8000)",
+                TypeKind::Text,
+                "varchar(8000)",
+                "varchar(8000)",
+                false,
+            ),
+            (
+                "nvarchar(4000)",
+                TypeKind::Text,
+                "varchar(4000)",
+                "varchar(4000)",
+                false,
+            ),
+            ("varchar(max)", TypeKind::Text, "text", "longtext", false),
+            ("nvarchar(max)", TypeKind::Text, "text", "longtext", false),
+            ("text", TypeKind::Text, "text", "longtext", false),
+            ("ntext", TypeKind::Text, "text", "longtext", false),
+            (
+                "sysname",
+                TypeKind::Text,
+                "varchar(128)",
+                "varchar(128)",
+                false,
+            ),
+            ("binary(16)", TypeKind::Binary, "bytea", "binary(16)", false),
+            (
+                "binary(300)",
+                TypeKind::Binary,
+                "bytea",
+                "varbinary(300)",
+                false,
+            ),
+            (
+                "varbinary(8000)",
+                TypeKind::Binary,
+                "bytea",
+                "varbinary(8000)",
+                false,
+            ),
+            (
+                "varbinary(max)",
+                TypeKind::Binary,
+                "bytea",
+                "longblob",
+                false,
+            ),
+            ("image", TypeKind::Binary, "bytea", "longblob", false),
+            ("rowversion", TypeKind::Binary, "bytea", "binary(8)", true),
+            ("date", TypeKind::Date, "date", "date", false),
+            ("time(3)", TypeKind::Time, "time(3)", "time(3)", false),
+            ("time(7)", TypeKind::Time, "time(6)", "time(6)", true),
+            (
+                "datetime",
+                TypeKind::DateTime,
+                "timestamp(3)",
+                "datetime(3)",
+                false,
+            ),
+            (
+                "datetime2(0)",
+                TypeKind::DateTime,
+                "timestamp(0)",
+                "datetime(0)",
+                false,
+            ),
+            (
+                "datetime2(7)",
+                TypeKind::DateTime,
+                "timestamp(6)",
+                "datetime(6)",
+                true,
+            ),
+            (
+                "smalldatetime",
+                TypeKind::DateTime,
+                "timestamp(0)",
+                "datetime(0)",
+                false,
+            ),
+            (
+                "datetimeoffset(3)",
+                TypeKind::DateTimeTz,
+                "timestamp(3) with time zone",
+                "datetime(3)",
+                true,
+            ),
+            (
+                "datetimeoffset(7)",
+                TypeKind::DateTimeTz,
+                "timestamp(6) with time zone",
+                "datetime(6)",
+                true,
+            ),
+            ("xml", TypeKind::Other, "xml", "longtext", false),
+            (
+                "hierarchyid",
+                TypeKind::Binary,
+                "varchar(4000)",
+                "varchar(4000)",
+                true,
+            ),
+        ];
+        for (data_type, kind, postgres, mysql, note) in cases {
+            for (to, expected) in [(Postgres, postgres), (MySql, mysql), (MariaDb, mysql)] {
+                let found = map_type(SqlServer, to, &column("c", data_type, kind))
+                    .unwrap_or_else(|why| panic!("{data_type} to {to:?}: {why}"));
+                assert_eq!(found.data_type, expected, "{data_type} to {to:?}");
+                // Only the MySQL side of xml says it becomes text.
+                let noted = note || (data_type == "xml" && to != Postgres);
+                assert_eq!(found.note.is_some(), noted, "{data_type} to {to:?}");
+            }
+        }
+        // The cut is said; a datetimeoffset says what becomes of its offset.
+        let at = column("at", "datetime2(7)", TypeKind::DateTime);
+        assert!(
+            map_type(SqlServer, Postgres, &at)
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("cut to 6")
+        );
+        let offset = column("at", "datetimeoffset(7)", TypeKind::DateTimeTz);
+        let note = map_type(SqlServer, MySql, &offset).unwrap().note.unwrap();
+        assert!(note.contains("UTC") && note.contains("cut to 6"), "{note}");
+        // A uniqueidentifier is MariaDB's uuid and MySQL's text.
+        let uuid = column("u", "uniqueidentifier", TypeKind::Uuid);
+        assert_eq!(
+            map_type(SqlServer, Postgres, &uuid).unwrap().data_type,
+            "uuid"
+        );
+        assert_eq!(
+            map_type(SqlServer, MariaDb, &uuid).unwrap().data_type,
+            "uuid"
+        );
+        assert_eq!(
+            map_type(SqlServer, MySql, &uuid).unwrap().data_type,
+            "char(36)"
+        );
+        // A long text key gets a length MySQL can key.
+        let mut key = column("k", "nvarchar(max)", TypeKind::Text);
+        key.primary_key_position = Some(1);
+        assert_eq!(
+            map_type(SqlServer, MySql, &key).unwrap().data_type,
+            "varchar(255)"
+        );
+        assert_eq!(
+            map_type(SqlServer, Postgres, &key).unwrap().data_type,
+            "text"
+        );
+    }
+
+    /// D-172: PostgreSQL's and MySQL's types to SQL Server: text as
+    /// nvarchar, JSON as nvarchar(max) with a note, MySQL's signed tinyint
+    /// as smallint.
+    #[test]
+    fn postgres_and_mysql_types_map_to_sql_server() {
+        use Engine::{MariaDb, MySql, Postgres, SqlServer};
+        let postgres: [(&str, TypeKind, &str); 27] = [
+            ("smallint", TypeKind::Integer, "smallint"),
+            ("integer", TypeKind::Integer, "int"),
+            ("bigint", TypeKind::Integer, "bigint"),
+            ("oid", TypeKind::Integer, "bigint"),
+            ("numeric(20,6)", TypeKind::Decimal, "decimal(20,6)"),
+            ("numeric(12)", TypeKind::Decimal, "decimal(12,0)"),
+            ("numeric", TypeKind::Decimal, "decimal(38,10)"),
+            ("money", TypeKind::Decimal, "decimal(19,2)"),
+            ("real", TypeKind::Float, "real"),
+            ("double precision", TypeKind::Float, "float"),
+            ("boolean", TypeKind::Boolean, "bit"),
+            ("character varying(50)", TypeKind::Text, "nvarchar(100)"),
+            ("character varying", TypeKind::Text, "nvarchar(max)"),
+            ("character varying(5000)", TypeKind::Text, "nvarchar(max)"),
+            ("character(5)", TypeKind::Text, "nchar(5)"),
+            ("text", TypeKind::Text, "nvarchar(max)"),
+            ("xml", TypeKind::Text, "xml"),
+            ("bytea", TypeKind::Binary, "varbinary(max)"),
+            ("date", TypeKind::Date, "date"),
+            ("time without time zone", TypeKind::Time, "time(6)"),
+            ("time(3) without time zone", TypeKind::Time, "time(3)"),
+            (
+                "timestamp without time zone",
+                TypeKind::DateTime,
+                "datetime2(6)",
+            ),
+            (
+                "timestamp(0) without time zone",
+                TypeKind::DateTime,
+                "datetime2(0)",
+            ),
+            (
+                "timestamp with time zone",
+                TypeKind::DateTimeTz,
+                "datetimeoffset(6)",
+            ),
+            ("uuid", TypeKind::Uuid, "uniqueidentifier"),
+            ("jsonb", TypeKind::Json, "nvarchar(max)"),
+            ("json", TypeKind::Json, "nvarchar(max)"),
+        ];
+        for (data_type, kind, expected) in postgres {
+            assert_eq!(
+                map(Postgres, SqlServer, data_type, kind),
+                Ok(expected.into()),
+                "{data_type}"
+            );
+        }
+        let mysql: [(&str, TypeKind, &str); 25] = [
+            ("tinyint", TypeKind::Integer, "smallint"),
+            ("tinyint unsigned", TypeKind::Integer, "tinyint"),
+            ("tinyint(1)", TypeKind::Boolean, "bit"),
+            ("smallint", TypeKind::Integer, "smallint"),
+            ("smallint unsigned", TypeKind::Integer, "int"),
+            ("mediumint", TypeKind::Integer, "int"),
+            ("int", TypeKind::Integer, "int"),
+            ("int unsigned", TypeKind::Integer, "bigint"),
+            ("bigint", TypeKind::Integer, "bigint"),
+            ("bigint unsigned", TypeKind::Integer, "decimal(20,0)"),
+            ("year", TypeKind::Integer, "smallint"),
+            ("decimal(38,10)", TypeKind::Decimal, "decimal(38,10)"),
+            ("float", TypeKind::Float, "real"),
+            ("double", TypeKind::Float, "float"),
+            ("char(3)", TypeKind::Text, "nchar(3)"),
+            ("varchar(190)", TypeKind::Text, "nvarchar(380)"),
+            ("mediumtext", TypeKind::Text, "nvarchar(max)"),
+            ("binary(16)", TypeKind::Binary, "binary(16)"),
+            ("varbinary(16)", TypeKind::Binary, "varbinary(16)"),
+            ("blob", TypeKind::Binary, "varbinary(max)"),
+            ("time(3)", TypeKind::Time, "time(3)"),
+            ("datetime(6)", TypeKind::DateTime, "datetime2(6)"),
+            ("datetime", TypeKind::DateTime, "datetime2(0)"),
+            ("timestamp", TypeKind::DateTime, "datetime2(0)"),
+            ("json", TypeKind::Json, "nvarchar(max)"),
+        ];
+        for (data_type, kind, expected) in mysql {
+            for from in [MySql, MariaDb] {
+                assert_eq!(
+                    map(from, SqlServer, data_type, kind),
+                    Ok(expected.into()),
+                    "{data_type}"
+                );
+            }
+        }
+        assert_eq!(
+            map(MariaDb, SqlServer, "uuid", TypeKind::Uuid),
+            Ok("uniqueidentifier".into())
+        );
+        let mut mood = column("mood", "mood", TypeKind::Enum);
+        mood.enum_values = vec!["sad".into(), "happy".into()];
+        assert_eq!(
+            map_type(Postgres, SqlServer, &mood).unwrap().data_type,
+            "nvarchar(5)"
+        );
+        // What changes is said: JSON as text, a bit's other values refused,
+        // a timestamp with zone at UTC, unbounded numeric's digits.
+        for (from, data_type, kind, words) in [
+            (Postgres, "jsonb", TypeKind::Json, "keys sorted"),
+            (MySql, "json", TypeKind::Json, "before 2025"),
+            (MySql, "tinyint(1)", TypeKind::Boolean, "0 and 1"),
+            (
+                Postgres,
+                "timestamp with time zone",
+                TypeKind::DateTimeTz,
+                "UTC",
+            ),
+            (Postgres, "numeric", TypeKind::Decimal, "10 after it"),
+            (MySql, "timestamp", TypeKind::DateTime, "wall-clock"),
+        ] {
+            let note = map_type(from, SqlServer, &column("c", data_type, kind))
+                .unwrap()
+                .note
+                .unwrap_or_default();
+            assert!(note.contains(words), "{data_type}: {note}");
+        }
+        // A long text key gets a length SQL Server can key.
+        let mut key = column("k", "text", TypeKind::Text);
+        key.primary_key_position = Some(1);
+        assert_eq!(
+            map_type(Postgres, SqlServer, &key).unwrap().data_type,
+            "nvarchar(450)"
+        );
+    }
+
+    /// D-172: between two SQL Server databases the type is kept, but a
+    /// sql_variant (refused), a row version (its bytes) and a type of the
+    /// database's own (it must exist there).
+    #[test]
+    fn sql_server_to_sql_server_keeps_the_type() {
+        use Engine::SqlServer;
+        for data_type in ["datetime2(7)", "hierarchyid", "geography", "xml", "money"] {
+            assert_eq!(
+                map(SqlServer, SqlServer, data_type, TypeKind::Binary),
+                Ok(data_type.into())
+            );
+        }
+        assert_eq!(
+            map(SqlServer, SqlServer, "rowversion", TypeKind::Binary),
+            Ok("binary(8)".into())
+        );
+        let email = map_type(
+            SqlServer,
+            SqlServer,
+            &column("e", "[shop].[email]", TypeKind::Text),
+        );
+        assert!(
+            email
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("must exist on the target")
+        );
+        let variant = map(SqlServer, SqlServer, "sql_variant", TypeKind::Other).unwrap_err();
+        assert!(variant.contains("keeps its own type"), "{variant}");
+    }
+
+    /// D-172: what has no faithful counterpart is refused in words, with
+    /// the column named.
+    #[test]
+    fn what_sql_server_cannot_take_or_give_is_refused() {
+        use Engine::{MySql, Postgres, SqlServer};
+        for (from, to, data_type, kind) in [
+            (SqlServer, Postgres, "sql_variant", TypeKind::Other),
+            (SqlServer, MySql, "geometry", TypeKind::Binary),
+            (SqlServer, Postgres, "geography", TypeKind::Binary),
+            (SqlServer, MySql, "decimal(38, 35)", TypeKind::Decimal),
+            (SqlServer, Postgres, "[shop].[price]", TypeKind::Decimal),
+            (Postgres, SqlServer, "numeric(40,2)", TypeKind::Decimal),
+            (Postgres, SqlServer, "bit(4)", TypeKind::Bit),
+            (Postgres, SqlServer, "interval", TypeKind::Interval),
+            (Postgres, SqlServer, "time with time zone", TypeKind::Time),
+            (Postgres, SqlServer, "text[]", TypeKind::Array),
+            (Postgres, SqlServer, "inet", TypeKind::Other),
+            (MySql, SqlServer, "bit(4)", TypeKind::Bit),
+            (MySql, SqlServer, "point", TypeKind::Other),
+            (MySql, SqlServer, "decimal(65,30)", TypeKind::Decimal),
+        ] {
+            let refused = map(from, to, data_type, kind).unwrap_err();
+            assert!(refused.contains("`c "), "{data_type}: {refused}");
+        }
+        // SQLite on the other side waits for SQLite's own mapping (D-102).
+        let sqlite = map(SqlServer, Engine::Sqlite, "int", TypeKind::Integer).unwrap_err();
+        assert!(sqlite.contains("still to come"), "{sqlite}");
+    }
+
+    /// A row version is skipped like a computed column, and says why.
+    #[test]
+    fn a_row_version_is_not_copied_by_default() {
+        let mut version = column("v", "rowversion", TypeKind::Binary);
+        version.generation = Some(ColumnGeneration::RowVersion);
+        let mapping = ColumnMapping::new(Engine::SqlServer, Engine::Postgres, &version);
+        assert!(mapping.skip);
+        assert!(mapping.note.unwrap().contains("sets it at every write"));
+    }
+
+    #[test]
+    fn a_fraction_of_a_second_is_cut_not_rounded() {
+        assert_eq!(cut_fraction("23:59:59.9999999", 6), "23:59:59.999999");
+        assert_eq!(
+            cut_fraction("2024-02-29 23:59:59.9999999", 0),
+            "2024-02-29 23:59:59"
+        );
+        assert_eq!(
+            cut_fraction("0001-01-01 00:00:00.1234567 +14:00", 3),
+            "0001-01-01 00:00:00.123 +14:00"
+        );
+        assert_eq!(cut_fraction("12:00:00.5", 6), "12:00:00.5");
+        assert_eq!(cut_fraction("2024-02-29", 0), "2024-02-29");
+        assert_eq!(
+            fraction_digits(Engine::Postgres, "timestamp without time zone"),
+            6
+        );
+        assert_eq!(fraction_digits(Engine::MySql, "datetime"), 0);
+        assert_eq!(fraction_digits(Engine::SqlServer, "datetime"), 3);
+        assert_eq!(fraction_digits(Engine::SqlServer, "datetime2(4)"), 4);
+    }
+
+    /// What SQL Server would change without a word is refused instead.
+    #[test]
+    fn a_value_sql_server_would_change_is_refused() {
+        let source = column("s", "text", TypeKind::Text);
+        let fit = |data_type: &str, kind: TypeKind, text: &str| {
+            fitted(
+                text.into(),
+                &source,
+                &column("c", data_type, kind),
+                Engine::SqlServer,
+            )
+        };
+        assert_eq!(fit("bit", TypeKind::Boolean, "1"), Ok("1".into()));
+        assert_eq!(fit("bit", TypeKind::Boolean, "false"), Ok("false".into()));
+        assert!(
+            fit("bit", TypeKind::Boolean, "2")
+                .unwrap_err()
+                .contains("not 0 or 1")
+        );
+        assert_eq!(
+            fit("decimal(10, 2)", TypeKind::Decimal, "1.2300"),
+            Ok("1.2300".into())
+        );
+        assert!(fit("decimal(10, 2)", TypeKind::Decimal, "1.239").is_err());
+        assert!(fit("decimal(38, 10)", TypeKind::Decimal, "0.12345678901").is_err());
+        assert_eq!(
+            fit("money", TypeKind::Decimal, "-0.0001"),
+            Ok("-0.0001".into())
+        );
+        assert_eq!(
+            fit(
+                "datetime2(3)",
+                TypeKind::DateTime,
+                "2024-01-01 00:00:00.9999"
+            ),
+            Ok("2024-01-01 00:00:00.999".into())
+        );
+        // Another target keeps its own rules.
+        assert_eq!(
+            fitted(
+                "2".into(),
+                &source,
+                &column("c", "tinyint(1)", TypeKind::Boolean),
+                Engine::MySql
+            ),
+            Ok("2".into())
+        );
+        // A code page: what is not ASCII is refused, unless it comes from a
+        // column of the same collation; a UTF-8 collation takes it all.
+        let mut latin = column("c", "varchar(10)", TypeKind::Text);
+        latin.collation = Some("SQL_Latin1_General_CP1_CI_AS".into());
+        let into_latin = |source: &ColumnInfo, text: &str| {
+            fitted(text.into(), source, &latin, Engine::SqlServer)
+        };
+        assert_eq!(into_latin(&source, "plain"), Ok("plain".into()));
+        assert!(
+            into_latin(&source, "café")
+                .unwrap_err()
+                .contains("stored as ?")
+        );
+        assert_eq!(into_latin(&latin, "café"), Ok("café".into()));
+        let mut utf8 = latin.clone();
+        utf8.collation = Some("Latin1_General_100_CI_AS_SC_UTF8".into());
+        assert_eq!(
+            fitted("😀".into(), &source, &utf8, Engine::SqlServer),
+            Ok("😀".into())
+        );
+        let nvarchar = column("c", "nvarchar(10)", TypeKind::Text);
+        assert_eq!(
+            fitted("😀".into(), &source, &nvarchar, Engine::SqlServer),
+            Ok("😀".into())
+        );
+    }
+
+    /// Into a table that was there, what changes is read from its columns.
+    #[test]
+    fn an_append_says_what_its_columns_change() {
+        use Engine::{Postgres, SqlServer};
+        let at = |data_type: &str| column("at", data_type, TypeKind::DateTime);
+        assert_eq!(
+            appended_change(
+                SqlServer,
+                Postgres,
+                &at("datetime2(7)"),
+                &at("timestamp(0)")
+            ),
+            Some("fractions of a second cut to 0 digits".into())
+        );
+        assert_eq!(
+            appended_change(Postgres, SqlServer, &at("timestamp"), &at("datetime")),
+            Some("SQL Server's datetime rounds to 1/300 of a second".into())
+        );
+        assert_eq!(
+            appended_change(SqlServer, SqlServer, &at("datetime"), &at("datetime")),
+            None
+        );
+        assert_eq!(
+            appended_change(
+                Postgres,
+                SqlServer,
+                &at("timestamp(3)"),
+                &at("datetime2(7)")
+            ),
+            None
+        );
+        // Between PostgreSQL and MySQL nothing changes here.
+        assert_eq!(
+            appended_change(Postgres, Engine::MySql, &at("timestamp"), &at("datetime")),
+            None
         );
     }
 }

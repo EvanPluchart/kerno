@@ -498,15 +498,18 @@ pub fn tool_entries(
     maintenance: &[Maintenance],
 ) -> ToolGroups {
     use ToolEntry::*;
-    let Some(family) = kerno_core::tools::ClientFamily::of(engine) else {
+    let family = kerno_core::tools::ClientFamily::of(engine);
+    // SQL Server has no client tools in Kerno yet (S5), but its tables are
+    // copied and its schemas compared (D-172).
+    if family.is_none() && engine != kerno_core::Engine::SqlServer {
         return Vec::new();
-    };
+    }
     // Every tool reads or writes inside the database: none on one this
     // account may not open (K62).
     if node.is_some_and(Node::is_closed) {
         return Vec::new();
     }
-    let has_schemas = family == kerno_core::tools::ClientFamily::Postgres;
+    let has_schemas = family == Some(kerno_core::tools::ClientFamily::Postgres);
     let object = match node.map(|node| &node.kind) {
         None => None,
         Some(NodeKind::Object(
@@ -543,10 +546,18 @@ pub fn tool_entries(
     let mut groups = vec![
         client_tools
             .into_iter()
-            .filter(|(_, applies)| *applies)
+            .filter(|(entry, applies)| {
+                *applies && (family.is_some() || matches!(entry, CopyTables | CompareSchemas))
+            })
             .map(|(entry, _)| (entry, None))
             .collect(),
     ];
+    if family.is_none() {
+        // ponytail: SQL Server's other tools (sqlcmd, BACPAC, its
+        // dashboards here) come with S5's clients.
+        groups.retain(|group: &Vec<_>| !group.is_empty());
+        return groups;
+    }
     if object.is_some() {
         // The tools the dialect offers for the node, in DBeaver's order.
         let order: &[Maintenance] = if has_schemas {

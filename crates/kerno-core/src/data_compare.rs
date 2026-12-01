@@ -219,6 +219,24 @@ fn computed(column: &ColumnInfo) -> bool {
     )
 }
 
+/// Why a column is left out of the compare whatever the other side holds
+/// (D-172): a row version, which each database numbers its own (compared,
+/// it would always differ), and SQL Server's `sql_variant`, whose values
+/// keep their own type, which a literal would change (D-170: what
+/// `Dialect::opaque_values` says for SQL Server, the one engine with it).
+fn left_out(column: &ColumnInfo) -> Option<&'static str> {
+    if column.generation == Some(ColumnGeneration::RowVersion) {
+        Some("a row version: each database numbers its own, so it would always differ")
+    } else if column.data_type.trim().eq_ignore_ascii_case("sql_variant") {
+        Some(
+            "a sql_variant: each value keeps its own type, which a script written as text \
+             would change",
+        )
+    } else {
+        None
+    }
+}
+
 /// A column both tables have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shared {
@@ -258,12 +276,17 @@ impl Shape {
             .iter()
             .filter_map(|column| {
                 let other = find(target, &column.name)?;
-                let refused = Mode::common(column.kind, other.kind).is_none().then(|| {
-                    format!(
-                        "its type is {} in the source and {} in the target",
-                        column.data_type, other.data_type
-                    )
-                });
+                let refused = left_out(column)
+                    .or_else(|| left_out(&other))
+                    .map(String::from)
+                    .or_else(|| {
+                        Mode::common(column.kind, other.kind).is_none().then(|| {
+                            format!(
+                                "its type is {} in the source and {} in the target",
+                                column.data_type, other.data_type
+                            )
+                        })
+                    });
                 let unwritten = computed(&other)
                     .then(|| "the target's server computes it: compared, never written".into());
                 Some(Shared {
@@ -387,6 +410,9 @@ impl Plan {
                     .ok_or_else(|| format!("The {which} table has no column “{name}”."))
             };
             let (s, t) = (side(source, "source")?, side(target, "target")?);
+            if let Some(why) = left_out(&s).or_else(|| left_out(&t)) {
+                return Err(format!("The column “{name}” is not compared: {why}."));
+            }
             let Some(mode) = Mode::common(s.kind, t.kind) else {
                 return Err(format!(
                     "The column “{name}” is {} in the source and {} in the target: they cannot \
@@ -465,7 +491,10 @@ pub fn settings(engine: Engine) -> &'static [&'static str] {
             "SET SESSION TRANSACTION READ ONLY",
             "SET time_zone = '+00:00'",
         ],
-        None => &[],
+        // SQL Server has no read-only session (D-154): the compare runs its
+        // own SELECTs only. Its driver reads values from their binary form,
+        // which no session setting changes (dates, times, floats).
+        Some(Family::SqlServer) | None => &[],
     }
 }
 
@@ -476,15 +505,27 @@ pub fn settings(engine: Engine) -> &'static [&'static str] {
 /// `_bin` collation would ignore trailing spaces). NULL last.
 fn order_term(dialect: &dyn Dialect, col: &Col, info: &ColumnInfo) -> String {
     let name = dialect.quote_ident(&col.name);
-    let mysql = Family::of(dialect.engine()) == Some(Family::MySql);
+    let family = Family::of(dialect.engine());
+    let mysql = family == Some(Family::MySql);
+    let sql_server = family == Some(Family::SqlServer);
     let term = match col.mode {
         Mode::Number | Mode::Boolean | Mode::Bytes => name.clone(),
         _ if mysql => format!("CAST(CONVERT({name} USING utf8mb4) AS BINARY)"),
+        // SQL Server (D-172): the text its driver gives (style 121 for a
+        // date or time) in UTF-8, as bytes; a binary order compares no
+        // case, accent or trailing space away.
+        _ if sql_server => format!(
+            "CAST(CAST(CONVERT(nvarchar(max), {name}, 121) COLLATE Latin1_General_100_BIN2_UTF8 \
+             AS varchar(max)) AS varbinary(max))"
+        ),
         _ => format!("CAST({name} AS text) COLLATE \"C\""),
     };
-    // PostgreSQL puts NULL last in an ascending order; MySQL first.
+    // PostgreSQL puts NULL last in an ascending order; MySQL and SQL Server
+    // first.
     if mysql && info.nullable {
         format!("{name} IS NULL, {term}")
+    } else if sql_server && info.nullable {
+        format!("CASE WHEN {name} IS NULL THEN 1 ELSE 0 END, {term}")
     } else {
         term
     }
@@ -513,7 +554,8 @@ pub fn select_sql(plan: &Plan, side: usize, dialect: &dyn Dialect) -> String {
             {
                 format!("({name} + 0e0)")
             } else {
-                name
+                // SQL Server's money read exactly (D-157).
+                dialect.select_column(info(col)).unwrap_or(name)
             }
         })
         .collect();
@@ -1061,7 +1103,12 @@ fn twins_sql(
     let names: Vec<String> = plan
         .key
         .iter()
-        .map(|col| dialect.quote_ident(&col.name))
+        .map(|col| {
+            let info = if other == 0 { &col.source } else { &col.target };
+            dialect
+                .select_column(info)
+                .unwrap_or_else(|| dialect.quote_ident(&col.name))
+        })
         .collect();
     rows.iter()
         .map(|(n, key)| {
@@ -1448,16 +1495,29 @@ pub fn script(
     let first = plan.key.len();
     // New rows carry the key even when the server makes it (an identity it
     // always makes takes OVERRIDING SYSTEM VALUE), so that they match.
-    let overriding = !mysql
-        && plan
-            .key
-            .iter()
-            .any(|col| col.target.generation == Some(ColumnGeneration::IdentityAlways));
+    // SQL Server takes them under `IDENTITY_INSERT` instead (D-172).
+    let identity_key = plan
+        .key
+        .iter()
+        .any(|col| col.target.generation == Some(ColumnGeneration::IdentityAlways));
+    let sql_server = Family::of(dialect.engine()) == Some(Family::SqlServer);
+    let identity_insert = sql_server && identity_key;
+    let overriding = !mysql && !sql_server && identity_key;
+    let identity_insert_sql = |on: bool| {
+        format!(
+            "SET IDENTITY_INSERT {} {};",
+            dialect.table_name(&plan.target),
+            if on { "ON" } else { "OFF" }
+        )
+    };
     if !inserts.is_empty() {
         out.push(commented(&format!(
             "Rows only in the source, inserted: {}",
             inserts.iter().filter(|row| !row.held).count()
         )));
+        if identity_insert {
+            out.push(identity_insert_sql(true));
+        }
         held_notes(&mut out, plan, outcome, &inserts, 0);
         let rows: Vec<usize> = inserts
             .iter()
@@ -1518,6 +1578,9 @@ pub fn script(
                 statement
             };
             out.push(ended(statement));
+        }
+        if identity_insert {
+            out.push(identity_insert_sql(false));
         }
         out.push(String::new());
     }
@@ -1687,6 +1750,42 @@ mod tests {
 
     /// A plan over `columns` of a table that both sides have as it is,
     /// keyed by the columns with a key position.
+    /// D-172: a row version and a sql_variant are listed, not compared,
+    /// and a request for them is refused in words.
+    #[test]
+    fn a_row_version_and_a_sql_variant_are_left_out_and_said() {
+        let mut version = info("rv", TypeKind::Binary, None);
+        version.generation = Some(ColumnGeneration::RowVersion);
+        let variant = ColumnInfo {
+            data_type: "sql_variant".into(),
+            ..info("v", TypeKind::Other, None)
+        };
+        let structure = table(vec![
+            info("id", TypeKind::Integer, Some(1)),
+            version,
+            variant,
+        ]);
+        let shape = Shape::of(&structure, &structure).unwrap();
+        let refused: Vec<&str> = shape
+            .shared
+            .iter()
+            .filter_map(|column| column.refused.as_deref())
+            .collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(refused[0].starts_with("a row version") && refused[1].starts_with("a sql_variant"));
+        let request = Request {
+            source: t(),
+            target: t(),
+            key: vec!["id".into()],
+            columns: vec!["v".into()],
+        };
+        assert!(
+            Plan::new(&request, &structure, &structure)
+                .unwrap_err()
+                .contains("is not compared: a sql_variant")
+        );
+    }
+
     fn plan_of(columns: Vec<ColumnInfo>) -> Plan {
         let structure = table(columns);
         let key = structure.row_identity().expect("a key");
@@ -2615,6 +2714,10 @@ mod tests {
             )
         );
         assert!(refusal(Engine::Sqlite, Engine::Sqlite).is_some());
+        // SQL Server with itself (D-172), not across.
+        assert_eq!(refusal(Engine::SqlServer, Engine::SqlServer), None);
+        assert!(refusal(Engine::SqlServer, Engine::Postgres).is_some());
+        assert!(settings(Engine::SqlServer).is_empty());
         assert!(settings(Engine::Postgres).contains(&"SET TIME ZONE 'UTC'"));
         // F4: exact floats on every PostgreSQL release, not from 12 only.
         assert!(settings(Engine::Postgres).contains(&"SET extra_float_digits TO 3"));

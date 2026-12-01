@@ -215,6 +215,12 @@ fn error_text(error: &Error) -> String {
     kerno_core::describe(error).to_string()
 }
 
+/// Whether the wizard shows a database and its schemas for `engine`: the
+/// engines whose tables a copy reaches through a session per database.
+fn has_schemas(engine: Engine) -> bool {
+    matches!(engine, Engine::Postgres | Engine::SqlServer)
+}
+
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_string()
 }
@@ -376,8 +382,8 @@ impl TransferDialog {
         let database = database.or(meta_database).unwrap_or_default();
         let (database, schema) = match engine {
             Engine::Postgres => (database, "public".to_string()),
-            // S5: SQL Server's tables are not copied yet (K88); `dbo` is
-            // the schema a database starts with.
+            // `dbo` is the schema a SQL Server database starts with; its
+            // other databases open a session of their own (D-157).
             Engine::SqlServer => (database, "dbo".to_string()),
             // O5: Oracle's tables are not copied yet (K89); a schema is a
             // user, the connected one's by default.
@@ -413,7 +419,8 @@ impl TransferDialog {
         let database = Some(value(&self.target_database, cx)).filter(|name| !name.is_empty());
         let schema = value(&self.target_schema, cx);
         match self.target_engine(cx) {
-            Some(Engine::Postgres) => (database, schema),
+            // A session per database there (D-157).
+            Some(Engine::Postgres | Engine::SqlServer) => (database, schema),
             // The schema is the database there.
             _ => (None, schema),
         }
@@ -1176,7 +1183,7 @@ impl TransferDialog {
                 h_flex()
                     .gap_3()
                     .items_start()
-                    .when(self.engine == Engine::Postgres, |this| {
+                    .when(has_schemas(self.engine), |this| {
                         this.child(
                             v_flex()
                                 .flex_1()
@@ -1261,7 +1268,7 @@ impl TransferDialog {
                             }))
                     }),
             );
-        let postgres = self.target_engine(cx) == Some(Engine::Postgres);
+        let postgres = self.target_engine(cx).is_some_and(has_schemas);
         let field = |label: &'static str, id: &'static str, input: &Entity<InputState>| {
             h_flex()
                 .gap_3()
