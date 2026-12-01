@@ -1011,7 +1011,12 @@ is off and the dialog says why (so does a connections file whose items are all h
 jump servers come as its jump hosts (through the system's OpenSSH). Under each connection the preview says what
 was left out and what to check ("To check: certificate pasted in DBeaver, not in a file: save it to a file and
 choose it on the SSL tab"), and the report after the import lists them again, connection by connection. A
-PostgreSQL connection shows the databases DBeaver showed (see the next section).
+PostgreSQL connection shows the databases DBeaver showed (see the next section). A SQL Server connection keeps
+its instance (`host\INSTANCE` or the driver's `instanceName`) and its TLS as DBeaver set Microsoft's driver:
+encrypted with the certificate checked is verify-full, with "Trust server certificate" require, and DBeaver's
+default (only the login encrypted) prefer, said; a Java trust store is left out, said (Kerno reads a PEM or DER
+file). A connection that logs in with Windows authentication, NTLM, Kerberos or Microsoft Entra ID (other than a
+token) is imported with a note: Kerno cannot log in that way, enter a SQL Server login.
 
 ## Which databases a PostgreSQL connection shows
 
