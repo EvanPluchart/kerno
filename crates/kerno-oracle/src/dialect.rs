@@ -1399,42 +1399,217 @@ impl OracleDialect {
     }
 }
 
-/// The statements that create a user who logs in, with `password`, and the
-/// grants given (`CREATE SESSION` and what the form ticked), for O4's form:
-/// `run` is sent, `shown` is what the preview, the history and the logs
-/// hold, the password masked (D-161). A password with `"` cannot be written
-/// in `IDENTIFIED BY "…"` and is refused.
-pub fn create_user_sql(name: &str, password: &str, grants: &[&str]) -> Result<CreateUser> {
-    let dialect = OracleDialect::default();
-    let user = dialect.quote_ident(dialect.checked("a user", name)?);
+/// What the form for a user who logs in asks (K89 O5c, D-178).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NewUser {
+    pub name: String,
+    pub password: String,
+    /// `DEFAULT TABLESPACE`; the database's default when `None`.
+    pub default_tablespace: Option<String>,
+    /// `TEMPORARY TABLESPACE`; the database's default when `None`.
+    pub temporary_tablespace: Option<String>,
+    /// `QUOTA … ON` the default tablespace: `UNLIMITED` or a size (`100M`).
+    pub quota: Option<String>,
+    /// System privileges and roles granted after `CREATE SESSION`.
+    pub grants: Vec<String>,
+    /// `ACCOUNT LOCK`.
+    pub locked: bool,
+    /// `PASSWORD EXPIRE`: the user changes it at first login.
+    pub expired: bool,
+}
+
+/// The password never appears in a `Debug` of the form's values.
+impl std::fmt::Debug for NewUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewUser")
+            .field("name", &self.name)
+            .field("password", &"***")
+            .field("default_tablespace", &self.default_tablespace)
+            .field("temporary_tablespace", &self.temporary_tablespace)
+            .field("quota", &self.quota)
+            .field("grants", &self.grants)
+            .field("locked", &self.locked)
+            .field("expired", &self.expired)
+            .finish()
+    }
+}
+
+/// What changes an existing user (`ALTER USER`), from its schema's menu.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct UserChange {
+    pub name: String,
+    /// A new password; unchanged when `None`.
+    pub password: Option<String>,
+    /// `ACCOUNT LOCK` (`Some(true)`) or `UNLOCK`; unchanged when `None`.
+    pub locked: Option<bool>,
+    /// `PASSWORD EXPIRE`.
+    pub expire: bool,
+    /// `QUOTA … ON tablespace`, both given or neither.
+    pub quota: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for UserChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserChange")
+            .field("name", &self.name)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("locked", &self.locked)
+            .field("expire", &self.expire)
+            .field("quota", &self.quota)
+            .finish()
+    }
+}
+
+/// What the preview shows in place of a password.
+pub const MASK: &str = "***";
+
+/// A password Oracle takes in `IDENTIFIED BY "…"`: not empty, no double
+/// quote (it would end the identifier), no NUL.
+fn checked_password(password: &str) -> Result<&str> {
     if password.is_empty() || password.contains(['"', '\0']) {
         return Err(Error::Config(
             "an Oracle password cannot be empty or hold a double quote".into(),
         ));
     }
-    for grant in grants {
-        let plain = grant
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c == ' ' || c == '_');
-        if !plain || grant.is_empty() {
-            return Err(Error::Config(format!(
-                "“{grant}” is not a privilege or role name"
-            )));
+    Ok(password)
+}
+
+/// `UNLIMITED`, or a whole number with an optional `K`, `M`, `G`, `T` or
+/// `P` (Oracle's size clause).
+fn checked_quota(quota: &str) -> Result<String> {
+    let quota = quota.trim().to_ascii_uppercase();
+    let digits = quota.trim_end_matches(['K', 'M', 'G', 'T', 'P']);
+    let unit = quota.len() - digits.len();
+    let size = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) && unit <= 1;
+    if quota == "UNLIMITED" || size {
+        return Ok(quota);
+    }
+    Err(Error::Config(format!(
+        "“{quota}” is not a quota: write UNLIMITED or a size such as 100M"
+    )))
+}
+
+/// A privilege or role name as the form gives it: capitals, spaces and `_`.
+fn checked_grant(grant: &str) -> Result<&str> {
+    let plain = grant
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c == ' ' || c == '_');
+    if !plain || grant.trim().is_empty() {
+        return Err(Error::Config(format!(
+            "“{grant}” is not a privilege or role name"
+        )));
+    }
+    Ok(grant)
+}
+
+/// The statements that create a user who logs in, with its password, its
+/// tablespaces and quota, its account state and the grants given
+/// (`CREATE SESSION` and what the form ticked): `run` is sent, `shown` is what
+/// the preview, the history and the logs hold, the password written `"***"`
+/// (D-161, D-178). A password with `"` cannot be written in `IDENTIFIED BY
+/// "…"` and is refused.
+pub fn create_user_sql(user: &NewUser) -> Result<CreateUser> {
+    let dialect = OracleDialect::default();
+    let name = dialect.quote_ident(dialect.checked("a user", user.name.trim())?);
+    let password = checked_password(&user.password)?;
+    let mut clauses = String::new();
+    let tablespace = |what: &str, value: &Option<String>| -> Result<Option<String>> {
+        match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(value) => Ok(Some(
+                dialect
+                    .quote_ident(dialect.checked(what, value)?)
+                    .to_string(),
+            )),
+            None => Ok(None),
+        }
+    };
+    let default = tablespace("a tablespace", &user.default_tablespace)?;
+    if let Some(default) = &default {
+        clauses.push_str(&format!(" DEFAULT TABLESPACE {default}"));
+    }
+    if let Some(temporary) = tablespace("a tablespace", &user.temporary_tablespace)? {
+        clauses.push_str(&format!(" TEMPORARY TABLESPACE {temporary}"));
+    }
+    match (
+        user.quota
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty()),
+        &default,
+    ) {
+        (Some(quota), Some(default)) => {
+            clauses.push_str(&format!(" QUOTA {} ON {default}", checked_quota(quota)?));
+        }
+        (Some(_), None) => {
+            return Err(Error::Config(
+                "a quota is given on a tablespace: choose the default tablespace".into(),
+            ));
+        }
+        (None, _) => {}
+    }
+    if user.expired {
+        clauses.push_str(" PASSWORD EXPIRE");
+    }
+    if user.locked {
+        clauses.push_str(" ACCOUNT LOCK");
+    }
+    let create =
+        |password: &str| format!("CREATE USER {name} IDENTIFIED BY \"{password}\"{clauses}");
+    let mut privileges = vec!["CREATE SESSION".to_string()];
+    for grant in &user.grants {
+        let grant = checked_grant(grant.trim())?.to_string();
+        if !privileges.contains(&grant) {
+            privileges.push(grant);
         }
     }
-    let create = |password: &str| format!("CREATE USER {user} IDENTIFIED BY \"{password}\"");
-    let mut rest: Vec<String> = vec![format!("GRANT CREATE SESSION TO {user}")];
-    rest.extend(
-        grants
-            .iter()
-            .map(|grant| format!("GRANT {grant} TO {user}")),
-    );
-    let mut run = vec![create(password)];
-    run.extend(rest.iter().cloned());
-    let mut shown = vec![create("********")];
-    shown.extend(rest);
-    Ok(CreateUser { run, shown })
+    let grant = format!("GRANT {} TO {name}", privileges.join(", "));
+    Ok(CreateUser {
+        run: vec![create(password), grant.clone()],
+        shown: vec![create(MASK), grant],
+    })
 }
+
+/// The statement that changes a user from its schema's menu: a new password,
+/// the account locked or unlocked, the password expired, a quota on a
+/// tablespace. `None` when nothing is asked.
+pub fn alter_user_sql(change: &UserChange) -> Result<Option<CreateUser>> {
+    let dialect = OracleDialect::default();
+    let name = dialect.quote_ident(dialect.checked("a user", change.name.trim())?);
+    let password = change
+        .password
+        .as_deref()
+        .map(checked_password)
+        .transpose()?;
+    let mut clauses = String::new();
+    if let Some((tablespace, quota)) = &change.quota {
+        let tablespace = dialect.quote_ident(dialect.checked("a tablespace", tablespace.trim())?);
+        clauses.push_str(&format!(" QUOTA {} ON {tablespace}", checked_quota(quota)?));
+    }
+    if change.expire {
+        clauses.push_str(" PASSWORD EXPIRE");
+    }
+    match change.locked {
+        Some(true) => clauses.push_str(" ACCOUNT LOCK"),
+        Some(false) => clauses.push_str(" ACCOUNT UNLOCK"),
+        None => {}
+    }
+    if password.is_none() && clauses.is_empty() {
+        return Ok(None);
+    }
+    let alter = |password: Option<&str>| match password {
+        Some(password) => format!("ALTER USER {name} IDENTIFIED BY \"{password}\"{clauses}"),
+        None => format!("ALTER USER {name}{}", clauses),
+    };
+    Ok(Some(CreateUser {
+        run: vec![alter(password)],
+        shown: vec![alter(password.map(|_| MASK))],
+    }))
+}
+
+/// The tablespaces a user can be given, with whether each is temporary
+/// (`USER_TABLESPACES`: all of them for an administrator).
+pub const TABLESPACES_SQL: &str =
+    "SELECT tablespace_name, contents FROM user_tablespaces ORDER BY tablespace_name";
 
 /// The statement that compiles again an object of `schema` the catalog
 /// lists as invalid (`SchemaObjects::invalid`): `ALTER … COMPILE`, a
@@ -1460,13 +1635,22 @@ pub fn compile_sql(schema: &str, object: &kerno_core::schema::InvalidObject) -> 
     ))
 }
 
-/// What [`create_user_sql`] writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What [`create_user_sql`] and [`alter_user_sql`] write.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreateUser {
     /// The statements sent to the server, the password in the first.
     pub run: Vec<String>,
     /// The same, the password masked: what anything else may keep.
     pub shown: Vec<String>,
+}
+
+/// A `Debug` shows what is shown, never what is sent (D-178).
+impl std::fmt::Debug for CreateUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateUser")
+            .field("shown", &self.shown)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -1817,18 +2001,117 @@ mod tests {
         }
     }
 
+    /// D-161, D-178: what is sent holds the password, what is shown (and
+    /// any `Debug`) holds `"***"`; every clause of the form is written, and
+    /// what Oracle cannot take is refused before anything runs.
     #[test]
     fn a_user_s_password_is_never_in_what_is_shown() {
-        let made = create_user_sql("kerno_test_u", "s3cret!", &["CREATE TABLE"]).unwrap();
+        let user = NewUser {
+            name: "kerno_test_u".into(),
+            password: "s3cret!".into(),
+            default_tablespace: Some("USERS".into()),
+            temporary_tablespace: Some("TEMP".into()),
+            quota: Some("100m".into()),
+            grants: vec!["CREATE TABLE".into(), "CREATE SESSION".into()],
+            locked: true,
+            expired: true,
+        };
+        let made = create_user_sql(&user).unwrap();
+        let clauses = " DEFAULT TABLESPACE USERS TEMPORARY TABLESPACE TEMP QUOTA 100M ON USERS \
+                       PASSWORD EXPIRE ACCOUNT LOCK";
         assert_eq!(
             made.run[0],
-            "CREATE USER \"kerno_test_u\" IDENTIFIED BY \"s3cret!\""
+            format!("CREATE USER \"kerno_test_u\" IDENTIFIED BY \"s3cret!\"{clauses}")
         );
-        assert!(made.shown.iter().all(|sql| !sql.contains("s3cret")));
-        assert_eq!(made.shown[1], "GRANT CREATE SESSION TO \"kerno_test_u\"");
-        assert_eq!(made.shown[2], "GRANT CREATE TABLE TO \"kerno_test_u\"");
-        assert!(create_user_sql("u", "a\"b", &[]).is_err());
-        assert!(create_user_sql("u", "p", &["DBA; DROP"]).is_err());
+        assert_eq!(
+            made.shown[0],
+            format!("CREATE USER \"kerno_test_u\" IDENTIFIED BY \"***\"{clauses}")
+        );
+        assert_eq!(
+            made.shown[1],
+            "GRANT CREATE SESSION, CREATE TABLE TO \"kerno_test_u\""
+        );
+        assert_eq!(made.run[1], made.shown[1]);
+        for text in [
+            format!("{made:?}"),
+            format!("{user:?}"),
+            made.shown.join("\n"),
+        ] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+        let plain = NewUser {
+            name: "APP".into(),
+            password: "p".into(),
+            ..NewUser::default()
+        };
+        assert_eq!(
+            create_user_sql(&plain).unwrap().shown,
+            [
+                "CREATE USER APP IDENTIFIED BY \"***\"",
+                "GRANT CREATE SESSION TO APP"
+            ]
+        );
+        for bad in [
+            NewUser {
+                password: "a\"b".into(),
+                ..plain.clone()
+            },
+            NewUser {
+                password: String::new(),
+                ..plain.clone()
+            },
+            NewUser {
+                grants: vec!["DBA; DROP".into()],
+                ..plain.clone()
+            },
+            NewUser {
+                quota: Some("lots".into()),
+                default_tablespace: Some("USERS".into()),
+                ..plain.clone()
+            },
+            NewUser {
+                quota: Some("10M".into()),
+                ..plain.clone()
+            },
+            NewUser {
+                default_tablespace: Some("A\"B".into()),
+                ..plain.clone()
+            },
+        ] {
+            assert!(create_user_sql(&bad).is_err(), "{bad:?}");
+        }
+        // ALTER USER: the password masked the same way; nothing asked, none.
+        let change = UserChange {
+            name: "APP".into(),
+            password: Some("n3w!".into()),
+            locked: Some(false),
+            expire: false,
+            quota: Some(("USERS".into(), "unlimited".into())),
+        };
+        let altered = alter_user_sql(&change).unwrap().unwrap();
+        assert_eq!(
+            altered.run,
+            ["ALTER USER APP IDENTIFIED BY \"n3w!\" QUOTA UNLIMITED ON USERS ACCOUNT UNLOCK"]
+        );
+        assert_eq!(
+            altered.shown,
+            ["ALTER USER APP IDENTIFIED BY \"***\" QUOTA UNLIMITED ON USERS ACCOUNT UNLOCK"]
+        );
+        assert!(!format!("{change:?}{altered:?}").contains("n3w"));
+        let lock = UserChange {
+            name: "APP".into(),
+            locked: Some(true),
+            ..UserChange::default()
+        };
+        assert_eq!(
+            alter_user_sql(&lock).unwrap().unwrap().run,
+            ["ALTER USER APP ACCOUNT LOCK"]
+        );
+        let nothing = UserChange {
+            name: "APP".into(),
+            ..UserChange::default()
+        };
+        assert_eq!(alter_user_sql(&nothing).unwrap(), None);
         assert_eq!(
             OracleDialect::default().create_schema_sql("APP").unwrap(),
             "CREATE USER APP NO AUTHENTICATION"

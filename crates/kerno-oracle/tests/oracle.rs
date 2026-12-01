@@ -15,6 +15,8 @@ mod common;
 mod compare;
 #[path = "oracle/edits.rs"]
 mod edits;
+#[path = "oracle/users.rs"]
+mod users;
 
 use std::time::{Duration, Instant};
 

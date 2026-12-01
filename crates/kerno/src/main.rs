@@ -41,6 +41,7 @@ mod menu_palette;
 mod multi_run;
 mod navigator;
 mod open_url;
+mod oracle_user;
 mod portability;
 mod query;
 mod quick_open;

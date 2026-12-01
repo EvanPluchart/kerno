@@ -1261,7 +1261,12 @@ async fn tables_are_created_altered_renamed_and_dropped() {
     assert_eq!(session.schema().as_deref(), Some("KERNO_TEST"));
     // A schema nobody logs in as, and a user who does.
     run_all(&[dialect.create_schema_sql("KERNO_TEST_SCHEMA").unwrap()]);
-    let user = kerno_oracle::create_user_sql("KERNO_TEST_LOGIN", "kerno_test_pw", &[]).unwrap();
+    let user = kerno_oracle::create_user_sql(&kerno_oracle::NewUser {
+        name: "KERNO_TEST_LOGIN".into(),
+        password: "kerno_test_pw".into(),
+        ..Default::default()
+    })
+    .unwrap();
     run_all(&user.run);
     let login = open_as("kerno_test_login").await;
     assert_eq!(login.schemas().await.unwrap()[0].name, "KERNO_TEST_LOGIN");

@@ -1342,3 +1342,191 @@ fn a_tnsnames_alias_fills_the_fields_and_a_refused_one_says_why(cx: &mut TestApp
         )
     );
 }
+
+/// Drops the scratch user `name` (its sessions killed first), when the test
+/// ends and before it starts.
+fn dropped_user(name: &str) -> SystemScratch {
+    let drop = format!(
+        "BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session \
+         WHERE username = UPPER('{name}')) LOOP EXECUTE IMMEDIATE \
+         'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial || ''' IMMEDIATE'; \
+         END LOOP; EXECUTE IMMEDIATE 'DROP USER {name} CASCADE'; END;"
+    );
+    SystemScratch::new(&[&drop], &[])
+}
+
+/// Whether `user` logs in with `password` through Kerno's own driver: `Ok`
+/// with what it could do, else the server's words.
+fn logs_in(user: &str, password: &str, sql: &str) -> Result<String, String> {
+    use kerno_core::Driver as _;
+    let (user, password, sql) = (user.to_string(), password.to_string(), sql.to_string());
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let params = kerno_core::config::ConnectParams {
+                user,
+                password: Some(Secret::new(password)),
+                ..testing::params(ORA)
+            };
+            let session = kerno_oracle::OracleDriver
+                .connect(&params)
+                .await
+                .map_err(|error| error.to_string())?;
+            let done = kerno_core::exec::collect(session.clone(), sql).await;
+            session.close().await;
+            done.map(|_| "ok".to_string())
+                .map_err(|error| error.to_string())
+        })
+    })
+    .join()
+    .expect("the login ran")
+}
+
+/// D-178, the form for a user who logs in: from the database's menu, on a
+/// production connection as SYSTEM; the password typed twice (a difference
+/// said), the default tablespace from the server's list, a quota, a
+/// privilege ticked, then the preview and the confirmation (asked twice on
+/// production) write `IDENTIFIED BY "***"`, and nothing painted, no history
+/// entry and no notification holds the password; the user then logs in and
+/// creates a table in its quota. From its schema's menu, "Change user…"
+/// locks the account (the login refused, ORA-28000), then gives a new
+/// password and unlocks it (the new one logs in, the old one no more).
+/// PostgreSQL's menu has no such entry. Mutations: the preview built from
+/// `run` instead of `shown` (the password painted), `execute_all` running
+/// the shown statements (the login refused: the password is `***`).
+#[gpui_kit::test]
+fn the_user_form_makes_a_user_who_logs_in_and_never_shows_its_password(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_FORM";
+    const PASSWORD: &str = "Kerno_form_pw_7";
+    const NEW: &str = "Kerno_new_pw_8";
+    let _user = dropped_user(USER);
+    let (mut config, secrets) = as_admin("system", None);
+    config.environment = "production".into();
+    let app = connected_with(cx, config, secrets);
+    let db = testing::ORACLE_SERVICE;
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "SHOP")
+    });
+    assert_eq!(app.why_not(cx, Action::CreateUser, &[db]), None);
+    app.act(cx, Action::CreateUser, &[db]);
+    app.wait_until(cx, "the form", |app, cx| app.has(cx, "user-form"));
+    app.wait_until(cx, "the tablespaces", |app, cx| !app.has(cx, "user-status"));
+    for (field, text) in [
+        ("user-name", USER),
+        ("user-password", PASSWORD),
+        ("user-password-again", "not the same"),
+    ] {
+        app.click(cx, field);
+        app.type_text(cx, text);
+    }
+    assert!(paints(&app, cx, "The two passwords differ."));
+    app.click(cx, "user-password-again");
+    app.press(cx, &["secondary-a", "backspace"]);
+    app.type_text(cx, PASSWORD);
+    app.click(cx, "user-default-tablespace");
+    app.click_label(cx, "USERS");
+    app.click(cx, "user-quota");
+    app.type_text(cx, "10M");
+    app.click(cx, "user-grant-CREATE TABLE");
+    let shown = "CREATE USER KERNO_TEST_FORM IDENTIFIED BY \"***\" DEFAULT TABLESPACE USERS \
+                 QUOTA 10M ON USERS";
+    assert!(paints(&app, cx, shown), "{}", app.situation(cx));
+    assert!(paints(
+        &app,
+        cx,
+        "GRANT CREATE SESSION, CREATE TABLE TO KERNO_TEST_FORM"
+    ));
+    assert!(!paints(&app, cx, PASSWORD));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, shown));
+    assert!(!paints(&app, cx, PASSWORD));
+    // Production asks twice; nothing is sent before the second yes.
+    app.click(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-production"));
+    assert_eq!(
+        as_system(&format!(
+            "SELECT COUNT(*) FROM dba_users WHERE username = '{USER}'"
+        ))
+        .unwrap(),
+        "0"
+    );
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the user", |_, _| {
+        as_system(&format!(
+            "SELECT COUNT(*) FROM dba_sys_privs WHERE grantee = '{USER}'"
+        ))
+        .is_ok_and(|count| count == "2")
+    });
+    let idle = |app: &Fixture, cx: &mut TestAppContext| {
+        !cx.update(|cx| app.workspace.read(cx).navigator(cx).read(cx).writing())
+    };
+    app.wait_until(cx, "the end of the write", idle);
+    assert_eq!(
+        logs_in(USER, PASSWORD, "CREATE TABLE kerno_test_form_t (id NUMBER)"),
+        Ok("ok".to_string())
+    );
+    assert!(!paints(&app, cx, PASSWORD));
+    assert!(
+        app.storage
+            .history(None, "", 1000)
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.sql.contains(PASSWORD)),
+        "a password in the history"
+    );
+
+    // Its schema's menu changes it: locked, then a new password, unlocked.
+    let schema = [db, USER];
+    app.wait_until(cx, "its schema", |app, cx| {
+        cx.update(|cx| {
+            app.workspace
+                .read(cx)
+                .navigator(cx)
+                .read(cx)
+                .row_of(&schema, cx)
+                .is_some()
+        })
+    });
+    assert_eq!(app.why_not(cx, Action::AlterUser, &schema), None);
+    app.act(cx, Action::AlterUser, &schema);
+    app.wait_until(cx, "the lock form", |app, cx| app.has(cx, "user-form"));
+    assert!(paints(&app, cx, "Nothing to change yet."));
+    app.click_label(cx, "Locked");
+    assert!(paints(&app, cx, "ALTER USER KERNO_TEST_FORM ACCOUNT LOCK"));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the lock", |_, _| {
+        logs_in(USER, PASSWORD, "SELECT 1 FROM dual").is_err_and(|e| e.contains("locked"))
+    });
+    app.wait_until(cx, "the end of the lock", idle);
+
+    app.act(cx, Action::AlterUser, &schema);
+    app.wait_until(cx, "the password form", |app, cx| app.has(cx, "user-form"));
+    for field in ["user-password", "user-password-again"] {
+        app.click(cx, field);
+        app.type_text(cx, NEW);
+    }
+    app.click_label(cx, "Unlocked");
+    let changed = "ALTER USER KERNO_TEST_FORM IDENTIFIED BY \"***\" ACCOUNT UNLOCK";
+    assert!(paints(&app, cx, changed));
+    assert!(!paints(&app, cx, NEW));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, changed) && !paints(&app, cx, NEW));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the new password", |_, _| {
+        logs_in(USER, NEW, "SELECT 1 FROM dual").is_ok()
+    });
+    assert!(logs_in(USER, PASSWORD, "SELECT 1 FROM dual").is_err());
+    assert!(!paints(&app, cx, NEW));
+}
