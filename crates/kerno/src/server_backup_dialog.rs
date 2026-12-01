@@ -149,10 +149,14 @@ pub fn open(
                     .filter(|name| !name.is_empty());
                 if config.engine != Engine::SqlServer {
                     Err("The server's own backup is SQL Server's.".to_string())
-                } else if mode == ServerMode::Restore && config.read_only {
+                } else if config.read_only {
                     Err(format!(
-                        "“{}” is a read-only connection: a restore writes a database.",
-                        config.name
+                        "“{}” is a read-only connection: {}.",
+                        config.name,
+                        match mode {
+                            ServerMode::Backup => "the server's backup writes a file on its disk",
+                            ServerMode::Restore => "a restore writes a database",
+                        }
                     ))
                 } else {
                     database
@@ -354,7 +358,9 @@ impl ServerBackupDialog {
                         database: database.clone(),
                         path,
                         set: Some(set.position),
-                        moves: plan.moves(set, &database),
+                        moves: plan
+                            .moves(set, &database)
+                            .map_err(|error| error.to_string())?,
                         ..self.restore.clone()
                     },
                     set.position,
@@ -414,8 +420,14 @@ impl ServerBackupDialog {
             ServerMode::Backup => (
                 format!("Back up {} on the server", self.database),
                 format!(
-                    "The server writes the file on its own disk ({}), with its own account.{}",
+                    "The server writes the file on its own disk ({}), with its own account.{}{}",
                     self.host,
+                    if self.backup.copy_only {
+                        ""
+                    } else {
+                        " Not copy only: it becomes the base of the server's next differential \
+                         backups, which then need it."
+                    },
                     if self.backup.replace_sets {
                         " The backups the file already holds are replaced."
                     } else {
@@ -424,7 +436,8 @@ impl ServerBackupDialog {
                 ),
                 "Back up",
                 self.backup.replace_sets,
-                self.backup.replace_sets,
+                // Copy only and added: no chain changed, nothing replaced.
+                !self.backup.copy_only || self.backup.replace_sets,
             ),
             ServerMode::Restore => {
                 let database = Self::text(&self.target, cx);
@@ -838,7 +851,7 @@ impl ServerBackupDialog {
         let database = Self::text(&self.target, cx);
         let moves = plan
             .set(self.restore.set)
-            .map(|set| plan.moves(set, &database))
+            .and_then(|set| plan.moves(set, &database).ok())
             .unwrap_or_default();
         let moved = if moves.is_empty() {
             "Its files go back where the backup's database had them.".to_string()

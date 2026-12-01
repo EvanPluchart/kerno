@@ -792,12 +792,33 @@ impl RestorePlan {
     /// database (its files go back where they were), else every file to the
     /// server's default folders under the new name, so the source's files
     /// are never touched.
-    pub fn moves(&self, set: &BackupSet, database: &str) -> Vec<FileMove> {
+    pub fn moves(&self, set: &BackupSet, database: &str) -> Result<Vec<FileMove>> {
         if set.database.eq_ignore_ascii_case(database) {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        // The new files are named after the database: a name that would put
+        // them elsewhere than the server's folders is refused.
+        if database.starts_with('.')
+            || database
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+        {
+            return Err(Error::Config(format!(
+                "“{database}” cannot name the restored database's files (a “/”, “\\”, “:”, a \
+                 leading “.” or a control character would place them outside the server's \
+                 folders): choose another name"
+            )));
+        }
+        if self.data_folder.trim().is_empty() || self.log_folder.trim().is_empty() {
+            return Err(Error::Config(
+                "the server did not say where its data and log files go \
+                 (InstanceDefaultDataPath): Kerno cannot place a new database's files"
+                    .into(),
+            ));
         }
         let mut data = 0;
-        self.files
+        let moves = self
+            .files
             .iter()
             .map(|file| {
                 let folder = if file.log {
@@ -816,8 +837,43 @@ impl RestorePlan {
                     to: moved_path(folder, database, &file.physical, index, file.log),
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        for (file, moved) in self.files.iter().zip(&moves) {
+            let folder = if file.log {
+                &self.log_folder
+            } else {
+                &self.data_folder
+            };
+            if !under(folder, &moved.to) {
+                return Err(Error::Config(format!(
+                    "{} would not be in the server's folder {folder}: choose another name",
+                    moved.to
+                )));
+            }
+        }
+        Ok(moves)
     }
+}
+
+/// Whether `path` lies in `folder` on the server: its separators either
+/// way, without case on a Windows path (a drive letter or a backslash).
+fn under(folder: &str, path: &str) -> bool {
+    let windows = |text: &str| text.contains('\\') || text.as_bytes().get(1) == Some(&b':');
+    let plain = |text: &str| {
+        let text = text.replace('\\', "/");
+        if windows(folder) || windows(path) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let (folder, path) = (plain(folder), plain(path));
+    let folder = folder.trim_end_matches('/');
+    !folder.is_empty()
+        && path
+            .strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// The rows of `sql` by column name.
@@ -1840,5 +1896,92 @@ mod tests {
             let error = extra_args(refused, family).unwrap_err().to_string();
             assert!(error.contains("is not allowed here"), "{refused}: {error}");
         }
+    }
+
+    /// A server backup that is copy only and adds its set changes no
+    /// backup chain and destroys nothing: it reads. Without copy only it
+    /// resets the differential base, and replacing the file's sets destroys
+    /// backups: both write (review of K88 S5b).
+    #[test]
+    fn a_server_backup_writes_unless_it_is_copy_only_and_adds() {
+        let writes = |copy_only, replace_sets| {
+            super::super::TaskSettings::ServerBackup(ServerBackupOptions {
+                database: "shop".into(),
+                path: "/b/shop.bak".into(),
+                copy_only,
+                replace_sets,
+                ..ServerBackupOptions::default()
+            })
+            .writes()
+        };
+        assert!(!writes(true, false));
+        assert!(writes(false, false));
+        assert!(writes(true, true));
+        assert!(writes(false, true));
+        let default = ServerBackupOptions::default();
+        assert!(default.copy_only && !default.replace_sets);
+    }
+
+    fn plan(data: &str, log: &str) -> (RestorePlan, BackupSet) {
+        let set = BackupSet {
+            position: 1,
+            database: "src".into(),
+            finished: String::new(),
+            full: true,
+        };
+        let plan = RestorePlan {
+            sets: vec![set.clone()],
+            files: vec![
+                BackupFile {
+                    logical: "src".into(),
+                    physical: "/x/src.mdf".into(),
+                    log: false,
+                },
+                BackupFile {
+                    logical: "src_log".into(),
+                    physical: "/x/src_log.ldf".into(),
+                    log: true,
+                },
+            ],
+            data_folder: data.into(),
+            log_folder: log.into(),
+            exists: false,
+        };
+        (plan, set)
+    }
+
+    /// The files of a restore under a new name stay in the folders the
+    /// server reported: a name that would leave them is refused, and every
+    /// path is checked under its folder, on Linux and Windows servers
+    /// (review of K88 S5b).
+    #[test]
+    fn a_restore_s_files_stay_in_the_server_s_folders() {
+        let (linux, set) = plan("/var/opt/mssql/data/", "/var/opt/mssql/log");
+        let moves = linux.moves(&set, "copy").unwrap();
+        assert_eq!(
+            moves.iter().map(|m| m.to.as_str()).collect::<Vec<_>>(),
+            [
+                "/var/opt/mssql/data/copy.mdf",
+                "/var/opt/mssql/log/copy_log.ldf"
+            ]
+        );
+        assert!(linux.moves(&set, "SRC").unwrap().is_empty(), "its own name");
+        for name in ["../x", "a/b", "a\\b", "c:x", "x\ny", "..", ".x"] {
+            let refused = linux.moves(&set, name).unwrap_err().to_string();
+            assert!(refused.contains("cannot name"), "{name:?}: {refused}");
+        }
+        let (windows, set) = plan("D:\\Data\\", "d:\\LOG");
+        let moves = windows.moves(&set, "copy").unwrap();
+        assert_eq!(moves[0].to, "D:\\Data\\copy.mdf");
+        assert_eq!(moves[1].to, "d:\\LOG\\copy_log.ldf");
+        let (unknown, set) = plan("", "");
+        assert!(unknown.moves(&set, "copy").is_err());
+        assert!(under("/var/opt/mssql/data", "/var/opt/mssql/data/x.mdf"));
+        assert!(!under(
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/database/x.mdf"
+        ));
+        assert!(under("D:\\Data", "d:\\data\\x.mdf"));
+        assert!(!under("D:\\Data", "D:\\Data\\..\\x.mdf"));
     }
 }

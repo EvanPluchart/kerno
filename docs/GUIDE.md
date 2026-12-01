@@ -306,10 +306,14 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   server's disk, by the account the SQL Server service runs as**, not on this computer: the dialog says so first,
   and takes a path as the server names it (it starts in the server's default backup folder). Backup options:
   **Copy only** (on: the server's own backup plan is left as it was), compression, checksum, and **Replace the
-  backups the file already holds** (off: the new one is added after them; on, the confirmation asks twice). The
+  backups the file already holds** (off: the new one is added after them). A backup copy only and added runs as
+  any backup does; without copy only, or replacing the file's backups, it is a write: asked twice on production,
+  and every server backup is refused on a read-only connection (it writes a file on the server). The
   restore reads the file first ("Read the file": its backup sets, the newest full one chosen, and its files), and
   restores into a new database (its files made under the new name in the server's default folders) or, ticked,
-  over an existing one (`REPLACE`, everything it holds is lost: asked twice). The statement is shown, then asked;
+  over an existing one (`REPLACE`, everything it holds is lost: asked twice). A database name with `/`, `\`, `:`,
+  a leading `.` or a control character is refused: its files are named after it, and each must stay in the
+  server's own folders. The statement is shown, then asked;
   it runs in `master` on a session of Kerno's own, the percent done read from another, and Cancel stops it (a
   restore cancelled leaves the database "restoring": restore it again or drop it). A database in use cannot be
   restored over: close Kerno's tabs on it and end the other sessions first.
@@ -1975,9 +1979,10 @@ kerno tasks export --connection "Local PostgreSQL" --with-connections > kerno-ta
 `kerno task run` streams the tool's output and ends with its exit status (a SQL Server backup or restore on the
 server: its statement, then its percent done). A backup runs on any connection,
 production included, and never replaces a file unless `--overwrite` is given (a folder never: change the name).
-A SQL Server backup that replaces the backups its file holds (`replace_sets`) needs `--overwrite`.
-A restore (SQL Server's on the server too), a script, or a MySQL folder backup that blocks writes ("lock all
-tables") needs `--write`, and is
+A SQL Server backup on the server that is not copy only (it resets the server's differential base) or replaces
+the backups its file holds (`replace_sets`) is a write, and is refused on a read-only connection even copy only.
+A restore (SQL Server's on the server too), such a backup, a script, or a MySQL folder backup that blocks writes
+("lock all tables") needs `--write`, and is
 refused on a read-only connection and wherever the connection's environment asks before statements run
 (production does): run those in Kerno, which shows them and asks. No flag lifts that. Before a write runs,
 standard error says the database it changes and the file it reads. `--leave-out-missing` sets

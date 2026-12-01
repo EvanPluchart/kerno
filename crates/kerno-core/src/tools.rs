@@ -3951,10 +3951,14 @@ impl TaskSettings {
 
     /// Whether a run writes to the database: it is confirmed each time.
     pub fn writes(&self) -> bool {
-        matches!(
-            self,
-            Self::Restore(_) | Self::ExecuteScript(_) | Self::ServerRestore(_)
-        )
+        match self {
+            Self::Restore(_) | Self::ExecuteScript(_) | Self::ServerRestore(_) => true,
+            // Copy only and added to the file: no backup chain changed,
+            // nothing destroyed. Else it resets the differential base, or
+            // replaces the file's backups (D-176).
+            Self::ServerBackup(options) => !options.copy_only || options.replace_sets,
+            Self::Backup(_) | Self::GlobalBackup(_) => false,
+        }
     }
 
     /// The files the task reads or writes, each with what it is, the empty

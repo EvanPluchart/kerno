@@ -347,7 +347,7 @@ async fn the_server_s_own_backup_and_restore() {
         assert!(!plan.exists);
         let set = plan.set(None).unwrap().clone();
         assert_eq!((set.position, set.database.as_str()), (2, SOURCE_DB));
-        let moves = plan.moves(&set, COPY_DB);
+        let moves = plan.moves(&set, COPY_DB).unwrap();
         assert_eq!(moves.len(), 2, "{plan:?}");
         assert!(moves.iter().all(|m| m.to.contains(COPY_DB)), "{moves:?}");
         let restore = ServerRestoreOptions {

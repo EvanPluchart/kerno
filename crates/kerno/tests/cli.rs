@@ -2428,25 +2428,39 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
             );
         }
         if engine == Engine::SqlServer {
-            // D-176: a server backup that replaces the sets its file holds
-            // needs --overwrite, as a file a backup replaces; the server's
-            // own restore needs --write. Both refused before connecting.
-            let task = &mut json["tasks"][0];
-            task["name"] = "Back up shop over".into();
-            task["settings"]["settings"]["replace_sets"] = true.into();
-            json["tasks"] = Value::Array(vec![task.clone(), json["tasks"][1].clone()]);
+            // D-176: a server backup that is not copy only, or that replaces
+            // the sets its file holds, writes: --write, as the server's own
+            // restore. All refused before connecting; the path is one the
+            // server cannot open, should a refusal ever be missed.
+            let backup = json["tasks"][0].clone();
+            let mut tasks = Vec::new();
+            for (name, copy_only, replace_sets) in [
+                ("Back up shop over", true, true),
+                ("Back up shop, the chain's base", false, false),
+            ] {
+                let mut task = backup.clone();
+                task["name"] = name.into();
+                let settings = &mut task["settings"]["settings"];
+                settings["path"] = "/kerno_test_missing/shop.bak".into();
+                settings["copy_only"] = copy_only.into();
+                settings["replace_sets"] = replace_sets.into();
+                tasks.push(task);
+            }
+            tasks.push(json["tasks"][1].clone());
+            json["tasks"] = Value::Array(tasks);
             std::fs::write(&path, json.to_string()).unwrap();
             home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
-            let refused = home.run(&["task", "run", "Back up shop over"]);
-            assert!(
-                refused.code != 0 && refused.stderr.contains("add --overwrite"),
-                "{refused:?}"
-            );
-            let refused = home.run(&["task", "run", "Restore shop on the server"]);
-            assert!(
-                refused.code != 0 && refused.stderr.contains("add --write"),
-                "{refused:?}"
-            );
+            for name in [
+                "Back up shop over",
+                "Back up shop, the chain's base",
+                "Restore shop on the server",
+            ] {
+                let refused = home.run(&["task", "run", name]);
+                assert!(
+                    refused.code != 0 && refused.stderr.contains("add --write"),
+                    "{name}: {refused:?}"
+                );
+            }
         }
     }
 }

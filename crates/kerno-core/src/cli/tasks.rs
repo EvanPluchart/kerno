@@ -389,17 +389,15 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
     if writes && let Some(refusal) = kerno.write_refusal(&target) {
         return Err(refusal.into());
     }
-    // A server backup that replaces the sets its file holds is a file
-    // replaced, as a file backup's (D-176).
+    // The server's own backup writes a file on the server: never on a
+    // read-only connection, even copy only (D-176). One that is not copy only
+    // or replaces sets is a write, gated above.
     if let TaskSettings::ServerBackup(options) = &settings
-        && options.replace_sets
-        && !args.overwrite
-        && !args.dry_run
+        && target.saved.config.read_only
     {
         return Err(Failure::Failed(format!(
-            "The task “{}” replaces the backups {} holds on the server's disk: add --overwrite \
-             to run it.",
-            task.name, options.path
+            "The task “{}” writes {} on the server's disk, and “{}” is a read-only connection.",
+            task.name, options.path, target.saved.config.name
         )));
     }
     let secrets = kerno.secrets(&mut target, password(args.password_stdin)?)?;
@@ -556,7 +554,7 @@ impl Job<'_> {
                     )));
                 }
                 let mut options = options.clone();
-                options.moves = plan.moves(&set, &options.database);
+                options.moves = plan.moves(&set, &options.database).map_err(failed)?;
                 say(&format!(
                     "restores set {} of {} (from “{}”) on the server's own disk into “{}” of \
                      “{name}”{}",
