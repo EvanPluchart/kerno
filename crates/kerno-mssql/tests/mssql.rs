@@ -673,9 +673,27 @@ async fn the_server_counts_the_statements_of_a_text_and_runs_none() {
         "SELECT 1 -- DELETE FROM #k88_one",
         "IF 1 = 1 SELECT 1 ELSE DELETE FROM #k88_one",
         "EXEC sp_who",
+        // A module and its body are one statement: the server lists the
+        // body's statements after it, without their text (D-174; they made
+        // a careful connection refuse the schema compare's CREATE VIEW).
+        "CREATE VIEW dbo.kerno_test_one_v AS SELECT 1 AS a",
+        "CREATE VIEW dbo.kerno_test_one_v AS SELECT 1 AS a;",
+        "CREATE PROCEDURE dbo.kerno_test_one_p AS BEGIN SELECT 1; DELETE FROM #k88_one; END",
+        "CREATE FUNCTION dbo.kerno_test_one_f() RETURNS int AS BEGIN RETURN 1; END",
     ] {
         assert!(session.one_statement(sql).await.unwrap(), "{sql}");
     }
+    let created = exec::collect(
+        session.clone(),
+        "SELECT COUNT(*) FROM sys.objects WHERE name LIKE 'kerno_test_one_%'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.results.last().unwrap().rows()[0][0].as_deref(),
+        Some("0"),
+        "nothing was created"
+    );
     for sql in [
         "SELECT 1 DELETE FROM #k88_one",
         "SELECT 1; DELETE FROM #k88_one",
