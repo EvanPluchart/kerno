@@ -1,11 +1,13 @@
-//! Redis and Valkey in the app, as a preview that browses (K90, part R2,
-//! D-164): the key browser of the sidebar ([`tree`]) and a tab per key
-//! ([`key_tab`]). Nothing here writes: every command leaves through
-//! [`Reader`], which sends only what the server's own command table counts
-//! as a read on a read-only connection, whatever the connection's switch
-//! says, and Kerno's fixed reads of the server ([`allowed_admin`]).
+//! Redis and Valkey in the app (K90): the key browser of the sidebar
+//! ([`tree`], part R2, D-164), a tab per key ([`key_tab`]) and the command
+//! console ([`console`], part R3, D-171). Nothing here writes: every command
+//! leaves through [`Reader`] (or the [`ConsoleDoor`] it opens), which sends
+//! only what the server's own command table counts as a read on a read-only
+//! connection, whatever the connection's switch says, and Kerno's fixed
+//! reads of the server ([`allowed_admin`]).
 
 pub mod browse;
+pub mod console;
 mod filter_dialog;
 pub mod key_tab;
 pub mod tree;
@@ -13,17 +15,31 @@ pub mod tree;
 use std::future::Future;
 use std::sync::Arc;
 
-use kerno_core::keyvalue::{AdminRead, CommandClass, KeyValue, RespValue, ScanPage};
+use kerno_core::keyvalue::{
+    AdminRead, CommandClass, CommandDocs, Console, KeyValue, RespValue, ScanPage, StopOutcome,
+};
 use kerno_core::{Error, Result, Session};
 
 /// How many keys a `SCAN` page asks for, and how many items a page of a
 /// key's values holds.
 pub const PAGE: u32 = 1000;
 
-/// What the preview says where a user would look for a way to write or
-/// to type a command.
-pub const BROWSE_ONLY: &str = "This preview of Redis only reads: editing keys and the command \
-                               console come in a later version of Kerno.";
+/// What Kerno says where a user would look for a way to write: true of
+/// this version, no promise of the next.
+pub const BROWSE_ONLY: &str = "This version of Kerno only reads on Redis and Valkey: it has no \
+                               way to edit keys or to send a command that writes.";
+
+/// What the console's door does with a command before anything is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// A read, or a command about the connection: sent as it is.
+    Runs,
+    /// Sent once the user said yes to this reason (a read-only script, a
+    /// read the server counts as dangerous).
+    Asks(String),
+    /// Never sent on a read-only connection, for this reason.
+    Refused(String),
+}
 
 /// The only fixed administrative reads the preview sends: the keyspace's
 /// counts and the number of databases (`CONFIG GET databases`, which a user
@@ -76,6 +92,87 @@ impl Reader {
             }
             CommandClass::Refused(why) | CommandClass::Dangerous(why) => Err(Error::ReadOnly(why)),
             CommandClass::Write => Err(Error::ReadOnly(BROWSE_ONLY.into())),
+        }
+    }
+
+    /// What the console's door does with `args`: the same read-only rule
+    /// as every other command of the app, said before anything is sent.
+    pub fn gate(&self, args: &[Vec<u8>]) -> Gate {
+        match Self::kv(&self.session) {
+            Ok(kv) => gate(kv, args),
+            Err(error) => Gate::Refused(error.to_string()),
+        }
+    }
+
+    /// Whether `args` is refused on every connection, read-write too
+    /// (`AUTH`, `SELECT`, `MONITOR`): its refusal is not about this version
+    /// reading only.
+    pub fn refused_everywhere(&self, args: &[Vec<u8>]) -> bool {
+        Self::kv(&self.session).is_ok_and(|kv| {
+            matches!(
+                kv.commands().classify(args, false),
+                CommandClass::Refused(_)
+            )
+        })
+    }
+
+    /// Whether `other` reads through the same session (a reconnect makes
+    /// a new one).
+    pub fn same_session(&self, other: &Reader) -> bool {
+        Arc::ptr_eq(&self.session, &other.session)
+    }
+
+    /// Tells this reader's session from another one alive at the same time:
+    /// what a cache of the session's reads is keyed by.
+    pub fn session_key(&self) -> usize {
+        Arc::as_ptr(&self.session).cast::<()>() as usize
+    }
+
+    /// The top-level command names of the server's table, in upper case,
+    /// for completion when the server documents none.
+    pub fn command_names(&self) -> Vec<String> {
+        let Ok(kv) = Self::kv(&self.session) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = (kv.commands().commands())
+            .filter(|info| !info.name.contains('|'))
+            .map(|info| info.name.to_ascii_uppercase())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Whether argument `at` (1 for the first after the name) of the
+    /// command `args` names is a key, by the server's legacy key positions:
+    /// where completion offers key names.
+    pub fn is_key_at(&self, args: &[Vec<u8>], at: usize) -> bool {
+        let Ok(kv) = Self::kv(&self.session) else {
+            return false;
+        };
+        let Some((first, last, step)) = kv.commands().lookup(args).map(|info| info.keys) else {
+            return false;
+        };
+        let at = at as i64;
+        first > 0 && step > 0 && at >= first && (last < 0 || at <= last) && (at - first) % step == 0
+    }
+
+    /// The server's documentation of its commands (`COMMAND DOCS`, a
+    /// command about the connection), read in database `db`.
+    pub fn docs(&self, db: u32) -> impl Future<Output = Result<CommandDocs>> + Send + 'static {
+        let run = self.run(db, vec![b"COMMAND".to_vec(), b"DOCS".to_vec()]);
+        async move { Ok(CommandDocs::from_reply(&run.await?)) }
+    }
+
+    /// A console on database `db`, with its own connection: every command
+    /// it sends goes through the same check as this reader's.
+    pub fn open_console(
+        &self,
+        db: u32,
+    ) -> impl Future<Output = Result<ConsoleDoor>> + Send + 'static {
+        let session = self.session.clone();
+        async move {
+            let console = Self::kv(&session)?.console(db).await?;
+            Ok(ConsoleDoor { session, console })
         }
     }
 
@@ -164,6 +261,77 @@ impl Reader {
     }
 }
 
+/// What the door does with `args` on `kv`'s table: read-only, whatever the
+/// connection's switch says.
+fn gate(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Gate {
+    match kv.commands().classify(args, true) {
+        CommandClass::Read | CommandClass::ConnectionLocal => Gate::Runs,
+        CommandClass::Dangerous(why) => Gate::Asks(why),
+        CommandClass::Refused(why) => Gate::Refused(why),
+        CommandClass::Write => Gate::Refused(BROWSE_ONLY.into()),
+    }
+}
+
+/// A console's own connection, behind the door: each command checked as
+/// the reader checks, before any byte is sent, and recorded for the tests.
+#[derive(Clone)]
+pub struct ConsoleDoor {
+    session: Arc<dyn Session>,
+    console: Arc<dyn Console>,
+}
+
+impl std::fmt::Debug for ConsoleDoor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleDoor").finish_non_exhaustive()
+    }
+}
+
+impl ConsoleDoor {
+    /// The database it is in.
+    pub fn database(&self) -> u32 {
+        self.console.database()
+    }
+
+    /// Runs `args` once the door let them through: a command it refuses is
+    /// never sent ([`Error::ReadOnly`]), one it asks about only when
+    /// `confirmed` ([`Error::Asks`]).
+    pub fn run(
+        &self,
+        args: Vec<Vec<u8>>,
+        confirmed: bool,
+    ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let (session, console) = (self.session.clone(), self.console.clone());
+        async move {
+            let kv = Reader::kv(&session)?;
+            let server = kv.server_kind().label().to_string();
+            match gate(kv, &args) {
+                Gate::Runs => record::sent(&server, &args),
+                Gate::Asks(_) if confirmed => record::confirmed(&server, &args),
+                Gate::Asks(why) => return Err(Error::Asks(why)),
+                Gate::Refused(why) => return Err(Error::ReadOnly(why)),
+            }
+            console.run(&args, confirmed).await
+        }
+    }
+
+    /// Whether a command is in flight: what the Stop button follows.
+    pub fn is_running(&self) -> bool {
+        self.console.is_running()
+    }
+
+    /// Stops what runs, from the console's side connection, and says how.
+    pub fn stop(&self) -> impl Future<Output = StopOutcome> + Send + 'static {
+        let console = self.console.clone();
+        async move { console.stop().await }
+    }
+
+    /// Closes its connections.
+    pub fn close(&self) -> impl Future<Output = ()> + Send + 'static {
+        let console = self.console.clone();
+        async move { console.close().await }
+    }
+}
+
 /// `text` as a `SCAN MATCH` pattern that finds exactly that text: the glob
 /// characters `* ? [ ] \` escaped. A key name typed in the filter is a
 /// name, not a pattern, unless the user asks for one.
@@ -189,6 +357,9 @@ pub mod record {
     pub enum Sent {
         /// A command, to the server named so (`Valkey`, `Redis`).
         Command(String, Vec<Vec<u8>>),
+        /// A command the server's table makes ask, sent once the user said
+        /// yes (a console's `EVAL_RO`, `KEYS`).
+        Confirmed(String, Vec<Vec<u8>>),
         Admin(String, AdminRead),
     }
 
@@ -200,6 +371,15 @@ pub mod record {
         SENT.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Sent::Command(server.to_string(), args.to_vec()));
+        #[cfg(not(test))]
+        let _ = (server, args);
+    }
+
+    pub(super) fn confirmed(server: &str, args: &[Vec<u8>]) {
+        #[cfg(test)]
+        SENT.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Sent::Confirmed(server.to_string(), args.to_vec()));
         #[cfg(not(test))]
         let _ = (server, args);
     }
@@ -236,8 +416,9 @@ mod tests {
     }
 
     /// The one door (K90 review): no file of the app but this one reaches a
-    /// session's key-value side, so every command leaves through
-    /// [`Reader`]. Tests may (they set up and check the servers).
+    /// session's key-value side or a console of it, so every command leaves
+    /// through [`Reader`] or its [`ConsoleDoor`] (widened in R3, D-171).
+    /// Tests may (they set up and check the servers).
     #[test]
     fn only_the_reader_reaches_the_key_value_side() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -261,7 +442,20 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&file).unwrap();
-            if text.contains("key_value()") || text.contains("KeyValue") {
+            // The core's console, named or imported (`use …keyvalue::{…,
+            // Console}` across lines), or a console opened past the reader.
+            let imports_console = text.split("use kerno_core::keyvalue").skip(1).any(|rest| {
+                rest.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == "Console")
+            });
+            let console = imports_console
+                || text.contains("dyn Console")
+                || text.contains("keyvalue::Console")
+                || text.contains(".console(");
+            if text.contains("key_value()") || text.contains("KeyValue") || console {
                 reached.push(file.display().to_string());
             }
         }

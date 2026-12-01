@@ -1,0 +1,2151 @@
+//! A Redis or Valkey command console in a tab (M13 sketch B, part R3,
+//! D-171): one command per line, split as `redis-cli` splits it, sent as
+//! arguments on the console's own connection to one database; each reply a
+//! tree. Every command goes through the door ([`super::ConsoleDoor`]) on a
+//! read-only connection: what writes is refused in the classifier's words
+//! before any byte is sent, a read-only script and `KEYS` ask first, and
+//! `KEYS` is refused where the environment asks twice (production).
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::TestTextExt as _;
+use gpui_kit::base::input::{self, RangeDecorationStyle};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{
+    CompletionProvider, Editor, EditorState, InputEvent, Rope, RopeExt as _,
+};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, px,
+};
+use kerno_core::environment;
+use kerno_core::error::{FailureKind, explain};
+use kerno_core::keyvalue::{CommandDocs, KeyName, RespValue, cli_line, cli_quote, cli_split};
+use kerno_core::keyvalue::{mask_secrets, mask_text};
+use kerno_core::storage::{HistoryEntry, HistoryStatus};
+use kerno_core::{Error, TxState, describe};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Range, TextEdit,
+};
+
+use super::key_tab::double_text;
+use super::tree::thousands;
+use super::{ConsoleDoor, Gate, Reader};
+use crate::bridge;
+use crate::connections::manager::{Connections, ConnectionsEvent, Status};
+use crate::navigator::view::Navigator;
+use crate::query::tab::TabStatus;
+use crate::sql_confirm::{self, Confirmation, Statement};
+use crate::state::AppState;
+use crate::tabs::Target;
+
+/// What a refusal adds, true of this version and no promise of the next.
+pub const READS_ONLY: &str = "This version of Kerno only reads on Redis and Valkey: editing keys \
+                              and commands that write are not in it.";
+
+/// What `KEYS` says where the environment asks twice before a write.
+pub const NO_KEYS_ON_PRODUCTION: &str = "KEYS reads every key name while the whole server waits, \
+                                         so Kerno does not send it on a connection whose \
+                                         environment asks twice (production): use the tree's \
+                                         filter, which scans.";
+
+/// What a run says when the connection is not open.
+pub const NOT_OPEN: &str = "The connection is not open: connect it (its row in the sidebar), then \
+                            run the line again.";
+
+/// Children of a reply shown at first, and how many more each "Show more"
+/// adds.
+pub const CHILDREN_SHOWN: usize = 100;
+
+/// Bytes of a string shown on its row; the rest is said, never laid out.
+pub const BYTES_SHOWN: usize = 512;
+
+/// How a reply's node is copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyAs {
+    /// As `redis-cli` prints it.
+    Text,
+    /// As JSON.
+    Json,
+    /// As `redis-cli` arguments that read back as the same bytes.
+    Cli,
+}
+
+/// How a line ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Sent; its reply has not come yet.
+    Running,
+    /// The server's reply.
+    Reply(RespValue),
+    /// The server's error, or the connection's, and its plain reading.
+    Failed {
+        message: String,
+        reading: Option<String>,
+    },
+    /// Never sent, and why.
+    Refused(String),
+    /// The line could not be read as `redis-cli` reads it: never sent.
+    Unreadable(String),
+    /// The user said no to the ask: never sent.
+    Declined,
+    /// Stopped: what Stop did, as the server answered.
+    Stopped(String),
+}
+
+/// One line run, newest at the bottom.
+#[derive(Debug, Clone)]
+pub struct Block {
+    /// The line as run, its passwords masked.
+    pub line: String,
+    pub outcome: Outcome,
+    pub started: Instant,
+    pub elapsed: Option<Duration>,
+    /// What a Stop pressed during it did ([`Block::stop_text`]).
+    pub stop: Option<kerno_core::keyvalue::StopOutcome>,
+    /// The nodes opened or closed against their default.
+    toggled: HashSet<Vec<usize>>,
+    /// The children shown of each container, past the first ones.
+    shown: HashMap<Vec<usize>, usize>,
+}
+
+impl Block {
+    /// What its Stop did, as it is: a command released before it returned
+    /// anything says so (the core's words speak of its reply).
+    pub fn stop_text(&self) -> Option<String> {
+        let stop = self.stop.as_ref()?;
+        Some(match (stop, &self.outcome) {
+            (kerno_core::keyvalue::StopOutcome::Unblocked, Outcome::Stopped(_)) => {
+                "The blocked command was released before it returned anything.".to_string()
+            }
+            _ => stop.message(),
+        })
+    }
+
+    fn new(line: String, outcome: Outcome) -> Self {
+        Self {
+            line,
+            outcome,
+            started: Instant::now(),
+            elapsed: None,
+            stop: None,
+            toggled: HashSet::new(),
+            shown: HashMap::new(),
+        }
+    }
+}
+
+/// A line waiting in a run.
+#[derive(Debug, Clone)]
+struct Line {
+    text: String,
+}
+
+/// A run of one or more lines.
+struct Run {
+    lines: Vec<Line>,
+    next: usize,
+    /// Stop was pressed: no line after the one in flight.
+    stopped: bool,
+    /// The line in flight, as its block.
+    block: Option<usize>,
+    _task: Option<Task<()>>,
+}
+
+pub enum ConsoleEvent {
+    /// Its text, database or results changed: worth storing.
+    Changed,
+}
+
+impl EventEmitter<ConsoleEvent> for ConsoleTab {}
+
+/// A console tab.
+pub struct ConsoleTab {
+    focus_handle: FocusHandle,
+    connections: Entity<Connections>,
+    navigator: WeakEntity<Navigator>,
+    target: Target,
+    db: u32,
+    editor: Entity<EditorState>,
+    words: input::RangeDecorationCollection,
+    /// The console's connection, and the reader it was opened through.
+    door: Option<(Reader, ConsoleDoor)>,
+    pub blocks: Vec<Block>,
+    run: Option<Run>,
+    /// Lines after a failed one run on.
+    pub continue_on_error: bool,
+    docs: Option<Arc<CommandDocs>>,
+    reading_docs: Option<Task<()>>,
+    scroll: ScrollHandle,
+    ticking: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConsoleTab {
+    pub fn new(
+        target: Target,
+        text: &str,
+        connections: Entity<Connections>,
+        navigator: WeakEntity<Navigator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = database_of(&target);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("text")
+                .line_number(true)
+                .soft_wrap(false)
+                .default_value(text.to_string())
+                .placeholder("One command per line, as redis-cli reads it: HGETALL key")
+        });
+        let words = editor.update(cx, |editor, cx| {
+            editor.create_range_decorations_collection(Vec::new(), cx)
+        });
+        let tab = cx.entity().downgrade();
+        editor.update(cx, |editor, _| {
+            editor.lsp_mut().completion_provider =
+                Some(Rc::new(ConsoleCompletion { tab }) as Rc<dyn CompletionProvider>);
+        });
+        // A text set from outside (the history, a restore) emits no change:
+        // the marks follow the editor's every notification, set only when
+        // they differ.
+        let marks = cx.observe(&editor, |this: &mut Self, _, cx| this.mark_words(cx));
+        let edits = cx.subscribe(&editor, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.mark_words(cx);
+                cx.emit(ConsoleEvent::Changed);
+            }
+        });
+        let status = cx.subscribe(&connections, |this: &mut Self, _, event, cx| {
+            if let ConnectionsEvent::StatusChanged { id } = event
+                && *id == this.target.connection
+            {
+                this.connection_changed(cx);
+            }
+        });
+        let mut tab = Self {
+            focus_handle: cx.focus_handle(),
+            connections,
+            navigator,
+            target: Target {
+                database: Some(db.to_string()),
+                ..target
+            },
+            db,
+            editor,
+            words,
+            door: None,
+            blocks: Vec::new(),
+            run: None,
+            continue_on_error: false,
+            docs: None,
+            reading_docs: None,
+            scroll: ScrollHandle::new(),
+            ticking: None,
+            _subscriptions: vec![edits, status, marks],
+        };
+        tab.mark_words(cx);
+        tab.read_docs(cx);
+        tab
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    #[cfg(test)]
+    pub fn database(&self) -> u32 {
+        self.db
+    }
+
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    /// The editor's text, as typed.
+    pub fn text(&self, cx: &App) -> String {
+        self.editor.read(cx).text().to_string()
+    }
+
+    /// The text kept for the next launch: its passwords masked.
+    pub fn stored_text(&self, cx: &App) -> String {
+        mask_text(&self.text(cx))
+    }
+
+    fn connection_name(&self, cx: &App) -> String {
+        self.connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.name.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn title(&self, cx: &App) -> SharedString {
+        SharedString::from(format!(
+            "Console — {} · db{}",
+            self.connection_name(cx),
+            self.db
+        ))
+    }
+
+    /// Whether a run is going on.
+    pub fn running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Whether the console's connection has a command in flight: what the
+    /// Stop button follows.
+    pub fn command_in_flight(&self) -> bool {
+        self.door
+            .as_ref()
+            .is_some_and(|(_, door)| door.is_running())
+    }
+
+    /// The status bar: the connection, the database, read-only; the server
+    /// is added by the window, from `HELLO`.
+    pub fn status(&self, cx: &App) -> TabStatus {
+        let last = self.blocks.last();
+        TabStatus {
+            connection: Some(self.connection_name(cx)).filter(|name| !name.is_empty()),
+            read_only: true,
+            database: Some(format!("db{}", self.db)),
+            transaction: TxState::Idle,
+            running: self.running(),
+            rows: None,
+            elapsed: last.and_then(|block| block.elapsed),
+            notices: 0,
+            pending: 0,
+        }
+    }
+
+    fn reader(&self, cx: &App) -> Result<Reader, String> {
+        let connections = self.connections.read(cx);
+        if !matches!(
+            connections.status(&self.target.connection),
+            Status::Connected { .. }
+        ) {
+            return Err(NOT_OPEN.into());
+        }
+        connections
+            .meta_session(&self.target.connection)
+            .and_then(Reader::new)
+            .ok_or_else(|| NOT_OPEN.into())
+    }
+
+    /// Reads the server's documentation once per session, for completion;
+    /// a server without it completes command names only.
+    fn read_docs(&mut self, cx: &mut Context<Self>) {
+        let Ok(reader) = self.reader(cx) else {
+            return;
+        };
+        // A session's address alone could be reused by another
+        // connection's session once it is dropped.
+        let key = (self.target.connection.clone(), session_key(&reader));
+        if let Some(docs) = cx
+            .try_global::<DocsCache>()
+            .and_then(|cache| cache.0.get(&key))
+        {
+            self.docs = Some(docs.clone());
+            return;
+        }
+        let reading = bridge::spawn(cx, reader.docs(self.db));
+        self.reading_docs = Some(cx.spawn(async move |this, cx| {
+            let docs = Arc::new(reading.await.unwrap_or_default());
+            let _ = this.update(cx, |this, cx| {
+                cx.default_global::<DocsCache>().0.insert(key, docs.clone());
+                this.docs = Some(docs);
+                this.reading_docs = None;
+            });
+        }));
+    }
+
+    /// The connection was closed or opened again: a console connection of
+    /// the old session is closed (off the UI thread).
+    fn connection_changed(&mut self, cx: &mut Context<Self>) {
+        let current = self.reader(cx).ok();
+        let stale = self.door.as_ref().is_some_and(|(reader, _)| {
+            current
+                .as_ref()
+                .is_none_or(|current| !current.same_session(reader))
+        });
+        if stale && let Some((_, door)) = self.door.take() {
+            bridge::spawn(cx, door.close()).detach();
+        }
+        if current.is_some() && self.docs.is_none() {
+            self.read_docs(cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the console's connection (the tab closes).
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.run = None;
+        if let Some((_, door)) = self.door.take() {
+            bridge::spawn(cx, door.close()).detach();
+        }
+    }
+
+    /// Opens the console on database `db` instead: a new connection there,
+    /// never `SELECT` (the old one is closed).
+    pub fn set_database(&mut self, db: u32, cx: &mut Context<Self>) {
+        if db == self.db || self.running() {
+            return;
+        }
+        if let Some((_, door)) = self.door.take() {
+            bridge::spawn(cx, door.close()).detach();
+        }
+        self.db = db;
+        self.target.database = Some(db.to_string());
+        cx.emit(ConsoleEvent::Changed);
+        cx.notify();
+    }
+
+    /// The databases the picker offers: as many as the tree lists, else 16.
+    fn database_count(&self, cx: &App) -> u32 {
+        self.navigator
+            .upgrade()
+            .and_then(|navigator| {
+                let navigator = navigator.read(cx);
+                let tree = navigator.redis_tree(&self.target.connection)?;
+                u32::try_from(tree.databases().len()).ok()
+            })
+            .filter(|count| *count > 0)
+            .unwrap_or(16)
+    }
+
+    /// Empties the results.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.running() {
+            return;
+        }
+        self.blocks.clear();
+        cx.notify();
+    }
+
+    // Running -----------------------------------------------------------------
+
+    /// Runs the line at the cursor, or the lines the selection touches.
+    pub fn run_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text().to_string(), editor.selected_range())
+        };
+        let lines = lines_in(&text, selection);
+        self.run_lines(lines, window, cx);
+    }
+
+    /// Runs every line, in order.
+    pub fn run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        let lines = text.split('\n').map(str::to_string).collect();
+        self.run_lines(lines, window, cx);
+    }
+
+    /// Runs `lines` (blank ones skipped), in order, stopping at the first
+    /// that fails unless "continue on error" is ticked.
+    pub fn run_lines(&mut self, lines: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running() {
+            return;
+        }
+        let lines: Vec<Line> = lines
+            .into_iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|text| Line { text })
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let ask_first = self.environment_rules(cx).confirm_execute;
+        let shown: Vec<String> = lines.iter().map(|line| mask_line(&line.text)).collect();
+        self.run = Some(Run {
+            lines,
+            next: 0,
+            stopped: false,
+            block: None,
+            _task: None,
+        });
+        self.tick(cx);
+        if !ask_first {
+            self.next_line(window, cx);
+            return;
+        }
+        // The environment confirms every run (its rules), as a query tab's.
+        let view = cx.entity().downgrade();
+        let declined = view.clone();
+        let confirmation = self.confirmation(
+            "Run these commands?",
+            "The connection's environment asks before every run.".into(),
+            shown.join("\n"),
+            cx,
+        );
+        sql_confirm::open_or_decline(
+            confirmation,
+            window,
+            cx,
+            move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.next_line(window, cx));
+            },
+            move |cx| {
+                let _ = declined.update(cx, |this, cx| {
+                    this.run = None;
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    fn environment_rules(&self, cx: &App) -> environment::EnvironmentRules {
+        let id = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.environment.clone())
+            .unwrap_or_default();
+        environment::environment(&AppState::get(cx).settings.environments, &id)
+            .rules
+            .clone()
+    }
+
+    fn confirmation(
+        &self,
+        title: &str,
+        explanation: String,
+        statement: String,
+        cx: &App,
+    ) -> Confirmation {
+        let config = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.clone());
+        Confirmation {
+            title: title.into(),
+            explanation,
+            statement: Statement::Fixed(statement),
+            action: "Run",
+            destructive: false,
+            connection: self.connection_name(cx),
+            environment: config
+                .as_ref()
+                .map(|config| config.environment.clone())
+                .unwrap_or_default(),
+            role: config.and_then(|config| config.role()),
+            writes: false,
+        }
+    }
+
+    /// Takes the next line of the run: read, checked by the door, asked
+    /// about when it must be, then sent.
+    fn next_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if run.stopped || run.next >= run.lines.len() {
+            self.end_run(cx);
+            return;
+        }
+        let line = run.lines[run.next].text.clone();
+        run.next += 1;
+        let args = match cli_split(&line) {
+            Ok(args) if !args.is_empty() => args,
+            Ok(_) => return self.next_line(window, cx),
+            Err(why) => {
+                self.push(
+                    Block::new(
+                        unreadable_line(&line),
+                        Outcome::Unreadable(format!(
+                            "This line cannot be read as redis-cli reads it: {why}. Nothing was sent."
+                        )),
+                    ),
+                    cx,
+                );
+                return self.after_line(true, window, cx);
+            }
+        };
+        let shown = mask_line(&line);
+        let reader = match self.reader(cx) {
+            Ok(reader) => reader,
+            Err(why) => {
+                self.push(
+                    Block::new(
+                        shown,
+                        Outcome::Failed {
+                            message: why,
+                            reading: None,
+                        },
+                    ),
+                    cx,
+                );
+                return self.after_line(true, window, cx);
+            }
+        };
+        match reader.gate(&args) {
+            Gate::Runs => self.send(reader, args, shown, false, window, cx),
+            Gate::Refused(why) => {
+                // What this version does not do is said only where it is the
+                // reason: `AUTH` or `SELECT` are refused on every connection.
+                let said = match reader.refused_everywhere(&args) {
+                    true => format!("Not sent: {why}."),
+                    false => format!("Not sent: {why}. {READS_ONLY}"),
+                };
+                self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
+                self.push(Block::new(shown, Outcome::Refused(said)), cx);
+                self.after_line(true, window, cx);
+            }
+            Gate::Asks(_) if is_keys(&args) && self.environment_rules(cx).confirm_writes_twice => {
+                let said = format!("Not sent: {NO_KEYS_ON_PRODUCTION}");
+                self.record(&shown, HistoryStatus::Error, Some(said.clone()), None, cx);
+                self.push(Block::new(shown, Outcome::Refused(said)), cx);
+                self.after_line(true, window, cx);
+            }
+            Gate::Asks(why) => {
+                let view = cx.entity().downgrade();
+                let declined = view.clone();
+                let (sent, refused) = (args.clone(), shown.clone());
+                let confirmation = self.confirmation(
+                    "Run this command?",
+                    format!("{}.", capitalized(&why)),
+                    shown.clone(),
+                    cx,
+                );
+                sql_confirm::open_or_decline(
+                    confirmation,
+                    window,
+                    cx,
+                    move |_, window, cx| {
+                        let (reader, args, shown) = (reader.clone(), sent.clone(), shown.clone());
+                        let _ = view.update(cx, |this, cx| {
+                            this.send(reader, args, shown, true, window, cx)
+                        });
+                    },
+                    move |cx| {
+                        let _ = declined.update(cx, |this, cx| {
+                            this.push(Block::new(refused, Outcome::Declined), cx);
+                            // A no ends the run: what came after may need it.
+                            this.end_run(cx);
+                        });
+                    },
+                );
+            }
+        }
+    }
+
+    /// Sends `args` on the console's connection: its block shown at once,
+    /// the connection opened first when there is none (or when the session
+    /// it came from is gone), so that Stop can reach it.
+    fn send(
+        &mut self,
+        reader: Reader,
+        args: Vec<Vec<u8>>,
+        shown: String,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.run.is_none() {
+            return;
+        }
+        let index = self.push(Block::new(shown, Outcome::Running), cx);
+        if let Some(run) = self.run.as_mut() {
+            run.block = Some(index);
+        }
+        self.send_on(reader, args, index, confirmed, window, cx);
+    }
+
+    fn send_on(
+        &mut self,
+        reader: Reader,
+        args: Vec<Vec<u8>>,
+        index: usize,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let started = self.blocks[index].started;
+        let open = match &self.door {
+            Some((opened, door)) if opened.same_session(&reader) && door.database() == self.db => {
+                Some(door.clone())
+            }
+            _ => None,
+        };
+        let task = match open {
+            Some(door) => {
+                let work = bridge::spawn(cx, door.run(args, confirmed));
+                cx.spawn_in(window, async move |this, cx| {
+                    let reply = work.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let failed = this.finish(index, reply, started.elapsed(), cx);
+                        this.after_line(failed, window, cx);
+                    });
+                })
+            }
+            None => {
+                if let Some((_, old)) = self.door.take() {
+                    bridge::spawn(cx, old.close()).detach();
+                }
+                let opening = bridge::spawn(cx, reader.open_console(self.db));
+                cx.spawn_in(window, async move |this, cx| {
+                    let opened = opening.await;
+                    let _ = this.update_in(cx, |this, window, cx| match opened {
+                        Ok(door) if this.run.is_none() => {
+                            bridge::spawn(cx, door.close()).detach();
+                        }
+                        Ok(door) => {
+                            this.door = Some((reader.clone(), door));
+                            if this.run.as_ref().is_some_and(|run| run.stopped) {
+                                let said = "Stopped before it was sent.".to_string();
+                                this.finish(index, Err(Error::Cancelled), started.elapsed(), cx);
+                                if let Some(block) = this.blocks.get_mut(index) {
+                                    block.outcome = Outcome::Stopped(said);
+                                }
+                                this.after_line(true, window, cx);
+                            } else {
+                                this.send_on(reader, args, index, confirmed, window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            let failed = this.finish(index, Err(error), started.elapsed(), cx);
+                            this.after_line(failed, window, cx);
+                        }
+                    });
+                })
+            }
+        };
+        if let Some(run) = self.run.as_mut() {
+            run._task = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// Writes the reply or the error into the block; `true` when it failed.
+    fn finish(
+        &mut self,
+        index: usize,
+        reply: kerno_core::Result<RespValue>,
+        elapsed: Duration,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let config = self
+            .connections
+            .read(cx)
+            .get(&self.target.connection)
+            .map(|saved| saved.config.clone());
+        let Some(block) = self.blocks.get_mut(index) else {
+            return true;
+        };
+        block.elapsed = Some(elapsed);
+        let (outcome, status, error) = match reply {
+            Ok(value) => (Outcome::Reply(value), HistoryStatus::Ok, None),
+            Err(Error::Cancelled) => {
+                let said = "Stopped: nothing came back.".to_string();
+                (
+                    Outcome::Stopped(said.clone()),
+                    HistoryStatus::Cancelled,
+                    Some(said),
+                )
+            }
+            Err(error) => {
+                let (message, reading) = reading_of(&error, config.as_ref());
+                (
+                    Outcome::Failed {
+                        message: message.clone(),
+                        reading,
+                    },
+                    HistoryStatus::Error,
+                    Some(message),
+                )
+            }
+        };
+        let failed = !matches!(outcome, Outcome::Reply(_));
+        block.outcome = outcome;
+        let line = block.line.clone();
+        self.record(&line, status, error, Some(elapsed), cx);
+        cx.notify();
+        failed
+    }
+
+    /// After a line: the next one, unless it failed and the run stops there.
+    fn after_line(&mut self, failed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_mut() {
+            run.block = None;
+            if failed && !self.continue_on_error {
+                run.stopped = true;
+            }
+        }
+        self.next_line(window, cx);
+    }
+
+    fn end_run(&mut self, cx: &mut Context<Self>) {
+        self.run = None;
+        self.ticking = None;
+        cx.emit(ConsoleEvent::Changed);
+        cx.notify();
+    }
+
+    /// Adds a block at the bottom, shown; its index.
+    fn push(&mut self, block: Block, cx: &mut Context<Self>) -> usize {
+        self.blocks.push(block);
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+        self.blocks.len() - 1
+    }
+
+    /// Redraws while a run goes on: its time, and the Stop button, which
+    /// shows while the console's connection runs a command.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticking = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Stop (Cmd+.): no line after the one in flight, and that one stopped
+    /// as the server allows ([`ConsoleDoor::stop`]); what it did is said in
+    /// its block.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        run.stopped = true;
+        let Some(index) = run.block else {
+            cx.notify();
+            return;
+        };
+        let Some((_, door)) = self.door.clone() else {
+            cx.notify();
+            return;
+        };
+        let stopping = bridge::spawn(cx, door.stop());
+        cx.spawn(async move |this, cx| {
+            let outcome = stopping.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(block) = this.blocks.get_mut(index) {
+                    block.stop = Some(outcome);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Adds the line to the connection's history (off the UI thread): its
+    /// passwords already masked, and the server's message left out when it
+    /// held one (an unknown command quotes its arguments).
+    fn record(
+        &self,
+        line: &str,
+        status: HistoryStatus,
+        error: Option<String>,
+        elapsed: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        let masked = line.contains(kerno_core::keyvalue::MASK);
+        let entry = HistoryEntry {
+            id: 0,
+            connection_id: self.target.connection.clone(),
+            database: Some(self.db.to_string()),
+            sql: line.to_string(),
+            started_at_ms: now_ms(),
+            duration_ms: elapsed.map_or(0, |elapsed| elapsed.as_millis() as i64),
+            status,
+            row_count: None,
+            error: error.filter(|_| !masked),
+        };
+        let storage = AppState::get(cx).storage.clone();
+        bridge::spawn_blocking(cx, move || {
+            if let Err(error) = storage.add_history(&entry, kerno_core::sql::LexRules::POSTGRES) {
+                tracing::warn!(%error, "the console's line was not added to the history");
+            }
+        })
+        .detach();
+    }
+
+    /// Puts `line` on a new line at the end of the editor (from the history).
+    pub fn append_line(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text = self.text(cx);
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(text, window, cx));
+        self.mark_words(cx);
+        cx.emit(ConsoleEvent::Changed);
+    }
+
+    // The editor ----------------------------------------------------------------
+
+    /// Highlights the command word of each line.
+    fn mark_words(&mut self, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        let ranges = command_words(&text);
+        if self.words.get_ranges(cx) == ranges {
+            return;
+        }
+        let color = cx.theme().primary.opacity(0.22);
+        let marks = ranges
+            .into_iter()
+            .map(|range| {
+                input::RangeDecoration::new(range)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        self.words.set(marks, cx);
+    }
+
+    /// The command words highlighted; for tests.
+    #[cfg(test)]
+    pub fn marked_words(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.words.get_ranges(cx)
+    }
+
+    /// What completion offers for the text before the cursor, `before`:
+    /// the range of the word it replaces (bytes of `before`) and the items,
+    /// each `(label, detail, insert)`.
+    pub fn completions_for(
+        &self,
+        before: &str,
+        cx: &App,
+    ) -> (std::ops::Range<usize>, Vec<(String, String, String)>) {
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        let line = &before[line_start..];
+        let word_start = line
+            .rfind(|c: char| c.is_ascii_whitespace())
+            .map_or(0, |at| at + 1);
+        let typed = &line[word_start..];
+        let range = line_start + word_start..before.len();
+        let words: Vec<&str> = line[..word_start].split_ascii_whitespace().collect();
+        let docs = self.docs.clone().unwrap_or_default();
+        let reader = self.reader(cx).ok();
+        let starts = |name: &str| {
+            name.len() >= typed.len()
+                && name.as_bytes()[..typed.len()].eq_ignore_ascii_case(typed.as_bytes())
+        };
+        let items = match words.as_slice() {
+            [] => {
+                let names = match docs.is_empty() {
+                    true => reader
+                        .as_ref()
+                        .map(Reader::command_names)
+                        .unwrap_or_default(),
+                    false => docs.names(),
+                };
+                names
+                    .into_iter()
+                    .filter(|name| starts(name))
+                    .map(|name| {
+                        let detail = docs.get(&name).map(hint_of).unwrap_or_default();
+                        (name.clone(), detail, name)
+                    })
+                    .collect()
+            }
+            [command]
+                if docs
+                    .get(command)
+                    .is_some_and(|doc| !doc.subcommands.is_empty()) =>
+            {
+                let doc = docs.get(command).expect("checked");
+                doc.subcommands
+                    .iter()
+                    .filter(|sub| starts(sub))
+                    .map(|sub| {
+                        let detail = docs
+                            .get(&format!("{command}|{sub}"))
+                            .map(hint_of)
+                            .unwrap_or_default();
+                        (sub.clone(), detail, sub.clone())
+                    })
+                    .collect()
+            }
+            _ => {
+                let args: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+                let at_key = reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.is_key_at(&args, words.len()));
+                match at_key {
+                    true => self.key_names(typed, cx),
+                    false => Vec::new(),
+                }
+            }
+        };
+        (range, items)
+    }
+
+    /// Key names the tree has read in this database that start with
+    /// `typed`, quoted as redis-cli reads them; at most 100.
+    fn key_names(&self, typed: &str, cx: &App) -> Vec<(String, String, String)> {
+        let Some(navigator) = self.navigator.upgrade() else {
+            return Vec::new();
+        };
+        let navigator = navigator.read(cx);
+        let Some(database) = navigator
+            .redis_tree(&self.target.connection)
+            .and_then(|tree| tree.database(self.db))
+        else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = database
+            .names()
+            .map(cli_quote)
+            .filter(|quoted| {
+                quoted.starts_with(typed) || quoted.trim_start_matches('"').starts_with(typed)
+            })
+            .collect();
+        names.sort();
+        names.truncate(100);
+        names
+            .into_iter()
+            .map(|name| (name.clone(), "key".to_string(), name))
+            .collect()
+    }
+
+    /// The command at the cursor and its arguments, from the server's
+    /// documentation: the line under the editor.
+    pub fn hint(&self, cx: &App) -> Option<String> {
+        let docs = self.docs.as_ref()?;
+        let editor = self.editor.read(cx);
+        let text = editor.text().to_string();
+        let cursor = editor.cursor().min(text.len());
+        let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+        let end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |at| cursor + at);
+        let words: Vec<&str> = text[start..end].split_ascii_whitespace().collect();
+        let command = words.first()?;
+        let doc = docs.get(command)?;
+        match words.get(1) {
+            Some(sub) if !doc.subcommands.is_empty() => {
+                let full = format!("{command}|{sub}");
+                let sub_doc = docs.get(&full)?;
+                Some(format!(
+                    "{} {} {} — {}",
+                    command.to_ascii_uppercase(),
+                    sub.to_ascii_uppercase(),
+                    sub_doc.arguments,
+                    sub_doc.summary
+                ))
+            }
+            _ => Some(format!(
+                "{} {} — {}",
+                command.to_ascii_uppercase(),
+                doc.arguments,
+                doc.summary
+            )),
+        }
+    }
+
+    // Replies -------------------------------------------------------------------
+
+    /// The rows of block `index`'s reply as they are shown.
+    pub fn rows(&self, index: usize) -> Vec<NodeRow> {
+        match self.blocks.get(index) {
+            Some(Block {
+                outcome: Outcome::Reply(value),
+                toggled,
+                shown,
+                ..
+            }) => rows(value, toggled, shown),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Opens or closes a node.
+    pub fn toggle(&mut self, index: usize, path: Vec<usize>, cx: &mut Context<Self>) {
+        if let Some(block) = self.blocks.get_mut(index)
+            && !block.toggled.remove(&path)
+        {
+            block.toggled.insert(path);
+        }
+        cx.notify();
+    }
+
+    /// Shows more children of a node.
+    pub fn show_more(&mut self, index: usize, path: Vec<usize>, cx: &mut Context<Self>) {
+        if let Some(block) = self.blocks.get_mut(index) {
+            *block.shown.entry(path).or_insert(CHILDREN_SHOWN) += CHILDREN_SHOWN;
+        }
+        cx.notify();
+    }
+
+    /// A node of block `index`'s reply, copied `how`.
+    pub fn copy_text(&self, index: usize, path: &[usize], how: CopyAs) -> Option<String> {
+        let Outcome::Reply(value) = &self.blocks.get(index)?.outcome else {
+            return None;
+        };
+        let node = node_at(value, path)?;
+        Some(match how {
+            CopyAs::Text => as_text(node),
+            CopyAs::Json => serde_json::to_string_pretty(&as_json(node)).unwrap_or_default(),
+            CopyAs::Cli => as_cli(node),
+        })
+    }
+}
+
+/// The database number a target names; 0 when it names none.
+fn database_of(target: &Target) -> u32 {
+    target
+        .database
+        .as_deref()
+        .and_then(|db| db.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A key for the documentation of one session.
+fn session_key(reader: &Reader) -> usize {
+    reader.session_key()
+}
+
+/// The documentation read once per session (D-171), shared by its consoles.
+#[derive(Default)]
+struct DocsCache(HashMap<(String, usize), Arc<CommandDocs>>);
+
+impl gpui_kit::Global for DocsCache {}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// The lines the selection touches, or the cursor's line.
+fn lines_in(text: &str, selection: std::ops::Range<usize>) -> Vec<String> {
+    let start = text[..selection.start.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    let end = selection.end.min(text.len());
+    // A selection that ends at the start of a line leaves that line out.
+    let end = match end > selection.start && text[..end].ends_with('\n') {
+        true => end - 1,
+        false => text[end..].find('\n').map_or(text.len(), |at| end + at),
+    };
+    text[start..end.max(start)]
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
+/// The first word of each line, as byte ranges.
+fn command_words(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        let start = line.len() - line.trim_start().len();
+        let word = line[start..]
+            .find(|c: char| c.is_ascii_whitespace())
+            .map_or(line.len(), |end| start + end);
+        if word > start {
+            ranges.push(at + start..at + word);
+        }
+        at += line.len() + 1;
+    }
+    ranges
+}
+
+/// A line as it is shown and stored: its passwords masked.
+fn mask_line(line: &str) -> String {
+    match cli_split(line) {
+        Ok(args) => match mask_secrets(&args) {
+            Some(masked) => cli_line(&masked),
+            None => line.trim().to_string(),
+        },
+        Err(_) => unreadable_line(line),
+    }
+}
+
+/// A line that cannot be read, as it may be shown: cut to its command when
+/// that command may hold a password.
+fn unreadable_line(line: &str) -> String {
+    mask_text(line.trim())
+}
+
+fn is_keys(args: &[Vec<u8>]) -> bool {
+    args.first()
+        .is_some_and(|word| word.eq_ignore_ascii_case(b"keys"))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A command's hint: its arguments and what it does.
+fn hint_of(doc: &kerno_core::keyvalue::CommandDoc) -> String {
+    match doc.arguments.is_empty() {
+        true => doc.summary.clone(),
+        false => format!("{} — {}", doc.arguments, doc.summary),
+    }
+}
+
+/// An error as the console says it: the server's message, then its plain
+/// reading when `error::explain` has one. A command the user may not run
+/// gets the console's own next step (explain's speaks of connecting).
+pub fn reading_of(
+    error: &Error,
+    config: Option<&kerno_core::config::ConnectionConfig>,
+) -> (String, Option<String>) {
+    let message = match error {
+        Error::Closed(_) => format!(
+            "The connection to the server was lost ({}). The next line opens a new one; if the \
+             server is gone, reconnect it from its row in the sidebar.",
+            describe(error)
+        ),
+        Error::ReadOnly(why) => format!("Not sent: {why}. {READS_ONLY}"),
+        other => describe(other).to_string(),
+    };
+    let Some(config) = config else {
+        return (message, None);
+    };
+    let explained = explain(&error.to_string(), config);
+    if explained.headline.trim() == explained.raw.trim()
+        || explained.headline.trim() == message.trim()
+    {
+        return (message, None);
+    }
+    let next = match explained.kind {
+        FailureKind::NotAllowed => "Ask the server's administrator for this permission, or \
+                                    connect as a user who has it."
+            .to_string(),
+        _ => explained.next_step,
+    };
+    let reading = match next.is_empty() {
+        true => explained.headline,
+        false => format!("{} {next}", explained.headline),
+    };
+    (message, Some(reading))
+}
+
+// The reply tree ------------------------------------------------------------------
+
+/// One row of a reply's tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRow {
+    pub depth: usize,
+    /// Where it is: the index of each child from the root.
+    pub path: Vec<usize>,
+    /// Its place in its parent (`1)`, a map's key), with its separator.
+    pub prefix: String,
+    /// Its type and its value or count.
+    pub text: String,
+    /// `Some(open)` for a node with children.
+    pub open: Option<bool>,
+    /// A "show more" row: how many children of `path` are not shown.
+    pub more: Option<usize>,
+}
+
+/// A child of a node: a value, or a line of a verbatim text.
+enum Child<'a> {
+    Value(&'a RespValue),
+    Line(&'a str),
+}
+
+/// The children of `value`, each with its prefix.
+fn children(value: &RespValue) -> Vec<(String, Child<'_>)> {
+    match value {
+        RespValue::Array(items) | RespValue::Set(items) | RespValue::Push { data: items, .. } => {
+            items
+                .iter()
+                .enumerate()
+                .map(|(at, item)| (format!("{}) ", at + 1), Child::Value(item)))
+                .collect()
+        }
+        RespValue::Map(pairs) => pairs
+            .iter()
+            .map(|(key, value)| (format!("{} → ", short(key)), Child::Value(value)))
+            .collect(),
+        RespValue::Attribute { data, attributes } => {
+            let mut all = vec![("reply: ".to_string(), Child::Value(data.as_ref()))];
+            all.extend(
+                attributes.iter().map(|(key, value)| {
+                    (format!("attribute {} → ", short(key)), Child::Value(value))
+                }),
+            );
+            all
+        }
+        RespValue::Verbatim { text, .. } if text.contains('\n') => text
+            .lines()
+            .enumerate()
+            .map(|(at, line)| (format!("{:>4}  ", at + 1), Child::Line(line)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The node at `path` below `value`.
+fn node_at<'a>(value: &'a RespValue, path: &[usize]) -> Option<&'a RespValue> {
+    let Some((&first, rest)) = path.split_first() else {
+        return Some(value);
+    };
+    match children(value).into_iter().nth(first)?.1 {
+        Child::Value(child) => node_at(child, rest),
+        Child::Line(_) => None,
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    match count {
+        1 => format!("1 {one}"),
+        count => format!("{} {many}", thousands(count as u64)),
+    }
+}
+
+/// Bytes as the key browser shows them, cut at [`BYTES_SHOWN`] with what is
+/// left said: a 512 MB string is never laid out.
+pub fn cut_bytes(bytes: &[u8]) -> String {
+    let mut end = bytes.len().min(BYTES_SHOWN);
+    // A UTF-8 character cut in two is left out whole.
+    if let Err(error) = std::str::from_utf8(&bytes[..end])
+        && error.error_len().is_none()
+        && end < bytes.len()
+    {
+        end = error.valid_up_to();
+    }
+    let shown = KeyName(bytes[..end].to_vec()).display();
+    match bytes.len() - end {
+        0 => format!("\"{shown}\""),
+        left => format!(
+            "\"{shown}\" … ({} not shown: copy it to get it whole)",
+            plural(left, "byte", "bytes")
+        ),
+    }
+}
+
+/// A scalar's text, or a container's type and count.
+pub fn summary(value: &RespValue) -> String {
+    match value {
+        RespValue::Nil => "(nil)".into(),
+        RespValue::Int(number) => format!("(integer) {number}"),
+        RespValue::Bulk(bytes) => cut_bytes(bytes),
+        RespValue::Simple(text) => text.clone(),
+        RespValue::Okay => "OK".into(),
+        RespValue::Double(number) => format!("(double) {}", double(*number)),
+        RespValue::Boolean(true) => "(true)".into(),
+        RespValue::Boolean(false) => "(false)".into(),
+        RespValue::BigNumber(digits) => format!("(big number) {digits}"),
+        RespValue::Error { code, message } => match code {
+            Some(code) => format!("(error) {code} {message}"),
+            None => format!("(error) {message}"),
+        },
+        RespValue::Verbatim { format, text } if text.contains('\n') => {
+            format!(
+                "(verbatim {format}) {}",
+                plural(text.lines().count(), "line", "lines")
+            )
+        }
+        RespValue::Verbatim { format, text } => {
+            format!("(verbatim {format}) {}", cut_bytes(text.as_bytes()))
+        }
+        RespValue::Array(items) if items.is_empty() => "(empty array)".into(),
+        RespValue::Array(items) => format!("(array) {}", plural(items.len(), "item", "items")),
+        RespValue::Set(items) if items.is_empty() => "(empty set)".into(),
+        RespValue::Set(items) => format!("(set) {}", plural(items.len(), "member", "members")),
+        RespValue::Map(pairs) if pairs.is_empty() => "(empty map)".into(),
+        RespValue::Map(pairs) => format!("(map) {}", plural(pairs.len(), "entry", "entries")),
+        RespValue::Push { kind, data } => {
+            format!("(push: {kind}) {}", plural(data.len(), "item", "items"))
+        }
+        RespValue::Attribute { attributes, .. } => format!(
+            "(reply with {})",
+            plural(attributes.len(), "attribute", "attributes")
+        ),
+    }
+}
+
+/// A map key on one line.
+fn short(key: &RespValue) -> String {
+    summary(key)
+}
+
+/// A double as the server writes it: `inf`, `-inf`, `nan`, or the number.
+fn double(number: f64) -> String {
+    match number.is_nan() {
+        true => "nan".into(),
+        false => double_text(number),
+    }
+}
+
+/// The rows of `value`'s tree: nodes to depth 2 open unless toggled, the
+/// first [`CHILDREN_SHOWN`] children of each (more as `shown` says), then
+/// a row saying how many are not shown.
+pub fn rows(
+    value: &RespValue,
+    toggled: &HashSet<Vec<usize>>,
+    shown: &HashMap<Vec<usize>, usize>,
+) -> Vec<NodeRow> {
+    let mut out = Vec::new();
+    walk(value, String::new(), Vec::new(), toggled, shown, &mut out);
+    out
+}
+
+fn walk(
+    value: &RespValue,
+    prefix: String,
+    path: Vec<usize>,
+    toggled: &HashSet<Vec<usize>>,
+    shown: &HashMap<Vec<usize>, usize>,
+    out: &mut Vec<NodeRow>,
+) {
+    let depth = path.len();
+    let kids = children(value);
+    let open = (!kids.is_empty()).then(|| (depth < 2) != toggled.contains(&path));
+    out.push(NodeRow {
+        depth,
+        path: path.clone(),
+        prefix,
+        text: summary(value),
+        open,
+        more: None,
+    });
+    if open != Some(true) {
+        return;
+    }
+    let limit = shown.get(&path).copied().unwrap_or(CHILDREN_SHOWN);
+    let total = kids.len();
+    for (at, (prefix, child)) in kids.into_iter().enumerate().take(limit) {
+        let mut child_path = path.clone();
+        child_path.push(at);
+        match child {
+            Child::Value(child) => walk(child, prefix, child_path, toggled, shown, out),
+            Child::Line(line) => out.push(NodeRow {
+                depth: depth + 1,
+                path: child_path,
+                prefix,
+                text: cut_bytes(line.as_bytes()).trim_matches('"').to_string(),
+                open: None,
+                more: None,
+            }),
+        }
+    }
+    if total > limit {
+        out.push(NodeRow {
+            depth: depth + 1,
+            path,
+            prefix: String::new(),
+            text: String::new(),
+            open: None,
+            more: Some(total - limit),
+        });
+    }
+}
+
+/// The node as `redis-cli` prints it, whole.
+pub fn as_text(value: &RespValue) -> String {
+    let mut out = String::new();
+    text_into(value, 0, &mut out);
+    out
+}
+
+fn text_into(value: &RespValue, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match value {
+        RespValue::Bulk(bytes) => {
+            out.push_str(&format!("\"{}\"\n", KeyName(bytes.clone()).display()))
+        }
+        RespValue::Verbatim { text, .. } => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        _ if children(value).is_empty() => {
+            out.push_str(&summary(value));
+            out.push('\n');
+        }
+        _ => {
+            out.push_str(&summary(value));
+            out.push('\n');
+            for (prefix, child) in children(value) {
+                out.push_str(&pad);
+                out.push_str("  ");
+                out.push_str(&prefix);
+                match child {
+                    Child::Value(child) => text_into(child, indent + 2, out),
+                    Child::Line(line) => {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The node as JSON: strings that are not UTF-8 escaped as the key browser
+/// shows them, a map with text keys an object, `inf` and `nan` as text.
+pub fn as_json(value: &RespValue) -> serde_json::Value {
+    use serde_json::Value as Json;
+    let text = |bytes: &[u8]| match std::str::from_utf8(bytes) {
+        Ok(text) => Json::String(text.to_string()),
+        Err(_) => Json::String(KeyName(bytes.to_vec()).display()),
+    };
+    match value {
+        RespValue::Nil => Json::Null,
+        RespValue::Int(number) => Json::from(*number),
+        RespValue::Bulk(bytes) => text(bytes),
+        RespValue::Simple(simple) => Json::String(simple.clone()),
+        RespValue::Okay => Json::String("OK".into()),
+        RespValue::Double(number) => serde_json::Number::from_f64(*number)
+            .map_or_else(|| Json::String(double(*number)), Json::Number),
+        RespValue::Boolean(flag) => Json::Bool(*flag),
+        RespValue::Verbatim { text, .. } => Json::String(text.clone()),
+        RespValue::BigNumber(digits) => Json::String(digits.clone()),
+        RespValue::Array(items) | RespValue::Set(items) => {
+            Json::Array(items.iter().map(as_json).collect())
+        }
+        RespValue::Push { kind, data } => serde_json::json!({
+            "push": kind,
+            "data": data.iter().map(as_json).collect::<Vec<_>>(),
+        }),
+        RespValue::Map(pairs) => map_json(pairs),
+        RespValue::Attribute { data, attributes } => serde_json::json!({
+            "reply": as_json(data),
+            "attributes": map_json(attributes),
+        }),
+        RespValue::Error { code, message } => serde_json::json!({
+            "error": code,
+            "message": message,
+        }),
+    }
+}
+
+fn map_json(pairs: &[(RespValue, RespValue)]) -> serde_json::Value {
+    let keys: Option<Vec<&str>> = pairs.iter().map(|(key, _)| key.text()).collect();
+    match keys {
+        Some(keys) => serde_json::Value::Object(
+            keys.into_iter()
+                .zip(pairs)
+                .map(|(key, (_, value))| (key.to_string(), as_json(value)))
+                .collect(),
+        ),
+        None => serde_json::Value::Array(
+            pairs
+                .iter()
+                .map(|(key, value)| serde_json::json!([as_json(key), as_json(value)]))
+                .collect(),
+        ),
+    }
+}
+
+/// The node as `redis-cli` arguments: each scalar quoted so that it reads
+/// back as the same bytes, a container's in order (a map's key then value).
+pub fn as_cli(value: &RespValue) -> String {
+    let mut args = Vec::new();
+    cli_into(value, &mut args);
+    cli_line(&args)
+}
+
+fn cli_into(value: &RespValue, args: &mut Vec<Vec<u8>>) {
+    match value {
+        RespValue::Bulk(bytes) => args.push(bytes.clone()),
+        RespValue::Map(pairs) => {
+            for (key, value) in pairs {
+                cli_into(key, args);
+                cli_into(value, args);
+            }
+        }
+        RespValue::Attribute { data, .. } => cli_into(data, args),
+        RespValue::Verbatim { text, .. } => args.push(text.as_bytes().to_vec()),
+        RespValue::Simple(text) => args.push(text.as_bytes().to_vec()),
+        RespValue::Okay => args.push(b"OK".to_vec()),
+        RespValue::Int(number) => args.push(number.to_string().into_bytes()),
+        RespValue::Double(number) => args.push(double(*number).into_bytes()),
+        RespValue::BigNumber(digits) => args.push(digits.as_bytes().to_vec()),
+        RespValue::Boolean(flag) => args.push(if *flag { b"1".to_vec() } else { b"0".to_vec() }),
+        RespValue::Nil | RespValue::Error { .. } => {}
+        RespValue::Array(items) | RespValue::Set(items) | RespValue::Push { data: items, .. } => {
+            for item in items {
+                cli_into(item, args);
+            }
+        }
+    }
+}
+
+// Completion ------------------------------------------------------------------------
+
+/// The console's completion: command names, subcommands and key names, from
+/// the tab ([`ConsoleTab::completions_for`]).
+struct ConsoleCompletion {
+    tab: WeakEntity<ConsoleTab>,
+}
+
+impl CompletionProvider for ConsoleCompletion {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: CompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<CompletionResponse>> {
+        let before = text.slice(0..offset.min(text.len())).to_string();
+        let Some(tab) = self.tab.upgrade() else {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        };
+        let (range, items) = tab.read(cx).completions_for(&before, cx);
+        let typed = before[range.clone()].to_string();
+        let edit_range = Range::new(
+            text.offset_to_position(range.start),
+            text.offset_to_position(range.end),
+        );
+        let items = items
+            .into_iter()
+            .map(|(label, detail, insert)| CompletionItem {
+                label,
+                detail: Some(detail).filter(|detail| !detail.is_empty()),
+                filter_text: Some(typed.clone()),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(edit_range, insert))),
+                ..Default::default()
+            })
+            .collect();
+        Task::ready(Ok(CompletionResponse::Array(items)))
+    }
+
+    fn is_completion_trigger(&self, _: usize, new_text: &str, cx: &mut App) -> bool {
+        AppState::get(cx).settings.auto_completion
+            && new_text
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == ':' || c == '_')
+    }
+}
+
+// Drawing ----------------------------------------------------------------------------
+
+impl Focusable for ConsoleTab {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ConsoleTab {
+    fn copy(text: String, window: &mut Window, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        window.push_notification(Notification::success("Copied."), cx);
+    }
+
+    fn render_block(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = cx.theme().clone();
+        let block = &self.blocks[index];
+        let mono = theme.mono_font_family.clone();
+        let facts = {
+            let mut facts = Vec::new();
+            if let Outcome::Reply(value) = &block.outcome {
+                let count = children(value).len();
+                if count > 0 {
+                    facts.push(plural(count, "item", "items"));
+                }
+            }
+            match (&block.outcome, block.elapsed) {
+                (Outcome::Running, _) => facts.push(format!(
+                    "running for {}",
+                    elapsed_text(block.started.elapsed())
+                )),
+                (_, Some(elapsed)) => facts.push(elapsed_text(elapsed)),
+                _ => {}
+            }
+            facts.join(" · ")
+        };
+        let said = |id: (&'static str, usize), text: String, color| {
+            div()
+                .id(id)
+                .test_support()
+                .text_sm()
+                .text_color(color)
+                .child(SharedString::from(text.clone()))
+                .test_text(text)
+        };
+        let body = match &block.outcome {
+            Outcome::Running => said(
+                ("console-running", index),
+                "Waiting for the server…".into(),
+                theme.muted_foreground,
+            )
+            .into_any_element(),
+            Outcome::Reply(_) => self.render_tree(index, cx).into_any_element(),
+            Outcome::Failed { message, reading } => v_flex()
+                .gap_1()
+                .child(said(
+                    ("console-error", index),
+                    message.clone(),
+                    theme.danger,
+                ))
+                .children(
+                    reading
+                        .clone()
+                        .map(|reading| said(("console-reading", index), reading, theme.foreground)),
+                )
+                .into_any_element(),
+            Outcome::Refused(why) | Outcome::Unreadable(why) => {
+                said(("console-refused", index), why.clone(), theme.warning).into_any_element()
+            }
+            Outcome::Declined => said(
+                ("console-declined", index),
+                "Not sent: you said no.".into(),
+                theme.muted_foreground,
+            )
+            .into_any_element(),
+            Outcome::Stopped(why) => {
+                said(("console-stopped", index), why.clone(), theme.warning).into_any_element()
+            }
+        };
+        v_flex()
+            .id(("console-block", index))
+            .test_support()
+            .gap_1()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id(("console-line", index))
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .child(SharedString::from(format!("> {}", block.line)))
+                            .test_text(block.line.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(facts)),
+                    ),
+            )
+            .child(body)
+            .children(
+                block
+                    .stop_text()
+                    .map(|stop| said(("console-stop-said", index), stop, theme.warning)),
+            )
+            .into_any_element()
+    }
+
+    fn render_tree(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = cx.theme().clone();
+        let view = cx.entity();
+        let rows = self.rows(index);
+        v_flex()
+            .font_family(theme.mono_font_family.clone())
+            .text_sm()
+            .children(rows.into_iter().enumerate().map(move |(at, row)| {
+                let indent = px(16. * row.depth as f32);
+                let id = SharedString::from(format!("console-node-{index}-{at}"));
+                if let Some(left) = row.more {
+                    let (view, path) = (view.clone(), row.path.clone());
+                    let label = format!(
+                        "Show {} more ({} not shown)",
+                        thousands(left.min(CHILDREN_SHOWN) as u64),
+                        thousands(left as u64)
+                    );
+                    return div()
+                        .pl(indent)
+                        .child(
+                            Button::new(id)
+                                .ghost()
+                                .xsmall()
+                                .label(SharedString::from(label))
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.show_more(index, path.clone(), cx)
+                                    })
+                                }),
+                        )
+                        .into_any_element();
+                }
+                let arrow = match row.open {
+                    Some(true) => "▾ ",
+                    Some(false) => "▸ ",
+                    None => "  ",
+                };
+                let text = format!("{arrow}{}{}", row.prefix, row.text);
+                let (toggle, path) = (view.clone(), row.path.clone());
+                let menu_view = view.clone();
+                let menu_path = row.path.clone();
+                div()
+                    .id(id)
+                    .test_support()
+                    .pl(indent)
+                    .w_full()
+                    .whitespace_nowrap()
+                    .overflow_x_hidden()
+                    .when(row.text.starts_with("(error)"), |row| {
+                        row.text_color(theme.danger)
+                    })
+                    .when(row.open.is_some(), |row| {
+                        row.cursor_pointer().on_click(move |_, _, cx| {
+                            toggle.update(cx, |this, cx| this.toggle(index, path.clone(), cx))
+                        })
+                    })
+                    .child(SharedString::from(text.clone()))
+                    .test_text(text)
+                    .context_menu(move |menu, _, cx| {
+                        let tab = menu_view.read(cx);
+                        let copies: Vec<(CopyAs, &str)> = vec![
+                            (CopyAs::Text, "Copy as text"),
+                            (CopyAs::Json, "Copy as JSON"),
+                            (CopyAs::Cli, "Copy as redis-cli arguments"),
+                        ];
+                        copies.into_iter().fold(menu, |menu, (how, label)| {
+                            let copied = tab.copy_text(index, &menu_path, how);
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                if let Some(text) = copied.clone() {
+                                    Self::copy(text, window, cx)
+                                }
+                            }))
+                        })
+                    })
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+}
+
+fn elapsed_text(elapsed: Duration) -> String {
+    let ms = elapsed.as_secs_f64() * 1000.0;
+    match ms {
+        ms if ms < 10.0 => format!("{ms:.1} ms"),
+        ms if ms < 1000.0 => format!("{ms:.0} ms"),
+        ms => format!("{:.1} s", ms / 1000.0),
+    }
+}
+
+impl Render for ConsoleTab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The kit paints the editor's text above a dialog's overlay: hidden
+        // while one is open (the asks), as the key tab does.
+        let covered = window.has_active_dialog(cx);
+        let theme = cx.theme().clone();
+        let view = cx.entity();
+        let running = self.running();
+        let databases = self.database_count(cx);
+        let db = self.db;
+        let picker = {
+            let view = view.clone();
+            Button::new("console-database")
+                .ghost()
+                .xsmall()
+                .label(SharedString::from(format!("db{db}")))
+                .dropdown_caret(true)
+                .disabled(running)
+                .dropdown_menu(move |menu, _, _| {
+                    (0..databases).fold(menu, |menu, each| {
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::new(SharedString::from(format!("db{each}")))
+                                .checked(each == db)
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.set_database(each, cx))
+                                }),
+                        )
+                    })
+                })
+        };
+        let toolbar = h_flex()
+            .gap_1()
+            .flex_wrap()
+            // The tab's title names the connection: here, its database.
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Database"),
+            )
+            .child(picker)
+            .child(
+                Button::new("console-run-line")
+                    .small()
+                    .primary()
+                    .label("Run line")
+                    .tooltip("Run the line at the cursor, or the selected lines (⌘↩)")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_line(window, cx))),
+            )
+            .child(
+                Button::new("console-run-all")
+                    .small()
+                    .ghost()
+                    .label("Run all")
+                    .tooltip("Run every line in order (⌘⇧↩)")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx))),
+            )
+            .when(self.command_in_flight(), |bar| {
+                bar.child(
+                    Button::new("console-stop")
+                        .small()
+                        .danger()
+                        .label("Stop")
+                        .tooltip("Stop the command running (⌘.)")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
+            .child(
+                Checkbox::new("console-continue")
+                    .label("Continue on error")
+                    .checked(self.continue_on_error)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.continue_on_error = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("console-history")
+                    .ghost()
+                    .xsmall()
+                    .label("History")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::actions::ShowHistory), cx)
+                    }),
+            )
+            .child(
+                Button::new("console-clear")
+                    .ghost()
+                    .xsmall()
+                    .label("Clear")
+                    .disabled(running || self.blocks.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+            );
+        let hint = self.hint(cx);
+        let read_only = div()
+            .id("console-read-only")
+            .test_support()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(READS_ONLY)
+            .test_text(READS_ONLY);
+        let results = match self.blocks.is_empty() {
+            true => div()
+                .id("console-empty")
+                .test_support()
+                .p_4()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(
+                    "Type a command and press ⌘↩. Replies show here as trees, newest at the \
+                     bottom; right-click a line of a reply to copy it.",
+                )
+                .into_any_element(),
+            false => v_flex()
+                .children({
+                    let mut blocks = Vec::new();
+                    for index in 0..self.blocks.len() {
+                        blocks.push(self.render_block(index, cx));
+                    }
+                    blocks
+                })
+                .into_any_element(),
+        };
+        v_flex()
+            .id("redis-console")
+            .key_context("RedisConsole")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .p_2()
+            .gap_2()
+            .child(toolbar)
+            .child(
+                div()
+                    .h(px(150.))
+                    .flex_none()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .when(!covered, |this| {
+                        this.child(Editor::new(&self.editor).h_full().bordered(false))
+                    }),
+            )
+            .child(
+                div()
+                    .id("console-hint")
+                    .test_support()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(SharedString::from(hint.clone().unwrap_or_default()))
+                    .test_text(hint.unwrap_or_default()),
+            )
+            .child(read_only)
+            .child(
+                div()
+                    .id("console-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(results),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bulk(text: &str) -> RespValue {
+        RespValue::Bulk(text.as_bytes().to_vec())
+    }
+
+    /// Every RESP3 kind has its type and count; a map's key is its prefix;
+    /// `inf`, `-inf` and `nan` as the server writes them. Seen failing with
+    /// the map's prefix left out.
+    #[test]
+    fn a_reply_is_a_tree_of_typed_nodes() {
+        let reply = RespValue::Map(vec![
+            (bulk("user_id"), bulk("42")),
+            (
+                bulk("scores"),
+                RespValue::Array(vec![
+                    RespValue::Double(f64::INFINITY),
+                    RespValue::Double(f64::NEG_INFINITY),
+                    RespValue::Double(f64::NAN),
+                ]),
+            ),
+            (bulk("tags"), RespValue::Set(vec![bulk("a")])),
+            (bulk("n"), RespValue::Int(7)),
+            (bulk("ok"), RespValue::Boolean(true)),
+            (
+                bulk("big"),
+                RespValue::BigNumber("123456789012345678901".into()),
+            ),
+            (bulk("none"), RespValue::Nil),
+            (
+                bulk("err"),
+                RespValue::Error {
+                    code: Some("WRONGTYPE".into()),
+                    message: "Operation against a key".into(),
+                },
+            ),
+            (
+                bulk("info"),
+                RespValue::Verbatim {
+                    format: "txt".into(),
+                    text: "a:1\nb:2".into(),
+                },
+            ),
+            (
+                bulk("pushed"),
+                RespValue::Push {
+                    kind: "message".into(),
+                    data: vec![bulk("x")],
+                },
+            ),
+            (bulk("raw"), RespValue::Bulk(b"\xff\xfe".to_vec())),
+        ]);
+        let shown: Vec<String> = rows(&reply, &HashSet::new(), &HashMap::new())
+            .into_iter()
+            .map(|row| format!("{}{}{}", "  ".repeat(row.depth), row.prefix, row.text))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "(map) 11 entries",
+                "  \"user_id\" → \"42\"",
+                "  \"scores\" → (array) 3 items",
+                "    1) (double) inf",
+                "    2) (double) -inf",
+                "    3) (double) nan",
+                "  \"tags\" → (set) 1 member",
+                "    1) \"a\"",
+                "  \"n\" → (integer) 7",
+                "  \"ok\" → (true)",
+                "  \"big\" → (big number) 123456789012345678901",
+                "  \"none\" → (nil)",
+                "  \"err\" → (error) WRONGTYPE Operation against a key",
+                "  \"info\" → (verbatim txt) 2 lines",
+                "       1  a:1",
+                "       2  b:2",
+                "  \"pushed\" → (push: message) 1 item",
+                "    1) \"x\"",
+                "  \"raw\" → \"\\xff\\xfe\"",
+            ]
+        );
+    }
+
+    /// A large reply is paged and a long string cut, with what is not shown
+    /// said. Seen failing with the limit taken out (1,000 rows).
+    #[test]
+    fn a_large_reply_is_paged_and_a_long_string_cut() {
+        let reply = RespValue::Array((0..1000).map(|n| bulk(&n.to_string())).collect());
+        let shown = rows(&reply, &HashSet::new(), &HashMap::new());
+        assert_eq!(shown.len(), 1 + CHILDREN_SHOWN + 1);
+        assert_eq!(shown.last().unwrap().more, Some(900));
+        let more = HashMap::from([(Vec::new(), 2 * CHILDREN_SHOWN)]);
+        assert_eq!(
+            rows(&reply, &HashSet::new(), &more).last().unwrap().more,
+            Some(800)
+        );
+        let long = vec![b'a'; 10 * 1024 * 1024];
+        let text = cut_bytes(&long);
+        assert!(text.len() < BYTES_SHOWN + 100, "{}", text.len());
+        assert!(
+            text.ends_with("(10,485,248 bytes not shown: copy it to get it whole)"),
+            "{text}"
+        );
+        // A character cut in two is left out whole.
+        let accents = "é".repeat(400);
+        assert!(!cut_bytes(accents.as_bytes()).contains("\\x"));
+    }
+
+    /// A node copied as text, JSON and redis-cli arguments; the arguments
+    /// read back as the same bytes. Seen failing with a bulk copied as its
+    /// shown text (`\xff` as four characters).
+    #[test]
+    fn a_node_is_copied_three_ways() {
+        let reply = RespValue::Map(vec![
+            (bulk("a b"), bulk("1")),
+            (bulk("odd"), RespValue::Bulk(b"\xff\"x".to_vec())),
+        ]);
+        assert_eq!(
+            cli_split(&as_cli(&reply)).unwrap(),
+            vec![
+                b"a b".to_vec(),
+                b"1".to_vec(),
+                b"odd".to_vec(),
+                b"\xff\"x".to_vec()
+            ]
+        );
+        let json = as_json(&reply);
+        assert_eq!(json["a b"], "1");
+        assert!(as_text(&reply).contains("\"a b\" → \"1\""));
+        assert_eq!(as_json(&RespValue::Double(f64::INFINITY)), "inf");
+    }
+
+    #[test]
+    fn the_lines_of_a_run_and_the_command_words() {
+        let text = "GET a\n\n  HGETALL b\nTTL c";
+        assert_eq!(lines_in(text, 0..0), ["GET a"]);
+        assert_eq!(lines_in(text, 8..9), ["  HGETALL b"]);
+        assert_eq!(lines_in(text, 2..20), ["GET a", "", "  HGETALL b", "TTL c"]);
+        assert_eq!(command_words(text), [0..3, 9..16, 19..22]);
+        assert_eq!(mask_line("AUTH kerno hunter2"), "AUTH \"***\" \"***\"");
+    }
+}

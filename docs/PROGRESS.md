@@ -2711,3 +2711,24 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Version 2026.11.7 in `Cargo.toml`, the four READMEs and `docs/release-notes/v2026.11.7.md`. The release is at
   the owner's word ("lance la release", 2026-11-30). No pass by hand in the real window was made for it.
 
+## 2026-12-01 — K90 R3: the Redis and Valkey console, on sessions that still only read (D-171)
+
+- A console tab per connection and database, on its own connection (`KeyValue::console`), closed with the tab;
+  opened from a database's menu (New console, no longer greyed), the toolbar's console button and the palette's
+  New Console (both for a Redis connection only), and Cmd+T on a Redis connection (it said "no SQL editor"
+  before). Its database picker opens a new connection, never `SELECT`.
+- Every line goes through the door (`redis::ConsoleDoor`, opened by `Reader::open_console`), checked on the
+  read-only table before a byte is sent: writes refused in the classifier's words, with "this version of Kerno only
+  reads …" only where that is the reason; `EVAL_RO`/`FCALL_RO` and `KEYS` asked through the confirmation;
+  `KEYS` refused where the environment asks twice. The door test now forbids the core's console outside
+  `redis/mod.rs`; the recorder keeps confirmed sends apart and the preview test judges them.
+- Replies as trees (every RESP3 kind, types and counts, 100 children then Show more, strings cut at 512 bytes
+  with what was cut said), copied as text, JSON and redis-cli arguments; timing; Clear; Stop as `Console::stop`
+  does, its outcome said; history with passwords masked (fail closed, after a review: everything after `AUTH` or
+  `AUTH2`, parameters naming auth or pass, an unreadable line that may hold one kept as `***`); completion from
+  `COMMAND DOCS` (read once per session) and the tree's keys; the command word tinted; restored after a restart.
+- 9 new UI tests on both servers, 5 core and 4 app unit tests, each seen failing under a named mutation;
+  captures `docs/screenshots/final/m14-redis-console-*` light and dark, looked at and fixed (the tint missing on a
+  text set from outside; a title said twice; AUTH's refusal speaking of this version).
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 885; `kerno-redis` 8 + 1 + 1 + 14; the app's
+  test binary 1,134/1,134; `tests/cli.rs` 33, `tests/mcp.rs` 19.

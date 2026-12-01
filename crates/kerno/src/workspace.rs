@@ -74,6 +74,7 @@ use crate::navigator::actions::{FilterAction, Template};
 use crate::navigator::view::{Navigator, NavigatorEvent};
 use crate::query::grid::{Grid, GridAction, Panel, RowMove};
 use crate::query::tab::{QueryTab, QueryTabEvent, Scope, TabStatus, duration_text};
+use crate::redis::console::{ConsoleEvent, ConsoleTab};
 use crate::redis::key_tab::KeyTab;
 use crate::settings::TabLayout;
 use crate::sidebar::{Script, Sidebar, SidebarAction, SidebarEvent, Subject};
@@ -199,10 +200,6 @@ enum Landing {
     Content(Option<panes::Edge>),
 }
 
-/// What opening a SQL editor on a Redis connection says (D-164).
-pub const NO_SQL_EDITOR: &str = "A Redis connection has no SQL editor: its keys are in the tree, \
-                                 and the command console comes in a later version of Kerno.";
-
 /// A tab of the central area.
 #[derive(Clone)]
 enum OpenTab {
@@ -226,6 +223,9 @@ enum OpenTab {
     DataCompare(Entity<DataCompareTab>),
     /// A Redis key (K90, D-164); not restored after a restart.
     RedisKey(Entity<KeyTab>),
+    /// A Redis or Valkey command console (K90 R3, D-171); restored after a
+    /// restart with its text.
+    RedisConsole(Entity<ConsoleTab>),
 }
 
 impl OpenTab {
@@ -306,6 +306,13 @@ impl OpenTab {
         }
     }
 
+    fn redis_console(&self) -> Option<&Entity<ConsoleTab>> {
+        match self {
+            OpenTab::RedisConsole(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
     /// A restored tab reads nothing, and opens no session, until it is
     /// shown.
     fn defer_until_shown(&self, cx: &mut App) {
@@ -318,8 +325,12 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.update(cx, |tab, cx| tab.defer_until_shown(cx)),
             OpenTab::DataCompare(tab) => tab.update(cx, |tab, cx| tab.defer_until_shown(cx)),
             OpenTab::RedisKey(tab) => tab.update(cx, |tab, cx| tab.defer_until_shown(cx)),
-            // A query tab opens its session on its first run.
-            OpenTab::Query(_) | OpenTab::TableEditor(_) | OpenTab::Tasks(_) => {}
+            // A query tab opens its session on its first run, a console
+            // its connection.
+            OpenTab::Query(_)
+            | OpenTab::TableEditor(_)
+            | OpenTab::Tasks(_)
+            | OpenTab::RedisConsole(_) => {}
         }
     }
 
@@ -336,7 +347,10 @@ impl OpenTab {
             OpenTab::RedisKey(tab) => tab.update(cx, |tab, cx| tab.reveal(window, cx)),
             // Called at every frame: the Tasks view reads its list when it
             // opens and when a task changes, never from here.
-            OpenTab::Query(_) | OpenTab::TableEditor(_) | OpenTab::Tasks(_) => {}
+            OpenTab::Query(_)
+            | OpenTab::TableEditor(_)
+            | OpenTab::Tasks(_)
+            | OpenTab::RedisConsole(_) => {}
         }
     }
 
@@ -353,7 +367,8 @@ impl OpenTab {
             | OpenTab::Extensions(_)
             | OpenTab::Compare(_)
             | OpenTab::DataCompare(_)
-            | OpenTab::RedisKey(_) => {}
+            | OpenTab::RedisKey(_)
+            | OpenTab::RedisConsole(_) => {}
         }
     }
 
@@ -370,6 +385,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.entity_id(),
             OpenTab::DataCompare(tab) => tab.entity_id(),
             OpenTab::RedisKey(tab) => tab.entity_id(),
+            OpenTab::RedisConsole(tab) => tab.entity_id(),
         }
     }
 
@@ -413,7 +429,8 @@ impl OpenTab {
             | OpenTab::Extensions(_)
             | OpenTab::Compare(_)
             | OpenTab::DataCompare(_)
-            | OpenTab::RedisKey(_) => Vec::new(),
+            | OpenTab::RedisKey(_)
+            | OpenTab::RedisConsole(_) => Vec::new(),
             OpenTab::TableEditor(tab) => {
                 if tab.read(cx).dirty(cx) {
                     vec![Loss::Form]
@@ -437,6 +454,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => Some(tab.read(cx).target().connection.clone()),
             OpenTab::DataCompare(tab) => Some(tab.read(cx).target().connection.clone()),
             OpenTab::RedisKey(tab) => Some(tab.read(cx).target().connection.clone()),
+            OpenTab::RedisConsole(tab) => Some(tab.read(cx).target().connection.clone()),
             OpenTab::Tasks(_) => None,
         }
     }
@@ -454,6 +472,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => Some(tab.read(cx).target().clone()),
             OpenTab::DataCompare(tab) => Some(tab.read(cx).target().clone()),
             OpenTab::RedisKey(tab) => Some(tab.read(cx).target().clone()),
+            OpenTab::RedisConsole(tab) => Some(tab.read(cx).target().clone()),
             OpenTab::Tasks(_) => None,
         }
     }
@@ -471,6 +490,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.focus_handle(cx),
             OpenTab::DataCompare(tab) => tab.focus_handle(cx),
             OpenTab::RedisKey(tab) => tab.focus_handle(cx),
+            OpenTab::RedisConsole(tab) => tab.focus_handle(cx),
         }
     }
 
@@ -482,6 +502,13 @@ impl OpenTab {
             OpenTab::Structure(tab) => Some(tab.read(cx).snapshot()),
             OpenTab::Admin(tab) => Some(tab.read(cx).snapshot()),
             OpenTab::Diagram(tab) => Some(tab.read(cx).snapshot()),
+            OpenTab::RedisConsole(tab) => {
+                let tab = tab.read(cx);
+                Some(TabSnapshot::RedisConsole {
+                    target: tab.target().clone(),
+                    text: tab.stored_text(cx),
+                })
+            }
             OpenTab::TableEditor(_)
             | OpenTab::Tasks(_)
             | OpenTab::Extensions(_)
@@ -504,6 +531,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.read(cx).title(),
             OpenTab::DataCompare(tab) => tab.read(cx).title(),
             OpenTab::RedisKey(tab) => tab.read(cx).title(),
+            OpenTab::RedisConsole(tab) => tab.read(cx).title(cx),
         }
     }
 
@@ -523,7 +551,8 @@ impl OpenTab {
             | OpenTab::Extensions(_)
             | OpenTab::Compare(_)
             | OpenTab::DataCompare(_)
-            | OpenTab::RedisKey(_) => false,
+            | OpenTab::RedisKey(_)
+            | OpenTab::RedisConsole(_) => false,
             OpenTab::TableEditor(tab) => tab.read(cx).dirty(cx),
         };
         let title = self.title(cx);
@@ -547,6 +576,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.read(cx).status(cx),
             OpenTab::DataCompare(tab) => tab.read(cx).status(cx),
             OpenTab::RedisKey(tab) => tab.read(cx).status(cx),
+            OpenTab::RedisConsole(tab) => tab.read(cx).status(cx),
         }
     }
 
@@ -563,6 +593,7 @@ impl OpenTab {
             OpenTab::Compare(tab) => tab.clone().into(),
             OpenTab::DataCompare(tab) => tab.clone().into(),
             OpenTab::RedisKey(tab) => tab.clone().into(),
+            OpenTab::RedisConsole(tab) => tab.clone().into(),
         }
     }
 }
@@ -1130,6 +1161,13 @@ impl Workspace {
                 };
                 self.push_diagram_tab(target, scope, window, cx);
             }
+            // A console of a connection that is no Redis one any more (its
+            // engine changed) is not opened.
+            TabSnapshot::RedisConsole { target, text } => {
+                if !self.is_sql_connection(&target.connection, cx) {
+                    self.push_redis_console(target, &text, window, cx);
+                }
+            }
         }
     }
 
@@ -1606,6 +1644,61 @@ impl Workspace {
                 tab
             }
         }
+    }
+
+    /// A new console tab on `target` (a Redis connection and its database
+    /// number), holding `text` (K90 R3, D-171).
+    pub fn open_redis_console(
+        &mut self,
+        target: Target,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConsoleTab> {
+        let tab = self.push_redis_console(target, text, window, cx);
+        self.activate_tab(self.active_index(), window, cx);
+        let editor = tab.read(cx).editor().clone();
+        window.defer(cx, move |window, cx| {
+            editor.read(cx).focus_handle(cx).focus(window, cx)
+        });
+        self.schedule_save(cx);
+        tab
+    }
+
+    fn push_redis_console(
+        &mut self,
+        target: Target,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConsoleTab> {
+        let (connections, navigator) = (
+            self.connections.clone(),
+            self.sidebar.read(cx).navigator().downgrade(),
+        );
+        let tab = cx.new(|cx| ConsoleTab::new(target, text, connections, navigator, window, cx));
+        let subscription = cx.subscribe(&tab, |this, _, event: &ConsoleEvent, cx| match event {
+            ConsoleEvent::Changed => this.schedule_save(cx),
+        });
+        self.tab_subscriptions.insert(tab.entity_id(), subscription);
+        self.tabs.push(OpenTab::RedisConsole(tab.clone()));
+        self.adopt_last_tab();
+        tab
+    }
+
+    /// The console tabs open, in order; for tests.
+    #[cfg(test)]
+    pub fn redis_console_tabs(&self) -> Vec<Entity<ConsoleTab>> {
+        self.tabs
+            .iter()
+            .filter_map(OpenTab::redis_console)
+            .cloned()
+            .collect()
+    }
+
+    /// The active tab when it is a console.
+    fn active_console(&self) -> Option<&Entity<ConsoleTab>> {
+        self.active_open().and_then(OpenTab::redis_console)
     }
 
     /// The key tabs open, in order; for tests.
@@ -2307,6 +2400,8 @@ impl Workspace {
             OpenTab::Compare(tab) => tab.update(cx, |tab, cx| tab.cancel(cx)),
             OpenTab::DataCompare(tab) => tab.update(cx, |tab, cx| tab.cancel(cx)),
             OpenTab::RedisKey(tab) => tab.update(cx, |tab, cx| tab.cancel(cx)),
+            // Its own connection is closed with it (D-171).
+            OpenTab::RedisConsole(tab) => tab.update(cx, |tab, cx| tab.close(cx)),
             OpenTab::Tasks(_) => {}
         }
         // A closed query tab can be opened again, with its text.
@@ -2834,13 +2929,52 @@ impl Workspace {
     /// and says so (D-164).
     fn new_editor_on(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_sql_connection(id, cx) {
-            window.push_notification(Notification::warning(NO_SQL_EDITOR), cx);
+            self.new_console_on(id, window, cx);
             return;
         }
         let target = connection_target(id);
         self.when_connected(id, window, cx, move |this, window, cx| {
             this.new_query_on(Some(target), window, cx)
         });
+    }
+
+    /// A console on the Redis connection `id`, in its own database, connected
+    /// first when it is not (D-171): what Cmd+T, the toolbar and the palette
+    /// open on a Redis connection.
+    fn new_console_on(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let database = (self.connections.read(cx).get(id))
+            .and_then(|saved| saved.config.database.clone())
+            .filter(|db| db.parse::<u32>().is_ok())
+            .unwrap_or_else(|| "0".into());
+        let target = Target {
+            connection: id.to_string(),
+            database: Some(database),
+            schema: None,
+        };
+        self.when_connected(id, window, cx, move |this, window, cx| {
+            this.open_redis_console(target, "", window, cx);
+        });
+    }
+
+    /// "New console" (the toolbar, the palette): on the Redis connection
+    /// being browsed or of the active tab.
+    fn new_console(
+        &mut self,
+        _: &crate::actions::NewConsole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = (self.sidebar.read(cx).navigator().read(cx).connection())
+            .map(str::to_string)
+            .or_else(|| self.command_connection(cx))
+            .filter(|id| !self.is_sql_connection(id, cx));
+        match current {
+            Some(id) => self.new_console_on(&id, window, cx),
+            None => window.push_notification(
+                Notification::warning("New console: choose a Redis connection first."),
+                cx,
+            ),
+        }
     }
 
     /// Does `then` on the connection `id`: at once when it is connected,
@@ -3257,6 +3391,9 @@ impl Workspace {
             } => self.run_tool(target.clone(), entry.clone(), tables.clone(), window, cx),
             NavigatorEvent::OpenKey { target, name, .. } => {
                 self.open_redis_key(target.clone(), name.clone(), window, cx);
+            }
+            NavigatorEvent::NewConsole { target } => {
+                self.open_redis_console(target.clone(), "", window, cx);
             }
             NavigatorEvent::SetDefault { target } => {
                 let tab = self.active_query_tab().filter(|tab| {
@@ -3854,9 +3991,11 @@ impl Workspace {
     }
 
     fn show_library(&mut self, shelf: Shelf, window: &mut Window, cx: &mut Context<Self>) {
-        let connection = self
-            .active_query_tab()
-            .and_then(|tab| tab.read(cx).connection_id().map(str::to_string));
+        let connection = (self.active_query_tab())
+            .and_then(|tab| tab.read(cx).connection_id().map(str::to_string))
+            .or_else(|| {
+                (self.active_console()).map(|tab| tab.read(cx).target().connection.clone())
+            });
         let workspace = cx.entity();
         Library::open(
             shelf,
@@ -3866,10 +4005,40 @@ impl Workspace {
             cx,
             move |title, sql, target, window, cx| {
                 workspace.update(cx, |this, cx| {
-                    this.open_query(title, &sql, target, window, cx);
+                    this.open_from_library(title, sql, target, window, cx);
                 });
             },
         );
+    }
+
+    /// Opens a line of the history: a Redis connection's in its console
+    /// (the active one on that connection, else a new one), never in a
+    /// query tab (D-171); a SQL one in a query tab.
+    fn open_from_library(
+        &mut self,
+        title: String,
+        sql: String,
+        target: Option<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let redis = target
+            .as_ref()
+            .filter(|target| !self.is_sql_connection(&target.connection, cx));
+        let Some(target) = redis.cloned() else {
+            self.open_query(title, &sql, target, window, cx);
+            return;
+        };
+        let console = self.active_console().cloned().filter(|tab| {
+            let tab = tab.read(cx).target();
+            tab.connection == target.connection && tab.database == target.database
+        });
+        match console {
+            Some(tab) => tab.update(cx, |tab, cx| tab.append_line(&sql, window, cx)),
+            None => {
+                self.open_redis_console(target, &sql, window, cx);
+            }
+        }
     }
 
     fn show_history(&mut self, _: &ShowHistory, window: &mut Window, cx: &mut Context<Self>) {
@@ -3943,6 +4112,9 @@ impl Workspace {
     // Running ------------------------------------------------------------------
 
     fn run_statement(&mut self, _: &RunStatement, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_console().cloned() {
+            tab.update(cx, |tab, cx| tab.run_line(window, cx));
+        }
         if let Some(tab) = self.active_query_tab() {
             tab.update(cx, |tab, cx| tab.run(Scope::AtCursor, window, cx));
         }
@@ -3961,6 +4133,9 @@ impl Workspace {
     }
 
     fn run_all(&mut self, _: &RunAll, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_console().cloned() {
+            tab.update(cx, |tab, cx| tab.run_all(window, cx));
+        }
         if let Some(tab) = self.active_query_tab() {
             tab.update(cx, |tab, cx| tab.run(Scope::All, window, cx));
         }
@@ -4702,6 +4877,7 @@ impl Workspace {
             Some(OpenTab::Compare(tab)) => tab.update(cx, |tab, cx| tab.cancel(cx)),
             Some(OpenTab::DataCompare(tab)) => tab.update(cx, |tab, cx| tab.cancel(cx)),
             Some(OpenTab::RedisKey(tab)) => tab.update(cx, |tab, cx| tab.cancel(cx)),
+            Some(OpenTab::RedisConsole(tab)) => tab.update(cx, |tab, cx| tab.stop(cx)),
             _ => {}
         }
     }
@@ -7709,7 +7885,11 @@ pub(crate) fn palette_groups_for(
     recent: &[String],
     redis: bool,
 ) -> Vec<(&'static str, Vec<&'static actions::Command>)> {
-    let shown = |command: &&'static actions::Command| !(redis && hidden_for_redis(command));
+    // A console is a Redis connection's only (D-171).
+    let shown = |command: &&'static actions::Command| match redis {
+        true => !hidden_for_redis(command),
+        false => command.id != "new_redis_console",
+    };
     let mut groups: Vec<(&'static str, Vec<&'static actions::Command>)> = Vec::new();
     // With nothing typed, the commands run last from the palette come first
     // (K45); an id no command has any more is dropped. Typing ranks every
@@ -7869,6 +8049,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::new_query_tab))
+            .on_action(cx.listener(Self::new_console))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| {
                 this.perform(None, TabAction::CloseOthers, window, cx)

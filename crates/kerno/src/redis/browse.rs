@@ -28,9 +28,6 @@ use crate::state::AppState;
 use crate::tabs::Target;
 use gpui_kit::assets::IconName as Glyph;
 
-/// What the database menu says of the console.
-pub const CONSOLE_LATER: &str = "the command console comes in a later version";
-
 /// What the key menu says of editing.
 pub const EDIT_LATER: &str = "Edit, rename or delete: in a later version";
 
@@ -216,6 +213,17 @@ impl Navigator {
         });
     }
 
+    /// Opens a command console on database `db` (D-171).
+    pub(crate) fn redis_new_console(&mut self, connection: &str, db: u32, cx: &mut Context<Self>) {
+        cx.emit(NavigatorEvent::NewConsole {
+            target: Target {
+                connection: connection.to_string(),
+                database: Some(db.to_string()),
+                schema: None,
+            },
+        });
+    }
+
     /// Asks the scan of `db` to stop after the page in flight.
     pub(crate) fn redis_stop(&mut self, connection: &str, db: u32, cx: &mut Context<Self>) -> bool {
         let stopped = self
@@ -356,12 +364,15 @@ impl Navigator {
                     .separator()
                     .item(item("Copy name", copy(format!("db{db}"))))
                     .separator()
-                    .item(
-                        PopupMenuItem::new(SharedString::from(format!(
-                            "New console ({CONSOLE_LATER})"
-                        )))
-                        .disabled(true),
-                    );
+                    .item({
+                        let connection = connection.clone();
+                        item(
+                            "New console",
+                            Box::new(move |this, _, cx| {
+                                this.redis_new_console(&connection, db, cx)
+                            }),
+                        )
+                    });
             }
             Some(Row::Group { db, prefix }) => {
                 menu = menu

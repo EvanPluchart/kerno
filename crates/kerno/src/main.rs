@@ -554,6 +554,8 @@ fn menus() -> Vec<Menu> {
             "File",
             vec![
                 MenuItem::action("New Query Tab", NewQueryTab),
+                // A Redis connection's (D-171); elsewhere it says so.
+                command("new_redis_console"),
                 MenuItem::action("New Connection…", NewConnection),
                 separator(),
                 MenuItem::action("Open SQL File…", OpenSqlFile),

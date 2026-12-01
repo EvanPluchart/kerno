@@ -88,6 +88,13 @@ pub enum TabSnapshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         table: Option<String>,
     },
+    /// A Redis or Valkey command console (D-171).
+    RedisConsole {
+        /// The connection and the database number.
+        target: Target,
+        /// Its text, its passwords masked.
+        text: String,
+    },
 }
 
 impl TabSnapshot {
@@ -120,7 +127,8 @@ impl TabSnapshot {
             Self::Data { ref target, .. }
             | Self::Structure { ref target, .. }
             | Self::Admin { ref target }
-            | Self::Diagram { ref target, .. } => known(&target.connection).then_some(self),
+            | Self::Diagram { ref target, .. }
+            | Self::RedisConsole { ref target, .. } => known(&target.connection).then_some(self),
         }
     }
 }

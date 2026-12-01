@@ -8124,3 +8124,101 @@ D-160's open values, answered under the owner's delegation (he can veto): **refu
   a result, run from the palette (its menu entry is greyed), is refused by the core and then silently not
   applied; the CSV import's refusal and Copy as INSERT from the palette (refused, logged, no notice) have no
   test of their own.
+
+## D-171 — Redis and Valkey, part R3: the command console, on sessions that still only read (K90; 2026-12-01)
+
+The plan's R3 (M13 ▸ Redis ▸ Parts, sketch B), wave 1 of "From preview to complete". Every session of a Redis
+connection is still opened read-only (`Connections::connect`, untouched: R4 lifts it behind its asks). Every fact
+below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) by `ui_tests/redis.rs`.
+
+- **A tab, its own connection.** `OpenTab::RedisConsole` (`redis/console.rs`), one per connection and database,
+  on `KeyValue::console(db)`, opened on the first line run and closed with the tab (off the UI thread), or when
+  the connection is closed or opened again (the console of the old session is closed; the next line opens one
+  on the new session). The database picker opens a new console connection on the other database and closes
+  the old one; Kerno never sends `SELECT` (proved: `CLIENT INFO` says `db=2`, the recorder has no `SELECT`).
+  Entry points: a database's menu **New console** (no longer greyed), the toolbar's `Item::NewConsole` and the
+  palette's `new_redis_console` (both shown for a Redis connection only; the SQL ones stay hidden there), and
+  Cmd+T on a Redis connection (it said "no SQL editor"; `NO_SQL_EDITOR` is gone); the macOS menu bar's File ▸
+  New Console, which on a SQL connection says to choose a Redis one. The palette and toolbar of a
+  SQL connection are unchanged (`sql_surfaces_are_hidden_for_a_redis_connection`, and the toolbar, palette, tabs
+  and query-tab UI suites).
+- **The door, widened.** `Reader::open_console` returns `redis::ConsoleDoor`, which classifies every command on
+  the server's table as read-only (whatever the session says) before any byte is sent: a read or a
+  connection-local command runs; what the table makes ask (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`, `KEYS`, `SORT_RO`)
+  runs only once the user said yes in `sql_confirm` (the command shown, `writes: false`); anything else is
+  refused. Two locks as before: the driver's console classifies again on its own read-only flag. The door test
+  now also fails when a file outside `redis/mod.rs` names the core's `Console` (imported across lines too),
+  `dyn Console` or `.console(` (seen failing with a comment naming `.console(` in `console.rs`). The recorder
+  keeps a confirmed send as `Sent::Confirmed`, and `the_preview_sends_nothing_but_reads` accepts one only when
+  the table makes it ask (seen failing with the door letting everything through).
+- **Refusals in the classifier's words.** "Not sent: SET can change keys, the server or other clients, so this
+  read-only connection does not send it (Kerno's own list, …). This version of Kerno only reads on Redis and
+  Valkey: editing keys and commands that write are not in it." The second sentence is added only when it is the
+  reason: `AUTH`, `RESET`, `SELECT`, `CLIENT REPLY`, `MONITOR`, the subscribe commands are refused on every
+  connection, said alone. `BLPOP` and the other pops are on Kerno's list of writers (they remove what they
+  return): refused here, their Stop is R4's (the plan's `a_blocking_command_is_stopped` on `BLPOP` is moved).
+  `KEYS` is refused before any dialog where the environment asks twice before a write (the built-in production,
+  or a user's environment with that rule), with "use the tree's filter, which scans"; an environment that
+  confirms every run asks once before each run of the console.
+- **The line editor.** One command per line, split by `keyvalue::cli_split` (redis-cli's quoting, `\xHH`),
+  arguments sent as bytes, never text spliced into a command. Run line (Cmd+Enter: the cursor's line or the
+  lines of the selection), Run all (Cmd+Shift+Enter), stop at the first failure unless "Continue on error"; a
+  no to an ask ends the run. The command word of each line is tinted (a fill decoration, the editor's text kept
+  as typed; set again on every change, a text set from outside included). Completion: command names with their
+  arguments and summary, a container's subcommands, from `COMMAND DOCS` read once per session (through the
+  reader, connection-local; cached by connection and session; a server without it completes the table's names only), and key
+  names the tree has read in that database (`Database::names`), offered only where the table's key positions say
+  a key goes; never a `KEYS` or a `SCAN` of its own. The line under the editor gives the cursor's command and its
+  arguments.
+- **Replies.** A tree of `RespValue` (`console::rows`): every RESP3 kind with its type and count, a map's key as
+  the row's prefix, `inf`/`-inf`/`nan`, big numbers, verbatim texts one line a row, pushes, attributes, errors
+  inside a reply in red; depth 0 and 1 open; the first 100 children of a node, then "Show 100 more (N not
+  shown)"; a string's first 512 bytes, shown as the key browser shows bytes, then "N bytes not shown: copy it to
+  get it whole". The reply itself is received whole by the crate (a 512 MB string is in memory, never laid out).
+  Right-click copies a node as text, JSON (non-UTF-8 strings escaped, `inf` as text) or redis-cli arguments
+  that read back as the same bytes. Each block has its time; Clear; newest at the bottom. An error reply shows
+  the server's message and `error::explain`'s reading; for `NOPERM` the console gives its own next step
+  (explain's speaks of connecting).
+- **Stop** (Cmd+., the button shown while `ConsoleDoor::is_running`): no line after the one in flight, and
+  `Console::stop`'s outcome said under its block: released (`XREAD BLOCK 0` as `kerno`), the connection closed
+  (as `kerno_readonly`, refused `CLIENT UNBLOCK`; the next line opens a new one), a script killed at the busy
+  threshold (a looping `EVAL_RO`, under 10 s on both), "cannot be stopped". The tree's connection answers while
+  the console blocks (proved in the same test). A read released before it returned anything says "Stopped: nothing
+  came back" and "The blocked command was released before it returned anything" (the core's sentence, which points
+  to a reply, is kept for a command that did return). The console's connection is gone from the server's `CLIENT
+  LIST` once its tab is closed with Cmd+W, also while `XREAD BLOCK 0` waits on it, and after the database picker
+  moved it (`the_console_s_connection_is_closed_with_its_tab`); Cmd+Enter runs the cursor's line or the selection's
+  lines and Cmd+Shift+Enter all, from the focused editor (`the_keyboard_runs_a_line_the_selection_and_all`).
+- **History and passwords.** Each line run (refused ones too, with their reason) goes to the connection's history
+  (`Storage::add_history`, the SQL tab's table) with status and duration; Cmd+Y or History narrows the library
+  to the console's connection, and a Redis line picked there goes to that connection's console (the active one,
+  else a new one), never to a query tab. Passwords (`keyvalue::mask_secrets`, after the coordinator's review of
+  the first commit; fail closed): everything after the command `AUTH` and after any later `AUTH` or `AUTH2` word
+  (`HELLO`, `MIGRATE`, Valkey's `CLUSTER MIGRATESLOTS`: the only commands with password arguments in both
+  servers' `COMMAND DOCS`; a key or client named "auth" before it masks more, never less), `ACL SETUSER`'s `>`,
+  `<`, `#`, `!` rules, and the value of any parameter naming `auth` or `pass` in `CONFIG SET`, `SENTINEL SET` and
+  `SENTINEL CONFIG SET` (`primaryauth`, `auth-pass`, `sentinel-pass`, several pairs; `primaryuser` is a name).
+  A line that does not split and may hold one (a word of it, quotes dropped and `\xHH` read, is such a command
+  or names auth or pass) is replaced whole by `***`. The masked line is what the block shows, the history
+  keeps (the server's message dropped when masking changed the line: an unknown command quotes its arguments)
+  and the tab stores: **a typed password never reaches disk**; after a restart the line reads `AUTH "***" "***"`.
+  The console logs no line (`tracing` gets only "not added to the history").
+- **Restored after a restart** (`TabSnapshot::RedisConsole { target, text }`), not opened when the connection
+  is gone. The status bar: the connection, `dbN`, the server from `HELLO`, "read-only preview".
+- **Lost connection, slow server.** A line run while the connection is closed says "The connection is not open:
+  connect it (its row in the sidebar), then run the line again."; a dropped console connection is said with the
+  way back and reopened by the next line. Every send, Stop and close runs off the UI thread; a slow reply shows
+  "Waiting for the server…" with its running time and Stop.
+- **Choices the owner could undo.** `BLPOP` refused (D-169's list) rather than allowed as a read; refused lines
+  kept in the history with their reason; a password line stored masked rather than dropped from the tab's text;
+  an unreadable line that may hold one masked whole; `KEYS` refused on any environment that asks twice, not on
+  the built-in production alone; the console's completion pops while typing (the SQL editor's setting).
+- **Not done.** The value viewer is not reused for a long string node (copy it instead); no "Load the rest" of a
+  cut string; Stop pressed in the instant before the command reaches the console's connection stops the run
+  after it but not that command; the snapshot keeps the text, not the results; a network cut was not simulated
+  (a closed connection was).
+- **Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
+  `kerno-core` 885 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14 (both servers
+  required); the app's whole test binary 1,134/1,134 (the Redis UI module 27, the toolbar, tabs, palette and
+  query-tab tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19. The toolbar's tests count 16 items and
+  read the reasons of drawn items only; the menu bar holds New Console (`every_command_is_in_a_menu`).
