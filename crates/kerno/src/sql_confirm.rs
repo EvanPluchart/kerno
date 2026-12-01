@@ -453,7 +453,9 @@ impl Render for ConfirmView {
                     .test_support()
                     .p_2()
                     .max_h(px(240.))
-                    .overflow_hidden()
+                    // What is run can all be read: a longer statement
+                    // scrolls, never cut out of sight (K90 review, D-179).
+                    .overflow_y_scroll()
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)

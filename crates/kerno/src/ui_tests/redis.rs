@@ -4068,3 +4068,52 @@ fn a_yes_is_spent_once_and_only_where_it_was_given(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// The K90 review (D-179): what the confirmation shows can all be read. A
+/// transaction of 40 commands is taller than the preview (240 px): its last
+/// lines, `EXEC` included, are reached by scrolling the preview, never cut
+/// out of sight. Declined, then discarded: nothing sent. Seen failing with
+/// the preview's `overflow_hidden` as it was (the scroll moved nothing).
+#[gpui_kit::test]
+fn a_long_confirmation_scrolls_to_its_last_line(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let Some(target) = testing::redis_targets().into_iter().next() else {
+        return;
+    };
+    let config = writable(redis_config(&target, "kerno"));
+    let app = connected_redis(cx, config, testing::DB_PASSWORD);
+    let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+    let mut lines = vec!["MULTI".to_string()];
+    lines.extend((0..40).map(|i| format!("SET kerno_test:review:long:{i} v")));
+    lines.push("EXEC".into());
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    start_lines(&app, cx, &tab, &lines);
+    assert!(app.has(cx, "sql-confirm"), "asked");
+    // The statement's bottom against the preview's: below it is out of sight.
+    let below = |app: &Fixture, cx: &mut TestAppContext| {
+        app.step(cx, |window, _| {
+            let preview = window.try_find("sql-preview").unwrap().bounds();
+            let text = (gpui_kit::base::test_support::texts(window).into_iter())
+                .find(|text| text.text().starts_with("MULTI\n"))
+                .expect("the statement");
+            text.bounds().bottom() - preview.bottom()
+        })
+    };
+    assert!(
+        below(&app, cx) > gpui_kit::px(100.),
+        "taller than the preview"
+    );
+    app.step(cx, |window, cx| {
+        let delta =
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-5000.)));
+        window.scroll("sql-preview", delta, cx)
+    });
+    assert!(
+        below(&app, cx) <= gpui_kit::px(0.),
+        "the last line in sight: {:?}",
+        below(&app, cx)
+    );
+    app.click(cx, "sql-cancel");
+    run_lines(&app, cx, &tab, &["DISCARD"]);
+    assert!(!sent_with(server_of(&target), b"kerno_test:review:long"));
+}
