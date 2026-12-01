@@ -851,8 +851,8 @@ fn the_rows_of_two_sql_server_tables_compare_and_sync(cx: &mut TestAppContext) {
 /// compare in the tab, a NUMBER to its 38th digit and a zoned time with its
 /// zone; the sync script opens on the target, asks twice there
 /// (production), and once run leaves nothing to change. Mutation: the
-/// zoned time read by the driver (its region lost: row 1 compares equal
-/// although its zone differs).
+/// zoned time read by the driver (its region lost: the script writes no
+/// `EUROPE/PARIS`).
 #[gpui_kit::test]
 fn the_rows_of_two_oracle_tables_compare_and_sync(cx: &mut TestAppContext) {
     if !testing::available(Engine::Oracle) {

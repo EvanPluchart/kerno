@@ -256,6 +256,7 @@ fn rows_tables(s: &str) -> Vec<String> {
             "CREATE TABLE {s}.ALWAYS_T (ID NUMBER(10) GENERATED ALWAYS AS IDENTITY CONSTRAINT \
              ALWAYS_T_PK PRIMARY KEY, LABEL VARCHAR2(10 CHAR))"
         ),
+        format!("CREATE TABLE {s}.KEYLESS (N NUMBER)"),
     ]
 }
 
@@ -424,11 +425,11 @@ fn summary(plan: &data_compare::Plan, outcome: &Outcome) -> Vec<String> {
 /// whole; the three kinds of difference; an object column left out and
 /// said; the script, run as the query tab runs it, makes a second compare
 /// empty. An identity Oracle always makes is not written, and the script
-/// says why. Mutations: the text key ordered without `COLLATE BINARY` on the
-/// NVARCHAR2 key (UTF-16's order: the merge stops, "another order"), the
-/// zoned time read by the driver (its region lost: the rows compare equal
-/// where their zones differ), `OVERRIDING SYSTEM VALUE` written for Oracle
-/// (ORA-00926 on the script).
+/// says why. A table without a key has none to offer: its `ROWID` is never
+/// one across two tables. Mutations: the text key ordered without `TO_CHAR`
+/// on the NVARCHAR2 key (UTF-16's order: the merge stops, "another order"),
+/// the note for an identity Oracle always makes left out (an `INSERT` of
+/// its key in the script).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rows_of_two_oracle_tables_are_compared_and_synced() {
     if !ready() {
@@ -442,6 +443,12 @@ async fn the_rows_of_two_oracle_tables_are_compared_and_synced() {
         run_all(&system, &rows_of(schema, source)).await;
     }
 
+    // No key, no compare: the ROWID the data tab edits by is no key here.
+    let keyless = system
+        .table_structure(&TableRef::new(ROWS_A, "KEYLESS"))
+        .await
+        .unwrap();
+    assert!(Shape::of(&keyless, &keyless).is_err());
     let (items, shape) = rows_plan(&system, "ITEMS").await;
     let left_out: Vec<(&str, &str)> = shape
         .shared

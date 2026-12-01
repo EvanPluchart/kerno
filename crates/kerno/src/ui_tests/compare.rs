@@ -567,8 +567,9 @@ pub(super) fn oracle_schemas(names: &[&str], setup: &[String]) -> super::oracle:
 /// D-174: two Oracle schemas (two users of one database) compare in the
 /// tab; the script, a function ended by its `/` line, opens in a query tab
 /// on the target and, once run there, brings the target to the source:
-/// Refresh finds what is left only in the target. Mutation: `Family::of`
-/// without Oracle (the tab says comparing Oracle schemas is not supported).
+/// Refresh finds what is left only in the target. Mutation: `terminated`
+/// without its `/` line (the script writes `/;` after the function, which
+/// then runs on: the second compare never comes).
 #[gpui_kit::test]
 fn two_oracle_schemas_compare_and_the_script_applies(cx: &mut TestAppContext) {
     if !testing::available(Engine::Oracle) {
@@ -753,8 +754,8 @@ fn a_careful_sql_server_connection_runs_the_compare_script_with_its_view(cx: &mu
 /// stops at its first PL/SQL unit, refused in words: Oracle cannot read a
 /// block or a routine's `CREATE` without running it (D-155's rule, kept),
 /// so a script with routines, packages or triggers is run on a connection
-/// that does not ask. The refusal itself is D-155's, tested in the driver;
-/// here the words, what ran and what did not.
+/// that does not ask. Mutation: Oracle's `one_statement` taking a PL/SQL
+/// unit for one statement (the function is created, nothing fails).
 #[gpui_kit::test]
 fn a_careful_oracle_connection_runs_the_compare_script_but_its_pl_sql(cx: &mut TestAppContext) {
     if !testing::available(Engine::Oracle) {

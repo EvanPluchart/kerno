@@ -2089,11 +2089,10 @@ fn samples_differ(engine: Engine, back: &str) -> String {
 /// and 9999, the binary floats' largest, a VARCHAR2 of ten emoji, an
 /// NVARCHAR2 of five, an empty CLOB and BLOB, a zone by its region), reaches
 /// PostgreSQL, MySQL, MariaDB and SQL Server and comes back into Oracle
-/// unchanged, compared on Oracle. Mutations: the zoned time read without
-/// its offset to SQL Server (the region's +01:00 lost: the instants
-/// differ), the single float to MySQL left as Oracle prints it,
-/// `VARCHAR2(n CHAR)` to SQL Server as `nvarchar(n)` (ten emoji refused
-/// there).
+/// unchanged, compared on Oracle. Mutations: `VARCHAR2(n CHAR)` to SQL
+/// Server as `nvarchar(n)` (ten emoji refused there, 2628); before the
+/// fix, a binary float to MySQL written as Oracle's driver prints it (the
+/// largest double came back another value).
 #[test]
 fn oracle_extremes_reach_every_engine() {
     if !testing::available(Engine::Oracle) {
@@ -2392,9 +2391,8 @@ fn what_oracle_would_change_is_refused_before_anything_is_written() {
 /// shows the names Oracle will store and its types, the confirmation is
 /// asked twice and shows the identity moved past the copied values, the
 /// report says first how many empty texts became NULL. A read-only Oracle
-/// target is refused before the mapping. Mutations: `has_databases` taking
-/// Oracle (a Database field the copy ignores: the schema is not
-/// prefilled where it is shown), the empty count off (no "stored as NULL").
+/// target is refused before the mapping. Mutation: the empty count off (no
+/// "stored as NULL").
 #[gpui_kit::test]
 fn the_wizard_copies_to_an_oracle_production_schema(cx: &mut TestAppContext) {
     if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
@@ -2562,4 +2560,78 @@ fn the_wizard_copies_from_oracle(cx: &mut TestAppContext) {
         ),
         "one 12.50"
     );
+}
+
+/// D-174: 2,500 rows reach Oracle in batches of 1,000, each one 23ai
+/// multi-row `INSERT … VALUES` of 1,000 rows in its own transaction (the
+/// server takes it: the claim of D-174 run here); a copy cancelled once the
+/// first batch is written stops there and leaves no transaction open on the
+/// target. Mutation: the cancel check of `write` left out (every row of the
+/// second table written).
+#[test]
+fn rows_reach_oracle_in_batches_and_a_cancel_stops_between_them() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
+        return;
+    }
+    let place = "kerno_test_xfer_pgorabatch";
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &[&format!("DROP SCHEMA IF EXISTS {place} CASCADE")],
+        &[
+            &format!("CREATE SCHEMA {place}"),
+            &format!(
+                "CREATE TABLE {place}.lines AS SELECT n AS id, 'line ' || n AS label \
+                 FROM generate_series(1, 2500) AS n"
+            ),
+            &format!(
+                "CREATE TABLE {place}.more AS SELECT n AS id, 'line ' || n AS label \
+                 FROM generate_series(1, 5000) AS n"
+            ),
+        ],
+    );
+    let user = "kerno_test_xora_batch";
+    let _user = oracle_user(user);
+    let schema = user.to_ascii_uppercase();
+    block_on(async move {
+        let (postgres, oracle) = (session(Engine::Postgres).await, oracle_as(user).await);
+        let plan = plan_for(
+            &postgres,
+            &oracle,
+            &[TableRef::new(place, "lines")],
+            &schema,
+        )
+        .await;
+        assert_eq!(plan.batch_rows, 1_000);
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = batches.clone();
+        let report = copy(&postgres, &oracle, plan, Arc::default(), move |event| {
+            if let TransferEvent::Rows { written, .. } = event {
+                seen.lock().unwrap().push(written);
+            }
+        })
+        .await;
+        assert!(report.succeeded(), "{}", report.text());
+        assert_eq!(*batches.lock().unwrap(), [1_000, 2_000, 2_500]);
+        let count = rows(&oracle, "SELECT COUNT(*), SUM(ID) FROM LINES").await;
+        assert_eq!(count[0][0].as_deref(), Some("2500"));
+        assert_eq!(count[0][1].as_deref(), Some("3126250"));
+
+        let plan = plan_for(&postgres, &oracle, &[TableRef::new(place, "more")], &schema).await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let asked = cancel.clone();
+        let report = copy(&postgres, &oracle, plan, cancel, move |event| {
+            if matches!(event, TransferEvent::Rows { .. }) {
+                asked.store(true, Ordering::Release);
+            }
+        })
+        .await;
+        let table = &report.tables[0];
+        assert_eq!(table.status, TableStatus::Cancelled, "{}", report.text());
+        assert_eq!(table.written, 1_000);
+        let count = rows(&oracle, "SELECT COUNT(*) FROM MORE").await;
+        assert_eq!(count[0][0].as_deref(), Some("1000"));
+        assert_eq!(oracle.tx_state(), kerno_core::TxState::Idle);
+        postgres.close().await;
+        oracle.close().await;
+    });
 }
