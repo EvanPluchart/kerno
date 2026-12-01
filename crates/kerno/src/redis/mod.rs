@@ -83,8 +83,12 @@ pub struct Question {
     pub role: Option<String>,
 }
 
+/// What a confirmation adds when it shows a password masked: the one
+/// exception to "shown is sent" (D-180).
+pub const PASSWORD_HIDDEN: &str = "The password is hidden here; it is sent as you typed it.";
+
 /// A command as the confirmation shows it: as `redis-cli` reads it back,
-/// its passwords masked (D-171).
+/// its passwords masked (D-171), only where the command takes one (D-180).
 pub fn shown_line(args: &[Vec<u8>]) -> String {
     match mask_secrets(args) {
         Some(masked) => cli_line(&masked),
@@ -103,7 +107,7 @@ pub fn reads_back(args: &[Vec<u8>], line: &str) -> bool {
 /// are private to this module, so that no other code of the app, the
 /// Redis views included, can build a yes the user did not give.
 mod yes {
-    use super::{Question, reads_back, shown_line};
+    use super::{PASSWORD_HIDDEN, Question, mask_secrets, reads_back, shown_line};
     use crate::sql_confirm::{self, Confirmation, Statement};
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::notification::Notification;
@@ -157,9 +161,11 @@ mod yes {
             declined(cx);
             return;
         }
+        // The one exception to "shown is sent", said (D-180).
+        let hidden = (question.commands.iter()).any(|args| mask_secrets(args).is_some());
         let Question {
             title,
-            explanation,
+            mut explanation,
             commands,
             action,
             destructive,
@@ -168,6 +174,9 @@ mod yes {
             environment,
             role,
         } = question;
+        if hidden {
+            explanation.push_str(&format!(" {PASSWORD_HIDDEN}"));
+        }
         let confirmation = Confirmation {
             title,
             explanation,

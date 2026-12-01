@@ -4436,3 +4436,62 @@ fn a_slow_server_never_holds_the_window(cx: &mut TestAppContext) {
     });
     assert_eq!(gets(), 2, "each line sent once");
 }
+
+// After the review (D-180) ---------------------------------------------------------------
+
+/// D-180 (the review's open question 1): the confirmation shows the command
+/// as it is sent. A key, field or value that is the word `auth` shows as
+/// typed, in the ask and in the history; a password stays masked where the
+/// command takes one, and the ask says so in a sentence (declined here:
+/// nothing sent). Seen failing with the shape's match taken out of
+/// `mask_secrets` (`HDEL kerno_test:review:auth "***"` shown).
+#[gpui_kit::test]
+fn the_confirmation_shows_the_command_as_it_is_sent(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let hash: &'static [u8] = b"kerno_test:review:auth";
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![hash],
+        };
+        let app = connected_redis(
+            cx,
+            writable(redis_config(&target, "kerno")),
+            testing::DB_PASSWORD,
+        );
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        let line = "HSET kerno_test:review:auth auth x role admin";
+        start_lines(&app, cx, &tab, &[line]);
+        assert!(paints(&app, cx, line), "{name}: shown as typed");
+        assert!(!paints(&app, cx, crate::redis::PASSWORD_HIDDEN), "{name}");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![vec![b"HGET", hash, b"auth"]],
+        );
+        assert_eq!(got, [RespValue::Bulk(b"x".to_vec())], "{name}");
+        let (storage, id) = (app.storage.clone(), id_of(&app, cx));
+        app.wait_until(cx, "the history", |_, _| {
+            (storage.history(Some(&id), "", 50).unwrap().iter()).any(|entry| entry.sql == line)
+        });
+        // A password, where the command takes one: masked, and said.
+        start_lines(&app, cx, &tab, &["CONFIG SET masterauth kerno_test_secret"]);
+        assert!(
+            paints(&app, cx, "CONFIG SET masterauth \"***\""),
+            "{name}: masked"
+        );
+        assert!(
+            paints(&app, cx, crate::redis::PASSWORD_HIDDEN),
+            "{name}: said"
+        );
+        app.click(cx, "sql-cancel");
+        wait_run(&app, cx, &tab, name);
+        assert!(
+            !sent_with(server_of(&target), b"kerno_test_secret"),
+            "{name}"
+        );
+    }
+}

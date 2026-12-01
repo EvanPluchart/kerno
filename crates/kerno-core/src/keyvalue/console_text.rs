@@ -22,70 +22,645 @@ pub fn names_a_secret(name: &[u8]) -> bool {
         .any(|word| word == b"auth" || word == b"pass")
 }
 
-/// `args` with every password masked; `None` when it holds none. Fail
-/// closed (the review of D-171): everything after the command `AUTH`, and
-/// after any later `AUTH` or `AUTH2` word (`HELLO … AUTH user pw`, `MIGRATE
-/// … AUTH pw` / `AUTH2 user pw`, Valkey's `CLUSTER MIGRATESLOTS … AUTH user
-/// pw`; a key or client name "auth" before it masks more, never less); the
-/// rules `>pw <pw #hash !hash` of `ACL SETUSER`; the value of a parameter
-/// whose name says it is a password in `CONFIG SET`, `SENTINEL SET` and
-/// `SENTINEL CONFIG SET` (several pairs each). Words compare without ASCII
-/// case, as the server's.
+/// `args` with every password masked; `None` when it holds none. By each
+/// command's own shape (K90 review, D-180), so that a key, a field or a
+/// value that is the word `auth` is never masked (`DEL auth k`, `HSET h auth
+/// v`): only the commands that take a password are read for one. `AUTH`:
+/// every argument. `HELLO`: everything after its `AUTH` (from its third
+/// word). `MIGRATE`: after an `AUTH` or `AUTH2` among its options (from its
+/// seventh word) up to `KEYS`. Valkey's `CLUSTER MIGRATESLOTS`: after each
+/// `AUTH` up to the next `SLOTSRANGE`. `ACL SETUSER`: the rules `>pw <pw
+/// #hash !hash` and any argument that is no rule. `CONFIG SET`, `SENTINEL
+/// SET`, `SENTINEL CONFIG SET` and the search module's `FT.CONFIG SET`: the
+/// value of a parameter whose name says it is a password. Fail closed where
+/// Kerno cannot know the shape: `MODULE` (a module's own arguments) and a
+/// command neither server lists ([`is_known_command`]) are masked after
+/// their first `AUTH` or `AUTH2` word, as every command was before. Words
+/// compare without ASCII case, as the server's.
 pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let word = |at: usize, name: &str| {
         args.get(at)
             .is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
     };
+    let login = |at: usize| word(at, "auth") || word(at, "auth2");
+    let mut hidden = vec![false; args.len()];
+    // The arguments from `from` on, until `stop` says one ends the password's part.
+    fn hide_from(hidden: &mut [bool], from: usize, stop: impl Fn(usize) -> bool) {
+        for at in from..hidden.len() {
+            if stop(at) {
+                break;
+            }
+            hidden[at] = true;
+        }
+    }
+    let never = |_: usize| false;
+    let name = (args.first())
+        .map(|first| first.to_ascii_lowercase())
+        .unwrap_or_default();
+    // `ACL SETUSER`'s `>pw` rules keep their mark.
+    let mut marked = Vec::new();
+    match name.as_slice() {
+        b"auth" => hide_from(&mut hidden, 1, never),
+        b"hello" => {
+            if let Some(at) = (2..args.len()).find(|&at| login(at)) {
+                hide_from(&mut hidden, at + 1, never);
+            }
+        }
+        b"migrate" => {
+            // Its options end at `KEYS`: what follows are key names. The
+            // password after `AUTH` (two words after `AUTH2`) is hidden
+            // whatever it is, "keys" included, and so is anything up to `KEYS`.
+            let mut at = 6;
+            while at < args.len() && !word(at, "keys") {
+                if !login(at) {
+                    at += 1;
+                    continue;
+                }
+                let takes = if word(at, "auth2") { 2 } else { 1 };
+                let first = at + 1;
+                at = first;
+                while at < args.len() && (at < first + takes || !word(at, "keys")) {
+                    hidden[at] = true;
+                    at += 1;
+                }
+            }
+        }
+        b"cluster" if word(1, "migrateslots") => {
+            let next_group = |at: usize| word(at, "slotsrange");
+            for at in (2..args.len()).filter(|&at| word(at, "auth")) {
+                hide_from(&mut hidden, at + 1, next_group);
+            }
+        }
+        b"acl" if word(1, "setuser") => {
+            for (at, rule) in args.iter().enumerate().skip(3) {
+                match rule.first() {
+                    Some(b'>' | b'<' | b'#' | b'!') => marked.push(at),
+                    // Patterns, commands, selectors, and the rules' own words.
+                    Some(b'~' | b'%' | b'&' | b'+' | b'-' | b'(') => {}
+                    _ if ACL_WORDS
+                        .iter()
+                        .any(|w| rule.eq_ignore_ascii_case(w.as_bytes())) => {}
+                    // Anything else is no rule: a password typed without its
+                    // `>`, or with it inside one argument ("on >pw"), which the
+                    // server's error quotes back (K90 review, D-179).
+                    _ => hidden[at] = true,
+                }
+            }
+        }
+        // A script: its text, when it names `auth` or `pass`
+        // (`redis.call('AUTH', …)`, `CONFIG SET requirepass`), masked whole,
+        // as Kerno does not read Lua (the server refuses `AUTH` in a script,
+        // but the text is kept); its arguments (after its keys) are the
+        // script's own, which Kerno cannot know: fail closed after a word
+        // that could log in. Its keys are keys.
+        b"eval" | b"eval_ro" | b"evalsha" | b"evalsha_ro" | b"fcall" | b"fcall_ro" => {
+            let text = matches!(name.as_slice(), b"eval" | b"eval_ro");
+            if text && args.get(1).is_some_and(|script| names_a_secret(script)) {
+                hidden[1] = true;
+            }
+            let keys = (args.get(2))
+                .and_then(|count| std::str::from_utf8(count).ok()?.parse::<usize>().ok())
+                .unwrap_or(0);
+            let values = 3usize.saturating_add(keys);
+            if let Some(at) = (values..args.len()).find(|&at| login(at)) {
+                hide_from(&mut hidden, at + 1, never);
+            }
+        }
+        b"function" if word(1, "load") && names_a_secret(&args[args.len() - 1]) => {
+            hidden[args.len() - 1] = true;
+        }
+        b"config" | b"ft.config" | b"_ft.config" | b"sentinel" => {
+            // Where the parameter and value pairs start.
+            let pairs = match name.as_slice() {
+                b"sentinel" if word(1, "set") || (word(1, "config") && word(2, "set")) => Some(3),
+                b"sentinel" => None,
+                _ => word(1, "set").then_some(2),
+            };
+            for at in pairs
+                .into_iter()
+                .flat_map(|first| (first..args.len()).step_by(2))
+            {
+                if names_a_secret(&args[at]) && at + 1 < args.len() {
+                    hidden[at + 1] = true;
+                }
+            }
+        }
+        known if known != b"module" && is_known_command(known) => {}
+        // A module's arguments, or a command Kerno does not know: fail
+        // closed, everything after the first word that could log in.
+        _ => {
+            if let Some(at) = (1..args.len()).find(|&at| login(at)) {
+                hide_from(&mut hidden, at + 1, never);
+            }
+        }
+    }
+    if !hidden.contains(&true) && marked.is_empty() {
+        return None;
+    }
     let mut masked = args.to_vec();
-    let mut hide = |at: usize, keep: usize| {
-        if let Some(arg) = masked.get_mut(at) {
-            let mut kept = arg[..keep.min(arg.len())].to_vec();
-            kept.extend_from_slice(MASK.as_bytes());
-            *arg = kept;
-        }
-    };
-    let login = match word(0, "auth") {
-        true => Some(0),
-        false => (1..args.len()).find(|&at| word(at, "auth") || word(at, "auth2")),
-    };
-    if let Some(at) = login {
-        for each in at + 1..args.len() {
-            hide(each, 0);
+    for (at, arg) in masked.iter_mut().enumerate() {
+        if hidden[at] {
+            *arg = MASK.as_bytes().to_vec();
+        } else if marked.contains(&at) {
+            arg.truncate(1);
+            arg.extend_from_slice(MASK.as_bytes());
         }
     }
-    if word(0, "acl") && word(1, "setuser") {
-        for (at, rule) in args.iter().enumerate().skip(3) {
-            match rule.first() {
-                Some(b'>' | b'<' | b'#' | b'!') => hide(at, 1),
-                // Patterns, commands, selectors, and the rules' own words.
-                Some(b'~' | b'%' | b'&' | b'+' | b'-' | b'(') => {}
-                _ if ACL_WORDS
-                    .iter()
-                    .any(|w| rule.eq_ignore_ascii_case(w.as_bytes())) => {}
-                // Anything else is no rule: a password typed without its
-                // `>`, or with it inside one argument ("on >pw"), which the
-                // server's error quotes back (K90 review, D-179).
-                _ => hide(at, 0),
-            }
-        }
-    }
-    // Where the parameter and value pairs start.
-    let pairs = if word(0, "config") && word(1, "set") {
-        Some(2)
-    } else if word(0, "sentinel") && (word(1, "set") || (word(1, "config") && word(2, "set"))) {
-        Some(3)
-    } else {
-        None
-    };
-    if let Some(first) = pairs {
-        for at in (first..args.len()).step_by(2) {
-            if names_a_secret(&args[at]) {
-                hide(at + 1, 0);
-            }
-        }
-    }
-    (masked != args).then_some(masked)
+    Some(masked)
 }
+
+/// Whether `name` (lower case) is a top-level command of either server:
+/// one whose arguments the masks know ([`mask_secrets`], D-180).
+pub fn is_known_command(name: &[u8]) -> bool {
+    std::str::from_utf8(name).is_ok_and(|name| KNOWN_COMMANDS.binary_search(&name).is_ok())
+}
+
+/// Every top-level command of Valkey 9.2.1 and Redis 8.12.0 (with the
+/// modules it ships), and `SENTINEL`, in lower case and byte order (D-180),
+/// read from both servers' `COMMAND LIST`: a test fails when either lists
+/// one this table lacks. Of them only `AUTH`, `HELLO`, `MIGRATE`, `CLUSTER
+/// MIGRATESLOTS` take a password by both servers' `COMMAND DOCS` (another
+/// test checks it), and `ACL SETUSER`, `CONFIG SET`, `SENTINEL` and
+/// `FT.CONFIG SET` hold one in a value.
+const KNOWN_COMMANDS: &[&str] = &[
+    "_ft.config",
+    "_ft.debug",
+    "acl",
+    "append",
+    "arcount",
+    "ardel",
+    "ardelrange",
+    "arget",
+    "argetrange",
+    "argrep",
+    "arinfo",
+    "arinsert",
+    "arlastitems",
+    "arlen",
+    "armget",
+    "armset",
+    "arnext",
+    "arop",
+    "arring",
+    "arscan",
+    "arseek",
+    "arset",
+    "asking",
+    "auth",
+    "backup",
+    "bf.add",
+    "bf.card",
+    "bf.debug",
+    "bf.exists",
+    "bf.info",
+    "bf.insert",
+    "bf.loadchunk",
+    "bf.madd",
+    "bf.mexists",
+    "bf.reserve",
+    "bf.scandump",
+    "bgrewriteaof",
+    "bgsave",
+    "bitcount",
+    "bitfield",
+    "bitfield_ro",
+    "bitop",
+    "bitpos",
+    "bitrangeintarray",
+    "bless",
+    "blmove",
+    "blmovem",
+    "blmpop",
+    "blpop",
+    "brpop",
+    "brpoplpush",
+    "bzmove",
+    "bzmpop",
+    "bzpopmax",
+    "bzpopmin",
+    "cf.add",
+    "cf.addnx",
+    "cf.compact",
+    "cf.count",
+    "cf.debug",
+    "cf.del",
+    "cf.exists",
+    "cf.info",
+    "cf.insert",
+    "cf.insertnx",
+    "cf.loadchunk",
+    "cf.mexists",
+    "cf.reserve",
+    "cf.scandump",
+    "client",
+    "cluster",
+    "clusterscan",
+    "cms.incrby",
+    "cms.info",
+    "cms.initbydim",
+    "cms.initbyprob",
+    "cms.merge",
+    "cms.query",
+    "command",
+    "commandlog",
+    "config",
+    "copy",
+    "dbsize",
+    "debug",
+    "decr",
+    "decrby",
+    "del",
+    "delex",
+    "delifeq",
+    "digest",
+    "discard",
+    "dump",
+    "echo",
+    "eval",
+    "eval_ro",
+    "evalsha",
+    "evalsha_ro",
+    "exec",
+    "exists",
+    "expire",
+    "expireat",
+    "expiretime",
+    "failover",
+    "fcall",
+    "fcall_ro",
+    "flushall",
+    "flushdb",
+    "ft._aliasaddifnx",
+    "ft._aliasdelifx",
+    "ft._alterifnx",
+    "ft._createifnx",
+    "ft._dropifx",
+    "ft._dropindexifx",
+    "ft._list",
+    "ft.add",
+    "ft.aggregate",
+    "ft.aliasadd",
+    "ft.aliasdel",
+    "ft.aliaslist",
+    "ft.aliasupdate",
+    "ft.alter",
+    "ft.config",
+    "ft.create",
+    "ft.cursor",
+    "ft.del",
+    "ft.dictadd",
+    "ft.dictdel",
+    "ft.dictdump",
+    "ft.drop",
+    "ft.dropindex",
+    "ft.explain",
+    "ft.explaincli",
+    "ft.get",
+    "ft.hybrid",
+    "ft.info",
+    "ft.mget",
+    "ft.profile",
+    "ft.safeadd",
+    "ft.search",
+    "ft.spellcheck",
+    "ft.sugadd",
+    "ft.sugdel",
+    "ft.sugget",
+    "ft.suglen",
+    "ft.synadd",
+    "ft.syndump",
+    "ft.synupdate",
+    "ft.tagvals",
+    "function",
+    "geoadd",
+    "geodist",
+    "geohash",
+    "geopos",
+    "georadius",
+    "georadius_ro",
+    "georadiusbymember",
+    "georadiusbymember_ro",
+    "geosearch",
+    "geosearchstore",
+    "get",
+    "getbit",
+    "getdel",
+    "getex",
+    "getrange",
+    "getset",
+    "hdel",
+    "hello",
+    "hexists",
+    "hexpire",
+    "hexpireat",
+    "hexpiretime",
+    "hget",
+    "hgetall",
+    "hgetdel",
+    "hgetex",
+    "himport",
+    "hincrby",
+    "hincrbyfloat",
+    "hkeys",
+    "hlen",
+    "hmget",
+    "hmset",
+    "hotkeys",
+    "hpersist",
+    "hpexpire",
+    "hpexpireat",
+    "hpexpiretime",
+    "hpttl",
+    "hrandfield",
+    "hscan",
+    "hset",
+    "hsetex",
+    "hsetnx",
+    "hstrlen",
+    "httl",
+    "hvals",
+    "incr",
+    "incrby",
+    "incrbyfloat",
+    "increx",
+    "info",
+    "json.arrappend",
+    "json.arrindex",
+    "json.arrinsert",
+    "json.arrlen",
+    "json.arrpop",
+    "json.arrtrim",
+    "json.clear",
+    "json.debug",
+    "json.del",
+    "json.forget",
+    "json.get",
+    "json.merge",
+    "json.mget",
+    "json.mset",
+    "json.numincrby",
+    "json.nummultby",
+    "json.numpowby",
+    "json.objkeys",
+    "json.objlen",
+    "json.resp",
+    "json.set",
+    "json.strappend",
+    "json.strlen",
+    "json.toggle",
+    "json.type",
+    "keys",
+    "lastsave",
+    "latency",
+    "lcs",
+    "lindex",
+    "linsert",
+    "llen",
+    "lmove",
+    "lmovem",
+    "lmpop",
+    "lolwut",
+    "lpop",
+    "lpos",
+    "lpush",
+    "lpushx",
+    "lrange",
+    "lrem",
+    "lset",
+    "ltrim",
+    "memory",
+    "mget",
+    "migrate",
+    "module",
+    "monitor",
+    "move",
+    "mset",
+    "msetex",
+    "msetnx",
+    "multi",
+    "object",
+    "persist",
+    "pexpire",
+    "pexpireat",
+    "pexpiretime",
+    "pfadd",
+    "pfcount",
+    "pfdebug",
+    "pfmerge",
+    "pfselftest",
+    "phdel",
+    "phget",
+    "phgetall",
+    "phmget",
+    "phmset",
+    "phpathcount",
+    "phpathdel",
+    "phpathexists",
+    "phpathscan",
+    "phprefixes",
+    "phscan",
+    "phset",
+    "ping",
+    "psetex",
+    "psubscribe",
+    "psync",
+    "pttl",
+    "publish",
+    "pubsub",
+    "punsubscribe",
+    "quit",
+    "randomkey",
+    "readonly",
+    "readwrite",
+    "rename",
+    "renamenx",
+    "replconf",
+    "replicaof",
+    "reset",
+    "restore",
+    "restore-asking",
+    "role",
+    "rpop",
+    "rpoplpush",
+    "rpush",
+    "rpushx",
+    "sadd",
+    "saddex",
+    "save",
+    "scan",
+    "scard",
+    "script",
+    "sdiff",
+    "sdiffcard",
+    "sdiffstore",
+    "search.clusterinfo",
+    "search.clusterrefresh",
+    "select",
+    "sentinel",
+    "set",
+    "setbit",
+    "setex",
+    "setnx",
+    "setrange",
+    "sexpire",
+    "sexpireat",
+    "sexpiretime",
+    "shutdown",
+    "sinter",
+    "sintercard",
+    "sinterstore",
+    "sismember",
+    "slaveof",
+    "slowlog",
+    "smembers",
+    "smismember",
+    "smove",
+    "sort",
+    "sort_ro",
+    "spersist",
+    "spexpire",
+    "spexpireat",
+    "spexpiretime",
+    "spop",
+    "spttl",
+    "spublish",
+    "srandmember",
+    "srem",
+    "sscan",
+    "ssubscribe",
+    "strlen",
+    "sttl",
+    "subscribe",
+    "substr",
+    "sunion",
+    "sunioncard",
+    "sunionstore",
+    "sunsubscribe",
+    "swapdb",
+    "sync",
+    "tdigest.add",
+    "tdigest.byrank",
+    "tdigest.byrevrank",
+    "tdigest.cdf",
+    "tdigest.create",
+    "tdigest.info",
+    "tdigest.max",
+    "tdigest.merge",
+    "tdigest.min",
+    "tdigest.quantile",
+    "tdigest.rank",
+    "tdigest.reset",
+    "tdigest.revrank",
+    "tdigest.trimmed_mean",
+    "time",
+    "timeseries.clusterset",
+    "timeseries.refreshcluster",
+    "topk.add",
+    "topk.count",
+    "topk.incrby",
+    "topk.info",
+    "topk.list",
+    "topk.query",
+    "topk.reserve",
+    "touch",
+    "trimslots",
+    "ts.add",
+    "ts.alter",
+    "ts.create",
+    "ts.createrule",
+    "ts.decrby",
+    "ts.del",
+    "ts.deleterule",
+    "ts.get",
+    "ts.incrby",
+    "ts.info",
+    "ts.madd",
+    "ts.mget",
+    "ts.mrange",
+    "ts.mrevrange",
+    "ts.nrange",
+    "ts.nrevrange",
+    "ts.queryindex",
+    "ts.querylabels",
+    "ts.range",
+    "ts.read",
+    "ts.revrange",
+    "ttl",
+    "type",
+    "unlink",
+    "unsubscribe",
+    "unwatch",
+    "vadd",
+    "vcard",
+    "vdim",
+    "vemb",
+    "vgetattr",
+    "vinfo",
+    "vismember",
+    "vlinks",
+    "vrandmember",
+    "vrange",
+    "vrem",
+    "vsetattr",
+    "vsim",
+    "wait",
+    "waitaof",
+    "watch",
+    "xack",
+    "xackdel",
+    "xadd",
+    "xautoclaim",
+    "xcfgset",
+    "xclaim",
+    "xdel",
+    "xdelex",
+    "xgroup",
+    "xidmprecord",
+    "xinfo",
+    "xlen",
+    "xnack",
+    "xpending",
+    "xrange",
+    "xread",
+    "xreadgroup",
+    "xrevrange",
+    "xsetid",
+    "xtrim",
+    "zadd",
+    "zcard",
+    "zcount",
+    "zdiff",
+    "zdiffstore",
+    "zincrby",
+    "zinter",
+    "zintercard",
+    "zinterstore",
+    "zlexcount",
+    "zmove",
+    "zmovemember",
+    "zmpop",
+    "zmscore",
+    "zpopmax",
+    "zpopmin",
+    "zrandmember",
+    "zrange",
+    "zrangebylex",
+    "zrangebyscore",
+    "zrangestore",
+    "zrank",
+    "zrem",
+    "zremrangebylex",
+    "zremrangebyrank",
+    "zremrangebyscore",
+    "zrevrange",
+    "zrevrangebylex",
+    "zrevrangebyscore",
+    "zrevrank",
+    "zscan",
+    "zscore",
+    "zunion",
+    "zunionstore",
+];
 
 /// The rules of `ACL SETUSER` that are words, on both servers: any other
 /// argument that starts with none of the rules' marks is masked.
@@ -358,9 +933,11 @@ mod tests {
                 "MIGRATE h 6379 k 0 5000 COPY AUTH hunter2",
                 "MIGRATE h 6379 k 0 5000 COPY AUTH ***",
             ),
+            // D-180: the keys after KEYS are keys, masked no more (D-171
+            // masked them too, "*** *** ***").
             (
                 "MIGRATE h 6379 \"\" 0 5000 AUTH2 kerno hunter2 KEYS auth a",
-                "MIGRATE h 6379 \"\" 0 5000 AUTH2 *** *** *** *** ***",
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 *** *** KEYS auth a",
             ),
             (
                 "ACL SETUSER ada on >hunter2 ~* +@all",
@@ -497,6 +1074,92 @@ mod tests {
             assert_eq!(args(&got), args(shown), "{line}");
         }
         assert_eq!(masked("ACL SETUSER ada on nopass ~* +@all"), None);
+    }
+
+    /// D-180: masking knows each command's shape. A key, a field, a value or
+    /// a client name that is the word `auth` is never masked where the
+    /// command takes no password; a password stays masked where it does;
+    /// a command Kerno does not know (a module's) and `MODULE` stay fail
+    /// closed. Seen failing with the shape's match taken out (every line
+    /// masked after its first `auth` word, as D-171: `DEL auth "***" "***"`).
+    #[test]
+    fn only_a_command_that_takes_a_password_is_masked() {
+        for clean in [
+            "DEL auth k1 k2",
+            "SET auth v",
+            "SET k auth",
+            "HSET h auth x role admin",
+            "GET auth",
+            "LPUSH auth2 a",
+            "CLIENT SETNAME auth",
+            "MIGRATE h 6379 auth 0 5000",
+            "CONFIG GET auth*",
+            "EVAL \"return 1\" 1 auth",
+            "SENTINEL MONITOR auth 127.0.0.1 6379 2",
+        ] {
+            assert_eq!(masked(clean), None, "{clean}");
+            assert_eq!(mask_text(clean), clean, "{clean}");
+        }
+        for (line, shown) in [
+            (
+                "MIGRATE h 6379 auth 0 5000 AUTH hunter2 KEYS auth",
+                "MIGRATE h 6379 auth 0 5000 AUTH *** KEYS auth",
+            ),
+            (
+                "MIGRATE h 6379 \"\" 0 5000 AUTH kerno hunter2 KEYS a",
+                "MIGRATE h 6379 \"\" 0 5000 AUTH *** *** KEYS a",
+            ),
+            // A password that is the word KEYS is still a password.
+            (
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 u keys KEYS a",
+                "MIGRATE h 6379 \"\" 0 5000 AUTH2 *** *** KEYS a",
+            ),
+            (
+                "CLUSTER MIGRATESLOTS SLOTSRANGE 0 10 NODE n1 AUTH kerno hunter2 SLOTSRANGE 11 20 NODE n2",
+                "CLUSTER MIGRATESLOTS SLOTSRANGE 0 10 NODE n1 AUTH *** *** SLOTSRANGE 11 20 NODE n2",
+            ),
+            (
+                "FT.CONFIG SET SOME-PASS hunter2",
+                "FT.CONFIG SET SOME-PASS ***",
+            ),
+            (
+                "MYMODULE.LOGIN host AUTH kerno hunter2",
+                "MYMODULE.LOGIN host AUTH *** ***",
+            ),
+            (
+                "MODULE LOAD /m.so auth hunter2",
+                "MODULE LOAD /m.so auth ***",
+            ),
+            ("AUTH auth", "AUTH ***"),
+            // A script that names AUTH or a password parameter (the attack
+            // of D-179's "not tried").
+            (
+                "EVAL \"return redis.call('AUTH', 'kerno', 'hunter2')\" 0",
+                "EVAL *** 0",
+            ),
+            (
+                "eval_ro \"redis.call('config','set','requirepass','hunter2')\" 1 k",
+                "eval_ro *** 1 k",
+            ),
+            (
+                "FUNCTION LOAD REPLACE \"#!lua name=l\\nredis.call('AUTH','hunter2')\"",
+                "FUNCTION LOAD REPLACE ***",
+            ),
+            // A script's own arguments, after its keys, fail closed.
+            (
+                "EVALSHA abc 1 auth x AUTH hunter2",
+                "EVALSHA abc 1 auth x AUTH ***",
+            ),
+            ("FCALL f 0 AUTH2 u hunter2", "FCALL f 0 AUTH2 *** ***"),
+        ] {
+            let got = masked(line).unwrap_or_else(|| panic!("{line}: not masked"));
+            assert_eq!(args(&got), args(shown), "{line}");
+        }
+        assert!(is_known_command(b"hset") && is_known_command(b"_ft.config"));
+        assert!(!is_known_command(b"mymodule.login") && !is_known_command(b"HSET"));
+        let mut sorted = KNOWN_COMMANDS.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, KNOWN_COMMANDS, "binary search needs byte order");
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable

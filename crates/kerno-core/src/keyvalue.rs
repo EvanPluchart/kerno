@@ -23,7 +23,9 @@ use async_trait::async_trait;
 use crate::error::Result;
 
 mod console_text;
-pub use console_text::{CommandDoc, CommandDocs, MASK, mask_secrets, mask_text, names_a_secret};
+pub use console_text::{
+    CommandDoc, CommandDocs, MASK, is_known_command, mask_secrets, mask_text, names_a_secret,
+};
 
 /// A key's name: bytes, as the server holds them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

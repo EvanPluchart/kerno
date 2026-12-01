@@ -846,7 +846,8 @@ mod tests {
                 &[
                     "MIGRATE", "h", "1", "", "0", "5", "AUTH2", "u", "pw", "KEYS", "k",
                 ],
-                "MIGRATE h 1 \"\" 0 5 AUTH2 \"***\" \"***\" \"***\" \"***\"",
+                // D-180: the keys after KEYS are keys, no longer masked.
+                "MIGRATE h 1 \"\" 0 5 AUTH2 \"***\" \"***\" KEYS k",
             ),
             (
                 &["CONFIG", "SET", "masterauth", "pw... (9 more bytes)"],
