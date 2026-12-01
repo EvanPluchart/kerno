@@ -532,6 +532,40 @@ fn open_link(
     })
 }
 
+/// Changes an expired password (ORA-28001) the way Oracle's clients do: a
+/// login that sends the new password beside the old one, which the server
+/// takes in place of `ALTER USER` (oracledb's `set_new_password`, D-178). The
+/// connection is closed at once; the caller connects again with the new
+/// password. Through the relay or an SSH tunnel as any connection.
+pub async fn change_expired_password(
+    params: &ConnectParams,
+    new_password: &kerno_core::Secret,
+) -> Result<()> {
+    if new_password.expose().is_empty() || new_password.expose().contains(['"', '\0']) {
+        return Err(Error::Config(
+            "an Oracle password cannot be empty or hold a double quote".into(),
+        ));
+    }
+    let way_in = entrance(params).await?;
+    let (params, new_password) = (params.clone(), new_password.clone());
+    tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let link = connect::open_with(&params, way_in, Some(new_password.expose()))?;
+            if let Some(relay) = &link.relay {
+                relay.close();
+            }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| {
+            Err(Error::Connect(
+                "Oracle's driver failed while changing the password".into(),
+            ))
+        })
+    })
+    .await
+    .map_err(|error| Error::Connect(format!("the password change did not finish: {error}")))?
+}
+
 /// Where the server is reached: the host, or a new entrance of the SSH
 /// tunnel (each forward serves one connection).
 async fn entrance(params: &ConnectParams) -> Result<(String, u16)> {

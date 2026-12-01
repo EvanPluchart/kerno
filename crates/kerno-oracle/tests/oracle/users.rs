@@ -102,3 +102,101 @@ async fn a_user_made_by_the_form_logs_in_within_its_rights() {
     again.close().await;
     admin.close().await;
 }
+
+/// KERNO_TEST_RENEW's login with `password`.
+fn renew(password: &str) -> ConnectParams {
+    ConnectParams {
+        user: "kerno_test_renew".into(),
+        password: Some(Secret::new(password)),
+        ..testing::params(ORA)
+    }
+}
+
+/// D-178, ORA-28001: an expired password is refused in plain words that say
+/// a new one is asked; `change_expired_password` sends the new one with the
+/// old in the login (through Kerno's relay), after which the new one logs
+/// in and the old one no more; a wrong old password changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_password_is_changed_as_the_user_logs_in() {
+    if !ready() {
+        return;
+    }
+    let _user = Scratch::new(
+        &["DROP USER IF EXISTS kerno_test_renew CASCADE"],
+        &[
+            "CREATE USER kerno_test_renew IDENTIFIED BY \"Old_pw_1\" PASSWORD EXPIRE",
+            "GRANT CREATE SESSION TO kerno_test_renew",
+        ],
+    );
+    let expired = connect(&renew("Old_pw_1")).await.err().expect("expired");
+    assert_eq!(code(&expired).as_deref(), Some("ORA-28001"), "{expired}");
+    let mut config = testing::config(ORA);
+    config.user = "kerno_test_renew".into();
+    let words = kerno_core::error::explain(&expired.to_string(), &config);
+    assert!(words.headline.contains("has expired"), "{words:?}");
+    assert!(words.next_step.contains("when Kerno asks"), "{words:?}");
+
+    let new = Secret::new("New_pw_2");
+    let wrong = kerno_oracle::change_expired_password(&renew("not it"), &new)
+        .await
+        .expect_err("a wrong old password");
+    assert_eq!(code(&wrong).as_deref(), Some("ORA-01017"), "{wrong}");
+    assert!(
+        kerno_oracle::change_expired_password(&renew("Old_pw_1"), &Secret::new("a\"b"))
+            .await
+            .is_err()
+    );
+    kerno_oracle::change_expired_password(&renew("Old_pw_1"), &new)
+        .await
+        .unwrap();
+    let session = connect(&renew("New_pw_2")).await.unwrap();
+    assert_eq!(
+        one(&session, "SELECT account_status FROM user_users")
+            .await
+            .as_deref(),
+        Some("OPEN")
+    );
+    session.close().await;
+    let old = connect(&renew("Old_pw_1"))
+        .await
+        .err()
+        .expect("the old one");
+    assert_eq!(code(&old).as_deref(), Some("ORA-01017"), "{old}");
+}
+
+/// D-178, ORA-28002: a password past its life time but in its grace period
+/// logs in (oracledb gives no error), and the user reads its state, which
+/// the app says after connecting: `EXPIRED(GRACE)` and the day it expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_in_its_grace_period_logs_in_and_says_when_it_expires() {
+    if !ready() {
+        return;
+    }
+    let _user = Scratch::new(
+        &[
+            "DROP USER IF EXISTS kerno_test_grace CASCADE",
+            "DROP PROFILE kerno_test_grace CASCADE",
+        ],
+        &[
+            "CREATE PROFILE kerno_test_grace LIMIT PASSWORD_LIFE_TIME 1/86400 \
+             PASSWORD_GRACE_TIME 3",
+            "CREATE USER kerno_test_grace IDENTIFIED BY \"Grace_pw_1\" PROFILE kerno_test_grace",
+            "GRANT CREATE SESSION TO kerno_test_grace",
+        ],
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let session = connect(&ConnectParams {
+        user: "kerno_test_grace".into(),
+        password: Some(Secret::new("Grace_pw_1")),
+        ..testing::params(ORA)
+    })
+    .await
+    .unwrap();
+    let state = rows(&session, kerno_oracle::PASSWORD_EXPIRY_SQL).await;
+    assert_eq!(state[0][0].as_deref(), Some("EXPIRED(GRACE)"), "{state:?}");
+    assert!(
+        state[0][1].as_ref().is_some_and(|day| day.len() == 10),
+        "{state:?}"
+    );
+    session.close().await;
+}

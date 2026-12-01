@@ -1616,3 +1616,112 @@ fn a_wallet_folder_on_the_tls_tab_is_kept_and_connects(cx: &mut TestAppContext) 
         matches!(app.status(cx, 0), Status::Connected { .. })
     });
 }
+
+/// D-178, ORA-28001 in the app: connecting as a user whose password has
+/// expired asks for a new one in plain words; the new one is sent with the
+/// old in the login, the connection opens, keeps the new password in the
+/// secret store, and the server takes the new one only. Mutation: the
+/// failure arm of `finish_attempt` for ORA-28001 removed (the connection
+/// fails, nothing is asked).
+#[gpui_kit::test]
+fn an_expired_password_is_changed_when_connecting(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_UIRENEW";
+    let _user = dropped_user(USER);
+    as_system(&format!(
+        "CREATE USER {USER} IDENTIFIED BY \"Old_pw_1\" PASSWORD EXPIRE"
+    ))
+    .unwrap();
+    as_system(&format!("GRANT CREATE SESSION TO {USER}")).unwrap();
+    let (config, secrets) = as_user(USER, "Old_pw_1");
+    let storage = memory_storage();
+    let id = storage.save_connection(None, &config).unwrap();
+    let app = open(cx, storage);
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    kerno_core::secrets::save_secrets(store.as_ref(), &id, &secrets).unwrap();
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the question", |app, cx| app.has(cx, "secret-input"));
+    assert!(
+        paints(&app, cx, "has expired. Type a new one"),
+        "{}",
+        app.situation(cx)
+    );
+    app.click(cx, "secret-input");
+    app.type_text(cx, "New_pw_2");
+    app.click(cx, "secret-ok");
+    app.wait_until(cx, "the connection", |app, cx| {
+        assert!(
+            !matches!(app.status(cx, 0), Status::Failed { .. }),
+            "{:?}",
+            app.status(cx, 0)
+        );
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+    app.wait_until(cx, "the new password kept", |_, _| {
+        kerno_core::secrets::load_secrets(store.as_ref(), &id)
+            .unwrap()
+            .password
+            .is_some_and(|password| password.expose() == "New_pw_2")
+    });
+    assert_eq!(
+        logs_in(USER, "New_pw_2", "SELECT 1 FROM dual"),
+        Ok("ok".to_string())
+    );
+    assert!(logs_in(USER, "Old_pw_1", "SELECT 1 FROM dual").is_err());
+}
+
+/// D-178, ORA-28002 in the app: a password in its grace period logs in, and
+/// the app says once, after connecting, that it has expired and the day it
+/// stops working. Mutation: `check_password_expiry` not called.
+#[gpui_kit::test]
+fn a_password_in_its_grace_period_is_said_after_connecting(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_UIGRACE";
+    let _profile = SystemScratch::new(&["DROP PROFILE kerno_test_uigrace CASCADE"], &[]);
+    let _user = dropped_user(USER);
+    for sql in [
+        "CREATE PROFILE kerno_test_uigrace LIMIT PASSWORD_LIFE_TIME 1/86400 \
+         PASSWORD_GRACE_TIME 3"
+            .to_string(),
+        format!("CREATE USER {USER} IDENTIFIED BY \"Grace_pw_1\" PROFILE kerno_test_uigrace"),
+        format!("GRANT CREATE SESSION TO {USER}"),
+    ] {
+        as_system(&sql).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let (config, secrets) = as_user(USER, "Grace_pw_1");
+    let storage = memory_storage();
+    let id = storage.save_connection(None, &config).unwrap();
+    let app = open(cx, storage);
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    kerno_core::secrets::save_secrets(store.as_ref(), &id, &secrets).unwrap();
+    let warned = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = warned.clone();
+    cx.update(|cx| {
+        cx.subscribe(&app.connections, move |_, event, _| {
+            if let crate::connections::manager::ConnectionsEvent::Warned { message } = event {
+                seen.borrow_mut().push(message.clone());
+            }
+        })
+        .detach()
+    });
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the warning", |_, _| !warned.borrow().is_empty());
+    let said = warned.borrow().join("\n");
+    assert!(
+        said.contains(
+            "“KERNO_TEST_UIGRACE” has expired and is in its grace period: it stops \
+                       working on 20"
+        ),
+        "{said}"
+    );
+    assert!(matches!(app.status(cx, 0), Status::Connected { .. }));
+}

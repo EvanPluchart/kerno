@@ -143,6 +143,16 @@ pub(crate) struct Link {
 /// Opens a connection; blocking, on the session's own thread. `entrance`
 /// is where the server is reached (an SSH tunnel's entrance, or the host).
 pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Link> {
+    open_with(params, entrance, None)
+}
+
+/// As [`open`], sending `new_password` in the login: an expired password
+/// (ORA-28001) is changed as the session logs in (D-178).
+pub(crate) fn open_with(
+    params: &ConnectParams,
+    entrance: (String, u16),
+    new_password: Option<&str>,
+) -> Result<Link> {
     let options = options(params)?;
     if params
         .password
@@ -194,7 +204,7 @@ pub(crate) fn open(params: &ConnectParams, entrance: (String, u16)) -> Result<Li
         let (ip, port) = (relay.address.ip().to_string(), relay.address.port());
         (Some(Arc::new(relay)), ip, port)
     };
-    let conn = match open_direct(params, (host, port)) {
+    let conn = match open_direct_with(params, (host, port), new_password) {
         Ok(conn) => conn,
         Err(_) if relay.as_ref().is_some_and(|relay| relay.redirected()) => {
             return Err(redirect_refused(params));
@@ -229,6 +239,14 @@ pub(crate) fn open_direct(
     params: &ConnectParams,
     (host, port): (String, u16),
 ) -> Result<Connection> {
+    open_direct_with(params, (host, port), None)
+}
+
+fn open_direct_with(
+    params: &ConnectParams,
+    (host, port): (String, u16),
+    new_password: Option<&str>,
+) -> Result<Connection> {
     kerno_core::install_tls_provider();
     let options = options(params)?;
     let password = params
@@ -242,6 +260,9 @@ pub(crate) fn open_direct(
         .map_err(|error| Error::Config(error.to_string()))?
         .set_transport_connect_timeout(Some(options.timeout))
         .set_driver_name("kerno");
+    if let Some(new_password) = new_password {
+        config = config.set_new_password(new_password);
+    }
     if let Some(mode) = options.auth_mode {
         config = config.set_auth_mode(mode);
     }

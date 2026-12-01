@@ -5110,6 +5110,19 @@ impl Workspace {
                 window,
                 cx,
             ),
+            // Oracle's expired password (ORA-28001, D-178).
+            InputRequest::NewPassword { user } => self.ask_secret(
+                id,
+                format!("New password for “{name}”"),
+                format!(
+                    "The password of user “{user}” has expired. Type a new one: Kerno sends it \
+                     with the old one as it logs in, Oracle changes it, and the connection keeps \
+                     the new one where it kept the old."
+                ),
+                InputAnswer::NewPassword,
+                window,
+                cx,
+            ),
             InputRequest::SshPassword => self.ask_secret(
                 id,
                 format!("SSH password for “{name}”"),
@@ -5229,7 +5242,12 @@ impl Workspace {
                     content.child(
                         v_flex()
                             .gap_3()
-                            .child(div().text_sm().child(explanation.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(explanation.clone())
+                                    .test_text(explanation.clone()),
+                            )
                             .child(Input::new(&input).id("secret-input").mask_toggle())
                             .child(
                                 h_flex()

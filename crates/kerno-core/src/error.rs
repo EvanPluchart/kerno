@@ -567,7 +567,8 @@ pub fn explain(raw: &str, config: &crate::config::ConnectionConfig) -> Explained
         (
             FailureKind::Authentication,
             format!("The password of user “{user}” has expired."),
-            "Set a new one (ALTER USER … IDENTIFIED BY …, or with SQL*Plus), then connect again."
+            "Type a new one when Kerno asks for it: Oracle takes it as the user logs in. From \
+             another account: ALTER USER … IDENTIFIED BY …."
                 .to_string(),
         )
     } else if raw.contains("[ORA-28009]") {

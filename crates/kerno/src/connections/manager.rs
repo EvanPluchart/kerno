@@ -115,6 +115,9 @@ pub enum InputRequest {
         algorithm: String,
         fingerprint: String,
     },
+    /// Oracle: the user's password has expired (ORA-28001): a new one, sent
+    /// with the old in the login (D-178).
+    NewPassword { user: String },
 }
 
 /// The user's answer to an [`InputRequest`].
@@ -125,6 +128,8 @@ pub enum InputAnswer {
     SshKeyPassphrase(Secret),
     /// The fingerprint the user agreed to trust.
     TrustHostKey(String),
+    /// The new password of an expired Oracle user.
+    NewPassword(Secret),
 }
 
 /// What observers of [`Connections`] are told.
@@ -1193,6 +1198,104 @@ impl Connections {
         self.runtime.entry(id.to_string()).or_default().attempt = Some(attempt);
     }
 
+    /// Oracle (ORA-28002, D-178): a password in its grace period logs in
+    /// without an error; the user's own state says it, and the app warns
+    /// once a connect with the day it expires.
+    fn check_password_expiry(
+        &mut self,
+        config: &ConnectionConfig,
+        meta: Arc<dyn Session>,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, user) = (config.name.clone(), config.user.clone());
+        let reading = bridge::spawn(cx, async move {
+            kerno_core::exec::collect(meta, kerno_oracle::PASSWORD_EXPIRY_SQL).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(collected) = reading.await else {
+                return;
+            };
+            let row = collected
+                .results
+                .first()
+                .and_then(|result| result.rows().into_iter().next())
+                .unwrap_or_default();
+            let status = row.first().cloned().flatten().unwrap_or_default();
+            if !status.contains("GRACE") {
+                return;
+            }
+            let day = row.get(1).cloned().flatten().unwrap_or_default();
+            let message = format!(
+                "{name}: the password of user “{user}” has expired and is in its grace period: \
+                 it stops working on {day}. Change it before then (Change user… on its schema in \
+                 the tree, or ALTER USER … IDENTIFIED BY …)."
+            );
+            let _ = this.update(cx, |_, cx| cx.emit(ConnectionsEvent::Warned { message }));
+        })
+        .detach();
+    }
+
+    /// Changes the expired password of an Oracle connection (ORA-28001,
+    /// D-178): one login that sends `new` beside the old password, through
+    /// the connection's own tunnel, then the connection is opened with the new
+    /// one, which is saved where the old one was once that works (as a
+    /// password typed at a prompt is). Never in a log or a message.
+    fn change_expired_password(&mut self, id: &str, new: Secret, cx: &mut Context<Self>) {
+        let Some(saved) = self.get(id).cloned() else {
+            return;
+        };
+        let runtime = self.runtime.entry(id.to_string()).or_default();
+        let secrets = runtime.secrets.clone().unwrap_or_default();
+        let fingerprint = runtime.trusted_fingerprint.clone();
+        let host_keys = self.host_keys(fingerprint, cx);
+        self.set_status(id, Status::Connecting, cx);
+        let config = saved.config;
+        let changing = bridge::spawn(cx, async move {
+            let tunnel = kerno_core::connector::open_tunnel(&config, &secrets, &host_keys).await?;
+            let params = kerno_core::config::ConnectParams {
+                engine: config.engine,
+                host: config.host.clone(),
+                port: config.port,
+                tunnel,
+                user: config.user.clone(),
+                password: secrets.password.clone(),
+                database: config.database.clone(),
+                file: None,
+                tls: config.tls.clone(),
+                read_only: config.read_only,
+                options: config.options.clone(),
+                wallet_password: secrets.wallet_password.clone(),
+            };
+            kerno_oracle::change_expired_password(&params, &new)
+                .await
+                .map(|()| new)
+        });
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let outcome = changing.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(new) => {
+                    let runtime = this.runtime.entry(id.clone()).or_default();
+                    runtime
+                        .secrets
+                        .get_or_insert_with(Secrets::default)
+                        .password = Some(new);
+                    runtime.typed_secret = true;
+                    runtime.status = Some(Status::Disconnected);
+                    this.connect(&id, cx);
+                }
+                Err(error) => this.set_status(
+                    &id,
+                    Status::Failed {
+                        message: error.to_string(),
+                    },
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn ask(&mut self, id: &str, request: InputRequest, cx: &mut Context<Self>) {
         if let Some(runtime) = self.runtime.get_mut(id) {
             runtime.reconnect = None;
@@ -1303,6 +1406,9 @@ impl Connections {
                 self.this = Some(cx.weak_entity());
                 let rights_sql = meta.dialect().write_rights_sql();
                 self.check_rights(id, meta.clone(), cx);
+                if config.engine == Engine::Oracle {
+                    self.check_password_expiry(config, meta.clone(), cx);
+                }
                 // MySQL before 5.6.5 has no read-only sessions (K22).
                 if rights_sql.is_none()
                     && config.read_only
@@ -1355,6 +1461,15 @@ impl Connections {
             // Saved without a password (imported, or removed from the
             // secret store) and the server wants one.
             Err(Error::PasswordRequired) => self.ask(id, InputRequest::DatabasePassword, cx),
+            // Oracle: an expired password is changed as the user logs in
+            // (D-178).
+            Err(error)
+                if config.engine == Engine::Oracle
+                    && error.db().and_then(|db| db.code.as_deref()) == Some("ORA-28001") =>
+            {
+                let user = config.user.clone();
+                self.ask(id, InputRequest::NewPassword { user }, cx)
+            }
             Err(Error::Ssh(error)) => match *error {
                 SshError::UnknownHostKey {
                     host,
@@ -1410,6 +1525,9 @@ impl Connections {
 
     /// Continues a connection attempt with the user's answer.
     pub fn answer(&mut self, id: &str, answer: InputAnswer, cx: &mut Context<Self>) {
+        if let InputAnswer::NewPassword(new) = answer {
+            return self.change_expired_password(id, new, cx);
+        }
         let runtime = self.runtime.entry(id.to_string()).or_default();
         let secrets = runtime.secrets.get_or_insert_with(Secrets::default);
         let typed = !matches!(answer, InputAnswer::TrustHostKey(_));
@@ -1422,6 +1540,7 @@ impl Connections {
             InputAnswer::TrustHostKey(fingerprint) => {
                 runtime.trusted_fingerprint = Some(fingerprint)
             }
+            InputAnswer::NewPassword(_) => {}
         }
         runtime.typed_secret |= typed;
         runtime.status = Some(Status::Disconnected);

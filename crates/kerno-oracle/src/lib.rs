@@ -28,7 +28,12 @@ pub use dialect::{
     RECYCLE_BIN, RENAME_BY_OWNER, TABLESPACES_SQL, UserChange, alter_user_sql, compile_sql,
     create_user_sql, package_ref,
 };
-pub use session::{OracleSession, WAIT_GRACE};
+pub use session::{OracleSession, WAIT_GRACE, change_expired_password};
+
+/// What an Oracle user reads of its own password's state: its account status
+/// (`EXPIRED(GRACE)` in the grace period) and the day it expires (D-178).
+pub const PASSWORD_EXPIRY_SQL: &str =
+    "SELECT account_status, TO_CHAR(expiry_date, 'YYYY-MM-DD') FROM user_users";
 pub use types::CELL_LIMIT;
 
 /// Opens Oracle sessions.
