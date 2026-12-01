@@ -1331,17 +1331,20 @@ fn the_admin_tab_lists_and_terminates_sessions(cx: &mut TestAppContext) {
     let ended = super::sleeper_ended(&app, cx, &mut sleeper);
     assert!(ended.is_err(), "{ended:?}");
 
-    // A session the server will not end: its words.
+    // A session the server will not end: its words. A system session the
+    // server lists at this moment (SPID 1 is not always one).
+    let system = system_session();
+    let named = format!("Session {system}:");
     app.on_admin(cx, |tab, window, cx| {
-        tab.ask(Signal::Terminate, "1".into(), window, cx)
+        tab.ask(Signal::Terminate, system.clone(), window, cx)
     });
     app.click(cx, "sql-confirm");
     app.wait_until(cx, "the refusal", |app, cx| {
         app.admin_message(cx)
-            .is_some_and(|(_, text)| text.contains("Session 1:"))
+            .is_some_and(|(_, text)| text.contains(&named))
     });
     let (failed, text) = app.admin_message(cx).unwrap();
-    assert!(failed && text.contains("Session 1:"), "{text}");
+    assert!(failed && text.contains(&named), "{text}");
     assert!(text.contains("user processes"), "{text}");
 
     for (section, panes) in [
@@ -1364,6 +1367,37 @@ fn the_admin_tab_lists_and_terminates_sessions(cx: &mut TestAppContext) {
             .any(|row| row.iter().any(|cell| cell.contains("max server memory"))),
         "{settings:?}"
     );
+}
+
+/// The lowest system session the server lists now (`is_user_process = 0`):
+/// one `KILL` refuses with "Only user processes can be killed".
+fn system_session() -> String {
+    use kerno_core::Driver as _;
+    std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let session = kerno_mssql::MssqlDriver
+                    .connect(&testing::params(Engine::SqlServer))
+                    .await
+                    .unwrap();
+                let sql = "SELECT TOP 1 CAST(session_id AS varchar(10)) FROM sys.dm_exec_sessions \
+                           WHERE is_user_process = 0 ORDER BY session_id";
+                let id = kerno_core::exec::collect(session.clone(), sql)
+                    .await
+                    .unwrap()
+                    .results[0]
+                    .rows()[0][0]
+                    .clone()
+                    .expect("a system session");
+                session.close().await;
+                id
+            })
+    })
+    .join()
+    .unwrap()
 }
 
 /// D-158: what the other surfaces do with SQL Server. A table is exported
