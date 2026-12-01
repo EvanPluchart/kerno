@@ -415,6 +415,11 @@ fn wallet_folder(params: &ConnectParams, dir: &std::path::Path, files: bool) -> 
                 .into(),
         ));
     }
+    // Before the folder is looked at: on Windows a share's path
+    // (`\\host\share\wallet`) would log in there with the user's account.
+    if let Some(refusal) = kerno_core::local_path::refusal(dir, "wallet folder") {
+        return Err(Error::Tls(refusal));
+    }
     if !dir.is_dir() {
         return Err(Error::Tls(format!(
             "the wallet folder {shown} cannot be found"
@@ -745,6 +750,25 @@ mod tests {
         let path = folder.path.clone();
         drop(folder);
         assert!(!path.exists());
+    }
+
+    /// A wallet folder on another computer is refused before anything is
+    /// opened (Windows only: there a share's path logs in with the user's
+    /// account). Mutation: the `local_path::refusal` check removed (the
+    /// message is then "cannot be found", after the share was looked at).
+    #[cfg(windows)]
+    #[test]
+    fn a_wallet_folder_on_a_share_is_refused_before_it_is_opened() {
+        let mut params = params();
+        params.tls.mode = TlsMode::Require;
+        params
+            .options
+            .insert(WALLET_OPTION.into(), r"\\host\share\wallet".into());
+        let refused = wallet(&params);
+        assert!(
+            matches!(&refused, Err(Error::Tls(text)) if text.contains("not a file of this computer")),
+            "{refused:?}"
+        );
     }
 
     /// D-178: a wallet folder is given to the driver as it is when it holds
