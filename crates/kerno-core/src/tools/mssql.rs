@@ -294,28 +294,40 @@ pub(super) fn add_script(
     Ok(())
 }
 
-/// sqlcmd's options an extra argument may not set: the server, the login,
-/// the password (`-P`, and `-z` / `-Z`, which change it), the database, the
-/// input and output, the query, the TLS settings, the protections Kerno
-/// sets (`-X`, `-b`, `-x`), a DSN, the help. Case counts (`-x` and `-X`
-/// differ).
-/// `-f` (the code page: the scan reads the file in the one Kerno gives) and
-/// `-k` (control characters) too.
-const SQLCMD_REFUSED: &str = "SUPEGdioQqDXxzZNCFJbAvL?fk";
-
-/// Why `word` may not be an extra argument of `sqlcmd`, if it may not.
-/// Options are single-dash and take their value as the next word (`-l 30`),
-/// so a word without a dash is let through as a value.
-pub(super) fn refused_arg(word: &str) -> Option<&'static str> {
-    let letter = word.strip_prefix('-')?.chars().next();
-    match letter {
-        None => Some("a lone “-” is not an option of sqlcmd"),
-        Some(letter) if SQLCMD_REFUSED.contains(letter) => Some(
-            "the server, the login, the password, the database, the file, the TLS settings and \
-             the protections Kerno sets (-X1, -b) are the run's own",
-        ),
-        Some(_) => None,
+/// The extra arguments a user may give sqlcmd, an allow-list (D-176): the
+/// login timeout `-l`, the query timeout `-t` and the packet size `-a`, each
+/// followed by a number as a word of its own, and `-e` (echo the input).
+/// Every other word is refused naming it: the connection, the file, the
+/// protections Kerno sets and how errors count (`-V`, `-m`) are the run's
+/// own; options written with `/` (Windows), the Go one's long options
+/// (`--input-file`, `--query`…), clusters (`-lP`) and glued values (`-l30`)
+/// are not read, so nothing is let through by a reading that differs from
+/// the tool's.
+pub(super) fn check_extra(words: &[String]) -> Result<()> {
+    let refused = |word: &str, why: &str| {
+        Err(Error::Config(format!(
+            "“{word}” is not allowed here: {why}"
+        )))
+    };
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "-e" => {}
+            "-l" | "-t" | "-a" => match words.next() {
+                Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {}
+                _ => return refused(word, "it takes a number, as the next word (-l 30)"),
+            },
+            _ => {
+                return refused(
+                    word,
+                    "sqlcmd's extra options here are -l, -t and -a with a number, and -e; the \
+                     server, the login, the password, the database, the file, the TLS settings \
+                     and the protections Kerno sets (-X1, -b) are the run's own",
+                );
+            }
+        }
     }
+    Ok(())
 }
 
 /// What sqlcmd reads as its own command at the start of a line, and what the
@@ -444,23 +456,23 @@ pub(super) fn scan(
             after_stop += 1;
         }
         // A carriage return alone is no line end for sqlcmd (checked with
-        // 18.7), but reading one there costs only a refusal.
-        let Some((kind, written)) = text.split('\r').find_map(command_of) else {
-            continue;
-        };
-        let finding = || Finding {
-            line: number,
-            command: written.clone(),
-        };
-        match kind {
-            Command::Client if commands && found.command.is_none() => {
-                found.command = Some(finding());
+        // 18.7), but reading one there costs only a refusal: every piece of
+        // the line is read, none hides another.
+        for (kind, written) in text.split('\r').filter_map(command_of) {
+            let finding = || Finding {
+                line: number,
+                command: written.clone(),
+            };
+            match kind {
+                Command::Client if commands && found.command.is_none() => {
+                    found.command = Some(finding());
+                }
+                Command::Never if found.never.is_none() => found.never = Some(finding()),
+                Command::Stop if stops && pending_stop.is_none() => {
+                    pending_stop = Some((number, written));
+                }
+                _ => {}
             }
-            Command::Never if found.never.is_none() => found.never = Some(finding()),
-            Command::Stop if stops && pending_stop.is_none() => {
-                pending_stop = Some((number, written));
-            }
-            _ => {}
         }
     }
     // A stop with nothing after it ends the script where it ends anyway.
@@ -620,7 +632,9 @@ pub struct ServerRestoreOptions {
     pub checksum: bool,
     /// Each of the backup's files moved to a path on the server (`MOVE
     /// 'logical' TO 'path'`): needed for a database restored under another
-    /// name, whose files would otherwise be the source's.
+    /// name, whose files would otherwise be the source's. Never kept with a
+    /// task: worked out from the file at each run ([`RestorePlan::moves`]).
+    #[serde(skip)]
     pub moves: Vec<FileMove>,
 }
 
@@ -1770,5 +1784,51 @@ mod tests {
             ..BacpacOptions::default()
         };
         assert!(bacpac_command(Path::new("/p"), &none, &options).is_err());
+    }
+
+    /// Every piece of a line cut by a lone carriage return is read: a
+    /// harmless command first hides nothing after it.
+    #[test]
+    fn every_piece_of_a_line_is_read() {
+        let found = scanned("GO\r:!! ls\n", true);
+        assert_eq!(found.command.unwrap().command, ":!!");
+        let found = scanned(":setvar a b\r:connect evil\n", false);
+        assert!(found.never.is_some());
+        let found = scanned("GO\r:EXIT\nSELECT 1\n", false);
+        assert!(found.stop.is_some());
+    }
+
+    /// The extra arguments of sqlcmd are an allow-list: `-l`, `-t` and `-a`
+    /// with a number, `-e` alone. Anything else is refused naming it: `/`
+    /// options (Windows' ODBC sqlcmd), `--` long options (the Go one's
+    /// `--input-file`, `--query`, `--password`…), a cluster (`-lP`), a value
+    /// glued on (`-l30`), a lone `-` or `--`.
+    #[test]
+    fn sqlcmd_s_extra_arguments_are_an_allow_list() {
+        let family = ClientFamily::SqlServer;
+        assert!(extra_args("-l 30 -t 600 -a 8192 -e", family).is_ok());
+        for refused in [
+            "/P x",
+            "/i /etc/x.sql",
+            "/Q drop",
+            "--input-file=/x.sql",
+            "--input /x.sql",
+            "--query x",
+            "--password x",
+            "--trust-server-certificate",
+            "--variables a=b",
+            "-lP 30",
+            "-l30",
+            "-l abc",
+            "-l",
+            "-e -V 25",
+            "-m 10",
+            "--",
+            "-",
+            "30",
+        ] {
+            let error = extra_args(refused, family).unwrap_err().to_string();
+            assert!(error.contains("is not allowed here"), "{refused}: {error}");
+        }
     }
 }

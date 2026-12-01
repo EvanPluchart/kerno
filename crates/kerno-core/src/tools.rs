@@ -1941,6 +1941,10 @@ pub fn output_path(
 /// any of the refused letters.
 pub fn extra_args(text: &str, family: ClientFamily) -> Result<Vec<String>> {
     let words = split_words(text)?;
+    if family == ClientFamily::SqlServer {
+        mssql::check_extra(&words)?;
+        return Ok(words);
+    }
     for word in &words {
         if let Some(reason) = refused_arg(word, family) {
             return Err(Error::Config(format!(
@@ -2067,9 +2071,6 @@ const MYSQL_NOTHING_RUN: &[&str] = &["print-defaults", "version", "help"];
 const MYSQL_NOTHING_RUN_LETTERS: &str = "V?I";
 
 fn refused_arg(word: &str, family: ClientFamily) -> Option<&'static str> {
-    if family == ClientFamily::SqlServer {
-        return mssql::refused_arg(word);
-    }
     let connection = "the server, the user, the database, the TLS settings and the password are \
                       the connection's own";
     let nothing = "it makes the tool print something and stop without running anything, and the run \
