@@ -4248,3 +4248,191 @@ fn a_key_copied_as_commands_comes_back_the_same(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A slow server of the test's own (D-179, D-167's "not tried"): a RESP
+/// listener on 127.0.0.1 port 0 that answers Kerno's connect, its tree's
+/// reads and a `GET` that takes 2 s. What it received, and how many of its
+/// connections were closed.
+struct Slow {
+    port: u16,
+    received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+    closed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Slow {
+    fn start() -> Self {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>> = Arc::default();
+        let closed: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        // One entry of `COMMAND`: a read, with read-only key specs when it
+        // has a key.
+        let entry = |name: &str, keys: bool| {
+            let (specs, first) = match keys {
+                true => ("*1\r\n%1\r\n+flags\r\n*2\r\n+RO\r\n+access\r\n", 1),
+                false => ("*0\r\n", 0),
+            };
+            format!(
+                "*10\r\n${}\r\n{name}\r\n:-1\r\n*1\r\n+readonly\r\n:{first}\r\n:{first}\r\n\
+                 :{first}\r\n*1\r\n+@read\r\n*0\r\n{specs}*0\r\n",
+                name.len()
+            )
+        };
+        let table = format!(
+            "*5\r\n{}{}{}{}{}",
+            entry("get", true),
+            entry("scan", false),
+            entry("type", true),
+            entry("pttl", true),
+            entry("dbsize", false)
+        );
+        let answer = move |command: &[Vec<u8>]| -> String {
+            let word = |at: usize| {
+                command
+                    .get(at)
+                    .map(|w| String::from_utf8_lossy(w).to_ascii_uppercase())
+            };
+            match (word(0).as_deref(), word(1).as_deref()) {
+                (Some("HELLO"), _) => {
+                    "%3\r\n+server\r\n+redis\r\n+version\r\n+8.0.0\r\n+mode\r\n+standalone\r\n"
+                        .into()
+                }
+                (Some("CLIENT"), Some("ID")) => ":7\r\n".into(),
+                (Some("COMMAND"), Some("COUNT")) => ":5\r\n".into(),
+                (Some("COMMAND"), Some("DOCS")) => "%0\r\n".into(),
+                (Some("COMMAND"), None) => table.clone(),
+                (Some("INFO"), _) => "$12\r\n# Keyspace\r\n\r\n".into(),
+                (Some("CONFIG"), Some("GET")) => "%1\r\n$9\r\ndatabases\r\n$2\r\n16\r\n".into(),
+                (Some("SCAN"), _) => "*2\r\n$1\r\n0\r\n*0\r\n".into(),
+                (Some("DBSIZE"), _) => ":0\r\n".into(),
+                (Some("GET"), _) => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    "$4\r\nslow\r\n".into()
+                }
+                _ => "+OK\r\n".into(),
+            }
+        };
+        let answer = Arc::new(answer);
+        let (kept, ended) = (received.clone(), closed.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (kept, ended, answer) = (kept.clone(), ended.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                        let count: usize =
+                            line.trim_end().trim_start_matches('*').parse().unwrap_or(0);
+                        let mut command = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            let _ = reader.read_line(&mut line);
+                            let len: usize =
+                                line.trim_end().trim_start_matches('$').parse().unwrap_or(0);
+                            let mut arg = vec![0; len + 2];
+                            let _ = reader.read_exact(&mut arg);
+                            arg.truncate(len);
+                            command.push(arg);
+                        }
+                        kept.lock().unwrap().push(command.clone());
+                        let reply = answer(&command);
+                        if writer.write_all(reply.as_bytes()).is_err() {
+                            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            received,
+            closed,
+        }
+    }
+}
+
+/// The K90 review (D-179, D-167's "not tried"): against a server that takes
+/// 2 s to answer a `GET`, the window never waits: running the line returns
+/// at once with the line in flight and Stop shown, Stop ends the run with
+/// what Redis allows said, and closing the tab with a line in flight closes
+/// the console's connection. Held.
+#[gpui_kit::test]
+fn a_slow_server_never_holds_the_window(cx: &mut TestAppContext) {
+    let slow = Slow::start();
+    let config = ConnectionConfig {
+        name: "slow".into(),
+        read_only: true,
+        host: "127.0.0.1".into(),
+        port: slow.port,
+        user: "kerno".into(),
+        database: Some("0".into()),
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        ..ConnectionConfig::new(Engine::Redis)
+    };
+    let app = connected_redis(cx, config, "any");
+    let tab = open_console(&app, cx, 0);
+    let gets = || {
+        (slow.received.lock().unwrap().iter())
+            .filter(|c| c.first().is_some_and(|w| w.eq_ignore_ascii_case(b"GET")))
+            .count()
+    };
+    // The window answers while the server takes its 2 s.
+    let started = std::time::Instant::now();
+    start_lines(&app, cx, &tab, &["GET kerno_test:slow"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    app.wait_until(cx, "the GET in flight", |_, cx| {
+        cx.update(|cx| tab.read(cx).command_in_flight())
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(cx.update(|cx| tab.read(cx).running()));
+    // Stop: the run ends, said; nothing after the line.
+    app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.stop(cx)));
+    wait_run(&app, cx, &tab, "the stop");
+    assert!(
+        !matches!(outcomes(cx, &tab).last().unwrap().1, Outcome::Running),
+        "{:?}",
+        outcomes(cx, &tab).last()
+    );
+    // Closed with a line in flight: its connection goes.
+    let closed = slow.closed.load(std::sync::atomic::Ordering::SeqCst);
+    start_lines(&app, cx, &tab, &["GET kerno_test:slow"]);
+    app.wait_until(cx, "the second GET in flight", |_, cx| {
+        cx.update(|cx| tab.read(cx).command_in_flight())
+    });
+    let started = std::time::Instant::now();
+    app.press(cx, &["secondary-w"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        cx.update(|cx| app.workspace.read(cx).redis_console_tabs().len()),
+        0
+    );
+    app.wait_until(cx, "the console's connection closed", |_, _| {
+        std::thread::sleep(Duration::from_millis(50));
+        slow.closed.load(std::sync::atomic::Ordering::SeqCst) > closed
+    });
+    assert_eq!(gets(), 2, "each line sent once");
+}

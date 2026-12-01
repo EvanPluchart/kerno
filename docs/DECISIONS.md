@@ -8695,7 +8695,12 @@ never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-red
 8. *The scrolling preview draws no scrollbar*: the user may not see there is more. Options: the kit's `Scrollbar`,
    or a line "N lines: scroll to read them all".
 
-**Not tried, by name:** the GPUI test with a 2 s server (UI thread, Stop, closing the tab); a hostile fake server's
+**A slow server** (held, D-167's "not tried"): `a_slow_server_never_holds_the_window` runs the app against a RESP
+listener of the test's own whose `GET` takes 2 s: running the line returns at once with the line in flight, Stop
+ends the run, Cmd+W with a line in flight closes the tab at once and the console's connection is seen closed by
+the listener; each line reached it once. Seen passing only (no fix).
+
+**Not tried, by name:** a hostile fake server's
 scan (a cursor that never ends, the same page for ever, a 10 MiB page) and a reply of the wrong shape to each
 command the app sends; the memory proofs (a 512 MB string, a 1,000,000-field hash, a 10,000,000-item list, a
 console reply of 1,000,000 items); a key whose type changes between `TYPE` and the read; `MOVED`/`ASK` through the
