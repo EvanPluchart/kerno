@@ -2860,3 +2860,19 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - The Docker daemon stopped answering at about 20:16: the whole Oracle suite, the app's oracle module run whole
   and three captures (user form, its confirmation, the expired question) were not done; each new test had passed
   alone before then. Captures taken: `docs/screenshots/final/m14-oracle-connect-*`.
+
+## 2026-12-01 — K90 after the review: D-179's eight questions decided and built (D-180)
+
+- The confirmation shows the command as it is sent: masks by each command's shape (`AUTH`, `HELLO`, `MIGRATE`,
+  `CLUSTER MIGRATESLOTS`, `ACL SETUSER`, `CONFIG`/`SENTINEL`/`FT.CONFIG SET`, script bodies), hardened after the
+  coordinator's review of malformed lines; `DEL auth k` shows as typed; the dialog says when it hides a password.
+- An edit writes only if the key is still as read (`WATCH`, the read, `MULTI`/`EXEC`, a connection of its own);
+  a new key's `EXISTS` inside the lock.
+- Production's armed button takes no click for 0.6 s (every engine); a tall confirmation shows its scrollbar and
+  the lines below it (every engine); captures `final/m14-redis-safe-*`.
+- A read is never asked as a write; read-only scripts ask on read-write too; what makes the server write a file
+  or load code says so; a scan answered with the cursor sent stops.
+- The Docker daemon hung at about 20:16: the UI proofs against both Redis servers date from before; several
+  attacks and the full suites were not run (D-180 lists them).
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; the server-free unit tests (core 20, driver 9 + 2,
+  app 35).

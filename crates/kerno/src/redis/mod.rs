@@ -22,8 +22,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use kerno_core::keyvalue::{
-    AdminRead, CommandClass, CommandDocs, Console, KeyValue, RespValue, ScanPage, StopOutcome,
-    cli_line, cli_split, mask_secrets,
+    AdminRead, CommandClass, CommandDocs, Console, KeyKind, KeyValue, RespValue, ScanPage,
+    StopOutcome, cli_line, cli_split, mask_secrets,
 };
 use kerno_core::{Error, Result, Session};
 
@@ -83,8 +83,12 @@ pub struct Question {
     pub role: Option<String>,
 }
 
+/// What a confirmation adds when it shows a password masked: the one
+/// exception to "shown is sent" (D-180).
+pub const PASSWORD_HIDDEN: &str = "The password is hidden here; it is sent as you typed it.";
+
 /// A command as the confirmation shows it: as `redis-cli` reads it back,
-/// its passwords masked (D-171).
+/// its passwords masked (D-171), only where the command takes one (D-180).
 pub fn shown_line(args: &[Vec<u8>]) -> String {
     match mask_secrets(args) {
         Some(masked) => cli_line(&masked),
@@ -103,7 +107,7 @@ pub fn reads_back(args: &[Vec<u8>], line: &str) -> bool {
 /// are private to this module, so that no other code of the app, the
 /// Redis views included, can build a yes the user did not give.
 mod yes {
-    use super::{Question, reads_back, shown_line};
+    use super::{PASSWORD_HIDDEN, Question, mask_secrets, reads_back, shown_line};
     use crate::sql_confirm::{self, Confirmation, Statement};
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::notification::Notification;
@@ -157,9 +161,11 @@ mod yes {
             declined(cx);
             return;
         }
+        // The one exception to "shown is sent", said (D-180).
+        let hidden = (question.commands.iter()).any(|args| mask_secrets(args).is_some());
         let Question {
             title,
-            explanation,
+            mut explanation,
             commands,
             action,
             destructive,
@@ -168,6 +174,9 @@ mod yes {
             environment,
             role,
         } = question;
+        if hidden {
+            explanation.push_str(&format!(" {PASSWORD_HIDDEN}"));
+        }
         let confirmation = Confirmation {
             title,
             explanation,
@@ -193,6 +202,72 @@ mod yes {
             declined,
         );
     }
+}
+
+/// What an edit of a value that exists checks under the server's own lock
+/// before its one command (K90 review, D-180): the keys it `WATCH`es, and
+/// reads whose replies must still be what the dialog showed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guard {
+    pub keys: Vec<Vec<u8>>,
+    pub checks: Vec<Check>,
+}
+
+/// One read of a [`Guard`] and the reply it must give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub read: Vec<Vec<u8>>,
+    pub expect: Expect,
+}
+
+/// The reply a [`Check`] must give.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expect {
+    /// `TYPE` names this kind.
+    Kind(KeyKind),
+    /// A bulk string of these bytes.
+    Bytes(Vec<u8>),
+    /// A number equal to this score (a bulk in RESP2, a double in RESP3).
+    Score(f64),
+    /// This integer (`EXISTS` 0, `SISMEMBER` 1).
+    Int(i64),
+    /// An array with at least one item (`XRANGE id id`).
+    Items,
+    /// Anything but nil or an error (`ZSCORE` of a member).
+    Present,
+}
+
+impl Expect {
+    /// Whether `reply` is what was expected.
+    pub fn holds(&self, reply: &RespValue) -> bool {
+        let number = |reply: &RespValue| match reply {
+            RespValue::Double(number) => Some(*number),
+            reply => reply.text()?.parse::<f64>().ok(),
+        };
+        match (self, reply) {
+            (Self::Kind(kind), reply) => reply
+                .text()
+                .is_some_and(|word| KeyKind::from_type(word) == *kind),
+            (Self::Bytes(bytes), RespValue::Bulk(got)) => got == bytes,
+            (Self::Score(score), reply) => number(reply) == Some(*score),
+            (Self::Int(int), RespValue::Int(got)) => got == int,
+            (Self::Items, reply) => reply.items().is_some_and(|items| !items.is_empty()),
+            (Self::Present, RespValue::Nil | RespValue::Error { .. }) => false,
+            (Self::Present, _) => true,
+            _ => false,
+        }
+    }
+}
+
+/// How a guarded write ended, short of an error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Guarded {
+    /// Sent and run: the command's own reply.
+    Written(RespValue),
+    /// Nothing written: a check read this reply instead of the expected
+    /// one, or (`None`) `EXEC` ran nothing because a watched key changed
+    /// between the checks and the write.
+    Changed(Option<RespValue>),
 }
 
 /// How many entries the administration's logs ask for (`SLOWLOG GET`,
@@ -286,11 +361,15 @@ impl Reader {
     /// table, else why not: checked before anything is sent, on every
     /// connection (a view's read can never write).
     fn check(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Result<()> {
+        Self::allowed(kv, args)?;
+        record::sent(kv.server_kind().label(), args);
+        Ok(())
+    }
+
+    /// [`Reader::check`], nothing recorded: for reads sent later.
+    fn allowed(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Result<()> {
         match kv.commands().classify(args, true) {
-            CommandClass::Read | CommandClass::ConnectionLocal => {
-                record::sent(kv.server_kind().label(), args);
-                Ok(())
-            }
+            CommandClass::Read | CommandClass::ConnectionLocal => Ok(()),
             CommandClass::Refused(why) | CommandClass::Dangerous(why) => Err(Error::ReadOnly(why)),
             CommandClass::Write => Err(Error::ReadOnly(
                 "Kerno's views send only reads: a write needs the user's yes".into(),
@@ -431,6 +510,30 @@ impl Reader {
         }
     }
 
+    /// The one command a [`Yes`] allows, sent only if the key is still as
+    /// the dialog showed it (D-180): on a connection of its own (`WATCH` is
+    /// the connection's state), `WATCH` the guard's keys, its reads compared,
+    /// then `MULTI`, the command and `EXEC`; `UNWATCH` and nothing else when a
+    /// read differs. Its connection is closed on every way out.
+    pub fn write_if_unchanged(
+        &self,
+        db: u32,
+        yes: Yes,
+        guard: Guard,
+    ) -> impl Future<Output = Result<Guarded>> + Send + 'static {
+        let session = self.session.clone();
+        async move {
+            let kv = Self::kv(&session)?;
+            for check in &guard.checks {
+                Self::allowed(kv, &check.read)?;
+            }
+            let console = kv.console(db).await?;
+            let outcome = locked(kv, console.as_ref(), yes, &guard).await;
+            console.close().await;
+            outcome
+        }
+    }
+
     /// One `SCAN` page with each key's `TYPE` and `PTTL`. The scan's
     /// commands are checked as any other (the driver sends them through
     /// its own classifier too).
@@ -531,22 +634,68 @@ fn gate(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Gate {
             CommandClass::Write => Gate::Refused(READ_ONLY.into()),
         };
     }
-    match (table.classify(args, false), as_read_only) {
+    let gate = match (table.classify(args, false), as_read_only) {
         (CommandClass::Read | CommandClass::ConnectionLocal, _) => Gate::Runs,
         (CommandClass::Refused(why), _) => Gate::Refused(format!("{why}.")),
-        // A read the server counts as dangerous (`KEYS`, `SORT_RO`): asked
-        // with its read-only reason, as no write.
+        // A read the server counts as dangerous (`KEYS`, `SORT_RO`, a
+        // read-only script): asked with its read-only reason, as no write.
         (CommandClass::Dangerous(_), CommandClass::Dangerous(why)) => {
             Gate::Asks { why, writes: false }
         }
+        // A dangerous command that changes nothing (`CONFIG GET`, `ACL
+        // LIST`): asked for what it is, recorded as a read, never asked as a
+        // write nor twice on production (D-180).
+        (CommandClass::Dangerous(_), _) if table.changes_nothing(args) => Gate::Asks {
+            why: format!(
+                "{} changes nothing, but it is an administration command: it can reveal the \
+                 server's configuration, its users or its clients",
+                command_name(args)
+            ),
+            writes: false,
+        },
         (CommandClass::Dangerous(why), _) => Gate::Asks { why, writes: true },
         (CommandClass::Write, _) => Gate::Asks {
-            why: format!(
-                "{} writes on the server",
-                String::from_utf8_lossy(&args[0]).to_ascii_uppercase()
-            ),
+            why: format!("{} writes on the server", command_name(args)),
             writes: true,
         },
+    };
+    // What the server itself does on its machine, said (D-180).
+    match (gate, kerno_core::keyvalue::server_side_effect(args)) {
+        (Gate::Asks { why, writes }, Some(effect)) => Gate::Asks {
+            why: format!("{why}. {effect}"),
+            writes,
+        },
+        (gate, _) => gate,
+    }
+}
+
+/// The command `args` names, in upper case (`CONFIG GET` for a container's
+/// subcommand).
+fn command_name(args: &[Vec<u8>]) -> String {
+    let word = |at: usize| String::from_utf8_lossy(&args[at]).to_ascii_uppercase();
+    match args.len() {
+        0 => String::new(),
+        1 => word(0),
+        _ if matches!(
+            word(0).as_str(),
+            "CONFIG"
+                | "ACL"
+                | "CLIENT"
+                | "CLUSTER"
+                | "MEMORY"
+                | "OBJECT"
+                | "SLOWLOG"
+                | "LATENCY"
+                | "COMMANDLOG"
+                | "FUNCTION"
+                | "SCRIPT"
+                | "MODULE"
+                | "XINFO"
+        ) =>
+        {
+            format!("{} {}", word(0), word(1))
+        }
+        _ => word(0),
     }
 }
 
@@ -571,6 +720,64 @@ fn spend(kv: &dyn KeyValue, yes: Yes) -> Result<Vec<Vec<Vec<u8>>>> {
         }
     }
     Ok(commands)
+}
+
+/// The lock of [`Reader::write_if_unchanged`] on `console`'s connection.
+async fn locked(
+    kv: &dyn KeyValue,
+    console: &dyn Console,
+    yes: Yes,
+    guard: &Guard,
+) -> Result<Guarded> {
+    let server = kv.server_kind().label();
+    let mut watch = vec![b"WATCH".to_vec()];
+    watch.extend(guard.keys.iter().cloned());
+    record::lock(server, &watch);
+    console.run(&watch, false).await?;
+    for check in &guard.checks {
+        record::sent(server, &check.read);
+        let reply = console.run(&check.read, false).await?;
+        if !check.expect.holds(&reply) {
+            let unwatch = vec![b"UNWATCH".to_vec()];
+            record::lock(server, &unwatch);
+            let _ = console.run(&unwatch, false).await;
+            return Ok(Guarded::Changed(Some(reply)));
+        }
+    }
+    let args = spend_one(kv, yes)?;
+    record::lock(server, &[b"MULTI".to_vec()]);
+    record::lock(server, &[b"EXEC".to_vec()]);
+    exec_outcome(
+        console
+            .transaction(std::slice::from_ref(&args), true)
+            .await?,
+    )
+}
+
+/// What the `EXEC` of one guarded command answered: its reply, its error,
+/// or (nil) nothing run because a watched key changed.
+fn exec_outcome(reply: RespValue) -> Result<Guarded> {
+    match reply {
+        RespValue::Nil => Ok(Guarded::Changed(None)),
+        RespValue::Array(replies) => match <[RespValue; 1]>::try_from(replies) {
+            Ok([RespValue::Error { code, message }]) => {
+                Err(Error::Db(Box::new(kerno_core::error::DbError {
+                    message,
+                    code,
+                    ..Default::default()
+                })))
+            }
+            Ok([reply]) => Ok(Guarded::Written(reply)),
+            Err(replies) => Err(Error::Protocol(format!(
+                "EXEC answered {} replies to one command",
+                replies.len()
+            ))),
+        },
+        other => Err(Error::Protocol(format!(
+            "EXEC answered {}",
+            console::summary(&other)
+        ))),
+    }
 }
 
 /// The one command of `yes`.
@@ -711,6 +918,9 @@ pub mod record {
         /// A write, sent with the user's yes to it (D-173).
         Written(String, Vec<Vec<u8>>),
         Admin(String, AdminRead),
+        /// The server's lock around a guarded edit (D-180): `WATCH`,
+        /// `UNWATCH`, `MULTI`, `EXEC`.
+        Lock(String, Vec<Vec<u8>>),
     }
 
     #[cfg(test)]
@@ -739,6 +949,15 @@ pub mod record {
         SENT.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Sent::Written(server.to_string(), args.to_vec()));
+        #[cfg(not(test))]
+        let _ = (server, args);
+    }
+
+    pub(super) fn lock(server: &str, args: &[Vec<u8>]) {
+        #[cfg(test)]
+        SENT.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Sent::Lock(server.to_string(), args.to_vec()));
         #[cfg(not(test))]
         let _ = (server, args);
     }
@@ -895,6 +1114,63 @@ mod tests {
         ] {
             assert!(!allowed_admin(&refused), "{refused:?}");
         }
+    }
+
+    /// D-180: a guarded edit's `EXEC`. Nil (a watched key changed between
+    /// the checks and the write: nothing ran) is a refusal, never a reply of
+    /// the command (which the tab would read as "nothing written" or as a
+    /// taken name); an error inside it is the command's error. Seen failing
+    /// with the nil arm made `Written(Nil)`.
+    #[test]
+    fn a_nil_exec_is_a_change_never_the_command_s_reply() {
+        assert_eq!(
+            exec_outcome(RespValue::Nil).unwrap(),
+            Guarded::Changed(None)
+        );
+        assert_eq!(
+            exec_outcome(RespValue::Array(vec![RespValue::Int(0)])).unwrap(),
+            Guarded::Written(RespValue::Int(0))
+        );
+        let error = RespValue::Error {
+            code: Some("WRONGTYPE".into()),
+            message: "Operation against a key holding the wrong kind of value".into(),
+        };
+        let failed = exec_outcome(RespValue::Array(vec![error])).unwrap_err();
+        assert_eq!(
+            failed.db().and_then(|db| db.code.as_deref()),
+            Some("WRONGTYPE")
+        );
+        for odd in [
+            RespValue::Array(vec![]),
+            RespValue::Array(vec![RespValue::Okay, RespValue::Okay]),
+            RespValue::Okay,
+        ] {
+            assert!(matches!(exec_outcome(odd), Err(Error::Protocol(_))));
+        }
+    }
+
+    /// D-180: what a guard's read must answer, in both protocols (a score
+    /// as a bulk in RESP2, a double in RESP3; a type as a status).
+    #[test]
+    fn a_guard_compares_what_the_dialog_showed() {
+        let bulk = |text: &str| RespValue::Bulk(text.as_bytes().to_vec());
+        assert!(Expect::Kind(KeyKind::Hash).holds(&RespValue::Simple("hash".into())));
+        assert!(!Expect::Kind(KeyKind::Hash).holds(&RespValue::Simple("list".into())));
+        assert!(!Expect::Kind(KeyKind::Hash).holds(&RespValue::Simple("none".into())));
+        assert!(Expect::Bytes(b"v".to_vec()).holds(&bulk("v")));
+        assert!(!Expect::Bytes(b"v".to_vec()).holds(&bulk("w")));
+        assert!(!Expect::Bytes(b"v".to_vec()).holds(&RespValue::Nil));
+        assert!(Expect::Score(1.5).holds(&bulk("1.5")));
+        assert!(Expect::Score(1.5).holds(&RespValue::Double(1.5)));
+        assert!(Expect::Score(f64::INFINITY).holds(&bulk("inf")));
+        assert!(!Expect::Score(1.5).holds(&bulk("2")));
+        assert!(!Expect::Score(1.5).holds(&RespValue::Nil));
+        assert!(Expect::Int(0).holds(&RespValue::Int(0)));
+        assert!(!Expect::Int(0).holds(&RespValue::Int(1)));
+        assert!(Expect::Items.holds(&RespValue::Array(vec![RespValue::Nil])));
+        assert!(!Expect::Items.holds(&RespValue::Array(vec![])));
+        assert!(Expect::Present.holds(&bulk("1")));
+        assert!(!Expect::Present.holds(&RespValue::Nil));
     }
 
     /// The administration's one write is `CLIENT KILL ID <number>`, words

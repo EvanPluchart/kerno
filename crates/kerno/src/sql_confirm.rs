@@ -10,12 +10,13 @@ use gpui_kit::InteractiveElement as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use kerno_core::schema::{Dependent, Tie};
 use kerno_core::{Error, describe, environment};
@@ -111,6 +112,12 @@ pub const REACH_WAIT: Duration = Duration::from_secs(10);
 /// Lines of the list drawn before "and N more".
 const REACH_SHOWN: usize = 8;
 
+/// How long the button takes no click once a write asked twice is armed
+/// (K90 review, D-180): a double-click, two clicks about 100 ms apart, or a
+/// key held, can no longer give both yeses. Past macOS's default
+/// double-click interval (0.5 s), short of a deliberate second click.
+pub const ARM_PAUSE: Duration = Duration::from_millis(600);
+
 enum Reached {
     Reading {
         slow: bool,
@@ -151,6 +158,11 @@ struct ConfirmView {
     /// twice): the title names it and the connection.
     asked_by: Option<String>,
     armed: bool,
+    /// Running from the moment the action was armed until [`ARM_PAUSE`]
+    /// has passed: the button takes no click meanwhile.
+    cooling: Option<Task<()>>,
+    /// The statement's box: its scrollbar and what lies below its fold.
+    preview_scroll: ScrollHandle,
     /// `run` was called: the confirmation was not declined.
     confirmed: bool,
     run: Rc<Run>,
@@ -257,6 +269,7 @@ impl ConfirmView {
         let disarm = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
                 this.armed = false;
+                this.cooling = None;
                 cx.notify();
             }
         };
@@ -294,6 +307,8 @@ impl ConfirmView {
             twice,
             asked_by,
             armed: false,
+            cooling: None,
+            preview_scroll: ScrollHandle::new(),
             confirmed: false,
             run,
             _subscriptions: subscriptions,
@@ -345,6 +360,23 @@ impl ConfirmView {
         }
     }
 
+    /// How many lines of a `lines`-line statement lie below the box's fold,
+    /// from its scroll position and the lines' average height on screen (a
+    /// long line wrapped makes it count fewer); 0 before the box is laid
+    /// out, and once its end is in sight.
+    fn lines_below(&self, lines: usize) -> usize {
+        let handle = &self.preview_scroll;
+        let (shown, hidden) = (handle.bounds().size.height, handle.max_offset().y);
+        // The box's padding (`p_2`) is no line.
+        let content = shown + hidden - px(16.);
+        if lines == 0 || hidden <= px(0.) || content <= px(0.) {
+            return 0;
+        }
+        let line = content / lines as f32;
+        let below = hidden + handle.offset().y;
+        (below / line).ceil().max(0.) as usize
+    }
+
     /// Whether the button waits for the list of what the statement
     /// destroys.
     fn held(&self) -> bool {
@@ -357,11 +389,19 @@ impl ConfirmView {
         let Ok(sql) = self.statement(cx) else {
             return;
         };
-        if self.held() {
+        if self.held() || self.cooling.is_some() {
             return;
         }
         if self.twice.is_some() && !self.armed {
             self.armed = true;
+            // The gesture that armed it cannot also run it (D-180).
+            self.cooling = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ARM_PAUSE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.cooling = None;
+                    cx.notify();
+                });
+            }));
             cx.notify();
             return;
         }
@@ -373,8 +413,12 @@ impl ConfirmView {
 
 impl Render for ConfirmView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let statement = self.statement(cx);
+        let below = statement
+            .as_ref()
+            .map(|sql| self.lines_below(sql.lines().count()))
+            .unwrap_or(0);
+        let theme = cx.theme();
         let label = match &self.twice {
             Some(Twice::Environment(environment)) if self.armed => {
                 SharedString::from(format!("Run on {environment}"))
@@ -449,30 +493,62 @@ impl Render for ConfirmView {
             .children(self.reach.as_ref().and_then(|reach| reach.render(cx)))
             .child(
                 div()
-                    .id("sql-preview")
-                    .test_support()
-                    .p_2()
-                    .max_h(px(240.))
-                    // What is run can all be read: a longer statement
-                    // scrolls, never cut out of sight (K90 review, D-179).
-                    .overflow_y_scroll()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_sm()
-                    .map(|this| match &statement {
-                        Ok(sql) => this.child(
-                            div()
-                                .child(SharedString::from(sql.clone()))
-                                .test_text(sql.clone()),
+                    .relative()
+                    .child(
+                        div()
+                            .id("sql-preview")
+                            .test_support()
+                            .p_2()
+                            .max_h(px(240.))
+                            // What is run can all be read: a longer statement
+                            // scrolls, never cut out of sight (K90 review, D-179).
+                            .overflow_y_scroll()
+                            .track_scroll(&self.preview_scroll)
+                            // The count below the fold follows the scroll.
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted)
+                            .font_family(theme.mono_font_family.clone())
+                            .text_sm()
+                            .map(|this| match &statement {
+                                Ok(sql) => this.child(
+                                    div()
+                                        .child(SharedString::from(sql.clone()))
+                                        .test_text(sql.clone()),
+                                ),
+                                Err(reason) => this
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(reason.clone())),
+                            }),
+                    )
+                    // That it scrolls shows: the kit's scrollbar, always
+                    // drawn (D-180).
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.preview_scroll)
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
                         ),
-                        Err(reason) => this
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(reason.clone())),
-                    }),
+                    ),
             )
+            .when(below > 0, |this| {
+                let more = match below {
+                    1 => "1 more line below: scroll to read it".to_string(),
+                    n => format!("{n} more lines below: scroll to read them all"),
+                };
+                this.child(
+                    div()
+                        .id("sql-preview-more")
+                        .test_support()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .aria_label(SharedString::from(more.clone()))
+                        .child(SharedString::from(more.clone()))
+                        .test_text(more),
+                )
+            })
             .when_some(self.twice.as_ref(), |this, twice| {
                 // The id names the rule's oldest case, production.
                 this.child(
@@ -530,10 +606,14 @@ impl Render for ConfirmView {
                                 }
                             })
                             .label(label)
-                            .disabled(statement.is_err() || self.held())
+                            .disabled(statement.is_err() || self.held() || self.cooling.is_some())
                             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )
+            // For the tests: the armed button is still in its pause.
+            .when(self.cooling.is_some(), |this| {
+                this.child(div().id("sql-cooling").test_support().absolute())
+            })
     }
 }
 

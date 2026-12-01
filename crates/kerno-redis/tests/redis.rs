@@ -462,6 +462,76 @@ async fn every_command_the_review_named_asks_on_a_read_write_connection() {
     }
 }
 
+/// The pairs of a map, or of a flat list of pairs (RESP2).
+fn pairs(value: &RespValue) -> Vec<(&RespValue, &RespValue)> {
+    match value {
+        RespValue::Map(pairs) => pairs.iter().map(|(k, v)| (k, v)).collect(),
+        RespValue::Array(flat) => flat.chunks(2).map(|p| (&p[0], &p[1])).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The commands of a `COMMAND DOCS` reply with an argument, at any depth,
+/// named for a password (`auth`, `auth2`, `password`, `authentication`).
+fn password_arguments(docs: &RespValue, found: &mut std::collections::BTreeSet<String>) {
+    fn named(args: &RespValue) -> bool {
+        args.items().unwrap_or_default().iter().any(|arg| {
+            let name = arg.field("name").and_then(RespValue::text).unwrap_or("");
+            let name = name.to_ascii_lowercase();
+            (name.contains("auth") || name.contains("pass"))
+                || arg.field("arguments").is_some_and(named)
+        })
+    }
+    for (name, doc) in pairs(docs) {
+        let name = name.text().unwrap_or_default().to_ascii_lowercase();
+        if doc.field("arguments").is_some_and(named) {
+            found.insert(name);
+        }
+        if let Some(subcommands) = doc.field("subcommands") {
+            password_arguments(subcommands, found);
+        }
+    }
+}
+
+/// D-180: the masks know each command's shape. Every top-level command of
+/// each server's table is in Kerno's (`is_known_command`), and the commands
+/// whose `COMMAND DOCS` name an argument for a password are exactly those
+/// whose shape the masks read. Only the table and the docs are read. Seen
+/// failing with `hset` taken out of the table, and with `migrate`'s shape
+/// taken out of the expected list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_masks_know_every_command_and_every_password_argument() {
+    let _server = shared().await;
+    for target in targets() {
+        let session = connect(&target.params).await;
+        let kv = kv(&session);
+        let table = kv.commands().clone();
+        let docs = kv.run(3, &args(&["COMMAND", "DOCS"]), false).await.unwrap();
+        session.close().await;
+        let unknown: Vec<&str> = (table.commands())
+            .map(|info| info.name.as_str())
+            .filter(|name| !name.contains('|'))
+            .filter(|name| !kerno_core::keyvalue::is_known_command(name.as_bytes()))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{}: unknown to the masks: {unknown:?}",
+            target.name
+        );
+        let mut found = std::collections::BTreeSet::new();
+        password_arguments(&docs, &mut found);
+        // Valkey 9.2 (`kerno-redis`) adds `CLUSTER MIGRATESLOTS … AUTH`.
+        let expected: &[&str] = match target.name == "kerno-redis" {
+            true => &["auth", "cluster|migrateslots", "hello", "migrate"],
+            false => &["auth", "hello", "migrate"],
+        };
+        let expected: std::collections::BTreeSet<String> =
+            expected.iter().map(|name| name.to_string()).collect();
+        assert_eq!(found, expected, "{}", target.name);
+        println!("{}: the masks read every password argument", target.name);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dangerous_command_runs_only_once_the_user_said_yes() {
     let _server = shared().await;

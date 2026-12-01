@@ -571,7 +571,9 @@ the only guard.
 
 On a read-write connection the views still send only reads; a write leaves only once you said yes to it in the
 confirmation, which shows the exact command as `redis-cli` would read it back (a binary name quoted with `\xff`),
-what it does, and on production asks twice. What changes the server rather than keys (`CONFIG SET`, `CLIENT KILL`,
+what it does, and on production asks twice (for every engine, the armed button takes no click for 0.6 s, so one
+double-click never gives both yeses; a command too long for its box shows a scrollbar and how many lines lie
+below). What changes the server rather than keys (`CONFIG SET`, `CLIENT KILL`,
 `ACL SETUSER`, `FLUSHALL`, `SAVE`, `REPLICAOF`, …) asks with that reason, whatever the server's table says. A user
 the server refuses a command gets its `NOPERM` in plain words. A yes holds only for what it was given: if the
 connection is opened again, made read-only, or its environment comes to ask twice while the dialog is open,
@@ -655,11 +657,15 @@ Review). By type:
   that key with `RENAME`), **Set or remove the expiry…** (in seconds, at a date in UTC, or `PERSIST`),
   **Duplicate…** (`COPY`, nothing written when the name is taken), **Delete the key** (`UNLINK`).
 
-An edit is one command on the value as it is on the server when it arrives: where another client's change could
-be replaced (a field's value, a list item at an index) the confirmation says the value Kerno read. After a write
-the tab reads the key again, and the tree its database when the key itself changed (renamed, deleted, its
-expiry). **New key…** makes a key of any type with its first value; the name is checked with `EXISTS` when you
-review it, and a taken name is refused before any confirmation.
+An edit of a key that exists is written **only if the key is still as Kerno read it**: on a connection of its
+own, Kerno `WATCH`es the key, reads again what the confirmation showed (its type, and the value, field, item,
+score or member concerned), and only then sends `MULTI`, the one command and `EXEC`, which the server runs only
+if no other client changed the key meanwhile. If it changed, nothing is written and Kerno says what the key
+holds now; the tab reads it again, and you edit from there. The confirmation still shows the one command, and
+says it is sent only if the key is unchanged. After a write the tab reads the key again, and the tree its
+database when the key itself changed (renamed, deleted, its expiry). **New key…** makes a key of any type with
+its first value; the name is checked with `EXISTS` when you review it (a taken name is refused before any
+confirmation), and again under the same lock as it is written.
 
 **When things go wrong.** A lost connection is said in the tree and the tab, with the way back (reconnect from
 the sidebar, then Refresh); the tab never errors on a key that is gone. A command the server refuses your user
@@ -688,17 +694,32 @@ results. A server error shows its message and, when Kerno knows it, what it mean
 **What the console sends.** The same rule as the rest of the app, checked before anything leaves Kerno. On a
 read-only connection a command that writes is refused, with the reason ("Not sent: SET can change keys, the server
 or other clients, so this read-only connection does not send it …") and how to write ("To write, turn Read-only
-off in the connection's settings"); a read-only script (`EVAL_RO`, `FCALL_RO`) asks first, showing the command:
-the server refuses its writes, but a script that loops holds the whole server. On a read-write connection **each
-line that writes asks**, showing the line as it will be sent, what the server's documentation says the command
-does, and why it asks (`RENAME` over a key that exists says so); a no sends nothing and ends the run; production
-asks twice. Reads and read-only scripts run as they are. `AUTH`, `HELLO` with arguments, `RESET`, `QUIT`,
-`SELECT`, `CLIENT REPLY`, `MONITOR` and the subscribe commands are refused on every connection, with why. `KEYS`
-asks, and on a connection whose environment asks twice before a write (production) it is refused: use the tree's
-filter, which scans. An environment that confirms every run asks before each run of the console as well. A
-password in a line is masked in the confirmation too, and there the command shown is not byte for byte what is
-sent: masking fails closed, so everything after a word `auth` is masked, even when it is a key or a value (`DEL
-auth k1` shows `DEL auth "***"`), and so is an `ACL SETUSER` argument that is no rule.
+off in the connection's settings"); a read-only script (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`) asks first, on
+every connection, showing the command: the server refuses its writes, but a script that loops holds the whole
+server. On a read-write connection **each line that writes asks**, showing the line as it will be sent, what the
+server's documentation says the command does, and why it asks (`RENAME` over a key that exists says so); a no
+sends nothing and ends the run; production asks twice. A command the server counts as dangerous but that changes
+nothing (`CONFIG GET`, `ACL LIST`, `ACL GETUSER`, `SLOWLOG GET`) asks once, as what it is (an administration
+command that can reveal the server's configuration, its users or its clients), never as a write. What makes the
+server itself write a file or load code (`CONFIG SET dir` or `dbfilename`, `SAVE`, `BGSAVE`, `DEBUG`, `MODULE
+LOAD`, `REPLICAOF` a host) asks with one sentence more saying so: an administrator's console sends them once you
+said yes. Reads run as they are. `AUTH`, `HELLO` with arguments, `RESET`, `QUIT`, `SELECT`, `CLIENT REPLY`,
+`MONITOR` and the subscribe commands are refused on every connection, with why. `KEYS` asks, and on a connection
+whose environment asks twice before a write (production) it is refused: use the tree's filter, which scans. An
+environment that confirms every run asks before each run of the console as well.
+
+**The confirmation shows the command as it is sent**, with one exception: a password, where the command takes
+one, is masked (`AUTH`, `HELLO … AUTH`, `MIGRATE … AUTH`/`AUTH2`, `CLUSTER MIGRATESLOTS … AUTH`, the value of a
+`CONFIG SET` or `SENTINEL SET` parameter whose name says password, `ACL SETUSER`'s `>password` rules and any of
+its arguments that is no rule, a script whose text names `auth` or `pass`), and the dialog then says "The password
+is hidden here; it is sent as you typed it." A key, a field or a value that is the word `auth` is shown as typed
+(`DEL auth k1`, `HSET h auth v`): Kerno knows the shape of every command both servers list, and masks fail
+closed only where it cannot (a module's command it does not know, `MODULE`, a script's own arguments, a line
+`redis-cli` cannot read). The history and the console's text kept for the next launch follow the same rule. A
+**reply** shows what the server sent (a `CONFIG GET requirepass` you typed shows its value, as in `redis-cli`);
+a reply is never written to the history, the text kept for the next launch or a log, and goes to the clipboard
+only when you copy it. Letters of another script that look like Latin ones (a Cyrillic `а`) are shown as letters:
+Kerno escapes only what is invisible or reorders text.
 
 **Transactions.** `MULTI` opens a transaction kept in the console: each line after it is checked and queued
 there, nothing sent, and the status bar says a transaction is open. `EXEC` asks once, showing `MULTI`, every

@@ -357,9 +357,20 @@ impl RedisTree {
                 found += 1;
             }
         }
+        // The cursor sent, answered again: a server that does so would keep
+        // Kerno reading the same page for ever (D-180's hostile server).
+        let stuck = next != 0 && next == scan.cursor;
         scan.cursor = next;
         scan.pages += 1;
         scan.done = next == 0;
+        if stuck {
+            scan.running = None;
+            scan.error = Some(format!(
+                "The server answered the scan with the cursor Kerno sent ({next}): reading on would \
+                 read the same page for ever, so Kerno stopped. The keys found so far are listed."
+            ));
+            return false;
+        }
         let Some(running) = &mut scan.running else {
             return false;
         };
@@ -892,6 +903,29 @@ mod tests {
         assert_eq!(tree.database(2).unwrap().seen(), 0);
         tree.failed(2, newer, "the server closed the connection".into());
         assert!(tree.database(2).unwrap().scan.error.is_some());
+    }
+
+    /// D-180 (a hostile server): a scan answered with the very cursor Kerno
+    /// sent stops at once and says why, the keys found kept; a cursor that
+    /// moves on through empty pages goes on (a MATCH does that), with Stop
+    /// between two pages. Seen failing with the check taken out (`true`:
+    /// the same page asked again).
+    #[test]
+    fn a_scan_whose_cursor_does_not_move_stops() {
+        let mut tree = tree();
+        let generation = tree.restart(2);
+        tree.begin(2);
+        assert!(tree.page(2, generation, 5, vec![key(b"a", KeyKind::Set)], 10));
+        assert!(!tree.page(2, generation, 5, vec![key(b"a", KeyKind::Set)], 10));
+        let scan = &tree.database(2).unwrap().scan;
+        assert!(
+            scan.error
+                .as_deref()
+                .unwrap()
+                .contains("same page for ever")
+        );
+        assert!(scan.running.is_none());
+        assert_eq!(tree.database(2).unwrap().seen(), 1);
     }
 
     #[test]

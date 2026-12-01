@@ -82,8 +82,10 @@ fn the_safety_rules_hold_on_both_tables() {
         (&["EVAL", "return 1", "0"], Refused, Asks),
         (&["EVALSHA", "abc", "0"], Refused, Asks),
         (&["FCALL", "f", "0"], Refused, Asks),
-        (&["EVAL_RO", "return 1", "0"], Asks, Read),
-        (&["FCALL_RO", "f", "0"], Asks, Read),
+        // D-180: a read-only script asks on a read-write connection too.
+        (&["EVAL_RO", "return 1", "0"], Asks, Asks),
+        (&["EVALSHA_RO", "abc", "0"], Asks, Asks),
+        (&["FCALL_RO", "f", "0"], Asks, Asks),
         (&["MULTI"], Refused, Write),
         (&["EXEC"], Refused, Write),
         (&["WATCH", "k"], Refused, Local),
@@ -216,6 +218,7 @@ fn refusals_say_why_and_shared_connections_stay_free() {
         assert!(why(&["NOSUCH"], false).contains("not in this server's command table"));
         assert!(why(&["CLIENT", "NOSUCH"], false).contains("CLIENT has no subcommand"));
         assert!(why(&["EVAL_RO", "return 1", "0"], true).contains("holds the whole server"));
+        assert!(why(&["EVAL_RO", "return 1", "0"], false).contains("holds the whole server"));
         assert!(why(&["DEL", "a", "b"], false).contains("deletes 2 keys"));
         for holds in [
             &["BLPOP", "k", "0"][..],
@@ -276,5 +279,64 @@ fn a_table_cut_short_trusts_nothing() {
                 CommandClass::ConnectionLocal
             );
         }
+    }
+}
+
+/// D-180 (the review's open questions 2 and 6), by both servers' tables:
+/// a dangerous command that changes nothing (`CONFIG GET`, `ACL LIST`,
+/// `ACL GETUSER`, `KEYS`, `SLOWLOG GET`) is told from one that writes, and
+/// what makes the server write a file or load code is said. Seen failing
+/// with `changes_nothing` reading Kerno's list alone, not the table
+/// (`EVAL_RO` counted as changing nothing).
+#[test]
+fn what_changes_nothing_and_what_the_server_does_on_its_machine() {
+    use kerno_core::keyvalue::server_side_effect;
+    for (server, table) in tables() {
+        for reads in [
+            &["CONFIG", "GET", "requirepass"][..],
+            &["ACL", "LIST"],
+            &["ACL", "GETUSER", "kerno"],
+            &["KEYS", "*"],
+            &["SLOWLOG", "GET", "10"],
+        ] {
+            assert!(table.changes_nothing(&args(reads)), "{server}: {reads:?}");
+        }
+        for writes in [
+            &["CONFIG", "SET", "maxmemory", "1"][..],
+            &["FLUSHALL"],
+            &["EVAL", "return 1", "0"],
+            &["EVAL_RO", "return 1", "0"],
+            &["SET", "k", "v"],
+            &["SAVE"],
+            &["NOSUCH"],
+        ] {
+            assert!(
+                !table.changes_nothing(&args(writes)),
+                "{server}: {writes:?}"
+            );
+        }
+    }
+    for line in [
+        &["CONFIG", "SET", "dir", "/tmp"][..],
+        &["config", "set", "maxmemory", "1", "DBFILENAME", "x"],
+        &["CONFIG", "SET", "appendfilename", "x"],
+        &["SAVE"],
+        &["BGSAVE"],
+        &["BGREWRITEAOF"],
+        &["DEBUG", "RELOAD"],
+        &["MODULE", "LOAD", "/m.so"],
+        &["MODULE", "LOADEX", "/m.so"],
+        &["REPLICAOF", "host", "6379"],
+        &["SLAVEOF", "host", "6379"],
+    ] {
+        assert!(server_side_effect(&args(line)).is_some(), "{line:?}");
+    }
+    for line in [
+        &["CONFIG", "SET", "maxmemory", "dir"][..],
+        &["REPLICAOF", "NO", "ONE"],
+        &["MODULE", "LIST"],
+        &["GET", "dir"],
+    ] {
+        assert!(server_side_effect(&args(line)).is_none(), "{line:?}");
     }
 }
