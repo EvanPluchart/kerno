@@ -450,3 +450,37 @@ fn a_connection_with_a_role_is_badged_in_the_list(cx: &mut TestAppContext) {
         kerno_core::environment::role_note("SYSDBA")
     );
 }
+
+/// D-166 "Not tried", D-178: an Oracle target beside PostgreSQL in one run
+/// (23ai takes a `SELECT` without `FROM`): each opens its connection and its
+/// own tab, and gives its rows.
+#[gpui_kit::test]
+fn an_oracle_target_runs_beside_postgresql(cx: &mut TestAppContext) {
+    let engines = [Engine::Postgres, Engine::Oracle];
+    if !engines.into_iter().all(testing::available) {
+        return;
+    }
+    let configs = engines.map(testing::config);
+    let names = configs.clone().map(|config| config.name);
+    let app = with_connections(cx, &configs, "SELECT 1 AS one;\nSELECT 'a' AS letter;");
+    open_dialog(&app, cx);
+    for index in 0..2usize {
+        app.click(cx, ("multi-connection", index));
+    }
+    app.click(cx, "multi-start");
+    wait_for_the_end(&app, cx);
+    let lines = summary(&app, cx);
+    for (line, name) in lines.iter().zip(&names) {
+        assert!(
+            line.starts_with(&format!("{name}: Done · 2 statements · 2 rows")),
+            "{lines:#?}"
+        );
+    }
+    assert_eq!(target_outcomes(&app, cx), vec![vec!["1 rows", "1 rows"]; 2]);
+    for name in &names {
+        assert!(
+            matches!(status_of(&app, cx, name), Status::Connected { .. }),
+            "{name}"
+        );
+    }
+}

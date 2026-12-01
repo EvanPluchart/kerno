@@ -1725,3 +1725,42 @@ fn a_password_in_its_grace_period_is_said_after_connecting(cx: &mut TestAppConte
     );
     assert!(matches!(app.status(cx, 0), Status::Connected { .. }));
 }
+
+/// D-166 "Not tried", D-178: an administrator kills a tab's session from a
+/// second session (`ALTER SYSTEM KILL SESSION … IMMEDIATE`, as SYSTEM): the
+/// connection stays, and the tab runs again on a new session, at its next
+/// statement or the one after (the first may be told the session is gone).
+#[gpui_kit::test]
+fn a_tab_whose_session_was_killed_runs_again(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const OWN: &str = "SELECT sid || ',' || serial# FROM v$session \
+                       WHERE sid = SYS_CONTEXT('USERENV', 'SID')";
+    let app = connected(cx, ORA);
+    let ran = |app: &Fixture, cx: &mut TestAppContext| {
+        app.wait_until(cx, "the run", |app, cx| {
+            !app.running(cx) && !app.outcomes(cx).is_empty()
+        });
+    };
+    app.run_in_new_tab(cx, OWN, "secondary-enter");
+    ran(&app, cx);
+    let first = app.result(cx, 0, 1).1[0][0].clone().unwrap();
+    as_system(&format!("ALTER SYSTEM KILL SESSION '{first}' IMMEDIATE")).unwrap();
+    let mut again = None;
+    for _ in 0..3 {
+        app.click(cx, "query-editor");
+        app.press(cx, &["secondary-a"]);
+        app.type_text(cx, OWN);
+        app.press(cx, &["secondary-enter"]);
+        ran(&app, cx);
+        let tab = app.tab(cx);
+        if cx.update(|cx| tab.read(cx).failures()).is_empty() {
+            again = app.result(cx, 0, 1).1[0][0].clone();
+            break;
+        }
+    }
+    let again = again.expect("the tab ran again");
+    assert_ne!(again, first, "a new session");
+    assert!(matches!(app.status(cx, 0), Status::Connected { .. }));
+}
