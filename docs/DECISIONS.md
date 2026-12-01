@@ -8674,8 +8674,9 @@ installed here and are written from their documentation only.
 ## D-178 — Oracle's connection side complete: users who log in, TCPS proved, wallets, `tnsnames.ora`, an expired password (K89 O5c; 2026-12-01)
 
 The five points between Oracle and "complete" on the connection side (M13 ▸ From preview to complete), and the
-three D-166 had not tried. Every test below was seen failing under the mutation named, against `kerno-oracle`
-(Oracle AI Database Free 23.26.4) before 20:14 on 2026-12-01; after that the Docker daemon stopped answering
+three D-166 had not tried. Each test below ran green against `kerno-oracle` (Oracle AI Database Free 23.26.4)
+before 20:14 on 2026-12-01, and where a mutation is named it was seen failing under it; the tests named "not run
+under a mutation" were not; after that the Docker daemon stopped answering
 (every container, every agent's), so what came after is said as not run.
 
 - **`tnsnames.ora` aliases** (`kerno_core::tnsnames`, the environment a value: `TnsEnv`). The file Oracle's
@@ -8685,8 +8686,10 @@ three D-166 had not tried. Every test below was seen failing under the mutation 
   `parse_oracle_connect_string`, so D-166's refusals hold (several addresses, a failover list, a key Kerno does not
   read); an alias defined twice is refused naming both places; a value that is not a descriptor is refused; a
   file over 1 MiB, brackets 32 deep or never closed are refused. **Decided**: `SSL_SERVER_DN_MATCH=yes` (Oracle
-  Cloud's files have it) is accepted as what the driver always does, `no` refused. Unit tests:
-  `tnsnames::tests::*` (killed by the comments not stripped); the dialog's menu beside Host (Oracle only),
+  Cloud's files have it) is accepted as what the driver always does, `no` refused (killed by that arm removed). Unit tests:
+  `tnsnames::tests::*` (`aliases_are_read_with_their_descriptors` and `hostile_files_are_read_safely` killed by the
+  comments not stripped; `what_cannot_be_used_is_refused_in_words` was committed red, its line numbers wrong,
+  and fixed after: its mutation run counts for nothing); the dialog's menu beside Host (Oracle only),
   `ui_tests::oracle::a_tnsnames_alias_fills_the_fields_and_a_refused_one_says_why` (killed by `pick_alias` not
   filling the form). Found while testing: a long refusal under Host widened the row past the dialog
   (`min_w_0`), and the line saying where the aliases come from pushed Read-only out of reach when no file was
@@ -8699,16 +8702,17 @@ three D-166 had not tried. Every test below was seen failing under the mutation 
   new password, lock or unlock, expire, a quota. Its preview and the confirmation (`Statement::Fixed(shown)`) hold
   `***`; the confirmation's run gets the statements with the password, run one after the other on one session
   (`execute_all`). Drop is the schema's existing **Drop with cascade…** (`DROP USER … CASCADE`). Tests:
-  `dialect::tests::a_user_s_password_is_never_in_what_is_shown`;
-  `tests/oracle/users.rs::a_user_made_by_the_form_logs_in_within_its_rights` (its quota refuses rows, ORA-01536,
+  `dialect::tests::a_user_s_password_is_never_in_what_is_shown` (killed by `CreateUser`'s `Debug` showing `run`);
+  `tests/oracle/users.rs::a_user_made_by_the_form_logs_in_within_its_rights` (not run under a mutation) (its quota refuses rows, ORA-01536,
   its missing `CREATE VIEW` refuses a view, locked refused, unlocked with a new password logs in);
   `ui_tests::oracle::the_user_form_makes_a_user_who_logs_in_and_never_shows_its_password` (production: asked
-  twice, nothing on the server after the first click; no painted text, history entry or notice holds the
-  password; the user logs in and creates a table; Change user locks it, then a new password unlocks it), killed by
+  twice, nothing on the server after the first click; the form's preview and the confirmation's hold `***` and
+  not the password, and no history entry holds it (notifications cannot be read by a test: their text was read in
+  the code); the user logs in and creates a table; Change user locks it, then a new password unlocks it), killed by
   the preview built from `run` and by `execute_all` given `shown` (the server then made a user whose password is
   `***`: Oracle takes it, so the mutation is a real leak path, now tested);
-  `navigator::actions::tests::oracle_menus_have_its_users_and_no_other_engine_s_do`. Logs: read in the code, not
-  captured: the navigator's writes are not in the history and nothing in the path logs a statement.
+  `navigator::actions::tests::oracle_menus_have_its_users_and_no_other_engine_s_do` (not run under a mutation). Logs: read in
+  the code, not captured: the navigator's writes are not in the history and nothing in the path logs a statement.
 - **TCPS proved.** The slim image has no Java, so `orapki` cannot run: `scripts/test-env.sh` writes the server's
   auto-login wallet itself (a server certificate for `DNS:localhost` only, signed by the test CA; `ewallet.p12`
   with `openssl pkcs12`; `cwallet.sso` = Oracle's 77-byte header, the PKCS #12 password DES-CBC encrypted, then the
@@ -8721,7 +8725,7 @@ three D-166 had not tried. Every test below was seen failing under the mutation 
   `127.0.0.1` (the certificate names `localhost`), a CA that signed nothing, and no CA at all (require is not
   "encrypt without checking"); `stop_over_tcps_is_cancel_sql_or_the_words_to_disconnect` (KERNO: the words; the
   session closes at once and the server ends it when the sleep does; SYSTEM: `CANCEL SQL`, ORA-01013, same
-  session). Killed by require mapped to plain TCP. **TCPS through an SSH tunnel stays refused**: the driver takes
+  session; not run under a mutation). The levels' test was killed by require mapped to plain TCP. **TCPS through an SSH tunnel stays refused**: the driver takes
   the TLS server name from the address it dials (the tunnel's entrance), and `SSL_SERVER_CERT_DN` is parsed by
   oracledb but never used in its check (`transport.rs`); building it would need the driver to take a name apart
   from the address. A client certificate on the listener: not asked (`SSL_CLIENT_AUTHENTICATION=FALSE`), see
@@ -8750,7 +8754,8 @@ three D-166 had not tried. Every test below was seen failing under the mutation 
   Oracle connect the app reads `USER_USERS` (`PASSWORD_EXPIRY_SQL`) and warns once with the day when it says
   `EXPIRED(GRACE)`. ORA-28001's words now say a new one is asked. Tests:
   `tests/oracle/users.rs::{an_expired_password_is_changed_as_the_user_logs_in,
-  a_password_in_its_grace_period_logs_in_and_says_when_it_expires}` (a profile with a one-second life);
+  a_password_in_its_grace_period_logs_in_and_says_when_it_expires}` (a profile with a one-second life; not run
+  under a mutation);
   `ui_tests::oracle::{an_expired_password_is_changed_when_connecting,
   a_password_in_its_grace_period_is_said_after_connecting}`, killed by the ORA-28001 arm removed and by the
   expiry check not called.
@@ -8762,10 +8767,11 @@ three D-166 had not tried. Every test below was seen failing under the mutation 
 - **Captures** (headless, light and dark, looked at): `docs/screenshots/final/m14-oracle-connect-{alias-picker,
   alias-refused,alias-filled,tls-wallet}-*`. Not taken (they need the server, down): the user form with its masked
   preview, its confirmation, the expired-password question.
-- **Not done, Docker down after 20:14**: the Oracle driver suite whole (run twice by part only: `users::`,
-  `tls::`, `connection_failures…`, `tcps_on_the_plain_port…`, unit tests), the app's oracle and connections UI
-  modules whole (each test of this part was run alone and passed before then), the three captures above, a
-  re-check after the `~` expansion of the wallet folder (unit-tested only), CI's run of the new compose service
+- **Not done, Docker down after 20:14**: the Oracle driver suite whole, twice (run by part only, once: `users::`,
+  `tls::`, `connection_failures…`, `tcps_on_the_plain_port…`; its unit tests whole), the app's oracle and
+  connections UI modules whole (each test of this part was run alone and passed before then), the three captures
+  above, the `~` expansion of the wallet folder against the server (unit-tested only, after 20:30), CI's run of
+  the new compose service
   (`ci.yml` unchanged: it runs `scripts/test-env.sh up … --oracle`, which now generates the wallet and starts the
   TCPS listener; not run on Linux here). A fresh volume (re-seed and TCPS together) was not tried: only a new
   container on the existing volume and the script run again in place.

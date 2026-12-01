@@ -88,17 +88,21 @@ CNF
       { printf '\241\370\116\066\000\000\000\006\000\000\000\101\065'; printf %s "$key$secret"; cat ewallet.p12; } > cwallet.sso
       rm -f server.key server.csr server.cnf server.srl
       chmod 644 cwallet.sso ewallet.p12 server.crt
-    )
+    ) || echo "WARNING: kerno-oracle's TCPS wallet was not made: its TCPS listener will not start" >&2
   fi
   # A client's wallet as Oracle's Rust driver reads it (D-178): ewallet.pem holding the kerno_cert
   # client certificate and its key encrypted with the wallet password kerno_wallet_pw.
   if [ ! -f "$GEN/tls/oracle-client-wallet/ewallet.pem" ]; then
     mkdir -p "$GEN/tls/oracle-client-wallet"
-    {
+    if {
       cat "$GEN/tls/client.crt"
       openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$GEN/tls/client.key" -passout pass:kerno_wallet_pw
-    } > "$GEN/tls/oracle-client-wallet/ewallet.pem"
-    chmod 600 "$GEN/tls/oracle-client-wallet/ewallet.pem"
+    } > "$GEN/tls/oracle-client-wallet/ewallet.pem"; then
+      chmod 600 "$GEN/tls/oracle-client-wallet/ewallet.pem"
+    else
+      rm -f "$GEN/tls/oracle-client-wallet/ewallet.pem"
+      echo "WARNING: the Oracle client wallet of the tests was not made" >&2
+    fi
   fi
   if [ ! -f "$GEN/ssh/id_ed25519" ]; then
     echo "Generating test SSH keys in $GEN/ssh"

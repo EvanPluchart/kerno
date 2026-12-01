@@ -815,6 +815,12 @@ mod tests {
                 .wallet
                 .is_some()
         );
+        // A folder typed with `~` is under the home folder.
+        let tilde = with(TlsMode::Require, std::path::Path::new("~/wallets/w"));
+        assert_eq!(
+            options(&tilde).unwrap().wallet,
+            kerno_core::home::dir().map(|home| home.join("wallets").join("w"))
+        );
         assert!(!format!("{lone:?}").contains("\"pw\""));
     }
 
