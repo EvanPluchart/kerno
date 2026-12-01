@@ -61,8 +61,18 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let mut marked = Vec::new();
     match name.as_slice() {
         b"auth" => hide_from(&mut hidden, 1, never),
+        // From its first argument, whatever its protocol version says: a
+        // line the server refuses (`HELLO AUTH u pw`) still holds the password.
         b"hello" => {
-            if let Some(at) = (2..args.len()).find(|&at| login(at)) {
+            if let Some(at) = (1..args.len()).find(|&at| login(at)) {
+                hide_from(&mut hidden, at + 1, never);
+            }
+        }
+        // `MIGRATE host port key db timeout [options]`: read by its shape only
+        // when the line has it (numbers where the server takes numbers);
+        // otherwise everything after its first `AUTH` or `AUTH2` word.
+        b"migrate" if !migrate_shape(args) => {
+            if let Some(at) = (1..args.len()).find(|&at| login(at)) {
                 hide_from(&mut hidden, at + 1, never);
             }
         }
@@ -85,13 +95,32 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
                 }
             }
         }
-        b"cluster" if word(1, "migrateslots") => {
-            let next_group = |at: usize| word(at, "slotsrange");
-            for at in (2..args.len()).filter(|&at| word(at, "auth")) {
-                hide_from(&mut hidden, at + 1, next_group);
+        // Valkey's `CLUSTER MIGRATESLOTS … AUTH user pw`: the two words after
+        // `AUTH` whatever they are ("slotsrange" included), then anything up
+        // to the next `SLOTSRANGE`. Any other subcommand (a misspelt one
+        // included) is masked after its first word that could log in.
+        b"cluster" => {
+            let from = if word(1, "migrateslots") { 2 } else { 1 };
+            let mut at = from;
+            while at < args.len() {
+                if !(word(at, "auth") || (from == 1 && word(at, "auth2"))) {
+                    at += 1;
+                    continue;
+                }
+                let first = at + 1;
+                at = first;
+                let stop = |at: usize| from == 2 && word(at, "slotsrange");
+                while at < args.len() && (at < first + 2 || !stop(at)) {
+                    hidden[at] = true;
+                    at += 1;
+                }
             }
         }
+        // A rule's mark on the user's name too: `ACL SETUSER >pw` lacks it.
         b"acl" if word(1, "setuser") => {
+            if args.get(2).is_some_and(|user| is_rule_secret(user)) {
+                marked.push(2);
+            }
             for (at, rule) in args.iter().enumerate().skip(3) {
                 match rule.first() {
                     Some(b'>' | b'<' | b'#' | b'!') => marked.push(at),
@@ -114,35 +143,54 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         // script's own, which Kerno cannot know: fail closed after a word
         // that could log in. Its keys are keys.
         b"eval" | b"eval_ro" | b"evalsha" | b"evalsha_ro" | b"fcall" | b"fcall_ro" => {
-            let text = matches!(name.as_slice(), b"eval" | b"eval_ro");
-            if text && args.get(1).is_some_and(|script| names_a_secret(script)) {
-                hidden[1] = true;
-            }
             let keys = (args.get(2))
-                .and_then(|count| std::str::from_utf8(count).ok()?.parse::<usize>().ok())
-                .unwrap_or(0);
-            let values = 3usize.saturating_add(keys);
+                .and_then(|count| std::str::from_utf8(count).ok()?.parse::<usize>().ok());
+            // A body where its shape puts it (`EVAL` and `EVAL_RO`: the
+            // first argument); without a key count, any argument could be it.
+            let bodies = match (name.as_slice(), keys) {
+                (b"eval" | b"eval_ro", Some(_)) => 1..2,
+                (_, Some(_)) => 1..1,
+                (_, None) => 1..args.len(),
+            };
+            for at in bodies.filter(|&at| names_a_secret(&args[at])) {
+                hidden[at] = true;
+            }
+            let values = 3usize.saturating_add(keys.unwrap_or(0));
             if let Some(at) = (values..args.len()).find(|&at| login(at)) {
                 hide_from(&mut hidden, at + 1, never);
             }
         }
-        b"function" if word(1, "load") && names_a_secret(&args[args.len() - 1]) => {
-            hidden[args.len() - 1] = true;
+        // `SCRIPT LOAD body`, `FUNCTION LOAD [REPLACE] body`: every argument
+        // after `LOAD` that names a secret (the body, wherever a malformed line
+        // put it).
+        b"script" | b"function" if word(1, "load") => {
+            for at in (2..args.len()).filter(|&at| names_a_secret(&args[at])) {
+                hidden[at] = true;
+            }
         }
+        // `CONFIG SET`, `SENTINEL SET`, `SENTINEL CONFIG SET`, `FT.CONFIG
+        // SET`: the word after any argument whose name says it is a password,
+        // read without pairing (an odd count, a value that is a parameter's
+        // name, shifts no password into sight). Only the subcommands that
+        // only read are left alone; a misspelt one is read as a `SET`.
         b"config" | b"ft.config" | b"_ft.config" | b"sentinel" => {
-            // Where the parameter and value pairs start.
-            let pairs = match name.as_slice() {
-                b"sentinel" if word(1, "set") || (word(1, "config") && word(2, "set")) => Some(3),
-                b"sentinel" => None,
-                _ => word(1, "set").then_some(2),
-            };
-            for at in pairs
-                .into_iter()
-                .flat_map(|first| (first..args.len()).step_by(2))
-            {
-                if names_a_secret(&args[at]) && at + 1 < args.len() {
-                    hidden[at + 1] = true;
+            let reads = ["get", "help", "resetstat", "rewrite"]
+                .iter()
+                .any(|sub| word(1, sub))
+                || (name == b"sentinel" && word(1, "config") && word(2, "get"));
+            if !reads {
+                for at in (2..args.len()).filter(|&at| names_a_secret(&args[at])) {
+                    if at + 1 < args.len() {
+                        hidden[at + 1] = true;
+                    }
                 }
+            }
+        }
+        // Another `ACL` subcommand (a misspelt `SETUSER` included): a rule's
+        // password marks keep theirs.
+        b"acl" => {
+            for at in (2..args.len()).filter(|&at| is_rule_secret(&args[at])) {
+                marked.push(at);
             }
         }
         known if known != b"module" && is_known_command(known) => {}
@@ -167,6 +215,22 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         }
     }
     Some(masked)
+}
+
+/// Whether an `ACL` argument is a password rule: `>pw`, `<pw`, `#hash`,
+/// `!hash`.
+fn is_rule_secret(arg: &[u8]) -> bool {
+    matches!(arg.first(), Some(b'>' | b'<' | b'#' | b'!'))
+}
+
+/// Whether a `MIGRATE` line has the command's shape: at least its five
+/// arguments, with numbers where the server takes its port, database and
+/// time-out. Only then are its options read from its seventh word.
+fn migrate_shape(args: &[Vec<u8>]) -> bool {
+    let number = |at: usize| {
+        (args.get(at)).is_some_and(|arg| !arg.is_empty() && arg.iter().all(u8::is_ascii_digit))
+    };
+    args.len() >= 6 && number(2) && number(4) && number(5)
 }
 
 /// Whether `name` (lower case) is a top-level command of either server:
@@ -1095,7 +1159,9 @@ mod tests {
             "MIGRATE h 6379 auth 0 5000",
             "CONFIG GET auth*",
             "EVAL \"return 1\" 1 auth",
-            "SENTINEL MONITOR auth 127.0.0.1 6379 2",
+            "SENTINEL MONITOR mymaster 127.0.0.1 6379 2",
+            "CONFIG GET requirepass",
+            "SCRIPT LOAD \"return 1\"",
         ] {
             assert_eq!(masked(clean), None, "{clean}");
             assert_eq!(mask_text(clean), clean, "{clean}");
@@ -1160,6 +1226,47 @@ mod tests {
         let mut sorted = KNOWN_COMMANDS.to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, KNOWN_COMMANDS, "binary search needs byte order");
+    }
+
+    /// The coordinator's review of D-180: inside a command that can take a
+    /// password, a line that is not exactly the expected shape, or whose
+    /// password is one of the shape's own words, is still masked. Seen
+    /// failing as first written: `HELLO AUTH u pw` and `MIGRATE host AUTH
+    /// pw` shown (searched from the protocol's offsets), `AUTH slotsrange`
+    /// shown in `CLUSTER MIGRATESLOTS`, `SCRIPT LOAD` never read, `CONFIG SET
+    /// maxmemory requirepass pw` (odd pairs) and `ACL SETUSER >pw` shown.
+    #[test]
+    fn a_malformed_line_of_a_password_command_stays_masked() {
+        for line in [
+            "HELLO AUTH u hunter2",
+            "HELLO 3x AUTH u hunter2",
+            "HELLO auth2 hunter2",
+            "MIGRATE host AUTH hunter2",
+            "MIGRATE h 6379 k 0 AUTH hunter2",
+            "MIGRATE h port k 0 5000 AUTH hunter2",
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 0 1 NODE n AUTH slotsrange hunter2",
+            "CLUSTER MIGRATESLOTS SLOTSRANGE 0 1 NODE n AUTH u slotsrange x hunter2",
+            "CLUSTER MIGRATESLOT SLOTSRANGE 0 1 NODE n AUTH u hunter2",
+            "SCRIPT LOAD \"redis.call('AUTH', 'hunter2')\"",
+            "FUNCTION LOAD REPLACE \"#!lua name=l\\n-- hunter2 pass\" extra",
+            "EVAL x \"redis.call('AUTH','hunter2')\" 0",
+            "CONFIG SET maxmemory requirepass hunter2",
+            "CONFIG SET requirepass",
+            "CONFIG SETT requirepass hunter2",
+            "SENTINEL SET m quorum auth-pass hunter2",
+            "SENTINEL CONFIG SET sentinel-pass hunter2",
+            "ACL SETUSER >hunter2",
+            "ACL SETUSR ada on >hunter2",
+        ] {
+            let got = mask_text(line);
+            assert!(!got.contains("hunter2"), "{line}: {got}");
+        }
+        // The shape still holds where the line has it: the next group's
+        // words after the two of AUTH are not secrets.
+        assert_eq!(
+            masked("CLUSTER MIGRATESLOTS SLOTSRANGE 0 1 NODE n AUTH u pw SLOTSRANGE 2 3 NODE m"),
+            Some("CLUSTER MIGRATESLOTS SLOTSRANGE 0 1 NODE n AUTH \"***\" \"***\" SLOTSRANGE 2 3 NODE m".into())
+        );
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable
