@@ -31,8 +31,8 @@ use gpui_kit::{
 };
 use kerno_core::environment;
 use kerno_core::error::{FailureKind, explain};
+use kerno_core::keyvalue::mask_text;
 use kerno_core::keyvalue::{CommandDocs, KeyName, RespValue, cli_line, cli_quote, cli_split};
-use kerno_core::keyvalue::{mask_secrets, mask_text};
 use kerno_core::storage::{HistoryEntry, HistoryStatus};
 use kerno_core::{Error, TxState, describe};
 use lsp_types::{
@@ -624,7 +624,7 @@ impl ConsoleTab {
             Err(why) => {
                 self.push(
                     Block::new(
-                        unreadable_line(&line),
+                        mask_line(&line),
                         Outcome::Unreadable(format!(
                             "This line cannot be read as redis-cli reads it: {why}. Nothing was sent."
                         )),
@@ -1515,21 +1515,9 @@ fn command_words(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-/// A line as it is shown and stored: its passwords masked.
+/// A line as it is shown and stored, read or not: its passwords masked, by
+/// the one rule the tab's stored text follows too (`mask_text`, D-179).
 fn mask_line(line: &str) -> String {
-    match cli_split(line) {
-        Ok(args) => match mask_secrets(&args) {
-            Some(masked) => cli_line(&masked),
-            // A space the split does not take may hide one (D-179).
-            None => mask_text(line.trim()),
-        },
-        Err(_) => unreadable_line(line),
-    }
-}
-
-/// A line that cannot be read, as it may be shown: cut to its command when
-/// that command may hold a password.
-fn unreadable_line(line: &str) -> String {
     mask_text(line.trim())
 }
 

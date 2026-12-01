@@ -55,8 +55,17 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     }
     if word(0, "acl") && word(1, "setuser") {
         for (at, rule) in args.iter().enumerate().skip(3) {
-            if matches!(rule.first(), Some(b'>' | b'<' | b'#' | b'!')) {
-                hide(at, 1);
+            match rule.first() {
+                Some(b'>' | b'<' | b'#' | b'!') => hide(at, 1),
+                // Patterns, commands, selectors, and the rules' own words.
+                Some(b'~' | b'%' | b'&' | b'+' | b'-' | b'(') => {}
+                _ if ACL_WORDS
+                    .iter()
+                    .any(|w| rule.eq_ignore_ascii_case(w.as_bytes())) => {}
+                // Anything else is no rule: a password typed without its
+                // `>`, or with it inside one argument ("on >pw"), which the
+                // server's error quotes back (K90 review, D-179).
+                _ => hide(at, 0),
             }
         }
     }
@@ -77,6 +86,25 @@ pub fn mask_secrets(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     }
     (masked != args).then_some(masked)
 }
+
+/// The rules of `ACL SETUSER` that are words, on both servers: any other
+/// argument that starts with none of the rules' marks is masked.
+const ACL_WORDS: [&str; 14] = [
+    "on",
+    "off",
+    "nopass",
+    "resetpass",
+    "reset",
+    "allkeys",
+    "resetkeys",
+    "allchannels",
+    "resetchannels",
+    "allcommands",
+    "nocommands",
+    "skip-sanitize-payload",
+    "sanitize-payload",
+    "clearselectors",
+];
 
 /// The words of a line that may hold a password, beside a parameter name
 /// that says so ([`names_a_secret`]).
@@ -130,9 +158,11 @@ fn odd_space_secret(line: &str) -> bool {
 pub fn mask_text(text: &str) -> String {
     text.split('\n')
         .map(|line| match cli_split(line) {
+            // First, whatever `mask_secrets` finds: an odd space can glue a
+            // parameter to the value before it and hide a second password.
+            _ if odd_space_secret(line) => MASK.to_string(),
             Ok(args) => match mask_secrets(&args) {
                 Some(masked) => cli_line(&masked),
-                None if odd_space_secret(line) => MASK.to_string(),
                 None => line.to_string(),
             },
             Err(_) if may_hold_a_secret(line) => MASK.to_string(),
@@ -430,6 +460,43 @@ mod tests {
         for clean in ["GET\u{a0}key", "SET k \"a\u{a0}b\""] {
             assert_eq!(mask_text(clean), clean, "{clean:?}");
         }
+    }
+
+    /// The coordinator's review of D-179: an odd space beside a password
+    /// that `mask_secrets` masks hides a second one from it (a parameter
+    /// glued to the value before it is read as a value): such a line is
+    /// masked whole, whatever `mask_secrets` found. Seen failing with the
+    /// odd-space rule consulted only when `mask_secrets` found nothing.
+    #[test]
+    fn an_odd_space_beside_a_masked_password_masks_the_line() {
+        for line in [
+            "CONFIG SET requirepass a\u{a0}masterauth hunter2",
+            "CONFIG SET masterauth x maxmemory 1mb\u{a0}requirepass hunter2",
+            "ACL SETUSER ada >x ~*\u{a0}>hunter2",
+        ] {
+            assert_eq!(mask_text(line), MASK, "{line:?}");
+        }
+    }
+
+    /// The K90 review (D-179): an `ACL SETUSER` argument that is no rule is
+    /// masked: a password typed without its `>`, or with it inside one
+    /// argument, which the server's error quotes back ("Error in ACL
+    /// SETUSER modifier '…'"). The rules themselves stay. Seen failing with
+    /// the last arm kept as it was (`hunter2` shown).
+    #[test]
+    fn an_acl_argument_that_is_no_rule_is_masked() {
+        for (line, shown) in [
+            ("ACL SETUSER ada on hunter2", "ACL SETUSER ada on ***"),
+            ("ACL SETUSER ada \"on >hunter2\"", "ACL SETUSER ada ***"),
+            (
+                "acl setuser ada ON resetpass allkeys ~app:* %R~r:* &ch +@all -flushall \"(~x +get)\" hunter2",
+                "acl setuser ada ON resetpass allkeys ~app:* %R~r:* &ch +@all -flushall \"(~x +get)\" ***",
+            ),
+        ] {
+            let got = masked(line).unwrap_or_else(|| panic!("{line}: not masked"));
+            assert_eq!(args(&got), args(shown), "{line}");
+        }
+        assert_eq!(masked("ACL SETUSER ada on nopass ~* +@all"), None);
     }
 
     /// The text kept for the next launch: masked lines, and an unreadable

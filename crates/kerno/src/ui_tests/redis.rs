@@ -2032,12 +2032,17 @@ fn the_history_keeps_a_line_and_never_a_password(cx: &mut TestAppContext) {
                 // refused as no command, yet the user's password.
                 "AUTH\u{a0}kerno\u{a0}hunter2",
                 "AUTH\u{b}kerno hunter2",
+                // A password typed without its `>` (refused here: read-only).
+                "ACL SETUSER kerno_test_user on hunter2",
+                // A second password glued by a no-break space to the value
+                // of the first (the coordinator's review of D-179).
+                "CONFIG SET requirepass a\u{a0}masterauth hunter2",
             ],
         );
         let id = id_of(&app, cx);
         let storage = app.storage.clone();
         app.wait_until(cx, "the history", |_, _| {
-            storage.history(Some(&id), "", 50).unwrap().len() >= 5
+            storage.history(Some(&id), "", 50).unwrap().len() >= 7
         });
         // The server does not read such a line as AUTH either: an unknown
         // command (asked past Kerno, on a connection of the test's own,
