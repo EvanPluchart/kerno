@@ -270,8 +270,9 @@ a view, a routine or a trigger must start its batch. The data compare reads keys
 their UTF-8 text (style 121 for dates and times), money exactly and times to their 7th digit; a `rowversion` and
 a `sql_variant` column are left out and said (each database numbers its own row versions; a `sql_variant` keeps
 the type of each value). Its script writes an identity key under `IDENTITY_INSERT`. On a connection that asks
-before each statement (production, or a careful one), Kerno's check that the server reads one statement refuses
-a `CREATE VIEW` of the schema compare's script: run that one on a connection that does not ask.
+before each statement (production, or a careful one), the schema compare's script runs whole, its views,
+procedures and functions included: the server lists a module's body after it, which Kerno's check of one
+statement no longer takes for a second statement.
 
 **Not there yet**: backup, restore and Execute script (`sqlcmd`, `bcp`, `sqlpackage`: the Tools ▸ menu holds only
 the copy and the compare), a copy between SQL Server and SQLite (SQLite's mapping is still to come for every
@@ -374,11 +375,90 @@ the server and offers the same disconnect.
 - Export, CSV import, test data (Oracle 23ai's multi-row `VALUES`), the ER diagram and the schema document work.
   The command line (`kerno schema`, `kerno query`) and `kerno mcp` work, in a read-only session on 23ai.
 
-**Not there yet**: backup, restore and Execute script (`sqlplus`, SQLcl, Data Pump: the Tools ▸ menu is absent),
-copying tables to or from another connection, the schema and data compares, a form to create a user who logs in
-(Create schema makes a schema nobody logs in as, `CREATE USER … NO AUTHENTICATION`), wallets, `tnsnames.ora`,
-an expired password changed at connect, a container switched by `ALTER SESSION SET CONTAINER` (the tab and the
-rights check stay on the connection's).
+- Copy tables, compare schemas, compare rows: Tools ▸ on a schema or a table holds "Copy tables to another
+  connection…" and "Compare schemas…"; a table's menu holds "Compare data with…". The copy goes to and from
+  PostgreSQL, MySQL, MariaDB, SQL Server and another Oracle schema, with the mapping below; both compares take an
+  Oracle schema on each side (two users of one database, or of two).
+
+**Copying tables to or from Oracle.** The mapping page shows the names Oracle will store (a plain lower-case
+name becomes upper case, as Oracle stores an unquoted one; a plain upper-case Oracle name becomes lower case on
+the other engines), each column's target type, editable, and under it what the copy changes; the report repeats
+those notes ("Converted: …"). **An empty text is NULL in Oracle**: an empty text or empty bytes going into a
+`VARCHAR2`, `CHAR`, `NVARCHAR2` or `RAW` column become NULL there, and the report's first lines count them per
+column ("`name` … → VARCHAR2(40 CHAR): 3 empty value(s) stored as NULL"); a `CLOB` or a `BLOB` keeps an empty
+value. Into a column that is `NOT NULL`, the table is refused before anything is written (it is not even
+created), and so is a table with a value past 2,000 bytes for a `BLOB` (an Oracle literal holds no more, and Kerno
+writes literals), with an Oracle LOB longer than Kerno reads of one (16 MiB, 4 Mi characters of a `CLOB`), or
+appended into an identity Oracle always makes (`GENERATED ALWAYS`). A value Oracle or the other engine would
+change without a word is refused, and the batch with it is not written (the batches before it stay): digits
+past a `NUMBER`'s scale or past 38 significant digits (Oracle rounds them), past a target `decimal`'s scale, a
+fraction of a whole number, NaN or an infinity where the target has none, a year before 1 leaving Oracle, a
+`BOOLEAN` that is not one. Fractions of a second are cut to the target's digits, never rounded.
+
+| Oracle | PostgreSQL | MySQL, MariaDB | SQL Server | Said |
+|---|---|---|---|---|
+| `NUMBER(p)`, `NUMBER(p,0)` | `smallint` (p ≤ 4), `integer` (≤ 9), `bigint` (≤ 18), `numeric(p,0)` | `smallint`, `int`, `bigint`, `decimal(p,0)` | the same as MySQL | `NUMBER(p,-s)`: the integer of p+s digits |
+| `NUMBER(p,s)` | `numeric(p,s)` | `decimal(p,s)`; more than 30 after the point refused | `decimal(p,s)` | |
+| `NUMBER`, `FLOAT(b)` | `numeric` | `decimal(65,30)` | `decimal(38,10)` | a decimal of up to 38 digits; a value past the target's refused |
+| `BINARY_FLOAT`, `BINARY_DOUBLE` | `real`, `double precision` | `float`, `double` | `real`, `float` | NaN and infinities refused outside PostgreSQL |
+| `BOOLEAN` | `boolean` | `tinyint(1)` | `bit` | |
+| `CHAR(n)`, `NCHAR(n)` | `char(n)` | `char(n)` (over 255: `varchar(n)`) | `nchar(n)` | |
+| `VARCHAR2(n BYTE)`, `NVARCHAR2(n)` | `varchar(n)` | `varchar(n)` | `nvarchar(n)` | |
+| `VARCHAR2(n CHAR)` | `varchar(n)` | `varchar(n)` | `nvarchar(2n)`, over 4000 `nvarchar(max)` | SQL Server counts an emoji as two |
+| `CLOB`, `NCLOB`, `LONG` | `text` | `longtext` | `nvarchar(max)` | |
+| `RAW(n)`, `BLOB`, `LONG RAW` | `bytea` | `varbinary(n)`, `longblob` | `varbinary(n)`, `varbinary(max)` | |
+| `DATE` | `timestamp(0)` | `datetime(0)` | `datetime2(0)` | it holds a time; before 1582-10-15 Oracle counts Julian days, the others Gregorian: the same text, another day |
+| `TIMESTAMP(n)` | `timestamp(n)`, at most 6 | `datetime(n)`, at most 6 | `datetime2(n)`, at most 7 | further digits cut |
+| `TIMESTAMP(n) WITH TIME ZONE` | `timestamptz` | `datetime(n)` at UTC | `datetimeoffset(n)` | read with its zone, never the driver's UTC text; a region becomes its offset |
+| `TIMESTAMP WITH LOCAL TIME ZONE` | `timestamptz` | `datetime(n)` at UTC | `datetimeoffset(n)` | the instant |
+| `INTERVAL YEAR TO MONTH`, `DAY TO SECOND` | `interval` | refused | refused | written as an ISO 8601 duration |
+| `JSON` | `jsonb` | `json` | `nvarchar(max)` | read with `JSON_SERIALIZE` |
+| `ROWID`, `UROWID` | `varchar` | `varchar` | `nvarchar` | the row's address in the source, as text |
+| identity | identity | `AUTO_INCREMENT` | identity | |
+| virtual column | left out | left out | left out | said |
+| objects, collections, `SDO_GEOMETRY`, `XMLTYPE`, `BFILE`, `VECTOR` | refused | refused | refused | a constructor is SQL, not a value; the text forms of a geometry leave parts out |
+
+| PostgreSQL, MySQL, MariaDB, SQL Server | Oracle | Said |
+|---|---|---|
+| `smallint`, `integer`, `bigint` (MySQL `tinyint` … `bigint unsigned`) | `NUMBER(5)`, `NUMBER(10)`, `NUMBER(19)` (`NUMBER(3)` … `NUMBER(20)`) | |
+| `boolean`, `tinyint(1)`, `bit` | `BOOLEAN` (before 23ai `NUMBER(1)`) | a value other than 0 and 1 refused |
+| `numeric(p,s)` up to 38 digits, `money` | `NUMBER(p,s)`, `NUMBER(19,2)` (SQL Server `NUMBER(19,4)`) | past 38 digits refused |
+| `numeric` | `NUMBER` | more than 38 significant digits refused |
+| `real`, `double precision` (`float`, `double`; SQL Server `real`, `float`) | `BINARY_FLOAT`, `BINARY_DOUBLE` | |
+| `varchar(n)`, `char(n)` (`nvarchar`, `nchar`) | `VARCHAR2(n CHAR)` up to 4,000, `CHAR(n CHAR)` up to 2,000 | an empty text becomes NULL; Oracle holds 4,000 bytes |
+| `text` and longer | `CLOB` (`VARCHAR2(4000 CHAR)` in a key) | |
+| `bytea`, blobs | `BLOB` | past 2,000 bytes refused |
+| `binary(n)`, `varbinary(n)` up to 2,000 | `RAW(n)` | an empty value becomes NULL |
+| `date`, `timestamp(n)` (`datetime(n)`, `datetime2(n)`) | `DATE`, `TIMESTAMP(n)` | |
+| `timestamptz`, `datetimeoffset(n)` | `TIMESTAMP(n) WITH TIME ZONE` | PostgreSQL's at UTC, SQL Server's with its offset |
+| `uuid`, `uniqueidentifier` | `VARCHAR2(36 CHAR)` | |
+| `json`, `jsonb` | `JSON` (before 21c `CLOB`) | |
+| enum, `set` | `VARCHAR2(longest label CHAR)`, `VARCHAR2(4000 CHAR)` | |
+| `hierarchyid` | `VARCHAR2(4000 CHAR)` | its text |
+| `time`, `interval`, bit strings, arrays, spatial types, `sql_variant` | refused | Oracle has no time of day |
+
+Oracle's DDL commits at once: a created table stays when its copy fails, as on MySQL. An identity of a created
+table is `GENERATED BY DEFAULT`, so the copied values are written, then moved past them (`ALTER TABLE … MODIFY
+(… GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`, in the confirmation; it needs the right to alter
+the table). Rows go 1,000 to an `INSERT` with 23ai's multi-row `VALUES`, one a statement before 23ai.
+
+**Comparing Oracle schemas.** Names compare as stored. Tables are compared by their structure, everything else
+by the text `DBMS_METADATA` writes (no password verifier in any text): views, functions, procedures, packages with
+their body, sequences (their next value aside), triggers. A constraint Oracle named itself (`SYS_C…`) is matched
+by its definition. The script ends each PL/SQL unit with its `/` line. On a connection that asks before each
+statement (production, or a careful one), the script stops at its first PL/SQL unit, refused in words: Oracle
+cannot read a block or a routine's `CREATE` without running it; run such a script on a connection that does not
+ask. The data compare reads keys of text in the byte order of their UTF-8 text, a `NUMBER` to its last digit, a
+zoned time with its zone (the same instant at another offset is a difference), a LOB whole; an object column is
+left out and said, a LOB longer than Kerno reads refuses the compare in words. Its script cannot give a row its
+key when Oracle always makes it (`GENERATED ALWAYS`): it says so and writes none.
+
+**Not there yet**: backup, restore and Execute script (`sqlplus`, SQLcl, Data Pump: the Tools ▸ menu holds only
+the copy and the compare), a copy between Oracle and SQLite (SQLite's mapping is still to come for every engine),
+a `BLOB` value past 2,000 bytes into Oracle, a form to create a user who logs in (Create schema makes a schema
+nobody logs in as, `CREATE USER … NO AUTHENTICATION`), wallets, `tnsnames.ora`, an expired password changed at
+connect, a container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the
+connection's).
 
 ## Redis and Valkey (preview)
 

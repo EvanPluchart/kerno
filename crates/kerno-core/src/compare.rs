@@ -39,6 +39,8 @@ pub enum Family {
     MySql,
     /// SQL Server (D-172).
     SqlServer,
+    /// Oracle (D-174).
+    Oracle,
 }
 
 impl Family {
@@ -49,7 +51,8 @@ impl Family {
             Engine::Postgres => Some(Family::Postgres),
             Engine::MySql | Engine::MariaDb => Some(Family::MySql),
             Engine::SqlServer => Some(Family::SqlServer),
-            Engine::Sqlite | Engine::Oracle | Engine::Redis => None,
+            Engine::Oracle => Some(Family::Oracle),
+            Engine::Sqlite | Engine::Redis => None,
         }
     }
 
@@ -58,7 +61,8 @@ impl Family {
     /// index, constraint and routine names without case on every platform;
     /// table, view and trigger names are compared as written (as on a Linux
     /// server, `lower_case_table_names = 0`). SQL Server compares every
-    /// name by the database's collation, without case by default.
+    /// name by the database's collation, without case by default. Oracle
+    /// compares names as stored (an unquoted name is stored in upper case).
     // ponytail: a case-sensitive SQL Server database (`_CS_` collation)
     // would need the collation read here.
     fn same(family: Option<Family>, folded: bool, a: &str, b: &str) -> bool {
@@ -250,6 +254,19 @@ pub(crate) async fn listing(session: &Arc<dyn Session>, schema: &str) -> Result<
                 name: routine.name,
                 kind: routine.kind,
                 identity_arguments: routine.identity_arguments,
+            }),
+    );
+    // Oracle's packages, each scripted with its body (D-174): a routine
+    // whose arguments are `PACKAGE`, as `kerno_oracle::package_ref` names it.
+    others.extend(
+        listed
+            .packages
+            .into_iter()
+            .map(|package| ObjectRef::Routine {
+                schema: schema.to_string(),
+                name: package.name,
+                kind: RoutineKind::Procedure,
+                identity_arguments: "PACKAGE".into(),
             }),
     );
     others.extend(
@@ -444,7 +461,13 @@ pub fn retarget(text: &str, from: &str, to: &str, dialect: &dyn Dialect) -> Stri
         return text.to_string();
     }
     let quoted_to = format!("{}.", dialect.quote_ident(to));
-    let text = text.replace(&format!("{}.", dialect.quote_ident(from)), &quoted_to);
+    let mut text = text.replace(&format!("{}.", dialect.quote_ident(from)), &quoted_to);
+    // A name quoted where it need not be (Oracle's `DBMS_METADATA` quotes
+    // every one: `"SHOP"."ORDERS"`), where `"` quotes names.
+    if dialect.quote_ident("a b").starts_with('"') {
+        let quoted = |name: &str| format!("\"{}\".", name.replace('"', "\"\""));
+        text = text.replace(&quoted(from), &quoted(to));
+    }
     // A plain name is written plain, so that it reads as the other side does.
     let plain = !to.starts_with(|c: char| c.is_ascii_digit())
         && to
@@ -473,7 +496,12 @@ fn normalized(text: &str) -> String {
 /// `sql` ending with one semicolon (a `DELIMITER` block ends itself).
 fn terminated(sql: &str) -> String {
     let sql = sql.trim_end();
-    if sql.ends_with(';') || sql.ends_with("DELIMITER ;") || sql.ends_with("\nGO") {
+    // `GO` ends a T-SQL batch, a `/` line an Oracle PL/SQL unit.
+    if sql.ends_with(';')
+        || sql.ends_with("DELIMITER ;")
+        || sql.ends_with("\nGO")
+        || sql.ends_with("\n/")
+    {
         sql.to_string()
     } else {
         format!("{sql};")
@@ -792,6 +820,41 @@ fn column_differences(change: &TableChange) -> Vec<String> {
     out
 }
 
+/// Whether Oracle named this constraint itself (`SYS_C0012345`): another
+/// schema's same constraint has another such name.
+fn system_named(family: Option<Family>, name: &str) -> bool {
+    family == Some(Family::Oracle)
+        && name
+            .strip_prefix("SYS_C")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What of an object's definition is compared, whitespace aside. Oracle
+/// writes a sequence's next value as its `START WITH`, which each use
+/// moves: left out.
+fn comparable(family: Option<Family>, kind: Kind, ddl: &str) -> String {
+    let text = normalized(ddl);
+    if family != Some(Family::Oracle) || kind != Kind::Sequence {
+        return text;
+    }
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut kept = Vec::with_capacity(words.len());
+    let mut at = 0;
+    while at < words.len() {
+        if words[at].eq_ignore_ascii_case("START")
+            && words
+                .get(at + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("WITH"))
+        {
+            at += 3;
+            continue;
+        }
+        kept.push(words[at]);
+        at += 1;
+    }
+    kept.join(" ")
+}
+
 /// The differences and lines of a table both sides have; `table` is the
 /// target's.
 fn table_diff(
@@ -847,10 +910,21 @@ fn table_diff(
         if &key.referenced_table == table {
             names(&mut key.referenced_columns);
         }
+        // A key Oracle named (`SYS_C…`, a new name in each schema) is the
+        // target's key of the same columns and reference.
         let theirs = existing
             .foreign_keys
             .iter()
-            .find(|e| same(&key.name, &e.name));
+            .find(|e| same(&key.name, &e.name))
+            .or_else(|| {
+                existing.foreign_keys.iter().find(|e| {
+                    system_named(family, &key.name)
+                        && system_named(family, &e.name)
+                        && e.columns == key.columns
+                        && e.referenced_table.name == key.referenced_table.name
+                        && e.referenced_columns == key.referenced_columns
+                })
+            });
         key.original = theirs.map(|e| e.name.clone());
         if let Some(theirs) = theirs {
             key.name = theirs.name.clone();
@@ -1038,9 +1112,18 @@ fn table_diff(
         ConstraintKind::Exclusion => "exclusion constraint",
         ConstraintKind::PrimaryKey => "primary key",
     };
+    // A constraint Oracle named (`SYS_C…`, a new name in each schema) is
+    // the target's of the same definition.
+    let paired = |ours: &ConstraintInfo, theirs: &ConstraintInfo| {
+        same(&theirs.name, &ours.name)
+            || (system_named(family, &ours.name)
+                && system_named(family, &theirs.name)
+                && ours.kind == theirs.kind
+                && normalized(&ours.definition) == normalized(&theirs.definition))
+    };
     for constraint in &ours {
         let add = dialect.add_constraint_sql(table, &constraint.name, &constraint.definition);
-        match theirs.iter().find(|t| same(&t.name, &constraint.name)) {
+        match theirs.iter().find(|t| paired(constraint, t)) {
             Some(t) if normalized(&t.definition) == normalized(&constraint.definition) => {}
             Some(t) => {
                 differences.push(format!(
@@ -1064,10 +1147,7 @@ fn table_diff(
             }
         }
     }
-    for t in theirs
-        .iter()
-        .filter(|t| !ours.iter().any(|c| same(&c.name, &t.name)))
-    {
+    for t in theirs.iter().filter(|t| !ours.iter().any(|c| paired(c, t))) {
         differences.push(format!(
             "{} {} is only in the target",
             constraint_words(t),
@@ -1157,13 +1237,22 @@ pub fn compare(
     } else {
         ""
     };
+    // Oracle: a PL/SQL unit ends at a `/` line (D-174); `DBMS_METADATA`
+    // writes one, a unit written here gets one.
+    let plsql = target_dialect.lex_rules().plsql_blocks;
     // No `;` added: a module keeps the text of its batch, a `;` included.
     let ended = |mut lines: Vec<Line>| {
-        if !batch_end.is_empty() {
-            for line in &mut lines {
-                if line.kind != LineKind::Note {
-                    line.text = format!("{}{batch_end}", line.text.trim_end());
-                }
+        for line in &mut lines {
+            if line.kind == LineKind::Note {
+                continue;
+            }
+            if !batch_end.is_empty() {
+                line.text = format!("{}{batch_end}", line.text.trim_end());
+            } else if plsql
+                && crate::sql::split::is_plsql_unit(&line.text, target_dialect.lex_rules())
+                && !line.text.lines().any(|piece| piece.trim() == "/")
+            {
+                line.text = format!("{}\n/", line.text.trim_end());
             }
         }
         lines
@@ -1287,7 +1376,7 @@ pub fn compare(
                     Definition::Ddl(existing) => existing.as_str(),
                     Definition::Table(_) => "",
                 };
-                if normalized(existing) != normalized(ddl) {
+                if comparable(family, kind, existing) != comparable(family, kind, ddl) {
                     differences.push("the definitions differ".into());
                     let replaced = match kind {
                         // T-SQL: a trigger starts its batch.
@@ -1643,7 +1732,34 @@ mod tests {
         assert_eq!(refusal(Engine::SqlServer, Engine::SqlServer), None);
         assert!(refusal(Engine::SqlServer, Engine::Postgres).is_some());
         assert!(refusal(Engine::MySql, Engine::SqlServer).is_some());
-        assert!(refusal(Engine::Oracle, Engine::Oracle).is_some());
+        // Oracle with Oracle only (D-174).
+        assert_eq!(refusal(Engine::Oracle, Engine::Oracle), None);
+        assert!(refusal(Engine::Oracle, Engine::Postgres).is_some());
+        assert!(refusal(Engine::SqlServer, Engine::Oracle).is_some());
+    }
+
+    /// Oracle's own names for constraints and a sequence's next value are
+    /// no differences (D-174).
+    #[test]
+    fn oracle_s_system_names_and_next_values_are_not_compared() {
+        let oracle = Some(Family::Oracle);
+        assert!(system_named(oracle, "SYS_C0012345"));
+        assert!(!system_named(oracle, "SYS_CUSTOM"));
+        assert!(!system_named(Some(Family::Postgres), "SYS_C0012345"));
+        let at = |n: u32| {
+            format!(
+                "CREATE SEQUENCE \"S\".\"T\" MINVALUE 1 INCREMENT BY 1 START WITH {n} CACHE 20 \
+                 NOCYCLE ;"
+            )
+        };
+        assert_eq!(
+            comparable(oracle, Kind::Sequence, &at(1)),
+            comparable(oracle, Kind::Sequence, &at(41))
+        );
+        assert_ne!(
+            comparable(Some(Family::Postgres), Kind::Sequence, &at(1)),
+            comparable(Some(Family::Postgres), Kind::Sequence, &at(41))
+        );
     }
 
     /// SQL Server compares every name without case (its default

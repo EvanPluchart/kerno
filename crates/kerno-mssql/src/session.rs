@@ -401,10 +401,24 @@ const READING_SETTINGS: [&str; 7] = [
 /// gave for a batch: the elements under each `Batch`'s own `Statements`
 /// (`StmtSimple`, `StmtCond`, `StmtUseDb`, …). A procedure called or an
 /// `IF`'s branches hold statements of their own, one level down: they are
-/// parts of the statement that holds them.
+/// parts of the statement that holds them. A view, procedure, function or
+/// trigger created or altered is followed, at the same level, by one element
+/// per statement of its body, without a `StatementText` and of its own
+/// `CREATE/ALTER …` type (seen on SQL Server 2022: `CREATE VIEW v AS SELECT
+/// 1` gives two, a procedure of two statements three): those are its parts
+/// too (D-174; they made a careful connection refuse every `CREATE VIEW`,
+/// D-172). Any other element without a text still counts.
 fn top_statements(xml: &str) -> usize {
+    let attribute = |tag: &str, name: &str| -> Option<String> {
+        let at = tag.find(&format!(" {name}="))? + name.len() + 2;
+        let quote = tag[at..].chars().next()?;
+        let value = &tag[at + 1..];
+        Some(value[..value.find(quote)?].to_string())
+    };
     let mut path: Vec<&str> = Vec::new();
     let mut count = 0;
+    // The type of the module whose body statements may follow.
+    let mut module: Option<String> = None;
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
@@ -435,7 +449,13 @@ fn top_statements(xml: &str) -> usize {
             .next()
             .unwrap_or_default();
         if name.starts_with("Stmt") && path.ends_with(&["Batch", "Statements"]) {
-            count += 1;
+            let kind = attribute(tag, "StatementType");
+            let part =
+                attribute(tag, "StatementText").is_none() && module.is_some() && kind == module;
+            if !part {
+                count += 1;
+                module = kind.filter(|kind| kind.starts_with("CREATE/ALTER "));
+            }
         }
         if !tag.ends_with('/') {
             path.push(name);
@@ -710,6 +730,60 @@ mod tests {
                     <StmtSimple/><StmtSimple/></Statements></StoredProc></StmtSimple>";
         assert_eq!(top_statements(&batch(exec)), 1);
         assert_eq!(top_statements(""), 0);
+        // A module's body follows it without a text, of its own type (the
+        // server's own XML, SQL Server 2022, D-174); a statement of another
+        // type, or with a text, is another statement.
+        let typed = |text: Option<&str>, kind: &str| match text {
+            Some(text) => {
+                format!(
+                    "<StmtSimple StatementText=\"{text}\" StatementType=\"{kind}\"></StmtSimple>"
+                )
+            }
+            None => format!("<StmtSimple StatementId=\"2\" StatementType=\"{kind}\"></StmtSimple>"),
+        };
+        let view = "CREATE/ALTER VIEW";
+        let procedure = "CREATE/ALTER PROCEDURE";
+        assert_eq!(
+            top_statements(&batch(&format!(
+                "{}{}",
+                typed(Some("CREATE VIEW v AS SELECT 1 AS a&#xa;"), view),
+                typed(None, view)
+            ))),
+            1
+        );
+        assert_eq!(
+            top_statements(&batch(&format!(
+                "{}{}{}",
+                typed(Some("CREATE PROCEDURE p AS SELECT 1; DELETE t"), procedure),
+                typed(None, procedure),
+                typed(None, procedure)
+            ))),
+            1
+        );
+        assert_eq!(
+            top_statements(&batch(&format!(
+                "{}{}",
+                typed(Some("CREATE TABLE t (a int)"), "CREATE TABLE"),
+                typed(Some("; DROP TABLE t"), "DROP OBJECT")
+            ))),
+            2
+        );
+        assert_eq!(
+            top_statements(&batch(&format!(
+                "{}{}",
+                typed(Some("CREATE VIEW v AS SELECT 1"), view),
+                typed(None, "DELETE")
+            ))),
+            2
+        );
+        assert_eq!(
+            top_statements(&batch(&format!(
+                "{}{}",
+                typed(Some("SELECT 1"), "SELECT"),
+                typed(None, "SELECT")
+            ))),
+            2
+        );
     }
 
     #[test]

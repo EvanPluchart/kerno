@@ -846,3 +846,105 @@ fn the_rows_of_two_sql_server_tables_compare_and_sync(cx: &mut TestAppContext) {
     assert_eq!(counts.differences(), 0, "{:?}", app.diff_rows(cx, &tab));
     assert_eq!(counts.same, 3);
 }
+
+/// D-174: the rows of two Oracle tables (in two schemas of one database)
+/// compare in the tab, a NUMBER to its 38th digit and a zoned time with its
+/// zone; the sync script opens on the target, asks twice there
+/// (production), and once run leaves nothing to change. Mutation: the
+/// zoned time read by the driver (its region lost: the script writes no
+/// `EUROPE/PARIS`).
+#[gpui_kit::test]
+fn the_rows_of_two_oracle_tables_compare_and_sync(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_DC_UI_A", "KERNO_TEST_DC_UI_B");
+    let table = |s: &str| {
+        format!(
+            "CREATE TABLE {s}.T (ID NUMBER(10) CONSTRAINT T_PK PRIMARY KEY, NAME VARCHAR2(20 \
+             CHAR), PRICE NUMBER(38,10), AT TIMESTAMP(9) WITH TIME ZONE)"
+        )
+    };
+    let insert = |s: &str, id: u32, rest: &str| format!("INSERT INTO {s}.T VALUES ({id}, {rest})");
+    let mut setup = vec![table(a), table(b)];
+    setup.extend([
+        insert(
+            a,
+            1,
+            "'a 😀', 9999999999999999999999999999.9999999999, TIMESTAMP '2024-01-01 \
+             10:00:00.123456789 Europe/Paris'",
+        ),
+        insert(a, 2, "'b', 2, NULL"),
+        insert(a, 3, "'c', 3, NULL"),
+        insert(
+            b,
+            1,
+            "'a 😀', 9999999999999999999999999999.9999999998, TIMESTAMP '2024-01-01 \
+             09:00:00.123456789 +00:00'",
+        ),
+        insert(b, 2, "'b', 2, NULL"),
+        insert(b, 4, "'d', 4, NULL"),
+    ]);
+    let _schemas = super::compare::oracle_schemas(&[a, b], &setup);
+    let mut config = super::compare::oracle_system();
+    config.environment = kerno_core::environment::PRODUCTION.into();
+    let app = connected_as(cx, config);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let spec = Spec {
+        source: side(a),
+        target: side(b),
+        request: Request {
+            source: TableRef::new(a, "T"),
+            target: TableRef::new(b, "T"),
+            key: vec!["ID".into()],
+            columns: vec!["NAME".into(), "PRICE".into(), "AT".into()],
+        },
+    };
+    let tab = app.data_compare_tab(cx, spec);
+    let counts = cx.update(|cx| tab.read(cx).counts());
+    assert_eq!(
+        (
+            counts.only_in_source,
+            counts.only_in_target,
+            counts.different,
+            counts.same
+        ),
+        (1, 1, 1, 1)
+    );
+    let rows = app.diff_rows(cx, &tab);
+    assert_eq!(rows[0][..2], ["different", "1"]);
+    assert!(
+        rows[0][3].contains("9999999999999999999999999999.9999999999 → "),
+        "{rows:?}"
+    );
+    app.click(cx, "data-compare-deletes");
+    let script = app.data_script(cx, &tab);
+    assert!(script.contains("EUROPE/PARIS"), "{script}");
+    app.click(cx, "data-compare-open-script");
+    app.press(cx, &["secondary-shift-enter"]);
+    assert!(app.has(cx, "sql-production"));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?}\n{script}",
+        app.outcomes(cx)
+    );
+    app.on_data_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    let counts = cx.update(|cx| tab.read(cx).counts());
+    assert_eq!(counts.differences(), 0, "{:?}", app.diff_rows(cx, &tab));
+    assert_eq!(counts.same, 3);
+}

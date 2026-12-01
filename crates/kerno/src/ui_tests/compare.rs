@@ -435,8 +435,9 @@ fn a_read_only_target_opens_the_script_and_refuses_it_there(cx: &mut TestAppCont
 /// the script, T-SQL in batches, opens in a query tab on the target and,
 /// once run there, brings the target to the source: Refresh finds what is
 /// left only in the target (its drop is a comment until asked). (On a
-/// connection that asks first, D-160's one-statement check refuses the
-/// `CREATE VIEW`: said in D-172.) Mutation: the script without `GO` (no
+/// connection that asks first it runs too since D-174: see
+/// `a_careful_sql_server_connection_runs_the_compare_script_with_its_view`.)
+/// Mutation: the script without `GO` (no
 /// batch ends; on the server a CREATE VIEW must be alone, 111).
 #[gpui_kit::test]
 fn two_sql_server_databases_compare_and_the_script_applies(cx: &mut TestAppContext) {
@@ -527,6 +528,307 @@ fn two_sql_server_databases_compare_and_the_script_applies(cx: &mut TestAppConte
             ("old".to_string(), OnlyInTarget),
             ("orders".to_string(), Same),
             ("cheap".to_string(), Same),
+        ]
+    );
+}
+
+/// The test server's SYSTEM, in the app: it may read and change the
+/// scratch users' schemas the Oracle compares use.
+pub(super) fn oracle_system() -> ConnectionConfig {
+    ConnectionConfig {
+        user: "system".into(),
+        auto_commit: Some(true),
+        ..testing::config(Engine::Oracle)
+    }
+}
+
+/// Scratch users `names` (`KERNO_TEST_*`) that own what `setup` makes,
+/// dropped when the test ends.
+pub(super) fn oracle_schemas(names: &[&str], setup: &[String]) -> super::oracle::SystemScratch {
+    let drops: Vec<String> = names
+        .iter()
+        .map(|name| format!("DROP USER IF EXISTS {name} CASCADE"))
+        .collect();
+    let mut made: Vec<String> = names
+        .iter()
+        .map(|name| {
+            format!(
+                "CREATE USER {name} NO AUTHENTICATION DEFAULT TABLESPACE users QUOTA UNLIMITED \
+                 ON users"
+            )
+        })
+        .collect();
+    made.extend(setup.iter().cloned());
+    let drops: Vec<&str> = drops.iter().map(String::as_str).collect();
+    let made: Vec<&str> = made.iter().map(String::as_str).collect();
+    super::oracle::SystemScratch::new(&drops, &made)
+}
+
+/// D-174: two Oracle schemas (two users of one database) compare in the
+/// tab; the script, a function ended by its `/` line, opens in a query tab
+/// on the target and, once run there, brings the target to the source:
+/// Refresh finds what is left only in the target. Mutation: `terminated`
+/// without its `/` line (the script writes `/;` after the function, which
+/// then runs on: the second compare never comes).
+#[gpui_kit::test]
+fn two_oracle_schemas_compare_and_the_script_applies(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_CMP_UI_A", "KERNO_TEST_CMP_UI_B");
+    let _schemas = oracle_schemas(
+        &[a, b],
+        &[
+            format!(
+                "CREATE TABLE {a}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY, PRICE \
+                 NUMBER(12,2), NOTE VARCHAR2(20 CHAR))"
+            ),
+            format!("CREATE TABLE {a}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            format!("CREATE VIEW {a}.CHEAP AS SELECT ID FROM {a}.ORDERS WHERE PRICE < 10"),
+            format!(
+                "CREATE FUNCTION {a}.TWICE (P IN NUMBER) RETURN NUMBER IS BEGIN RETURN P * 2; \
+                 END;"
+            ),
+            format!(
+                "CREATE TABLE {b}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY, PRICE \
+                 NUMBER(10,2))"
+            ),
+            format!("CREATE TABLE {b}.OLD (ID NUMBER(10) CONSTRAINT OLD_PK PRIMARY KEY)"),
+        ],
+    );
+    let app = connected_as(cx, oracle_system());
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    let states = |cx: &mut TestAppContext| -> Vec<(String, kerno_core::compare::State)> {
+        cx.update(|cx| {
+            tab.read(cx)
+                .items()
+                .iter()
+                .map(|item| (item.name.clone(), item.state))
+                .collect()
+        })
+    };
+    use kerno_core::compare::State::*;
+    assert_eq!(
+        states(cx),
+        [
+            ("LINES".to_string(), OnlyInSource),
+            ("OLD".to_string(), OnlyInTarget),
+            ("ORDERS".to_string(), Different),
+            ("CHEAP".to_string(), OnlyInSource),
+            ("TWICE".to_string(), OnlyInSource),
+        ]
+    );
+    let script = app.script_of(cx, &tab);
+    assert!(script.contains("END;\n/"), "{script}");
+    app.click(cx, "compare-open-script");
+    let (_, text) = app.active_query(cx);
+    assert_eq!(text, script);
+    app.press(cx, &["secondary-shift-enter"]);
+    if app.has(cx, "sql-confirm") {
+        app.click(cx, "sql-confirm");
+    }
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    let query = app.tab(cx);
+    let failures = cx.update(|cx| query.read(cx).failures());
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?} {failures:?}\n{script}",
+        app.outcomes(cx)
+    );
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    assert_eq!(
+        states(cx),
+        [
+            ("LINES".to_string(), Same),
+            ("OLD".to_string(), OnlyInTarget),
+            ("ORDERS".to_string(), Same),
+            ("CHEAP".to_string(), Same),
+            ("TWICE".to_string(), Same),
+        ]
+    );
+}
+
+/// Runs the compare tab's script in a query tab on its target, confirming each
+/// ask (a production connection asks twice), and waits for it to end.
+fn run_script_confirmed(app: &Fixture, cx: &mut TestAppContext) {
+    app.click(cx, "compare-open-script");
+    app.press(cx, &["secondary-shift-enter"]);
+    for _ in 0..4 {
+        if app.has(cx, "sql-confirm") {
+            app.click(cx, "sql-confirm");
+        }
+    }
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+}
+
+/// D-174 (D-172's finding): on a SQL Server connection that asks before
+/// each statement (production), the schema compare's script runs whole,
+/// its `CREATE VIEW` included: the one-statement check took the view's body,
+/// which the server lists after it without its text, for a second
+/// statement. Mutation: `top_statements` counting every element again (the
+/// view refused: "The server reads this as several statements…").
+#[gpui_kit::test]
+fn a_careful_sql_server_connection_runs_the_compare_script_with_its_view(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let (a, b) = ("kerno_test_cmp_ui_msp_a", "kerno_test_cmp_ui_msp_b");
+    let _a = super::mssql::scratch_database(
+        a,
+        &[
+            "CREATE TABLE dbo.orders (id int NOT NULL CONSTRAINT orders_pkey PRIMARY KEY)",
+            "CREATE VIEW dbo.cheap AS SELECT id FROM dbo.orders WHERE id < 10",
+            "CREATE PROCEDURE dbo.touch AS BEGIN SET NOCOUNT ON; SELECT 1 AS one; END",
+        ],
+    );
+    let _b = super::mssql::scratch_database(
+        b,
+        &["CREATE TABLE dbo.orders (id int NOT NULL CONSTRAINT orders_pkey PRIMARY KEY)"],
+    );
+    let mut config = super::mssql::on_scratch(a);
+    config.environment = kerno_core::environment::PRODUCTION.into();
+    config.auto_commit = Some(true);
+    let app = connected_as(cx, config);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |database: &str| Target {
+        connection: connection.clone(),
+        database: Some(database.into()),
+        schema: Some("dbo".into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    let script = app.script_of(cx, &tab);
+    run_script_confirmed(&app, cx);
+    let query = app.tab(cx);
+    let failures = cx.update(|cx| query.read(cx).failures());
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?} {failures:?}\n{script}",
+        app.outcomes(cx)
+    );
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    let left: Vec<_> = cx.update(|cx| {
+        tab.read(cx)
+            .items()
+            .iter()
+            .filter(|item| item.state != kerno_core::compare::State::Same)
+            .map(|item| item.name.clone())
+            .collect()
+    });
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// D-174: on an Oracle connection that asks before each statement
+/// (production), the schema compare's script runs its table changes and
+/// stops at its first PL/SQL unit, refused in words: Oracle cannot read a
+/// block or a routine's `CREATE` without running it (D-155's rule, kept),
+/// so a script with routines, packages or triggers is run on a connection
+/// that does not ask. Mutation: Oracle's `one_statement` taking a PL/SQL
+/// unit for one statement (the function is created, nothing fails).
+#[gpui_kit::test]
+fn a_careful_oracle_connection_runs_the_compare_script_but_its_pl_sql(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_CMP_UI_PA", "KERNO_TEST_CMP_UI_PB");
+    let _schemas = oracle_schemas(
+        &[a, b],
+        &[
+            format!(
+                "CREATE TABLE {a}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY, NOTE \
+                 VARCHAR2(20 CHAR))"
+            ),
+            format!("CREATE VIEW {a}.CHEAP AS SELECT ID FROM {a}.ORDERS WHERE ID < 10"),
+            format!(
+                "CREATE FUNCTION {a}.TWICE (P IN NUMBER) RETURN NUMBER IS BEGIN RETURN P * 2; \
+                 END;"
+            ),
+            format!("CREATE TABLE {b}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY)"),
+        ],
+    );
+    let mut config = oracle_system();
+    config.environment = kerno_core::environment::PRODUCTION.into();
+    let app = connected_as(cx, config);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    run_script_confirmed(&app, cx);
+    let query = app.tab(cx);
+    let failures = cx.update(|cx| query.read(cx).failures());
+    let outcomes = app.outcomes(cx);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.starts_with("failed"))
+            .count(),
+        1,
+        "{outcomes:?} {failures:?}"
+    );
+    assert!(
+        format!("{failures:?}").contains("Oracle runs a PL/SQL block or a call as one"),
+        "{failures:?}"
+    );
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    let left: Vec<(String, kerno_core::compare::State)> = cx.update(|cx| {
+        tab.read(cx)
+            .items()
+            .iter()
+            .filter(|item| item.state != kerno_core::compare::State::Same)
+            .map(|item| (item.name.clone(), item.state))
+            .collect()
+    });
+    // The table's change ran; the script stopped at the function (its
+    // views come after its routines), as it stops at any error.
+    use kerno_core::compare::State::OnlyInSource;
+    assert_eq!(
+        left,
+        [
+            ("CHEAP".to_string(), OnlyInSource),
+            ("TWICE".to_string(), OnlyInSource)
         ]
     );
 }

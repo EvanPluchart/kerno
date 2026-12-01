@@ -11,6 +11,8 @@ mod cancel;
 #[path = "oracle/catalog.rs"]
 mod catalog;
 mod common;
+#[path = "oracle/compare.rs"]
+mod compare;
 #[path = "oracle/edits.rs"]
 mod edits;
 

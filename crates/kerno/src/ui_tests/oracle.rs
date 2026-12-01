@@ -21,7 +21,7 @@ const SYSTEM_PASSWORD: &str = "kerno_test_pw";
 
 /// Runs `sql` as SYSTEM through Kerno's own driver; `Err` with the server's
 /// words when it fails.
-fn as_system(sql: &str) -> Result<String, String> {
+pub(super) fn as_system(sql: &str) -> Result<String, String> {
     use kerno_core::Driver as _;
     let sql = sql.to_string();
     std::thread::spawn(move || {
@@ -57,10 +57,10 @@ fn as_system(sql: &str) -> Result<String, String> {
 /// Users and objects of one test made as SYSTEM, dropped when it ends,
 /// whether it passed or not (errors of the cleanup ignored: an earlier run
 /// may have left nothing).
-struct SystemScratch(Vec<String>);
+pub(super) struct SystemScratch(Vec<String>);
 
 impl SystemScratch {
-    fn new(cleanup: &[&str], setup: &[&str]) -> Self {
+    pub(super) fn new(cleanup: &[&str], setup: &[&str]) -> Self {
         for sql in cleanup {
             let _ = as_system(sql);
         }
@@ -96,7 +96,7 @@ impl Drop for SystemScratch {
 }
 
 /// A scratch user named `KERNO_TEST_*` that may log in, with `grants`.
-fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
+pub(super) fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
     // Its sessions end first: the app's close their connections on their
     // own time, and a user with a session is not dropped (ORA-01940).
     let drop = format!(
@@ -646,9 +646,10 @@ fn the_tree_shows_packages_marks_what_does_not_compile_and_speaks_oracle(cx: &mu
     assert!(paints(&app, cx, "CASCADE CONSTRAINTS"));
     assert!(paints(&app, cx, "keeps the table in the recycle bin"));
     app.press(cx, &["escape"]);
-    assert!(
-        app.why_not(cx, Action::CompareWith, &[db, "KERNO_TEST"])
-            .is_some_and(|why| why.contains("Oracle"))
+    // Compared with another Oracle schema since D-174.
+    assert_eq!(
+        app.why_not(cx, Action::CompareWith, &[db, "KERNO_TEST"]),
+        None
     );
 }
 
@@ -1073,25 +1074,30 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
-    assert!(tools.is_empty(), "no client tools yet (O5): {tools:?}");
+    // Tables are copied since D-174; the clients come with O5's tools.
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…"],
+        "no client tools yet (O5)"
+    );
+    // The compares work here since D-174.
     for (action, path) in [
         (Action::GenerateTestData, &people[..]),
         (Action::ViewDiagram, &[db, "KERNO_TEST"][..]),
         (Action::ExportSchema, &[db, "KERNO_TEST"][..]),
         (Action::ImportCsv, &people[..]),
-    ] {
-        assert_eq!(app.why_not(cx, action, path), None, "{action:?}");
-    }
-    for (action, path) in [
         (Action::CompareData, &people[..]),
         (Action::CompareWith, &[db, "KERNO_TEST"][..]),
     ] {
-        let why = app.why_not(cx, action, path);
-        assert!(
-            why.is_some_and(|why| why.contains("Oracle")),
-            "{action:?}: {why:?}"
-        );
+        assert_eq!(app.why_not(cx, action, path), None, "{action:?}");
     }
+    let row = app.tree_row(cx, &[db, "KERNO_TEST"]);
+    let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…, Compare schemas…"],
+        "no client tools yet (O5)"
+    );
 }
 
 /// `user` on the test server, with `role` (none, SYSDBA), in the local
