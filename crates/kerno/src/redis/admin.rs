@@ -181,8 +181,18 @@ fn info_table(lines: Vec<(String, String, String)>) -> Table {
         ("field", TypeKind::Text),
         ("value", TypeKind::Text),
     ]);
+    // A module's configuration comes through `INFO` too (Redis 8's
+    // `search_runtime_configurations`): a field whose name says pass or auth
+    // is masked as the configuration's are (the one list; its counters,
+    // `cmdstat_auth`, `errorstat_WRONGPASS`, are masked with it).
     table.rows = (lines.into_iter())
-        .map(|(section, field, value)| vec![Some(section), Some(field), Some(value)])
+        .map(|(section, field, value)| {
+            let value = match names_a_secret(field.as_bytes()) && !value.is_empty() {
+                true => MASK.to_string(),
+                false => value,
+            };
+            vec![Some(section), Some(field), Some(value)]
+        })
         .collect();
     table
 }
@@ -682,6 +692,25 @@ mod tests {
             figures.contains(&("Last save", "2026-12-01 09:42:42 UTC, succeeded".into())),
             "{figures:?}"
         );
+    }
+
+    /// A module's setting that `INFO` carries is masked in the Server list
+    /// when its name says pass or auth, as the configuration's are; the
+    /// figures on top keep theirs. Seen failing with the mask left out.
+    #[test]
+    fn info_never_shows_a_secret() {
+        let text = "# search_runtime_configurations\r\nsearch_oss_global_password:hunter2\r\n\
+                    search_timeout:500\r\n# Stats\r\nacl_access_denied_auth:12\r\n";
+        let table = info_table(info_lines(text));
+        assert!(!format!("{table:?}").contains("hunter2"), "{table:?}");
+        let value = |field: &str| {
+            (table.rows.iter())
+                .find(|row| row[1].as_deref() == Some(field))
+                .and_then(|row| row[2].clone())
+        };
+        assert_eq!(value("search_oss_global_password").as_deref(), Some(MASK));
+        assert_eq!(value("acl_access_denied_auth").as_deref(), Some(MASK));
+        assert_eq!(value("search_timeout").as_deref(), Some("500"));
     }
 
     /// `CLIENT LIST` as a list: flags in words (an unknown letter kept),

@@ -557,7 +557,9 @@ connection menu (**Administration**) and the palette (**Server Administration**)
 tab, read on a connection of its own, with five sub-tabs:
 
 - **Server**: everything `INFO everything` says, by section (a field Kerno does not know is shown as it is, Redis
-  8's modules included), searchable, and on top what a person reads first: the server and its mode (from the
+  8's modules included; a field whose name says `pass` or `auth`, such as a module's setting, shows as `***`, its
+  counters `cmdstat_auth` and `errorstat_WRONGPASS` too), searchable, and on top what a person reads first: the
+  server and its mode (from the
   server's own `HELLO`: "Valkey 9.2.1", not `INFO`'s `redis_version`), how long it has run, its clients, the
   memory used and its peak, the limit and the eviction policy, operations per second, the hit rate (cut, not
   rounded: 100 % only when nothing was missed), the role and its replicas, the last save and whether it

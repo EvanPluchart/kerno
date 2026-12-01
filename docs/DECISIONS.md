@@ -8424,7 +8424,11 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   driver's lock behind). `allowed_admin` is not widened for it. The door test also fails on `"KILL"` or `b"kill"`
   spelled outside `redis/mod.rs`. `SLOWLOG RESET` is not offered (it would be a second shape; the console asks it).
 - **Server.** `INFO everything` (the modules' sections included), kept as (section, field, value) lines in the
-  server's order, never a map (Redis 8 has one `module:` line per module), unknown fields as they are. On top:
+  server's order, never a map (Redis 8 has one `module:` line per module), unknown fields as they are; a field
+  whose name says pass or auth is masked by the configuration's rule (Redis 8's `search_runtime_configurations`
+  section carries a module's settings through `INFO`, past the Configuration view; found by the review before
+  hand-back: none set on the test servers, so the unit test builds one, and the counters `acl_access_denied_auth`,
+  `cmdstat_auth`, `errorstat_NOAUTH`, `errorstat_WRONGPASS`, `latency_percentiles_usec_auth` are masked too). On top:
   server and mode (`HELLO`'s name and version, `server_mode` on Valkey, `redis_mode` on Redis), uptime, clients
   (blocked ones said), memory used and peak, limit (`maxmemory 0` is "no limit") and eviction policy, operations
   per second, hit rate (cut to a tenth, not rounded: the capture showed "100.0 %" with 804 misses), role and
@@ -8462,7 +8466,7 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   <secret>`, past the server's threshold read and never changed; the script shown cut; the secret in no row, copy
   or recorded command), `the_preview_sends_nothing_but_reads` (alone, read-write: every view and each of Valkey's
   logs opened, each R5 fixed read sent and allowed, nothing written), `sql_surfaces_are_hidden_for_a_redis_connection`
-  (the four entries offered). Unit tests: `redis::admin::tests` (6: INFO and its figures, clients, slow log with
+  (the four entries offered). Unit tests: `redis::admin::tests` (7: INFO and its figures, a secret in INFO, clients, slow log with
   `HELLO … AUTH`, `ACL SETUSER >pw`, `MIGRATE … AUTH2`, a cut password, configuration with `masterauth`,
   `primaryauth`, `tls-key-file-pass`, `tls-client-key-file-pass` set, keyspace, refusals),
   `redis::tests::only_the_preview_s_fixed_reads_are_sent` (widened), `the_one_write_of_the_administration_is_a_client_kill`,
@@ -8471,8 +8475,8 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   out of the slow log (the secret shown, unit and UI); `INFO` lines deduplicated as a map (1 module on Redis 8);
   `allowed_admin` taking any `CONFIG GET` pattern; the kill's id not read back (`007` passed); `b"KILL"` in
   `admin/tab.rs` (door test); the ask told it does not write (the kill recorded as a confirmed read, not a write);
-  the refusal words for one view only (the refused views read as failures); the Server view reading `INFO keyspace`
-  (the recorder test: no `INFO everything` sent).
+  the refusal words for one view only (the refused views read as failures); the INFO mask off (unit and UI); the
+  Server view reading `INFO keyspace` (the recorder test: no `INFO everything` sent).
 - **Found in the test**: a script that times itself with `TIME` holds the server for the whole busy threshold (5 s:
   the time is frozen inside a script until then), and every other client got `BUSY` (two tests failed beside it).
   The test now loops plain Lua, doubling until the run takes twice the threshold (tens of ms a try).
@@ -8485,6 +8489,6 @@ The plan's R5 (M13 ▸ Redis ▸ Parts), wave 3 of "From preview to complete". E
   hand-built replies; the pass by hand in the real window (wave 4).
 - **Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
   `kerno-core` 894 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14, both servers
-  required; the app's Redis tests 64/64 (both servers required), the SQL administration and shared surfaces
+  required; the app's Redis tests 65/65 (both servers required), the SQL administration and shared surfaces
   (admin, sessions, toolbar, menus, tools menu, tabs, palette, status, sidebar) 112/112; `tests/cli.rs` 33/33,
   `tests/mcp.rs` 19/19.

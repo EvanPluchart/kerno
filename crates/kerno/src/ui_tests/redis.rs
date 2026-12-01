@@ -3513,6 +3513,15 @@ fn each_administration_view_is_filled_on_both_servers(cx: &mut TestAppContext) {
                 .any(|row| row[0] == "Keyspace" && row[1] == "db2"),
             "{name}"
         );
+        // A field whose name says auth is masked as the configuration's are.
+        assert!(
+            (rows.iter()).any(|row| row[1] == "acl_access_denied_auth" && row[2] == "***"),
+            "{name}"
+        );
+        assert!(
+            !format!("{rows:?}").contains(testing::DB_PASSWORD),
+            "{name}"
+        );
         let summary = cx.update(|cx| tab.read(cx).summary().unwrap().to_vec());
         let server = match name {
             "kerno-redis" => "Valkey 9.2.1, standalone",

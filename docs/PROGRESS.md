@@ -2777,7 +2777,7 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   refused and which permission gives it.
 - The door's fixed reads grow by exact shapes only; its one write, `CLIENT KILL ID <number>`, has one maker and is
   spent only in that shape. The plan's `SLOWLOG GET` fact corrected (address and name 5th and 6th on both servers).
-- 4 new UI tests on both servers and 2 widened, 7 new app unit tests and 2 widened, each seen failing under a named
+- 4 new UI tests on both servers and 2 widened, 8 new app unit tests and 2 widened, each seen failing under a named
   mutation (D-175); captures `docs/screenshots/final/m14-redis-admin-*` light and dark, looked at: the hit rate
   read "100.0 %" with 804 misses (fixed: cut, not rounded). A test script timed with `TIME` held the servers 5 s
   (the time is frozen in a script): replaced by a plain loop.
