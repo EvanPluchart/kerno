@@ -194,7 +194,7 @@ fn an_oracle_connection_is_made_tested_and_opened(cx: &mut TestAppContext) {
     assert!(paints(
         &app,
         cx,
-        "Wallets and tnsnames.ora aliases are not read"
+        "A tnsnames.ora alias fills the fields from the menu beside Host"
     ));
 
     // A connect descriptor naming a service fills the fields (a JDBC URL
@@ -1265,4 +1265,80 @@ fn without_a_role_nothing_is_badged_or_asked(cx: &mut TestAppContext) {
         assert!(!app.has(cx, "status-connection-role"), "{engine:?}");
         assert!(!app.has(cx, "toolbar-role"), "{engine:?}");
     }
+}
+
+/// D-178: Oracle's Host has a menu of the aliases of the `tnsnames.ora`
+/// Oracle's own client would read (here `TNS_ADMIN`'s, a file of the
+/// test's); a picked alias fills host, port, SID and TLS through the parser
+/// a pasted descriptor goes through, and names the connection; an alias that
+/// parser refuses is refused under Host, in its words, and changes nothing.
+/// PostgreSQL's dialog has no such menu. No server needed. Mutation:
+/// `pick_alias` not filling the form (`apply_url` skipped).
+#[gpui_kit::test]
+fn a_tnsnames_alias_fills_the_fields_and_a_refused_one_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tnsnames.ora"),
+        "# The test's own file\n\
+         KERNO_TLS =\n\
+         \x20 (DESCRIPTION =\n\
+         \x20   (ADDRESS = (PROTOCOL = TCPS)(HOST = db.example)(PORT = 2484))\n\
+         \x20   (CONNECT_DATA = (SID = FREE))\n\
+         \x20 )\n\
+         KERNO_TWO = (DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1521))\n\
+         \x20 (ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1521)))(CONNECT_DATA=(SERVICE_NAME=s)))\n",
+    )
+    .unwrap();
+    let app = open(cx, memory_storage());
+    let env = kerno_core::tnsnames::TnsEnv {
+        tns_admin: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        app.connections
+            .update(cx, |connections, _| connections.set_tns_env(env))
+    });
+    app.press(cx, &["secondary-n"]);
+    app.click(cx, "engine-postgres");
+    assert!(
+        !app.has(cx, "conn-oracle-alias"),
+        "PostgreSQL has no aliases"
+    );
+    app.click(cx, "engine-oracle");
+    app.wait_until(cx, "the aliases", |app, cx| paints(app, cx, "2 aliases in"));
+
+    app.click(cx, "conn-oracle-alias");
+    app.click_label(cx, "KERNO_TWO");
+    assert!(
+        paints(&app, cx, "The alias “KERNO_TWO” cannot be used"),
+        "{}",
+        app.situation(cx)
+    );
+
+    app.click(cx, "conn-oracle-alias");
+    app.click_label(cx, "KERNO_TLS");
+    assert!(!paints(&app, cx, "cannot be used"), "the error goes");
+    app.click(cx, "conn-user");
+    app.type_text(cx, "kerno");
+    app.click(cx, "conn-save");
+    app.wait_until(cx, "the saved connection", |app, _| {
+        app.storage.connections().unwrap().len() == 1
+    });
+    let saved = app.first_stored();
+    assert_eq!(
+        (
+            saved.name.as_str(),
+            saved.host.as_str(),
+            saved.port,
+            saved.options.get("sid").map(String::as_str),
+            saved.tls.mode,
+        ),
+        (
+            "KERNO_TLS",
+            "db.example",
+            2484,
+            Some("FREE"),
+            kerno_core::TlsMode::VerifyFull
+        )
+    );
 }

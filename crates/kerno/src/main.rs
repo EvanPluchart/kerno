@@ -415,6 +415,8 @@ fn start(
             // Password files and commands (J3), read once here.
             connections
                 .set_password_env(Some(kerno_core::password::PasswordEnv::of_this_computer()));
+            // Oracle's tnsnames.ora (D-178): TNS_ADMIN, ORACLE_HOME, ~.
+            connections.set_tns_env(kerno_core::tnsnames::TnsEnv::from_process());
             connections
         });
         let workspace = cx.new(|cx| {

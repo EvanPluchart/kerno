@@ -317,6 +317,8 @@ pub struct Connections {
     openssh: Option<kerno_core::openssh::OpenSshEnv>,
     /// Where password files and commands are looked for (J3).
     password_env: Option<PasswordEnv>,
+    /// Where Oracle's `tnsnames.ora` is looked for (D-178).
+    tns_env: kerno_core::tnsnames::TnsEnv,
     /// The last write of moved or renamed connections.
     writing: Option<Task<()>>,
     /// Connections opened from a URL (`kerno <url>`) and not saved: listed
@@ -352,6 +354,7 @@ impl Connections {
             user_known_hosts,
             openssh: None,
             password_env: None,
+            tns_env: kerno_core::tnsnames::TnsEnv::default(),
             writing: None,
             unsaved: HashSet::new(),
             this: None,
@@ -403,6 +406,16 @@ impl Connections {
     /// ("Password from the command `aws`"); `None` when none was sent.
     pub fn password_origin(&self, id: &str) -> Option<String> {
         self.runtime.get(id)?.password_origin.clone()
+    }
+
+    /// Sets where Oracle's `tnsnames.ora` is looked for (D-178).
+    pub fn set_tns_env(&mut self, env: kerno_core::tnsnames::TnsEnv) {
+        self.tns_env = env;
+    }
+
+    /// Where Oracle's `tnsnames.ora` is looked for.
+    pub fn tns_env(&self) -> &kerno_core::tnsnames::TnsEnv {
+        &self.tns_env
     }
 
     /// Sets where the system's OpenSSH is (`None`: not found).

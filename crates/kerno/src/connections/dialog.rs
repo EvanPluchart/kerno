@@ -29,6 +29,7 @@ use kerno_core::environment;
 use kerno_core::error::{Explained, explain};
 use kerno_core::ssh::SshError;
 use kerno_core::storage::SavedConnection;
+use kerno_core::tnsnames::TnsAlias;
 
 use super::form::{
     COMMIT_MODES, ConnectionForm, Field, FieldError, ORACLE_ROLES, PasswordChoice, SshAuthKind,
@@ -153,11 +154,11 @@ pub const ORACLE_READ_ONLY: &str = "A read-only Oracle connection is Kerno's ref
                                     The guarantee is a read-only user (ALTER USER … READ ONLY on \
                                     23ai) or one without write privileges.";
 
-/// What the password row says for an Oracle user (D-163): what Kerno does
-/// not read.
-const ORACLE_PASSWORD_HINT: &str = "An Oracle user and its password. Wallets and tnsnames.ora \
-                                    aliases are not read by Kerno: give the host, the port and \
-                                    the service name or SID.";
+/// What the password row says for an Oracle user (D-163, D-178): where the
+/// other ways in are.
+const ORACLE_PASSWORD_HINT: &str = "An Oracle user and its password. A tnsnames.ora alias fills \
+                                    the fields from the menu beside Host; a wallet folder goes \
+                                    on the TLS tab.";
 
 /// What Oracle's TLS tab says of its files and of Stop (D-155, D-163).
 const ORACLE_TLS_FILES: &str = "A CA file (PEM) is added to the public authorities: it does not \
@@ -277,6 +278,12 @@ pub struct ConnectionDialog {
     ssh_aliases: Vec<String>,
     /// Reading them, off the UI thread.
     loading_aliases: Option<Task<()>>,
+    /// Oracle's `tnsnames.ora` read for its aliases (D-178): the file, and
+    /// its aliases or why it could not be read; `None` before it is read or
+    /// when no file was found.
+    tns: Option<(std::path::PathBuf, Result<Vec<TnsAlias>, String>)>,
+    /// Reading it, off the UI thread.
+    loading_tns: Option<Task<()>>,
     /// "Run now" of the password command (J3).
     run: RunState,
     running_command: Option<Task<()>>,
@@ -388,6 +395,8 @@ impl ConnectionDialog {
         // J2: a new connection goes through the system's OpenSSH when there
         // is one (its default authentication is the agent, not a password).
         let openssh = connections.read(cx).openssh().cloned();
+        // Oracle's tnsnames.ora, where its own client would find it (D-178).
+        let tns_file = connections.read(cx).tns_env().file();
         if editing.is_none() && openssh.is_some() {
             form.set_ssh_client(SshClient::OpenSsh);
         }
@@ -584,8 +593,149 @@ impl ConnectionDialog {
                     });
                 }))
             }),
+            tns: None,
+            loading_tns: tns_file.map(|file| Self::read_tns(file, cx)),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Reads `file`'s aliases off the UI thread (D-178).
+    fn read_tns(file: std::path::PathBuf, cx: &mut Context<Self>) -> Task<()> {
+        let path = file.clone();
+        let reading = crate::bridge::spawn_blocking(cx, move || kerno_core::tnsnames::read(&path));
+        cx.spawn(async move |this, cx| {
+            let aliases = reading.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tns = Some((file, aliases));
+                this.loading_tns = None;
+                cx.notify();
+            });
+        })
+    }
+
+    /// Reads another `tnsnames.ora` than the one found (the alias menu's
+    /// "Choose a tnsnames.ora…"; the UI tests call it with their file).
+    pub(crate) fn use_tns_file(&mut self, file: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.loading_tns = Some(Self::read_tns(file, cx));
+    }
+
+    /// Fills the fields from a `tnsnames.ora` alias, through the parser a
+    /// pasted descriptor goes through: what it refuses is said under Host
+    /// and nothing is changed (D-178).
+    fn pick_alias(&mut self, alias: TnsAlias, window: &mut Window, cx: &mut Context<Self>) {
+        self.errors.retain(|error| error.field != Field::Host);
+        let mut form = self.read_form(cx);
+        let filled = alias
+            .target
+            .and_then(|descriptor| form.apply_url(&descriptor).map_err(|error| error.message));
+        match filled {
+            Ok(()) => {
+                if form.name.trim().is_empty() {
+                    form.name = alias.name.clone();
+                    let name = alias.name.clone();
+                    self.inputs
+                        .name
+                        .update(cx, |input, cx| input.set_value(name, window, cx));
+                }
+                self.show_form(form, window, cx);
+            }
+            Err(why) => self.errors.push(FieldError {
+                field: Field::Host,
+                message: format!("The alias “{}” cannot be used: {why}", alias.name),
+            }),
+        }
+        cx.notify();
+    }
+
+    /// Asks for a `tnsnames.ora` to read aliases from.
+    fn choose_tns_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picking = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Read its aliases".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picking.await
+                && let Some(file) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.use_tns_file(file, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The menu of a `tnsnames.ora`'s aliases beside Oracle's Host field,
+    /// with "Choose a tnsnames.ora…" at its end.
+    fn tns_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let aliases = match &self.tns {
+            Some((_, Ok(aliases))) => aliases.clone(),
+            _ => Vec::new(),
+        };
+        let view = cx.entity();
+        Button::new("conn-oracle-alias")
+            .outline()
+            .dropdown_caret(true)
+            .label("tnsnames.ora")
+            .tooltip(
+                "Fill the fields from an alias of a tnsnames.ora (found in TNS_ADMIN, \
+                 ORACLE_HOME/network/admin or ~/.tnsnames.ora, or chosen here)",
+            )
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                for alias in &aliases {
+                    let (view, alias) = (view.clone(), alias.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(SharedString::from(alias.name.clone())).on_click(
+                            move |_, window, cx| {
+                                let alias = alias.clone();
+                                view.update(cx, |this, cx| this.pick_alias(alias, window, cx));
+                            },
+                        ),
+                    );
+                }
+                if !aliases.is_empty() {
+                    menu = menu.separator();
+                }
+                let view = view.clone();
+                menu.item(PopupMenuItem::new("Choose a tnsnames.ora…").on_click(
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| this.choose_tns_file(window, cx));
+                    },
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// Where the aliases come from, under Oracle's target choice; nothing
+    /// when no file was found (the menu offers to choose one, and its
+    /// tooltip says where Kerno looked).
+    fn tns_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let home = kerno_core::home::dir();
+        let (text, problem) = match &self.tns {
+            None => return None,
+            Some((file, Ok(aliases))) => (
+                format!(
+                    "{} alias{} in {}: a picked alias fills host, port, service or SID and TLS.",
+                    aliases.len(),
+                    if aliases.len() == 1 { "" } else { "es" },
+                    kerno_core::home::display(file, home.as_deref())
+                ),
+                false,
+            ),
+            Some((_, Err(why))) => (format!("tnsnames.ora not read: {why}"), true),
+        };
+        let note = div()
+            .id("conn-oracle-tns")
+            .test_support()
+            .text_xs()
+            .text_color(if problem {
+                cx.theme().danger
+            } else {
+                cx.theme().muted_foreground
+            })
+            .child(SharedString::from(text.clone()))
+            .test_text(text);
+        Some(note.into_any_element())
     }
 
     /// Switches the SSH client, with the fields that follow it.
@@ -1243,7 +1393,8 @@ impl ConnectionDialog {
                         .test_support()
                         .text_xs()
                         .text_color(cx.theme().danger)
-                        .child(message),
+                        .child(message.clone())
+                        .test_text(message),
                 )
             })
             .into_any_element()
@@ -1476,12 +1627,23 @@ impl ConnectionDialog {
                     h_flex()
                         .gap_3()
                         .items_start()
-                        .child(div().flex_1().child(self.field(
-                            "Host",
-                            Some(Field::Host),
-                            Input::new(&self.inputs.host).id("conn-host"),
-                            cx,
-                        )))
+                        // `min_w_0`: an alias's refusal wraps under the field
+                        // rather than widening the row past the dialog.
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.field(
+                                    "Host",
+                                    Some(Field::Host),
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Input::new(&self.inputs.host).id("conn-host").flex_1(),
+                                        )
+                                        .when(oracle, |this| this.child(self.tns_picker(cx))),
+                                    cx,
+                                ),
+                            ),
+                        )
                         // A named instance, found through SQL Browser; also
                         // split from `host\INSTANCE` typed in Host.
                         .when(self.form.engine == Engine::SqlServer, |this| {
@@ -1672,6 +1834,7 @@ impl ConnectionDialog {
             .gap_1()
             .child(choices)
             .children(note)
+            .children(self.tns_note(cx))
             .into_any_element()
     }
 
