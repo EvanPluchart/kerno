@@ -530,3 +530,137 @@ fn two_sql_server_databases_compare_and_the_script_applies(cx: &mut TestAppConte
         ]
     );
 }
+
+/// The test server's SYSTEM, in the app: it may read and change the
+/// scratch users' schemas the Oracle compares use.
+pub(super) fn oracle_system() -> ConnectionConfig {
+    ConnectionConfig {
+        user: "system".into(),
+        auto_commit: Some(true),
+        ..testing::config(Engine::Oracle)
+    }
+}
+
+/// Scratch users `names` (`KERNO_TEST_*`) that own what `setup` makes,
+/// dropped when the test ends.
+pub(super) fn oracle_schemas(names: &[&str], setup: &[String]) -> super::oracle::SystemScratch {
+    let drops: Vec<String> = names
+        .iter()
+        .map(|name| format!("DROP USER IF EXISTS {name} CASCADE"))
+        .collect();
+    let mut made: Vec<String> = names
+        .iter()
+        .map(|name| {
+            format!(
+                "CREATE USER {name} NO AUTHENTICATION DEFAULT TABLESPACE users QUOTA UNLIMITED \
+                 ON users"
+            )
+        })
+        .collect();
+    made.extend(setup.iter().cloned());
+    let drops: Vec<&str> = drops.iter().map(String::as_str).collect();
+    let made: Vec<&str> = made.iter().map(String::as_str).collect();
+    super::oracle::SystemScratch::new(&drops, &made)
+}
+
+/// D-174: two Oracle schemas (two users of one database) compare in the
+/// tab; the script, a function ended by its `/` line, opens in a query tab
+/// on the target and, once run there, brings the target to the source:
+/// Refresh finds what is left only in the target. Mutation: `Family::of`
+/// without Oracle (the tab says comparing Oracle schemas is not supported).
+#[gpui_kit::test]
+fn two_oracle_schemas_compare_and_the_script_applies(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_CMP_UI_A", "KERNO_TEST_CMP_UI_B");
+    let _schemas = oracle_schemas(
+        &[a, b],
+        &[
+            format!(
+                "CREATE TABLE {a}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY, PRICE \
+                 NUMBER(12,2), NOTE VARCHAR2(20 CHAR))"
+            ),
+            format!("CREATE TABLE {a}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            format!("CREATE VIEW {a}.CHEAP AS SELECT ID FROM {a}.ORDERS WHERE PRICE < 10"),
+            format!(
+                "CREATE FUNCTION {a}.TWICE (P IN NUMBER) RETURN NUMBER IS BEGIN RETURN P * 2; \
+                 END;"
+            ),
+            format!(
+                "CREATE TABLE {b}.ORDERS (ID NUMBER(10) CONSTRAINT ORDERS_PK PRIMARY KEY, PRICE \
+                 NUMBER(10,2))"
+            ),
+            format!("CREATE TABLE {b}.OLD (ID NUMBER(10) CONSTRAINT OLD_PK PRIMARY KEY)"),
+        ],
+    );
+    let app = connected_as(cx, oracle_system());
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    let states = |cx: &mut TestAppContext| -> Vec<(String, kerno_core::compare::State)> {
+        cx.update(|cx| {
+            tab.read(cx)
+                .items()
+                .iter()
+                .map(|item| (item.name.clone(), item.state))
+                .collect()
+        })
+    };
+    use kerno_core::compare::State::*;
+    assert_eq!(
+        states(cx),
+        [
+            ("LINES".to_string(), OnlyInSource),
+            ("OLD".to_string(), OnlyInTarget),
+            ("ORDERS".to_string(), Different),
+            ("CHEAP".to_string(), OnlyInSource),
+            ("TWICE".to_string(), OnlyInSource),
+        ]
+    );
+    let script = app.script_of(cx, &tab);
+    assert!(script.contains("END;\n/"), "{script}");
+    app.click(cx, "compare-open-script");
+    let (_, text) = app.active_query(cx);
+    assert_eq!(text, script);
+    app.press(cx, &["secondary-shift-enter"]);
+    if app.has(cx, "sql-confirm") {
+        app.click(cx, "sql-confirm");
+    }
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    let query = app.tab(cx);
+    let failures = cx.update(|cx| query.read(cx).failures());
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?} {failures:?}\n{script}",
+        app.outcomes(cx)
+    );
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    assert_eq!(
+        states(cx),
+        [
+            ("LINES".to_string(), Same),
+            ("OLD".to_string(), OnlyInTarget),
+            ("ORDERS".to_string(), Same),
+            ("CHEAP".to_string(), Same),
+            ("TWICE".to_string(), Same),
+        ]
+    );
+}

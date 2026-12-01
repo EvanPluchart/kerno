@@ -51,7 +51,7 @@ const ORACLE_ROWS: usize = 1_000;
 
 /// The most of one LOB the Oracle driver reads into a cell (its
 /// `CELL_LIMIT`): past it the value is cut.
-const ORACLE_CELL_LIMIT: u64 = 16 * 1024 * 1024;
+pub(crate) const ORACLE_CELL_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// A target type found for a source column.
 #[derive(Debug, Clone, PartialEq, Eq)]

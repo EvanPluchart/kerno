@@ -232,9 +232,27 @@ fn left_out(column: &ColumnInfo) -> Option<&'static str> {
             "a sql_variant: each value keeps its own type, which a script written as text \
              would change",
         )
+    } else if oracle_object(column) {
+        Some(
+            "an Oracle object or collection: Kerno reads it as its constructor's text, which \
+             it does not compare or write as a value",
+        )
     } else {
         None
     }
+}
+
+/// A column of an Oracle object type or collection (`SHOP.ADDRESS`,
+/// `SYS.XMLTYPE`): its type is named by its owner, in Oracle's upper case.
+// ponytail: read from the type's name (the core has no dialect here); a
+// PostgreSQL composite is named in lower case, a SQL Server alias in
+// brackets, so neither is taken for one.
+fn oracle_object(column: &ColumnInfo) -> bool {
+    let name = column.data_type.trim();
+    column.kind == TypeKind::Other
+        && name.contains('.')
+        && !name.starts_with('[')
+        && !name.chars().any(|c| c.is_lowercase())
 }
 
 /// A column both tables have.
@@ -491,10 +509,12 @@ pub fn settings(engine: Engine) -> &'static [&'static str] {
             "SET SESSION TRANSACTION READ ONLY",
             "SET time_zone = '+00:00'",
         ],
-        // SQL Server has no read-only session (D-154): the compare runs its
-        // own SELECTs only. Its driver reads values from their binary form,
-        // which no session setting changes (dates, times, floats).
-        Some(Family::SqlServer) | None => &[],
+        // SQL Server has no read-only session (D-154), nor Oracle before
+        // 23ai: the compare runs its own SELECTs only. Their drivers read
+        // values from their binary form, which no session setting changes
+        // (dates, times, floats; Oracle's zoned times are read with their
+        // zone by the dialect's own `select_column`).
+        Some(Family::SqlServer | Family::Oracle) | None => &[],
     }
 }
 
@@ -510,6 +530,12 @@ fn order_term(dialect: &dyn Dialect, col: &Col, info: &ColumnInfo) -> String {
     let sql_server = family == Some(Family::SqlServer);
     let term = match col.mode {
         Mode::Number | Mode::Boolean | Mode::Bytes => name.clone(),
+        // Oracle (D-174): a date or time in its own order, which its text
+        // (`YYYY-MM-DD HH:MI:SS.f`) follows from the year 1; text by the
+        // bytes of its UTF-8 (the database's character set; a national
+        // text converted to it first). NULL last, as the merge.
+        Mode::Temporal if family == Some(Family::Oracle) => name.clone(),
+        _ if family == Some(Family::Oracle) => format!("TO_CHAR({name}) COLLATE BINARY"),
         _ if mysql => format!("CAST(CONVERT({name} USING utf8mb4) AS BINARY)"),
         // SQL Server (D-172): the text its driver gives (style 121 for a
         // date or time) in UTF-8, as bytes; a binary order compares no
@@ -1043,6 +1069,9 @@ pub async fn run(
             exec::collect(session.clone(), *sql).await?;
         }
     }
+    for side in [0, 1] {
+        oracle_lobs_whole(&sessions[side], plan, side).await?;
+    }
     let mut reads = [0, 1].map(|side| {
         let session = sessions[side].clone();
         let sql = select_sql(plan, side, session.dialect());
@@ -1079,6 +1108,54 @@ pub async fn run(
     let mut outcome = merge.finish();
     reconcile(&sessions, plan, &mut outcome, cancel).await?;
     Ok(outcome)
+}
+
+/// Refuses, in words, an Oracle LOB column of side `side` holding a value
+/// longer than its driver reads (D-174): two values cut to the same start
+/// would compare equal. A CLOB's length is in characters, the driver's limit
+/// in bytes: four a character are assumed (a CLOB of 4 to 16 Mi plain
+/// characters is refused too).
+async fn oracle_lobs_whole(session: &Arc<dyn Session>, plan: &Plan, side: usize) -> Result<()> {
+    if session.engine() != Engine::Oracle {
+        return Ok(());
+    }
+    let limit = crate::transfer::ORACLE_CELL_LIMIT;
+    let dialect = session.dialect();
+    let table = if side == 0 {
+        &plan.source
+    } else {
+        &plan.target
+    };
+    for col in plan.cols() {
+        let info = if side == 0 { &col.source } else { &col.target };
+        let most = match info.data_type.trim().to_ascii_uppercase().as_str() {
+            "BLOB" => limit - 5,
+            "CLOB" | "NCLOB" => limit / 4,
+            _ => continue,
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM {} WHERE DBMS_LOB.GETLENGTH({}) > {most}",
+            dialect.table_name(table),
+            dialect.quote_ident(&col.name)
+        );
+        let read = exec::collect(session.clone(), sql).await?;
+        let count = read
+            .results
+            .last()
+            .and_then(|result| result.rows().first().cloned())
+            .and_then(|row| row.first().cloned().flatten())
+            .unwrap_or_default();
+        if count.trim() != "0" {
+            return Err(refused(format!(
+                "The column “{}” of the {} holds {count} value(s) longer than Kerno reads of one \
+                 (16 MiB, 4 Mi characters of a CLOB): two of them could look equal. Leave the \
+                 column out of the compare.",
+                col.name,
+                side_name(side)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Kept rows asked of the other side at a time, one `SELECT` each joined by
@@ -1501,8 +1578,11 @@ pub fn script(
         .iter()
         .any(|col| col.target.generation == Some(ColumnGeneration::IdentityAlways));
     let sql_server = Family::of(dialect.engine()) == Some(Family::SqlServer);
+    let oracle = Family::of(dialect.engine()) == Some(Family::Oracle);
     let identity_insert = sql_server && identity_key;
-    let overriding = !mysql && !sql_server && identity_key;
+    // Oracle has no `OVERRIDING SYSTEM VALUE` (D-174): such rows are not
+    // written, and the script says why.
+    let overriding = !mysql && !sql_server && !oracle && identity_key;
     let identity_insert_sql = |on: bool| {
         format!(
             "SET IDENTITY_INSERT {} {};",
@@ -1525,6 +1605,17 @@ pub fn script(
             .filter_map(|row| row.source)
             .collect();
         let (rows, cycle) = by_references(plan, outcome, 0, &rows, false);
+        let rows = if oracle && identity_key {
+            note(
+                &mut out,
+                "Not written: Oracle takes no value for an identity it always makes (GENERATED \
+                 ALWAYS), and these rows need theirs to match. Make the column GENERATED BY \
+                 DEFAULT, then compare again.",
+            );
+            Vec::new()
+        } else {
+            rows
+        };
         if cycle {
             note(
                 &mut out,
@@ -1696,11 +1787,21 @@ pub fn script(
         .collect();
     if !mysql && !inserts.is_empty() && !sequenced.is_empty() {
         let names: Vec<&str> = sequenced.iter().map(|col| col.name.as_str()).collect();
+        let how = if oracle {
+            format!(
+                "ALTER TABLE {} MODIFY ({} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT \
+                 VALUE))",
+                dialect.table_name(&plan.target),
+                dialect.quote_ident(&sequenced[0].name)
+            )
+        } else {
+            "setval()".to_string()
+        };
         note(
             &mut out,
             &format!(
                 "The new rows carry their own {}: the sequence behind it does not move. Set it \
-                 past the largest value before the application inserts rows, with setval().",
+                 past the largest value before the application inserts rows, with {how}.",
                 names.join(", ")
             ),
         );

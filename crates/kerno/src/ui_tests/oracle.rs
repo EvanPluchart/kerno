@@ -60,7 +60,7 @@ pub(super) fn as_system(sql: &str) -> Result<String, String> {
 pub(super) struct SystemScratch(Vec<String>);
 
 impl SystemScratch {
-    fn new(cleanup: &[&str], setup: &[&str]) -> Self {
+    pub(super) fn new(cleanup: &[&str], setup: &[&str]) -> Self {
         for sql in cleanup {
             let _ = as_system(sql);
         }
@@ -646,9 +646,10 @@ fn the_tree_shows_packages_marks_what_does_not_compile_and_speaks_oracle(cx: &mu
     assert!(paints(&app, cx, "CASCADE CONSTRAINTS"));
     assert!(paints(&app, cx, "keeps the table in the recycle bin"));
     app.press(cx, &["escape"]);
-    assert!(
-        app.why_not(cx, Action::CompareWith, &[db, "KERNO_TEST"])
-            .is_some_and(|why| why.contains("Oracle"))
+    // Compared with another Oracle schema since D-174.
+    assert_eq!(
+        app.why_not(cx, Action::CompareWith, &[db, "KERNO_TEST"]),
+        None
     );
 }
 
@@ -1079,24 +1080,24 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
         ["Copy tables to another connection…"],
         "no client tools yet (O5)"
     );
+    // The compares work here since D-174.
     for (action, path) in [
         (Action::GenerateTestData, &people[..]),
         (Action::ViewDiagram, &[db, "KERNO_TEST"][..]),
         (Action::ExportSchema, &[db, "KERNO_TEST"][..]),
         (Action::ImportCsv, &people[..]),
-    ] {
-        assert_eq!(app.why_not(cx, action, path), None, "{action:?}");
-    }
-    for (action, path) in [
         (Action::CompareData, &people[..]),
         (Action::CompareWith, &[db, "KERNO_TEST"][..]),
     ] {
-        let why = app.why_not(cx, action, path);
-        assert!(
-            why.is_some_and(|why| why.contains("Oracle")),
-            "{action:?}: {why:?}"
-        );
+        assert_eq!(app.why_not(cx, action, path), None, "{action:?}");
     }
+    let row = app.tree_row(cx, &[db, "KERNO_TEST"]);
+    let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    assert_eq!(
+        tools,
+        ["Copy tables to another connection…, Compare schemas…"],
+        "no client tools yet (O5)"
+    );
 }
 
 /// `user` on the test server, with `role` (none, SYSDBA), in the local
