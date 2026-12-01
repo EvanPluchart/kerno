@@ -8587,7 +8587,10 @@ never waits. Every fact was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-red
 - **What a confirmation runs could be cut out of sight.** `sql_confirm`'s preview was 240 px high with its overflow
   hidden: a 40-command transaction showed its first dozen lines, `EXEC` 544 px below sight. The preview scrolls
   (`overflow_y_scroll`), for every engine. Test `a_long_confirmation_scrolls_to_its_last_line` (mutation:
-  `overflow_hidden` as it was: the scroll moved nothing). No scrollbar is drawn: see the open questions.
+  `overflow_hidden` as it was: the scroll moved nothing). No scrollbar is drawn: see the open questions. Headless
+  captures, light and dark, looked at: `docs/screenshots/final/d179-confirm-long-top-*` and `-end-*` (`EXEC` in
+  sight after the scroll), `d179-redis-escaped-fields-*` (a hash whose fields hold a zero-width space, a
+  right-to-left override, a decomposed accent, and a value with a line feed, each escaped on its row).
 - **A password reached the history four more ways.** A line pasted with a no-break space or typed with a vertical
   tab (`AUTH<nbsp>kerno<nbsp>pw`) is one word to the console's split (and no command to the server, asked past
   Kerno: "unknown command"): refused and kept as typed, in the history and the tab's stored text. Then the
