@@ -6,6 +6,7 @@
 //! `SKIPPED` line. Scratch keys are named `kerno_test:*`, in database 3, and
 //! removed by the test that made them, also when it fails.
 
+use kerno_core::TxState;
 use kerno_core::config::{TlsConfig, TlsMode};
 use kerno_core::keyvalue::{CommandClass, KeyKind, RespValue, cli_split};
 use kerno_core::testing::{
@@ -15,13 +16,18 @@ use kerno_core::testing::{
 use super::tool_wizards::paints;
 use super::*;
 use crate::navigator::view::Navigator;
+use crate::redis::READ_ONLY;
 use crate::redis::key_tab::{Body, KeyTab, Move, State};
 use crate::redis::tree::{KeyFilter, RedisTree};
 
-/// The Redis connection of `target` as `user`, on database 0.
+/// The Redis connection of `target` as `user`, on database 0, read-only:
+/// the tests of R2 and R3 ran on sessions forced read-only and keep their
+/// promise so (D-173 lifted the forced flag); [`writable`] makes one that
+/// writes.
 fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
     ConnectionConfig {
         name: target.name.into(),
+        read_only: true,
         host: "127.0.0.1".into(),
         port: target.params.port,
         user: user.into(),
@@ -61,6 +67,14 @@ fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: 
         with_tree(app, cx, |tree| !tree.databases().is_empty())
     });
     app
+}
+
+/// `config` with Read-only off.
+fn writable(config: ConnectionConfig) -> ConnectionConfig {
+    ConnectionConfig {
+        read_only: false,
+        ..config
+    }
 }
 
 fn id_of(app: &Fixture, cx: &mut TestAppContext) -> String {
@@ -257,7 +271,7 @@ fn a_redis_connection_opens_on_its_databases(cx: &mut TestAppContext) {
                 "Redis 8.12.0"
             };
             let status = app.status_bar(cx);
-            for said in ["db0", server, "read-only preview"] {
+            for said in ["db0", server, "read-only"] {
                 assert!(status.contains(&said.to_string()), "{name}: {status:?}");
             }
             drop(tab);
@@ -826,11 +840,15 @@ fn a_key_is_copied_as_text_json_and_commands(cx: &mut TestAppContext) {
 /// Refused").
 #[gpui_kit::test]
 fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
-    let _servers = shared();
+    // Alone: the recorder is the process's, and other tests write.
+    let _servers = alone();
     use crate::redis::record::{self, Sent};
     for target in testing::redis_targets() {
         let name = target.name;
-        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        let before = record::all().len();
+        // A read-write connection (D-173): browsing still sends only reads.
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
         wait_scan(&app, cx, 0, name);
         on_navigator(&app, cx, |navigator, id, _, cx| {
             navigator.redis_load_more(id, 0, cx)
@@ -854,6 +872,8 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
             b"kerno:hll:visitors",
             b"kerno:json:user",
             b"kerno:vset:items",
+            b"kerno:bloom:seen",
+            b"kerno:ts:temperature",
         ] {
             let tab = open_key(&app, cx, 0, key);
             for to in [Move::Next, Move::Last, Move::Previous, Move::First] {
@@ -886,7 +906,7 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
             .join()
             .unwrap()
         };
-        let sent = record::all();
+        let sent = record::all().split_off(before);
         assert!(sent.len() > 50, "{name}: {} sent", sent.len());
         // Kerno's list of known writers never blocks a view (D-169): each
         // command the views send is still sent, and none is on the list.
@@ -922,14 +942,22 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                             .zip(&line)
                             .all(|(a, w)| a.eq_ignore_ascii_case(w))
                 }
-                Sent::Admin(..) | Sent::Confirmed(..) => false,
+                Sent::Admin(..) | Sent::Confirmed(..) | Sent::Written(..) => false,
             });
             assert!(reached, "{name}: no {view:?} was sent");
         }
         for sent in sent {
             match sent {
-                Sent::Command(to, _) | Sent::Confirmed(to, _) | Sent::Admin(to, _)
+                Sent::Command(to, _)
+                | Sent::Confirmed(to, _)
+                | Sent::Written(to, _)
+                | Sent::Admin(to, _)
                     if to != server => {}
+                // Browsing never writes.
+                Sent::Written(_, args) => panic!(
+                    "{name}: {} was written",
+                    kerno_core::keyvalue::cli_line(&args)
+                ),
                 Sent::Command(_, args) => {
                     let class = table.classify(&args, true);
                     assert!(
@@ -1136,8 +1164,10 @@ fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
         app.type_text(cx, &url);
         app.click(cx, "conn-url-apply");
         assert!(app.has(cx, "conn-redis-read-only"), "{name}");
+        // R4's sentence alone: the preview's "nothing writes" is gone (D-173).
         assert!(
-            paints(&app, cx, "nothing in this version of Kerno writes"),
+            paints(&app, cx, "connect as a user without write permission")
+                && !paints(&app, cx, "nothing in this version of Kerno writes"),
             "{name}"
         );
         app.click_label(cx, "SSL / TLS");
@@ -1356,9 +1386,7 @@ fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-use crate::redis::console::{
-    ConsoleTab, CopyAs, NO_KEYS_ON_PRODUCTION, NOT_OPEN, Outcome, READS_ONLY,
-};
+use crate::redis::console::{ConsoleTab, CopyAs, NO_KEYS_ON_PRODUCTION, NOT_OPEN, Outcome};
 
 /// A console on database `db` of the first connection.
 fn open_console(app: &Fixture, cx: &mut TestAppContext, db: u32) -> Entity<ConsoleTab> {
@@ -1413,7 +1441,7 @@ fn tree_of(cx: &mut TestAppContext, tab: &Entity<ConsoleTab>, index: usize) -> V
 fn sent_with(server: &str, needle: &[u8]) -> bool {
     use crate::redis::record::{self, Sent};
     record::all().iter().any(|sent| match sent {
-        Sent::Command(to, args) | Sent::Confirmed(to, args) => {
+        Sent::Command(to, args) | Sent::Confirmed(to, args) | Sent::Written(to, args) => {
             to == server
                 && args
                     .iter()
@@ -1485,7 +1513,7 @@ fn a_console_opens_from_each_entry_point(cx: &mut TestAppContext) {
             "kerno-redis" => "Valkey 9.2.1",
             _ => "Redis 8.12.0",
         };
-        for said in ["db0", server, "read-only preview"] {
+        for said in ["db0", server, "read-only"] {
             assert!(status.contains(&said.to_string()), "{name}: {status:?}");
         }
         // Each runs on the database it names.
@@ -1654,7 +1682,7 @@ fn a_write_is_refused_in_words_and_never_sent(cx: &mut TestAppContext) {
                     why.starts_with("Not sent: SET can change keys"),
                     "{name}: {why}"
                 );
-                assert!(why.ends_with(READS_ONLY), "{name}: {why}");
+                assert!(why.ends_with(READ_ONLY), "{name}: {why}");
             }
             other => panic!("{name}: {other:?}"),
         }
@@ -1696,8 +1724,8 @@ fn a_write_is_refused_in_words_and_never_sent(cx: &mut TestAppContext) {
             Outcome::Refused(why) => why.clone(),
             other => panic!("{other:?}"),
         };
-        assert!(!said(1).ends_with(READS_ONLY), "{name}: {}", said(1));
-        assert!(said(refused.len()).ends_with(READS_ONLY), "{name}");
+        assert!(!said(1).ends_with(READ_ONLY), "{name}: {}", said(1));
+        assert!(said(refused.len()).ends_with(READ_ONLY), "{name}");
         // The password of the AUTH line is not shown.
         assert!(
             done[1].0.contains("***") && !done[1].0.contains("kerno_test_pw"),
@@ -2220,5 +2248,322 @@ fn the_keyboard_runs_a_line_the_selection_and_all(cx: &mut TestAppContext) {
         app.press(cx, &["secondary-shift-enter"]);
         wait_run(&app, cx, &tab, name);
         assert_eq!(lines(cx).len(), 5, "{name}: all");
+    }
+}
+
+// Writes (K90 part R4, D-173) ----------------------------------------------------------
+
+/// Every write `Written` to `server` whose arguments hold `needle`.
+fn written_with(server: &str, needle: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    use crate::redis::record::{self, Sent};
+    record::all()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Written(to, args)
+                if to == server
+                    && args
+                        .iter()
+                        .any(|arg| arg.windows(needle.len()).any(|w| w == needle)) =>
+            {
+                Some(args)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `key` of the scratch database exists, asked past the app.
+fn exists(target: &RedisTarget, key: &[u8]) -> bool {
+    on_redis(target, REDIS_SCRATCH_DB, vec![vec![b"EXISTS", key]]) == [RespValue::Int(1)]
+}
+
+/// The plan's R4: on a read-write connection a line that writes asks
+/// first, with the line as it will be sent (read back as the same bytes),
+/// what the server says the command does, and nothing is sent before the
+/// yes; a no sends nothing; `RENAME` over a key that exists says it
+/// replaces it; production asks twice, nothing sent after the first click;
+/// `kerno_readonly` gets the server's `NOPERM` in plain words. Seen
+/// failing: the door's read-write gate letting a `Write` run (the `SET`
+/// sent with no dialog), and `ask`'s yes made before the dialog (the key
+/// there after the first production click).
+#[gpui_kit::test]
+fn a_console_write_asks_then_sends_what_it_showed(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let (a, b, binary): (&'static [u8], &'static [u8], &'static [u8]) = (
+            b"kerno_test:console:write:a",
+            b"kerno_test:console:write:b",
+            b"kerno_test:console:write:\xff bin",
+        );
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![a, b, binary],
+        };
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:a hello"]);
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked");
+        assert!(
+            paints(&app, cx, "SET kerno_test:console:write:a hello"),
+            "{name}: the line shown"
+        );
+        assert!(!exists(&target, a), "{name}: nothing before the yes");
+        assert!(written_with(server, a).is_empty(), "{name}");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab)[0].1,
+            Outcome::Reply(RespValue::Okay),
+            "{name}"
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(got, [RespValue::Bulk(b"hello".to_vec())], "{name}");
+        assert_eq!(
+            written_with(server, a),
+            [cli_split("SET kerno_test:console:write:a hello").unwrap()],
+            "{name}: sent as shown"
+        );
+        // A binary key and value: shown quoted, sent as their bytes.
+        let line = "SET \"kerno_test:console:write:\\xff bin\" \"\\x00\\xfe\"";
+        start_lines(&app, cx, &tab, &[line]);
+        assert!(paints(&app, cx, line), "{name}: {line}");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", binary]]);
+        assert_eq!(got, [RespValue::Bulk(b"\x00\xfe".to_vec())], "{name}");
+        // A no: nothing sent, the run ends.
+        start_lines(&app, cx, &tab, &["DEL kerno_test:console:write:a", "PING"]);
+        app.click(cx, "sql-cancel");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Declined,
+            "{name}"
+        );
+        assert!(exists(&target, a), "{name}: declined, still there");
+        // RENAME over a key that exists says so.
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"SET", b, b"taken"]]);
+        start_lines(
+            &app,
+            cx,
+            &tab,
+            &["RENAME kerno_test:console:write:a kerno_test:console:write:b"],
+        );
+        app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+        assert!(
+            paints(&app, cx, "RENAME replaces it"),
+            "{name}: the taken name said"
+        );
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", b]]);
+        assert_eq!(got, [RespValue::Bulk(b"hello".to_vec())], "{name}");
+
+        // Production: its run's ask, then the write asked twice, nothing
+        // sent before the last click.
+        let production = ConnectionConfig {
+            environment: kerno_core::environment::PRODUCTION.into(),
+            ..writable(redis_config(&target, "kerno"))
+        };
+        let app = connected_redis(cx, production, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(
+            &app,
+            cx,
+            &tab,
+            &["SET kerno_test:console:write:a production"],
+        );
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-production"), "{name}: production said");
+        app.click(cx, "sql-confirm");
+        assert!(app.has(cx, "sql-confirm"), "{name}: asked a second time");
+        assert!(!exists(&target, a), "{name}: nothing after the first click");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(got, [RespValue::Bulk(b"production".to_vec())], "{name}");
+
+        // A user the server allows no write: its NOPERM, in plain words.
+        let config = writable(redis_config(&target, REDIS_READONLY_USER));
+        let app = connected_redis(cx, config, REDIS_READONLY_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["SET kerno_test:console:write:a nope"]);
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        match &outcomes(cx, &tab)[0].1 {
+            Outcome::Failed { message, reading } => {
+                assert!(
+                    message.contains("NOPERM") || message.contains("permission"),
+                    "{name}: {message}"
+                );
+                let reading = reading.clone().unwrap_or_default();
+                assert!(reading.contains("permission"), "{name}: {reading}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", a]]);
+        assert_eq!(
+            got,
+            [RespValue::Bulk(b"production".to_vec())],
+            "{name}: refused by the server"
+        );
+    }
+}
+
+/// The plan's R4: `MULTI` opens a transaction kept in the console (the
+/// status bar says so), each line after it is queued and nothing is sent;
+/// `EXEC` asks once with `MULTI`, the queued commands and `EXEC`, then
+/// runs them in one round trip; `DISCARD` drops them; a key `WATCH`ed and
+/// changed by another client makes `EXEC` run nothing; closing the tab with
+/// an open transaction asks and discards. Seen failing: a queued line sent
+/// at once (the key there before `EXEC`).
+#[gpui_kit::test]
+fn multi_and_exec_run_in_the_console(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        let (key, watched): (&'static [u8], &'static [u8]) =
+            (b"kerno_test:console:multi", b"kerno_test:console:watched");
+        let _scratch = Scratch {
+            target: &target,
+            names: vec![key, watched],
+        };
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &[
+                "MULTI",
+                "SET kerno_test:console:multi 1",
+                "INCR kerno_test:console:multi",
+                "GET kerno_test:console:multi",
+            ],
+        );
+        assert!(
+            outcomes(cx, &tab)
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, Outcome::Queued(_))),
+            "{name}: {:?}",
+            outcomes(cx, &tab)
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), Some(3), "{name}");
+        assert!(!exists(&target, key), "{name}: nothing sent yet");
+        assert!(written_with(server, key).is_empty(), "{name}");
+        let status = cx.update(|cx| tab.read(cx).status(cx).transaction);
+        assert_eq!(status, TxState::Open, "{name}");
+        start_lines(&app, cx, &tab, &["EXEC"]);
+        for line in [
+            "MULTI",
+            "SET kerno_test:console:multi 1",
+            "INCR kerno_test:console:multi",
+            "EXEC",
+        ] {
+            assert!(paints(&app, cx, line), "{name}: {line} shown");
+        }
+        assert!(!exists(&target, key), "{name}: nothing before the yes");
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        let exec = outcomes(cx, &tab).last().unwrap().1.clone();
+        assert_eq!(
+            exec,
+            Outcome::Reply(RespValue::Array(vec![
+                RespValue::Okay,
+                RespValue::Int(2),
+                RespValue::Bulk(b"2".to_vec()),
+            ])),
+            "{name}"
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), None, "{name}");
+        // DISCARD: nothing sent.
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &["MULTI", "DEL kerno_test:console:multi", "DISCARD"],
+        );
+        assert_eq!(cx.update(|cx| tab.read(cx).queued()), None, "{name}");
+        assert!(exists(&target, key), "{name}: discarded, not deleted");
+        // WATCH, a change by another client: EXEC runs nothing (nil).
+        run_lines(
+            &app,
+            cx,
+            &tab,
+            &[
+                "WATCH kerno_test:console:watched",
+                "MULTI",
+                "SET kerno_test:console:multi 99",
+            ],
+        );
+        on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"SET", watched, b"x"]]);
+        start_lines(&app, cx, &tab, &["EXEC"]);
+        app.click(cx, "sql-confirm");
+        wait_run(&app, cx, &tab, name);
+        assert_eq!(
+            outcomes(cx, &tab).last().unwrap().1,
+            Outcome::Reply(RespValue::Nil),
+            "{name}"
+        );
+        let got = on_redis(&target, REDIS_SCRATCH_DB, vec![vec![b"GET", key]]);
+        assert_eq!(got, [RespValue::Bulk(b"2".to_vec())], "{name}: not run");
+        // EXEC without MULTI: refused here, nothing sent.
+        run_lines(&app, cx, &tab, &["EXEC"]);
+        assert!(
+            matches!(&outcomes(cx, &tab).last().unwrap().1, Outcome::Refused(why) if why.contains("without MULTI")),
+            "{name}"
+        );
+        // Closing the tab with an open transaction asks, then discards.
+        run_lines(&app, cx, &tab, &["MULTI", "DEL kerno_test:console:multi"]);
+        app.press(cx, &["secondary-w"]);
+        assert!(app.shows_label(cx, "Discard and close"), "{name}");
+        app.click(cx, "ok");
+        assert_eq!(
+            cx.update(|cx| app.workspace.read(cx).redis_console_tabs().len()),
+            0,
+            "{name}"
+        );
+        assert!(exists(&target, key), "{name}: the queued DEL never sent");
+    }
+}
+
+/// The plan's R4 (moved from R3): `BLPOP` pops, so it asks on a read-write
+/// connection; once sent, Stop releases it (`CLIENT UNBLOCK`) and the
+/// console is usable after. Seen failing: the console's Stop asking
+/// nothing of the server (the pop never ended).
+#[gpui_kit::test]
+fn a_blocking_pop_is_stopped(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let config = writable(redis_config(&target, "kerno"));
+        let app = connected_redis(cx, config, testing::DB_PASSWORD);
+        let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+        start_lines(&app, cx, &tab, &["BLPOP kerno_test:console:never 0"]);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, "the pop blocks", |_, cx| {
+            cx.update(|cx| tab.read(cx).command_in_flight())
+        });
+        app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.stop(cx)));
+        wait_run(&app, cx, &tab, name);
+        app.wait_until(cx, "the Stop's answer", |_, cx| {
+            cx.update(|cx| tab.read(cx).blocks[0].stop.is_some())
+        });
+        let stop = cx.update(|cx| tab.read(cx).blocks[0].stop_text().unwrap());
+        assert!(
+            stop.contains("released before it returned anything"),
+            "{name}: {stop}"
+        );
+        run_lines(&app, cx, &tab, &["PING"]);
+        assert_eq!(
+            outcomes(cx, &tab)[1].1,
+            Outcome::Reply(RespValue::Simple("PONG".into())),
+            "{name}"
+        );
     }
 }

@@ -20,7 +20,7 @@ use kerno_core::describe;
 use kerno_core::keyvalue::{AdminRead, KeyKind, KeyName, cli_quote};
 
 use super::tree::{self, KeyFilter, Row, kind_word, thousands, ttl_text};
-use super::{BROWSE_ONLY, PAGE, Reader};
+use super::{PAGE, Reader};
 use crate::bridge;
 use crate::navigator::model::{self, RowId};
 use crate::navigator::view::{Navigator, NavigatorEvent, line_text};
@@ -281,10 +281,14 @@ impl Navigator {
             (Action::OpenData | Action::OpenStructure, Some(Row::Key { db, name })) => {
                 self.redis_open_key(&connection, db, name, cx)
             }
-            // Nothing else applies to keys, and nothing here writes.
-            (_, Some(Row::Key { .. })) => {
-                window.push_notification(Notification::warning(SharedString::from(BROWSE_ONLY)), cx)
-            }
+            // Nothing else applies to keys.
+            (_, Some(Row::Key { .. })) => window.push_notification(
+                Notification::warning(
+                    "This does not apply to a Redis key: open the key (Enter) to see what can be \
+                     done with it.",
+                ),
+                cx,
+            ),
             _ => {}
         }
         true

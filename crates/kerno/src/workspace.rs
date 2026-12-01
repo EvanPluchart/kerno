@@ -429,8 +429,14 @@ impl OpenTab {
             | OpenTab::Extensions(_)
             | OpenTab::Compare(_)
             | OpenTab::DataCompare(_)
-            | OpenTab::RedisKey(_)
-            | OpenTab::RedisConsole(_) => Vec::new(),
+            | OpenTab::RedisKey(_) => Vec::new(),
+            // An open MULTI, kept in the tab and never sent (D-173).
+            OpenTab::RedisConsole(tab) => tab
+                .read(cx)
+                .queued()
+                .map(Loss::Queued)
+                .into_iter()
+                .collect(),
             OpenTab::TableEditor(tab) => {
                 if tab.read(cx).dirty(cx) {
                     vec![Loss::Form]
@@ -6210,8 +6216,7 @@ impl Workspace {
             .unwrap_or((None, "login"));
         let mut items = vec![(StatusItem::Connection, connection, None)];
         items.extend(database.map(|database| (StatusItem::Database, database, None)));
-        // A Redis tab names its server, from HELLO (`Valkey 9.2.1`), and says
-        // the preview only reads (D-164).
+        // A Redis tab names its server, from HELLO (`Valkey 9.2.1`) (D-164).
         let redis = (self.active_open())
             .and_then(|tab| tab.connection(cx))
             .filter(|id| !self.is_sql_connection(id, cx));
@@ -6224,7 +6229,6 @@ impl Workspace {
             items.push((
                 StatusItem::ReadOnly,
                 match rights {
-                    _ if redis.is_some() => "read-only preview".into(),
                     Some(LoginRights::Writes(_)) => format!("read-only, but the {who} can write"),
                     Some(LoginRights::Unknown) => {
                         format!("read-only, the {who}'s rights not checked here")

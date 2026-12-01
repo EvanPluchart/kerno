@@ -72,7 +72,7 @@ fn the_safety_rules_hold_on_both_tables() {
         // Readonly, but its key spec writes (the cached count).
         (&["PFCOUNT", "k"], Refused, Write),
         // Its only effect is the access time NO-TOUCH does not keep.
-        (&["TOUCH", "k"], Refused, Read),
+        (&["TOUCH", "k"], Refused, Write),
         (&["SET", "k", "v"], Refused, Write),
         (&["GETEX", "k"], Refused, Write),
         (&["BITFIELD", "k", "GET", "u8", "0"], Refused, Write),
@@ -86,7 +86,8 @@ fn the_safety_rules_hold_on_both_tables() {
         (&["FCALL_RO", "f", "0"], Asks, Read),
         (&["MULTI"], Refused, Write),
         (&["EXEC"], Refused, Write),
-        (&["WATCH", "k"], Refused, Write),
+        (&["WATCH", "k"], Refused, Local),
+        (&["UNWATCH"], Refused, Local),
         (&["FLUSHDB"], Refused, Asks),
         (&["FLUSHALL"], Refused, Asks),
         (&["CONFIG", "SET", "maxmemory", "1"], Refused, Asks),
@@ -98,7 +99,7 @@ fn the_safety_rules_hold_on_both_tables() {
         (&["DEL", "a"], Refused, Write),
         (&["DEL", "a", "b"], Refused, Asks),
         (&["UNLINK", "a", "b", "c"], Refused, Asks),
-        (&["PUBLISH", "c", "m"], Refused, Write),
+        (&["PUBLISH", "c", "m"], Refused, Asks),
         // Connection-local, before the dangerous rule (INFO is @dangerous).
         (&["INFO"], Local, Local),
         (&["INFO", "keyspace"], Local, Local),

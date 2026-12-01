@@ -28,7 +28,7 @@ use kerno_core::keyvalue::{KeyKind, KeyName, RespValue, cli_line};
 use kerno_core::{Column, Error, TxState, TypeKind, describe};
 
 use super::tree::{kind_word, thousands, ttl_text};
-use super::{BROWSE_ONLY, PAGE, Reader};
+use super::{PAGE, Reader};
 use crate::connections::manager::{Connections, Status};
 use crate::query::tab::TabStatus;
 use crate::query::viewer::{self, View};
@@ -44,10 +44,15 @@ const DOCUMENT_LIMIT: i64 = 1024 * 1024;
 pub const GONE: &str = "This key no longer exists: it expired or was deleted after the tree read \
                         it. Refresh the tree to see the keys as they are now.";
 
+/// What the tab says of changing the key, until its own edits.
+pub const EDIT_IN_CONSOLE: &str = "To change this key, use the console (its database's menu ▸ New \
+                                   console): each write is shown and asked first.";
+
 /// What a HyperLogLog says of its count.
 pub const HLL_NOT_COUNTED: &str = "A HyperLogLog (a string to the server). Its count is not \
                                    read: PFCOUNT stores the count it computes in the key, so it \
-                                   writes, and this preview only reads.";
+                                   writes, and Kerno's views only read (run it in the console, \
+                                   which asks first).";
 
 /// The key's facts, read when the tab opens and at each refresh.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,11 +217,12 @@ impl KeyTab {
             .unwrap_or_default()
     }
 
-    /// What the status bar says: the database, and that it only reads.
+    /// What the status bar says: the database, and whether the connection
+    /// is read-only.
     pub fn status(&self, cx: &App) -> TabStatus {
         TabStatus {
             connection: Some(self.connection_name(cx)).filter(|name| !name.is_empty()),
-            read_only: true,
+            read_only: super::connection_read_only(&self.connections, &self.target.connection, cx),
             database: Some(format!("db{}", self.db)),
             transaction: TxState::Idle,
             running: self.state == State::Loading,
@@ -1370,7 +1376,7 @@ impl Render for KeyTab {
                         })),
                 )
             })
-            .child(div().text_xs().text_color(muted).child(BROWSE_ONLY))
+            .child(div().text_xs().text_color(muted).child(EDIT_IN_CONSOLE))
     }
 }
 

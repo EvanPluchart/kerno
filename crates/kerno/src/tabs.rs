@@ -914,6 +914,9 @@ pub enum Loss {
     Unsaved,
     /// A table form with changes not applied.
     Form,
+    /// A Redis console's open transaction (`MULTI`): its queued commands,
+    /// none sent, are discarded (D-173). Always asked about.
+    Queued(usize),
 }
 
 impl Loss {
@@ -933,6 +936,10 @@ impl Loss {
             ),
             Loss::Unsaved => "the changes not saved to its file are lost".to_string(),
             Loss::Form => "the changes not applied to the table are lost".to_string(),
+            Loss::Queued(count) => format!(
+                "its transaction (MULTI) is discarded: {count} queued command{} never sent",
+                if *count == 1 { "" } else { "s" }
+            ),
         }
     }
 }
@@ -981,7 +988,7 @@ fn question(
         .iter()
         .filter(|(_, loss)| {
             loss.is_transaction()
-                || matches!(loss, Loss::Pending(_))
+                || matches!(loss, Loss::Pending(_) | Loss::Queued(_))
                 || (forms && *loss == Loss::Form)
         })
         .collect();
@@ -1028,7 +1035,7 @@ pub fn close_question(
 ) -> Option<(String, String, &'static str)> {
     let asked: Vec<&(String, Loss)> = losses
         .iter()
-        .filter(|(_, loss)| confirm || loss.is_transaction())
+        .filter(|(_, loss)| confirm || loss.is_transaction() || matches!(loss, Loss::Queued(_)))
         .collect();
     let rolls_back = asked.iter().any(|(_, loss)| loss.is_transaction());
     let title = match asked.as_slice() {
@@ -1040,6 +1047,7 @@ pub fn close_question(
         ),
         [(_, Loss::Unsaved)] => "Close without saving?".to_string(),
         [(_, Loss::Form)] => "Close without applying?".to_string(),
+        [(_, Loss::Queued(_))] => "Close and discard the transaction?".to_string(),
         _ => "Close and lose what these tabs hold?".to_string(),
     };
     let lines: Vec<String> = asked

@@ -134,8 +134,9 @@ impl RedisSession {
 }
 
 /// Whether `args` may be sent on a connection that is `read_only` or not:
-/// a refusal in words (`ReadOnly` when only read-only refuses it), a
-/// dangerous command only once `confirmed`.
+/// a refusal in words (`ReadOnly` when only read-only refuses it), a write
+/// or a dangerous command only once `confirmed` (D-173: the app's second
+/// lock behind its own door).
 pub(crate) fn gate(
     table: &CommandTable,
     args: &[Vec<u8>],
@@ -143,8 +144,14 @@ pub(crate) fn gate(
     confirmed: bool,
 ) -> Result<()> {
     match table.classify(args, read_only) {
-        CommandClass::Read | CommandClass::ConnectionLocal | CommandClass::Write => Ok(()),
-        CommandClass::Dangerous(_) if confirmed => Ok(()),
+        CommandClass::Read | CommandClass::ConnectionLocal => Ok(()),
+        CommandClass::Write | CommandClass::Dangerous(_) if confirmed => Ok(()),
+        CommandClass::Write => Err(Error::Asks(format!(
+            "{} writes: it is sent only once the user said yes",
+            args.first()
+                .map(|name| name.escape_ascii().to_string().to_ascii_uppercase())
+                .unwrap_or_default()
+        ))),
         CommandClass::Dangerous(why) => Err(Error::Asks(why)),
         CommandClass::Refused(why) => Err(
             match read_only && !matches!(table.classify(args, false), CommandClass::Refused(_)) {

@@ -417,8 +417,21 @@ async fn a_dangerous_command_runs_only_once_the_user_said_yes() {
         let _scratch = Scratch::new(&target, &[&a, &b]);
         let session = connect(&target.params).await;
         let kv = kv(&session);
+        // A plain write asks too (D-173): nothing sent without the yes.
+        let set_a = vec![b"SET".to_vec(), a.clone(), b"1".to_vec()];
+        let asked = kv.run(3, &set_a, false).await.unwrap_err();
+        assert!(
+            matches!(&asked, Error::Asks(why) if why.contains("SET writes")),
+            "{asked}"
+        );
+        assert!(!exists(target.params.port, &a), "{}", target.name);
+        let asked = kv
+            .run_many(3, std::slice::from_ref(&set_a), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(&asked, Error::Asks(_)), "{asked}");
         for key in [&a, &b] {
-            kv.run(3, &[b"SET".to_vec(), key.clone(), b"1".to_vec()], false)
+            kv.run(3, &[b"SET".to_vec(), key.clone(), b"1".to_vec()], true)
                 .await
                 .unwrap();
         }
@@ -469,24 +482,24 @@ async fn keys_are_bytes_both_ways_and_a_scan_gives_type_and_ttl() {
         let session = connect(&target.params).await;
         let kv = kv(&session);
         let value = b"\x00binary\xff".to_vec();
-        kv.run(3, &[b"SET".to_vec(), odd.clone(), value.clone()], false)
+        kv.run(3, &[b"SET".to_vec(), odd.clone(), value.clone()], true)
             .await
             .unwrap();
         kv.run(
             3,
             &[b"HSET".to_vec(), hash.clone(), b"f".to_vec(), b"v".to_vec()],
-            false,
+            true,
         )
         .await
         .unwrap();
         kv.run(
             3,
             &[b"PEXPIRE".to_vec(), hash.clone(), b"600000".to_vec()],
-            false,
+            true,
         )
         .await
         .unwrap();
-        kv.run(3, &[b"SET".to_vec(), star.clone(), b"1".to_vec()], false)
+        kv.run(3, &[b"SET".to_vec(), star.clone(), b"1".to_vec()], true)
             .await
             .unwrap();
         let got = kv
@@ -649,7 +662,8 @@ async fn a_blocked_command_is_released_at_once_and_its_console_goes_on() {
                 let console = console.clone();
                 let command = command.clone();
                 tokio::spawn(async move {
-                    let reply = console.run(&command, false).await;
+                    // `BLPOP` pops: a write, sent with the yes (D-173).
+                    let reply = console.run(&command, true).await;
                     (reply, Instant::now())
                 })
             };
@@ -696,7 +710,7 @@ async fn one_stop_at_the_start_still_releases_the_command() {
             let running = {
                 let console = console.clone();
                 let command = vec![b"BLPOP".to_vec(), key.clone(), b"0".to_vec()];
-                tokio::spawn(async move { console.run(&command, false).await })
+                tokio::spawn(async move { console.run(&command, true).await })
             };
             while !console.is_running() {
                 tokio::task::yield_now().await;
@@ -804,7 +818,7 @@ async fn a_reply_after_two_seconds_is_delivered_and_nothing_is_lost() {
             let key = key.clone();
             tokio::spawn(async move {
                 console
-                    .run(&[b"BLPOP".to_vec(), key, b"10".to_vec()], false)
+                    .run(&[b"BLPOP".to_vec(), key, b"10".to_vec()], true)
                     .await
             })
         };

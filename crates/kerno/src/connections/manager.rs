@@ -1138,12 +1138,10 @@ impl Connections {
             let outcome: Attempt = match driver {
                 Err(error) => Err(error),
                 Ok(driver) => {
-                    let (mut config, secrets) = (config.clone(), secrets.clone());
-                    // Redis's preview only reads (D-164): every session of
-                    // the connection is read-only whatever its switch says,
-                    // so the server's command table refuses any write and
-                    // reading a key leaves its last-access time alone.
-                    config.read_only |= !config.engine.is_sql();
+                    // A Redis session is read-only as its connection's
+                    // switch says, as a SQL one (D-173: R4 lifted D-164's
+                    // forced read-only, behind the door's asks).
+                    let (config, secrets) = (config.clone(), secrets.clone());
                     let opening = cx.update(|cx| {
                         bridge::spawn(cx, async move {
                             let opening = async move {
