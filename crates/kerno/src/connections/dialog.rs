@@ -160,13 +160,17 @@ const ORACLE_PASSWORD_HINT: &str = "An Oracle user and its password. A tnsnames.
                                     the fields from the menu beside Host; a wallet folder goes \
                                     on the TLS tab.";
 
-/// What Oracle's TLS tab says of its files and of Stop (D-155, D-163).
-const ORACLE_TLS_FILES: &str = "A CA file (PEM) is added to the public authorities: it does not \
-                                replace them. A client certificate and its key (PEM, the key \
-                                unencrypted PKCS #8) go together; an encrypted or RSA key is \
-                                refused. TCPS through an SSH tunnel is not available. Over TCPS, \
-                                Stop needs the ALTER SYSTEM privilege: without it only \
-                                disconnecting stops a statement.";
+/// What Oracle's TLS tab says of its files and of Stop (D-155, D-163,
+/// D-178).
+const ORACLE_TLS_FILES: &str = "One of three: a CA file (PEM), added to the public authorities \
+                                (it does not replace them); a client certificate and its key \
+                                (PEM, the key unencrypted PKCS #8); or a wallet folder that \
+                                holds ewallet.pem (its key may be encrypted: give the wallet \
+                                password). Where a key is given, Oracle's driver checks the \
+                                server's certificate against the public authorities only. \
+                                cwallet.sso and ewallet.p12 are not read. TCPS through an SSH \
+                                tunnel is not available. Over TCPS, Stop needs the ALTER SYSTEM \
+                                privilege: without it only disconnecting stops a statement.";
 
 /// What a Redis connection says under Read-only (D-173).
 pub const REDIS_READ_ONLY: &str = "Kerno refuses writes; for the server to refuse them too, \
@@ -235,6 +239,9 @@ struct Inputs {
     ssh_password: Entity<InputState>,
     ssh_key_file: Entity<InputState>,
     ssh_key_passphrase: Entity<InputState>,
+    /// Oracle: the wallet folder and its password (D-178).
+    wallet: Entity<InputState>,
+    wallet_password: Entity<InputState>,
     ssh_agent_socket: Entity<InputState>,
     ssh_keepalive: Entity<InputState>,
     ssh_jump: Entity<InputState>,
@@ -419,6 +426,7 @@ impl ConnectionDialog {
         let database = text(&form.database, database_placeholder(form.engine));
         let file = text(&form.file, "~/data/shop.db");
         let ca_file = text(&form.ca_file, ca_placeholder(form.engine));
+        let wallet = text(&form.wallet, "A folder that holds ewallet.pem");
         let cert_file = text(&form.cert_file, "Client certificate (optional)");
         let key_file = text(&form.key_file, "Client key (optional)");
         let ssh_host = text(&form.ssh_host, "bastion.example.com");
@@ -448,6 +456,7 @@ impl ConnectionDialog {
         let password = secret(&form.password);
         let ssh_password = secret(&form.ssh_password);
         let ssh_key_passphrase = secret(&form.ssh_key_passphrase);
+        let wallet_password = secret(&form.wallet_password);
         let options_text = form.options.clone();
         let options = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -555,6 +564,8 @@ impl ConnectionDialog {
                 ssh_password,
                 ssh_key_file,
                 ssh_key_passphrase,
+                wallet,
+                wallet_password,
                 ssh_agent_socket,
                 ssh_keepalive,
                 ssh_jump,
@@ -831,6 +842,8 @@ impl ConnectionDialog {
             ssh_password: value(&i.ssh_password),
             ssh_key_file: value(&i.ssh_key_file),
             ssh_key_passphrase: value(&i.ssh_key_passphrase),
+            wallet: value(&i.wallet),
+            wallet_password: value(&i.wallet_password),
             ssh_agent_socket: value(&i.ssh_agent_socket),
             ssh_keepalive: value(&i.ssh_keepalive),
             ssh_jump: value(&i.ssh_jump),
@@ -860,6 +873,7 @@ impl ConnectionDialog {
         set(&i.password, &form.password);
         set(&i.database, &form.database);
         set(&i.file, &form.file);
+        set(&i.wallet, &form.wallet);
         // A file engine has only the General and Advanced tabs.
         if form.engine.is_file() && matches!(self.section, Section::Tls | Section::Ssh) {
             self.section = Section::General;
@@ -2284,6 +2298,62 @@ impl ConnectionDialog {
                 &self.inputs.key_file,
                 cx,
             ))
+            .when(oracle, |this| {
+                let target = self.inputs.wallet.clone();
+                this.child(
+                    self.field(
+                        "Wallet folder",
+                        None,
+                        h_flex()
+                            .gap_2()
+                            .child(Input::new(&self.inputs.wallet).id("conn-wallet").flex_1())
+                            .child(
+                                Button::new("conn-wallet-browse")
+                                    .outline()
+                                    .label("Browse…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.browse_folder(target.clone(), window, cx);
+                                    })),
+                            ),
+                        cx,
+                    ),
+                )
+                .child(
+                    self.field(
+                        "Wallet password",
+                        None,
+                        Input::new(&self.inputs.wallet_password)
+                            .id("conn-wallet-password")
+                            .mask_toggle(),
+                        cx,
+                    ),
+                )
+            })
+    }
+
+    /// Picks a folder for `input` (Oracle's wallet folder).
+    fn browse_folder(
+        &mut self,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picking = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use this wallet".into()),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = picking.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = input.update_in(cx, |input, window, cx| {
+                    input.set_value(path.display().to_string(), window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_ssh(&self, cx: &mut Context<Self>) -> impl IntoElement {

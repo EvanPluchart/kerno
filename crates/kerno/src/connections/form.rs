@@ -215,6 +215,10 @@ pub struct ConnectionForm {
     pub oracle_sid: bool,
     /// Oracle: `SYSDBA` or `SYSOPER` (the `role` option), empty for none.
     pub role: String,
+    /// Oracle: a wallet folder (the `wallet` option, TLS tab, D-178).
+    pub wallet: String,
+    /// Oracle: the password of the wallet's `ewallet.pem` (a secret).
+    pub wallet_password: String,
     /// PostgreSQL: which databases the tree shows (K62).
     pub databases_shown: DatabasesShown,
     /// SQLite: the database file.
@@ -258,6 +262,9 @@ pub const ORACLE_SID: &str = "sid";
 
 /// Oracle's option for an administrative connection (the driver's).
 pub const ORACLE_ROLE: &str = "role";
+
+/// Oracle's option for a wallet folder (the driver's, D-178).
+pub const ORACLE_WALLET: &str = kerno_oracle::WALLET_OPTION;
 
 /// The roles Oracle's form offers: none, then the driver's two.
 pub const ORACLE_ROLES: [&str; 3] = ["", "SYSDBA", "SYSOPER"];
@@ -322,12 +329,14 @@ impl ConnectionForm {
             (String::new(), false)
         };
         // Oracle's SID and role have fields of their own too (D-163).
-        let (mut database, mut oracle_sid, mut role) = (
+        let (mut database, mut oracle_sid, mut role, mut wallet) = (
             config.database.clone().unwrap_or_default(),
             false,
             String::new(),
+            String::new(),
         );
         if config.engine == Engine::Oracle {
+            wallet = options.remove(ORACLE_WALLET).unwrap_or_default();
             if let Some(sid) = options.remove(ORACLE_SID) {
                 (database, oracle_sid) = (sid, true);
             }
@@ -384,6 +393,8 @@ impl ConnectionForm {
             database,
             oracle_sid,
             role,
+            wallet,
+            wallet_password: secret(&secrets.wallet_password),
             databases_shown: config.databases_shown,
             file: text(&config.file),
             options: options
@@ -584,6 +595,9 @@ impl ConnectionForm {
             if let Some(role) = options.remove(ORACLE_ROLE) {
                 self.role = role.to_uppercase();
             }
+            if let Some(wallet) = options.remove(ORACLE_WALLET) {
+                self.wallet = wallet;
+            }
         }
         if !options.is_empty() {
             self.options = options
@@ -707,6 +721,7 @@ impl ConnectionForm {
             for (key, field) in [
                 (ORACLE_SID, "the Service name / SID choice"),
                 (ORACLE_ROLE, "the Role menu"),
+                (ORACLE_WALLET, "the Wallet folder field of the TLS tab"),
             ] {
                 if options.remove(key).is_some() {
                     errors.push(error(
@@ -729,6 +744,9 @@ impl ConnectionForm {
             }
             if !self.role.trim().is_empty() {
                 options.insert(ORACLE_ROLE.into(), self.role.trim().to_lowercase());
+            }
+            if !self.wallet.trim().is_empty() {
+                options.insert(ORACLE_WALLET.into(), self.wallet.trim().to_string());
             }
         }
         if self.engine == Engine::SqlServer {
@@ -1017,6 +1035,10 @@ impl ConnectionForm {
                 .flatten(),
             ssh_key_passphrase: (ssh_auth == Some(SshAuthKind::KeyFile))
                 .then(|| secret(&self.ssh_key_passphrase))
+                .flatten(),
+            // Only with a wallet folder to open (D-178).
+            wallet_password: (self.engine == Engine::Oracle && !self.wallet.trim().is_empty())
+                .then(|| secret(&self.wallet_password))
                 .flatten(),
         };
         Ok((config, secrets))
@@ -1327,6 +1349,7 @@ mod tests {
             password: Some(Secret::new("db")),
             ssh_password: None,
             ssh_key_passphrase: Some(Secret::new("phrase")),
+            wallet_password: None,
         };
         let form = ConnectionForm::from_saved(&config, &secrets);
         assert_eq!(form.build().unwrap(), (config, secrets));

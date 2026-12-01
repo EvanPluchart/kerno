@@ -53,6 +53,10 @@ pub const REDIS_TARGETS: [(&str, u16); 2] = [("kerno-redis", 56379), ("kerno-red
 /// Valkey's TLS port (`kerno-redis`; Redis 8's is not published).
 pub const REDIS_TLS_PORT: u16 = 56380;
 
+/// `kerno-oracle`'s TCPS listener (`tests/fixtures/oracle-tcps/tcps.sh`,
+/// K89 O5c): its certificate, signed by the test CA, names `localhost` only.
+pub const ORACLE_TCPS_PORT: u16 = 52484;
+
 /// The Redis servers' read-only ACL user: reads data and `INFO`, writes
 /// nothing, no `@admin` or `@dangerous` (`tests/fixtures/redis/server.conf`).
 pub const REDIS_READONLY_USER: &str = "kerno_readonly";
@@ -110,6 +114,7 @@ pub fn redis_params(port: u16) -> ConnectParams {
         },
         read_only: false,
         options: BTreeMap::new(),
+        wallet_password: None,
     }
 }
 
@@ -483,6 +488,7 @@ pub fn secrets() -> Secrets {
         password: Some(Secret::new(DB_PASSWORD)),
         ssh_password: Some(Secret::new(SSH_PASSWORD)),
         ssh_key_passphrase: Some(Secret::new(SSH_KEY_PASSPHRASE)),
+        wallet_password: None,
     }
 }
 
@@ -502,6 +508,7 @@ pub fn params(engine: Engine) -> ConnectParams {
         tls: config.tls,
         read_only: false,
         options: BTreeMap::new(),
+        wallet_password: None,
     }
 }
 

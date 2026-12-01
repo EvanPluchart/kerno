@@ -3540,6 +3540,7 @@ async fn params_for(
         tls: config.tls,
         read_only: config.read_only,
         options: config.options,
+        wallet_password: secrets.wallet_password.clone(),
     })
 }
 

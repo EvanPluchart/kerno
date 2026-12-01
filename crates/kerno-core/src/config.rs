@@ -913,6 +913,9 @@ pub struct Secrets {
     pub ssh_password: Option<Secret>,
     /// Passphrase of the SSH private key file.
     pub ssh_key_passphrase: Option<Secret>,
+    /// Oracle: the password of the wallet's `ewallet.pem` (its encrypted
+    /// private key), D-178.
+    pub wallet_password: Option<Secret>,
 }
 
 /// What a driver needs to open one session: where the server is, how to
@@ -942,6 +945,8 @@ pub struct ConnectParams {
     pub read_only: bool,
     /// Extra driver options.
     pub options: BTreeMap<String, String>,
+    /// Oracle: the password of the wallet folder's `ewallet.pem` (D-178).
+    pub wallet_password: Option<Secret>,
 }
 
 /// Whether an option's name says its value is a secret. Options are stored
@@ -2382,6 +2387,7 @@ mod tests {
             password: Some(Secret::new("hunter2-db")),
             ssh_password: Some(Secret::new("hunter2-ssh")),
             ssh_key_passphrase: Some(Secret::new("hunter2-key")),
+            wallet_password: Some(Secret::new("hunter2-wallet")),
         };
         let parsed = parse_connection_url("postgres://u:hunter2-url@h/d").unwrap();
         let debug = format!("{secrets:?} {parsed:?}");

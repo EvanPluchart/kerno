@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use kerno_core::config::ConnectParams;
 use kerno_core::{Driver, Engine, Result, Session};
 
+pub use connect::WALLET_OPTION;
 pub use dialect::{
     CreateUser, MASK, NO_CASCADE, NO_RENAME, NewUser, OracleDialect, PACKAGE, READ_ONLY_SESSION,
     RECYCLE_BIN, RENAME_BY_OWNER, TABLESPACES_SQL, UserChange, alter_user_sql, compile_sql,

@@ -1530,3 +1530,89 @@ fn the_user_form_makes_a_user_who_logs_in_and_never_shows_its_password(cx: &mut 
     assert!(logs_in(USER, PASSWORD, "SELECT 1 FROM dual").is_err());
     assert!(!paints(&app, cx, NEW));
 }
+
+/// D-178, a wallet folder on Oracle's TLS tab: typed with its password, the
+/// connection keeps the folder as its `wallet` option and the password in
+/// the secret store only (not in the saved settings nor in an export), and it
+/// connects over TCPS (`kerno-oracle`'s listener) trusting the wallet's
+/// certificate; PostgreSQL's TLS tab has no wallet. Mutation: `build` not
+/// writing the `wallet` option (the connection fails on the server's
+/// certificate).
+#[gpui_kit::test]
+fn a_wallet_folder_on_the_tls_tab_is_kept_and_connects(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    if std::net::TcpStream::connect(("127.0.0.1", testing::ORACLE_TCPS_PORT)).is_err() {
+        eprintln!("SKIPPED: kerno-oracle has no TCPS listener: scripts/test-env.sh up --oracle");
+        return;
+    }
+    const SECRET: &str = "kerno_wallet_secret";
+    let wallet = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        testing::generated("tls/ca.crt"),
+        wallet.path().join("ewallet.pem"),
+    )
+    .unwrap();
+    let app = open(cx, memory_storage());
+    app.press(cx, &["secondary-n"]);
+    app.click(cx, "engine-postgres");
+    app.click_label(cx, "SSL / TLS");
+    assert!(!app.has(cx, "conn-wallet"), "PostgreSQL has no wallet");
+    app.click_label(cx, "General");
+    app.click(cx, "engine-oracle");
+    let port = testing::ORACLE_TCPS_PORT.to_string();
+    for (field, text) in [
+        ("conn-name", "through a wallet"),
+        ("conn-host", "localhost"),
+        ("conn-port", port.as_str()),
+        ("conn-user", "kerno"),
+        ("conn-password", testing::DB_PASSWORD),
+        ("conn-database", testing::ORACLE_SERVICE),
+    ] {
+        app.click(cx, field);
+        app.press(cx, &["secondary-a", "backspace"]);
+        app.type_text(cx, text);
+    }
+    app.click_label(cx, "SSL / TLS");
+    app.click_label(cx, "verify-full");
+    assert!(paints(&app, cx, "a wallet folder that holds ewallet.pem"));
+    app.click(cx, "conn-wallet");
+    app.type_text(cx, &wallet.path().display().to_string());
+    app.click(cx, "conn-wallet-password");
+    app.type_text(cx, SECRET);
+    app.click(cx, "conn-save");
+    app.wait_until(cx, "the saved connection", |app, _| {
+        app.storage.connections().unwrap().len() == 1
+    });
+    let saved = app.storage.connections().unwrap()[0].clone();
+    assert_eq!(
+        saved.config.options.get("wallet").map(String::as_str),
+        Some(wallet.path().display().to_string().as_str())
+    );
+    let exported =
+        kerno_core::config::export_connections(std::slice::from_ref(&saved.config)).unwrap();
+    assert!(!exported.contains(SECRET), "{exported}");
+    assert!(
+        !serde_json::to_string(&saved.config)
+            .unwrap()
+            .contains(SECRET)
+    );
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    let kept = kerno_core::secrets::load_secrets(store.as_ref(), &saved.id).unwrap();
+    assert_eq!(
+        kept.wallet_password.as_ref().map(Secret::expose),
+        Some(SECRET)
+    );
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the connection over TCPS", |app, cx| {
+        assert!(
+            !matches!(app.status(cx, 0), Status::Failed { .. }),
+            "{:?}",
+            app.status(cx, 0)
+        );
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+}

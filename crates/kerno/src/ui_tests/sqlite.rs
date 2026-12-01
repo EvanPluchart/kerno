@@ -35,6 +35,7 @@ pub(super) fn fixture_file(dir: &Path) -> PathBuf {
                     tls: Default::default(),
                     read_only: false,
                     options: Default::default(),
+                    wallet_password: None,
                 })
                 .await
                 .unwrap();

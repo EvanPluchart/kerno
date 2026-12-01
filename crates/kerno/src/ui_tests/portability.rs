@@ -127,6 +127,7 @@ fn everything_moves_to_a_fresh_data_directory_without_a_secret(
             password: Some(Secret::new(testing::DB_PASSWORD)),
             ssh_password: Some(Secret::new(SSH_SECRET)),
             ssh_key_passphrase: Some(Secret::new(PASSPHRASE)),
+            wallet_password: None,
         },
     )
     .unwrap();
@@ -457,6 +458,7 @@ fn a_tunnel_moved_to_another_ssh_host_loses_every_saved_secret(cx: &mut TestAppC
         password: Some(Secret::new(testing::DB_PASSWORD)),
         ssh_password: Some(Secret::new(SSH_SECRET)),
         ssh_key_passphrase: Some(Secret::new(PASSPHRASE)),
+        wallet_password: None,
     };
     secrets::save_secrets(store.as_ref(), &id, &all).unwrap();
     let dir = tempfile::tempdir().unwrap();

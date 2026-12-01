@@ -15,14 +15,19 @@ use crate::relay::Relay;
 /// Default time allowed for the connection to be established.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The option that names a wallet folder (D-178).
+pub const WALLET_OPTION: &str = "wallet";
+
 /// The connection's own options: `connect_timeout` (seconds), `sid` (a
-/// SID to connect to instead of the database field's service name) and
-/// `role` (`sysdba` or `sysoper`: an administrative connection, D-163).
+/// SID to connect to instead of the database field's service name), `role`
+/// (`sysdba` or `sysoper`: an administrative connection, D-163) and `wallet`
+/// (a wallet folder, D-178).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
     pub timeout: Duration,
     pub sid: Option<String>,
     pub auth_mode: Option<u8>,
+    pub wallet: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
@@ -30,6 +35,7 @@ pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
         timeout: DEFAULT_CONNECT_TIMEOUT,
         sid: None,
         auth_mode: None,
+        wallet: None,
     };
     for (key, value) in &params.options {
         match key.as_str() {
@@ -54,10 +60,15 @@ pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
                     }
                 }
             }
+            WALLET_OPTION => {
+                options.wallet = Some(value.trim())
+                    .filter(|folder| !folder.is_empty())
+                    .map(std::path::PathBuf::from);
+            }
             _ => {
                 return Err(Error::Config(format!(
-                    "\"{key}\" is not an option of Oracle connections (only connect_timeout, sid \
-                     and role)"
+                    "\"{key}\" is not an option of Oracle connections (only connect_timeout, sid, \
+                     role and wallet)"
                 )));
             }
         }
@@ -235,8 +246,16 @@ pub(crate) fn open_direct(
         config = config.set_auth_mode(mode);
     }
     // The wallet folder lives while the driver connects: it reads it then.
+    // The user's own wallet folder is given as it is, never copied (D-178).
     let folder = match wallet(params)? {
-        Some(pem) => Some(PrivateFolder::holding(&pem)?),
+        Some(Wallet::Pem(pem)) => Some(PrivateFolder::holding(&pem)?),
+        Some(Wallet::Folder(dir)) => {
+            config = config.set_wallet_location(dir.display().to_string());
+            if let Some(password) = &params.wallet_password {
+                config = config.set_wallet_password(password.expose());
+            }
+            None
+        }
         None => None,
     };
     if let Some(folder) = &folder {
@@ -263,9 +282,19 @@ const PEM_KEY: &str = "-----BEGIN PRIVATE KEY-----";
 /// that file too; both at once cannot be, and are refused; so is any file the
 /// driver cannot take, and any file at all on a level that is plain TCP:
 /// nothing configured is ever dropped silently (D-155).
-pub(crate) fn wallet(params: &ConnectParams) -> Result<Option<String>> {
+pub(crate) fn wallet(params: &ConnectParams) -> Result<Option<Wallet>> {
     let tls = &params.tls;
     let files = [&tls.ca_file, &tls.cert_file, &tls.key_file];
+    if let Some(dir) = options(params)?.wallet {
+        return wallet_folder(params, &dir, files.iter().any(|file| file.is_some())).map(Some);
+    }
+    if params.wallet_password.is_some() {
+        return Err(Error::Tls(
+            "a wallet password was given without a wallet folder: choose the folder on the TLS \
+             tab, or clear the password"
+                .into(),
+        ));
+    }
     if !tcps(params) {
         if files.iter().any(|file| file.is_some()) {
             return Err(Error::Tls(
@@ -304,7 +333,7 @@ pub(crate) fn wallet(params: &ConnectParams) -> Result<Option<String>> {
                     ca.display()
                 )));
             }
-            Ok(Some(text))
+            Ok(Some(Wallet::Pem(text)))
         }
         (None, Some(cert), Some(key)) => {
             let cert_text = read(cert, "client certificate")?;
@@ -323,9 +352,71 @@ pub(crate) fn wallet(params: &ConnectParams) -> Result<Option<String>> {
                     key.display()
                 )));
             }
-            Ok(Some(format!("{cert_text}\n{key_text}")))
+            Ok(Some(Wallet::Pem(format!("{cert_text}\n{key_text}"))))
         }
     }
+}
+
+/// What the driver is given as its wallet.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Wallet {
+    /// The CA or client files of the TLS tab, written as `ewallet.pem` in a
+    /// private folder made for the connect.
+    Pem(String),
+    /// The user's own wallet folder, which holds an `ewallet.pem`.
+    Folder(std::path::PathBuf),
+}
+
+/// A wallet folder the driver can read (D-178): it holds `ewallet.pem`, the
+/// one file oracledb opens (`transport.rs`); its certificates are trusted
+/// beside the web's authorities when it holds no private key, and are the
+/// client's own chain when it does (then only the web's authorities are
+/// trusted for the server's certificate: the driver's choice). A folder with
+/// only `cwallet.sso` or `ewallet.p12` is refused naming the file and the
+/// command that writes `ewallet.pem`; so is a folder beside the CA or client
+/// files, and any folder on a level that is plain TCP.
+fn wallet_folder(params: &ConnectParams, dir: &std::path::Path, files: bool) -> Result<Wallet> {
+    let shown = dir.display();
+    if !tcps(params) {
+        return Err(Error::Tls(
+            "Oracle uses a wallet only over TCPS (require, verify-ca or verify-full); with disable \
+             or prefer it connects in plain TCP, so the wallet would not be used"
+                .into(),
+        ));
+    }
+    if files {
+        return Err(Error::Tls(
+            "Oracle's driver takes one wallet: a wallet folder, or the CA and client certificate \
+             files, not both"
+                .into(),
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(Error::Tls(format!(
+            "the wallet folder {shown} cannot be found"
+        )));
+    }
+    if dir.join("ewallet.pem").is_file() {
+        return Ok(Wallet::Folder(dir.to_path_buf()));
+    }
+    let has = |file: &str| dir.join(file).is_file();
+    Err(Error::Tls(if has("ewallet.p12") {
+        format!(
+            "the wallet in {shown} is ewallet.p12, which Oracle's driver does not read: it reads \
+             ewallet.pem. Write one beside it with `openssl pkcs12 -in ewallet.p12 -out \
+             ewallet.pem`, and give the password that command asks for the key as the wallet \
+             password"
+        )
+    } else if has("cwallet.sso") {
+        format!(
+            "the wallet in {shown} is cwallet.sso (an auto-login wallet), which Oracle's driver \
+             does not read: it reads ewallet.pem. Write one from the wallet's ewallet.p12 with \
+             `openssl pkcs12 -in ewallet.p12 -out ewallet.pem` (an auto-login wallet made \
+             without it cannot be converted: ask for the wallet as PEM)"
+        )
+    } else {
+        format!("{shown} holds no ewallet.pem, the one wallet file Oracle's driver reads")
+    }))
 }
 
 /// A folder of this user's only (0700, its file 0600 on Unix), holding
@@ -388,9 +479,11 @@ fn connect_error(error: oracledb::Error, params: &ConnectParams, options: &Optio
             "no answer from {at} after {} s",
             options.timeout.as_secs()
         )),
-        ErrorKind::TlsOperation | ErrorKind::WalletUnreadable(_) | ErrorKind::PemFileOperation => {
-            Error::Tls(chain(&error))
-        }
+        ErrorKind::TlsOperation
+        | ErrorKind::WalletUnreadable(_)
+        | ErrorKind::WalletPasswordMissingOrInvalid(..)
+        | ErrorKind::WalletPrivateKeyInvalid(_)
+        | ErrorKind::PemFileOperation => Error::Tls(chain(&error)),
         ErrorKind::StreamOperation if tcps(params) => Error::Tls(chain(&error)),
         _ => Error::Connect(format!("{at}: {}", chain(&error))),
     }
@@ -563,12 +656,16 @@ mod tests {
         };
         for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
             assert_eq!(with(mode, &None, &None, &None).unwrap(), None, "{mode:?}");
-            let only_ca = with(mode, &ca, &None, &None).unwrap().unwrap();
+            let Some(Wallet::Pem(only_ca)) = with(mode, &ca, &None, &None).unwrap() else {
+                panic!("{mode:?}: no PEM");
+            };
             assert!(
                 only_ca.contains("CA") && !only_ca.contains("PRIVATE"),
                 "{mode:?}"
             );
-            let client = with(mode, &None, &cert, &key).unwrap().unwrap();
+            let Some(Wallet::Pem(client)) = with(mode, &None, &cert, &key).unwrap() else {
+                panic!("{mode:?}: no PEM");
+            };
             assert!(client.contains(PEM_CERTIFICATE) && client.contains(PEM_KEY));
             for (ca, cert, key) in [
                 (&der, &None, &None),
@@ -624,6 +721,77 @@ mod tests {
         let path = folder.path.clone();
         drop(folder);
         assert!(!path.exists());
+    }
+
+    /// D-178: a wallet folder is given to the driver as it is when it holds
+    /// `ewallet.pem`; `ewallet.p12` and `cwallet.sso` alone are refused
+    /// naming the file and the command; a folder with the CA or client files,
+    /// on plain TCP, missing, or a wallet password without a folder, refused.
+    #[test]
+    fn a_wallet_folder_is_read_as_it_is_or_refused_in_words() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str, files: &[&str]| {
+            let dir = temp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for file in files {
+                std::fs::write(dir.join(file), "x").unwrap();
+            }
+            dir
+        };
+        let pem = folder("pem", &["ewallet.pem", "cwallet.sso", "ewallet.p12"]);
+        let p12 = folder("p12", &["ewallet.p12", "cwallet.sso"]);
+        let sso = folder("sso", &["cwallet.sso"]);
+        let empty = folder("empty", &[]);
+        let with = |mode: TlsMode, dir: &std::path::Path| {
+            let mut params = params();
+            params.tls.mode = mode;
+            params
+                .options
+                .insert(WALLET_OPTION.into(), dir.display().to_string());
+            params
+        };
+        for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            assert_eq!(
+                wallet(&with(mode, &pem)).unwrap(),
+                Some(Wallet::Folder(pem.clone()))
+            );
+            let refused = |dir: &std::path::Path| wallet(&with(mode, dir)).unwrap_err().to_string();
+            let words = refused(&p12);
+            assert!(
+                words.contains("ewallet.p12") && words.contains("openssl pkcs12"),
+                "{words}"
+            );
+            let words = refused(&sso);
+            assert!(
+                words.contains("cwallet.sso") && words.contains("ewallet.pem"),
+                "{words}"
+            );
+            assert!(refused(&empty).contains("holds no ewallet.pem"));
+            assert!(refused(&temp.path().join("missing")).contains("cannot be found"));
+            let mut both = with(mode, &pem);
+            both.tls.ca_file = Some(pem.join("ewallet.pem"));
+            assert!(wallet(&both).unwrap_err().to_string().contains("not both"));
+        }
+        for mode in [TlsMode::Disable, TlsMode::Prefer] {
+            assert!(matches!(wallet(&with(mode, &pem)), Err(Error::Tls(_))));
+        }
+        let mut lone = params();
+        lone.tls.mode = TlsMode::VerifyFull;
+        lone.wallet_password = Some(Secret::new("pw"));
+        assert!(
+            wallet(&lone)
+                .unwrap_err()
+                .to_string()
+                .contains("without a wallet folder")
+        );
+        // The folder is an option; its password is never one.
+        assert!(
+            options(&with(TlsMode::Require, &pem))
+                .unwrap()
+                .wallet
+                .is_some()
+        );
+        assert!(!format!("{lone:?}").contains("\"pw\""));
     }
 
     #[test]

@@ -15,6 +15,8 @@ mod common;
 mod compare;
 #[path = "oracle/edits.rs"]
 mod edits;
+#[path = "oracle/tls.rs"]
+mod tls;
 #[path = "oracle/users.rs"]
 mod users;
 
@@ -1100,9 +1102,9 @@ async fn the_server_reads_one_statement_and_runs_none() {
     session.close().await;
 }
 
-/// TCPS: the test server has no TCPS listener; a TCPS level reaching the
-/// plain port fails as TLS (over an SSH tunnel it is refused before any
-/// connect: `connect.rs`, not run here).
+/// TCPS reaching the plain port fails as TLS (the TCPS listener's own tests
+/// are in `oracle/tls.rs`; over an SSH tunnel TCPS is refused before any
+/// connect: `connect.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcps_on_the_plain_port_is_a_tls_failure() {
     if !ready() {

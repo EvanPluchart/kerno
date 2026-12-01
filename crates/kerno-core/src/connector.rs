@@ -227,6 +227,7 @@ impl Connector {
             tls: self.config.tls.clone(),
             read_only: self.config.read_only,
             options: self.config.options.clone(),
+            wallet_password: self.secrets.wallet_password.clone(),
         };
         let mark = self.tunnel.as_ref().map(|tunnel| tunnel.forward_mark());
         let session = match self.driver.connect(&params).await {

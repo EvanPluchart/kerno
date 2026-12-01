@@ -390,6 +390,7 @@ fn a_sqlite_table_gets_its_rows(cx: &mut TestAppContext) {
         tls: Default::default(),
         read_only: false,
         options: Default::default(),
+        wallet_password: None,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -435,6 +436,7 @@ fn on_file(file: &std::path::Path, sql: &str) -> String {
         tls: Default::default(),
         read_only: false,
         options: Default::default(),
+        wallet_password: None,
     };
     let sql = sql.to_string();
     tokio::runtime::Builder::new_current_thread()
