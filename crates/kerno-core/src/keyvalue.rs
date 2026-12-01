@@ -31,14 +31,38 @@ pub struct KeyName(pub Vec<u8>);
 
 impl KeyName {
     /// The name as text: itself when it is UTF-8 without control
-    /// characters, else every byte that is not printable ASCII escaped
-    /// (`\xff`, `\n`). Only for showing: the bytes are what is sent.
+    /// characters or characters drawn as nothing or reordering the text
+    /// around them (`hides_or_reorders`), else every byte that is not
+    /// printable ASCII escaped (`\xff`, `\n`). Only for showing: the bytes
+    /// are what is sent.
     pub fn display(&self) -> String {
         match std::str::from_utf8(&self.0) {
-            Ok(text) if !text.chars().any(char::is_control) => text.to_string(),
+            Ok(text) if !text.chars().any(|c| c.is_control() || hides_or_reorders(c)) => {
+                text.to_string()
+            }
             _ => self.0.escape_ascii().to_string(),
         }
     }
+}
+
+/// Whether `c` is drawn as nothing or reorders the text around it: the
+/// bidirectional marks, embeddings, overrides and isolates, the zero-width
+/// characters and joiners, the byte-order mark, the soft hyphen, the
+/// invisible operators (K90 review, D-179). A key name holding one could
+/// turn a sentence around or look like another key.
+fn hides_or_reorders(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 /// A key's type, as `TYPE` names it.
@@ -1466,6 +1490,29 @@ mod tests {
             "kerno:odd name with spaces\\nand a newline \\xff\\xfe"
         );
         assert_eq!(name(b"tab\there"), "tab\\there");
+    }
+
+    /// The K90 review (D-179): a name holding a character that is drawn as
+    /// nothing or that reorders the text around it (a right-to-left
+    /// override, a bidirectional isolate, a zero-width space or joiner, a
+    /// byte-order mark, a soft hyphen) is shown escaped, so it can neither
+    /// turn the sentence it sits in around nor look like another key. Seen
+    /// failing with only control characters escaped (the override shown).
+    #[test]
+    fn a_key_name_that_hides_or_reorders_text_is_escaped() {
+        let name = |text: &str| KeyName(text.as_bytes().to_vec()).display();
+        for (hostile, shown) in [
+            ("a\u{202e}gpj.exe", "a\\xe2\\x80\\xaegpj.exe"),
+            ("user:\u{200b}1", "user:\\xe2\\x80\\x8b1"),
+            ("x\u{2066}y\u{2069}", "x\\xe2\\x81\\xa6y\\xe2\\x81\\xa9"),
+            ("\u{feff}bom", "\\xef\\xbb\\xbfbom"),
+            ("soft\u{ad}hyphen", "soft\\xc2\\xadhyphen"),
+            ("rlm\u{200f}", "rlm\\xe2\\x80\\x8f"),
+        ] {
+            assert_eq!(name(hostile), shown, "{hostile:?}");
+        }
+        assert_ne!(name("user:\u{200b}1"), name("user:1"));
+        assert_eq!(name("clé:été"), "clé:été");
     }
 
     #[test]
