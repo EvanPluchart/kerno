@@ -56,6 +56,54 @@ CNF
     openssl rsa -in "$GEN/tls/server.key" -traditional -out "$GEN/tls/server-legacy.key" 2>/dev/null
     chmod 644 "$GEN/tls/server-legacy.key"
   fi
+  # kerno-oracle's TCPS listener (K89 O5c, D-178): a server certificate for DNS:localhost only
+  # (a client dialling 127.0.0.1 must fail the name check), signed by the test CA, in Oracle's
+  # auto-login wallet. The slim image has no Java for orapki, so the wallet is written here:
+  # ewallet.p12 is a PKCS #12 file; cwallet.sso is Oracle's 77-byte header (magic, version 6,
+  # then in hex a DES key and the PKCS #12 password encrypted with it, DES-CBC, zero IV) followed
+  # by the same PKCS #12 file. Test files only: the password is the one below.
+  if [ ! -f "$GEN/tls/oracle-wallet/cwallet.sso" ]; then
+    echo "Generating kerno-oracle's TCPS wallet in $GEN/tls/oracle-wallet"
+    (
+      mkdir -p "$GEN/tls/oracle-wallet"
+      cd "$GEN/tls/oracle-wallet"
+      printf '[req]\ndistinguished_name = dn\nreq_extensions = ext\nprompt = no\n[dn]\nCN = localhost\n[ext]\nsubjectAltName = DNS:localhost\n' > server.cnf
+      openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -config server.cnf 2>/dev/null
+      openssl x509 -req -in server.csr -CA ../ca.crt -CAkey ../ca.key -CAserial server.srl \
+        -CAcreateserial -days 3650 -extfile server.cnf -extensions ext -out server.crt 2>/dev/null
+      password=KernoTestWallet1
+      key=0123456789ABCDEF
+      openssl pkcs12 -export -in server.crt -inkey server.key -certfile ../ca.crt \
+        -passout "pass:$password" -out ewallet.p12
+      # DES needs OpenSSL 3's legacy provider; LibreSSL and OpenSSL 1.1 have it built in.
+      des_hex() {
+        printf %s "$password" | openssl enc -des-cbc -K "$key" -iv 0000000000000000 "$@" \
+          | od -An -v -tx1 | tr -d ' \n' | tr a-f A-F
+      }
+      secret=$(des_hex -provider legacy -provider default 2>/dev/null) || secret=$(des_hex)
+      if [ "${#secret}" -ne 48 ]; then
+        echo "openssl could not encrypt with DES-CBC, which Oracle's auto-login wallet needs" >&2
+        exit 1
+      fi
+      { printf '\241\370\116\066\000\000\000\006\000\000\000\101\065'; printf %s "$key$secret"; cat ewallet.p12; } > cwallet.sso
+      rm -f server.key server.csr server.cnf server.srl
+      chmod 644 cwallet.sso ewallet.p12 server.crt
+    ) || echo "WARNING: kerno-oracle's TCPS wallet was not made: its TCPS listener will not start" >&2
+  fi
+  # A client's wallet as Oracle's Rust driver reads it (D-178): ewallet.pem holding the kerno_cert
+  # client certificate and its key encrypted with the wallet password kerno_wallet_pw.
+  if [ ! -f "$GEN/tls/oracle-client-wallet/ewallet.pem" ]; then
+    mkdir -p "$GEN/tls/oracle-client-wallet"
+    if {
+      cat "$GEN/tls/client.crt"
+      openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$GEN/tls/client.key" -passout pass:kerno_wallet_pw
+    } > "$GEN/tls/oracle-client-wallet/ewallet.pem"; then
+      chmod 600 "$GEN/tls/oracle-client-wallet/ewallet.pem"
+    else
+      rm -f "$GEN/tls/oracle-client-wallet/ewallet.pem"
+      echo "WARNING: the Oracle client wallet of the tests was not made" >&2
+    fi
+  fi
   if [ ! -f "$GEN/ssh/id_ed25519" ]; then
     echo "Generating test SSH keys in $GEN/ssh"
     ssh-keygen -q -t ed25519 -N "" -C kerno-test -f "$GEN/ssh/id_ed25519"

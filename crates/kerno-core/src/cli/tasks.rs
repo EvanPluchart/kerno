@@ -669,6 +669,7 @@ impl Job<'_> {
             tls,
             read_only: config.read_only,
             options: config.options.clone(),
+            wallet_password: self.secrets.wallet_password.clone(),
         };
         let secrets: Vec<String> = password
             .iter()

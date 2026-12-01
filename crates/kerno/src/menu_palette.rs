@@ -282,6 +282,8 @@ fn tree_entry(action: Action) -> Palette {
         Action::CompareData => Command("compare_data"),
         Action::GenerateTestData => Command("generate_test_data"),
         Action::ExportSchema => Command("export_schema"),
+        Action::CreateUser => Here("an Oracle database or schema"),
+        Action::AlterUser => Here("an Oracle schema"),
     }
 }
 

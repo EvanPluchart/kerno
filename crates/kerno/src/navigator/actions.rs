@@ -106,6 +106,12 @@ pub enum Action {
     /// The structure of this schema (a database), or of this table or view
     /// alone at first, written as a document (K31).
     ExportSchema,
+    /// Oracle: a user who logs in, from a form whose password is never shown
+    /// (D-178). Only in an Oracle connection's menus ([`actions_for`]).
+    CreateUser,
+    /// Oracle: the password, the account's lock and a quota of the user a
+    /// schema is (`ALTER USER`, D-178).
+    AlterUser,
 }
 
 impl Action {
@@ -159,6 +165,8 @@ impl Action {
             Action::CompareData => "Compare data with…",
             Action::GenerateTestData => "Fill with test data…",
             Action::ExportSchema => "Export schema…",
+            Action::CreateUser => "Create user…",
+            Action::AlterUser => "Change user…",
         }
     }
 
@@ -185,8 +193,39 @@ impl Action {
                 | Action::RenameColumn
                 | Action::DropColumn
                 | Action::Tools
+                | Action::CreateUser
+                | Action::AlterUser
         )
     }
+}
+
+/// [`actions`], with what one engine adds: Oracle's users beside "Create
+/// schema" (a schema there is a user nobody logs in as) and, on a schema,
+/// the change of that user before Drop (D-178).
+pub fn actions_for(node: &Node, has_schemas: bool, engine: kerno_core::Engine) -> Vec<Vec<Action>> {
+    let mut groups = actions(node, has_schemas);
+    if engine != kerno_core::Engine::Oracle {
+        return groups;
+    }
+    // `added` goes `offset` places from `beside` (0: before it, 1: after).
+    let mut add = |beside: Action, offset: usize, added: Action| {
+        if let Some(group) = groups.iter_mut().find(|group| group.contains(&beside))
+            && let Some(at) = group.iter().position(|action| *action == beside)
+        {
+            group.insert(at + offset, added);
+        }
+    };
+    match &node.kind {
+        NodeKind::Object(ObjectRef::Database(_)) if !node.is_closed() => {
+            add(Action::CreateSchema, 1, Action::CreateUser);
+        }
+        NodeKind::Object(ObjectRef::Schema(_)) => {
+            add(Action::CreateSchema, 1, Action::CreateUser);
+            add(Action::Drop, 0, Action::AlterUser);
+        }
+        _ => {}
+    }
+    groups
 }
 
 /// The menu of a node, in groups (a separator goes between two groups).
@@ -1637,5 +1676,46 @@ mod tests {
         );
         let pg = kerno_postgres::PgDialect::new();
         assert!(tool_labels(Some(&closed), &pg).is_empty());
+    }
+
+    /// D-178: Oracle's database and schemas offer "Create user…" beside
+    /// "Create schema…", a schema "Change user…" before Drop; no other
+    /// engine's menu changes, and a closed database offers neither.
+    /// Mutation: `actions_for` adding them for every engine.
+    #[test]
+    fn oracle_menus_have_its_users_and_no_other_engine_s_do() {
+        use Action::*;
+        use kerno_core::Engine;
+        let database = node(NodeKind::Object(ObjectRef::Database("FREEPDB1".into())));
+        let schema = node(NodeKind::Object(ObjectRef::Schema("APP".into())));
+        for engine in Engine::ALL {
+            for node in [&database, &schema] {
+                let groups = actions_for(node, true, engine);
+                if engine != Engine::Oracle {
+                    assert_eq!(groups, actions(node, true), "{engine:?}");
+                }
+            }
+        }
+        let oracle = |node: &Node| actions_for(node, true, Engine::Oracle).concat();
+        let on_database = oracle(&database);
+        let at = |list: &[Action], action: Action| list.iter().position(|a| *a == action);
+        assert_eq!(
+            at(&on_database, CreateUser),
+            at(&on_database, CreateSchema).map(|i| i + 1)
+        );
+        assert!(!on_database.contains(&AlterUser));
+        let on_schema = oracle(&schema);
+        assert_eq!(
+            at(&on_schema, CreateUser),
+            at(&on_schema, CreateSchema).map(|i| i + 1)
+        );
+        assert_eq!(
+            at(&on_schema, AlterUser).map(|i| i + 1),
+            at(&on_schema, Drop)
+        );
+        let mut closed = database.clone();
+        closed.children = Children::Closed(super::super::model::NOT_ALLOWED);
+        assert!(!oracle(&closed).contains(&CreateUser));
+        assert!(CreateUser.writes() && AlterUser.writes());
     }
 }

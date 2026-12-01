@@ -485,6 +485,7 @@ mod tests {
             tls,
             read_only: false,
             options: BTreeMap::new(),
+            wallet_password: None,
         }
     }
 

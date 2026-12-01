@@ -508,8 +508,13 @@ fn memory() -> Arc<dyn SecretStore> {
     Arc::new(MemorySecretStore::default())
 }
 
-/// The three secrets a connection can have.
-const KINDS: [&str; 3] = ["password", "ssh-password", "ssh-key-passphrase"];
+/// The secrets a connection can have (the fourth, an Oracle wallet's password, D-178).
+const KINDS: [&str; 4] = [
+    "password",
+    "ssh-password",
+    "ssh-key-passphrase",
+    "wallet-password",
+];
 
 fn key(connection_id: &str, kind: &str) -> String {
     format!("connection/{connection_id}/{kind}")
@@ -534,6 +539,7 @@ pub fn load_secrets(store: &dyn SecretStore, connection_id: &str) -> Result<Secr
         password: store.get(&key(connection_id, KINDS[0]))?,
         ssh_password: store.get(&key(connection_id, KINDS[1]))?,
         ssh_key_passphrase: store.get(&key(connection_id, KINDS[2]))?,
+        wallet_password: store.get(&key(connection_id, KINDS[3]))?,
     })
 }
 
@@ -544,6 +550,7 @@ pub fn save_secrets(store: &dyn SecretStore, connection_id: &str, secrets: &Secr
         &secrets.password,
         &secrets.ssh_password,
         &secrets.ssh_key_passphrase,
+        &secrets.wallet_password,
     ];
     for (kind, value) in KINDS.iter().zip(values) {
         let key = key(connection_id, kind);
@@ -594,6 +601,7 @@ mod tests {
             password: Some(Secret::new("db-pw \u{e9}\u{1F600}")),
             ssh_password: None,
             ssh_key_passphrase: Some(Secret::new("")),
+            wallet_password: Some(Secret::new("wallet")),
         };
         save_secrets(store, id, &secrets).unwrap();
         assert_eq!(load_secrets(store, id).unwrap(), secrets);
@@ -609,6 +617,7 @@ mod tests {
             password: Some(Secret::new("new")),
             ssh_password: Some(Secret::new("ssh")),
             ssh_key_passphrase: None,
+            wallet_password: None,
         };
         save_secrets(store, id, &changed).unwrap();
         assert_eq!(load_secrets(store, id).unwrap(), changed);

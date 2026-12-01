@@ -47,6 +47,7 @@ pub mod test_data;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod tls;
+pub mod tnsnames;
 pub mod tools;
 pub mod transfer;
 pub mod update;

@@ -287,7 +287,9 @@ services:
   # FREEPDB1; SYS and SYSTEM take ORACLE_PASSWORD; the fixture's schemas are
   # the users SHOP and ANALYTICS (tests/fixtures/oracle, run as SYS on the
   # first start only). The health check is the image's own: healthy once the
-  # seed scripts have finished.
+  # seed scripts have finished. A second listener speaks TCPS on 2484 (host
+  # 52484), started at every start by tests/fixtures/oracle-tcps/tcps.sh with
+  # the wallet scripts/test-env.sh makes from the test CA (K89 O5c, D-178).
   oracle:
     profiles: [oracle]
     image: gvenzl/oracle-free:23-slim-faststart@sha256:cebd977833411a42170777d8e9ccf616a028a2bb137ae96498354ab6c7510268
@@ -298,8 +300,11 @@ services:
       APP_USER_PASSWORD: kerno_test_pw
     ports:
       - "127.0.0.1:51521:1521"
+      - "127.0.0.1:52484:2484"
     volumes:
       - ./tests/fixtures/oracle:/container-entrypoint-initdb.d:ro
+      - ./tests/fixtures/oracle-tcps:/container-entrypoint-startdb.d:ro
+      - ./tests/fixtures/generated/tls:/kerno-tls:ro
       - kerno_oracle_data:/opt/oracle/oradata
     healthcheck:
       test: ["CMD", "healthcheck.sh"]

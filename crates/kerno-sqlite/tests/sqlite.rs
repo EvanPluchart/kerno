@@ -27,6 +27,7 @@ fn params(file: &Path, read_only: bool) -> ConnectParams {
         tls: TlsConfig::default(),
         read_only,
         options: BTreeMap::new(),
+        wallet_password: None,
     }
 }
 

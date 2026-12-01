@@ -33,6 +33,7 @@ async fn open(file: &Path) -> Arc<dyn Session> {
         tls: TlsConfig::default(),
         read_only: false,
         options: BTreeMap::new(),
+        wallet_password: None,
     };
     SqliteDriver.connect(&params).await.unwrap()
 }

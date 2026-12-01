@@ -39,7 +39,7 @@ use kerno_core::table_draft::TableChange;
 use kerno_core::{Engine, Error, Session, describe, exec};
 
 use super::actions::{
-    Action, FilterAction, Template, ToolEntry, ToolGroups, actions, create_template,
+    Action, FilterAction, Template, ToolEntry, ToolGroups, actions_for, create_template,
     default_action, edit_action, filter_actions, qualified_name, same_tool, tool_entries, tools,
     tools_now,
 };
@@ -56,6 +56,7 @@ use crate::engine_logo::{engine_logo, folder_glyph};
 use crate::export_dialog::{self, Source};
 use crate::folder_dialog::is_icon_name;
 use crate::maintenance_dialog::{self, MaintenanceDialog};
+use crate::oracle_user;
 use crate::redis::tree::RedisTree;
 use crate::sidebar::{DraggedConnection, Sidebar, Subject, set_collapsed};
 use crate::sql_confirm::{self, Confirmation, Reach, Statement};
@@ -504,6 +505,19 @@ impl Navigator {
     fn has_schemas(&self, connection: &str, cx: &App) -> bool {
         self.meta(connection, cx)
             .is_some_and(|meta| meta.dialect().has_schemas())
+    }
+
+    /// The menu of `node` of `connection`, with its engine's own entries.
+    fn menu_actions(&self, connection: &str, node: &Node, cx: &App) -> Vec<Vec<Action>> {
+        let engine = self
+            .connections
+            .read(cx)
+            .get(connection)
+            .map(|saved| saved.config.engine);
+        match engine {
+            Some(engine) => actions_for(node, self.has_schemas(connection, cx), engine),
+            None => Vec::new(),
+        }
     }
 
     /// The tree of `connection`, when it is browsed.
@@ -1686,6 +1700,9 @@ impl Navigator {
             Action::ManageExtensions | Action::ShowInExtensions => {
                 self.manage_extensions(connection, &node, cx)
             }
+            Action::CreateUser | Action::AlterUser => {
+                self.user_form(connection, action, &node, window, cx);
+            }
             Action::Rename
             | Action::Drop
             | Action::CreateSchema
@@ -1907,6 +1924,111 @@ impl Navigator {
                         failed: "The database was not created.".into(),
                     };
                     view.update(cx, |this, cx| this.execute(sql, plan, window, cx));
+                },
+            );
+        });
+        Some(form)
+    }
+
+    /// Oracle's form for a user who logs in, or for the change of the user a
+    /// schema is (D-178): the form writes the statements, the confirmation
+    /// shows them with the password as `"***"`, and only the statements sent
+    /// hold it.
+    pub fn user_form(
+        &mut self,
+        connection: &str,
+        action: Action,
+        node: &Node,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<oracle_user::UserForm>> {
+        if self.unavailable(connection, action, node, cx).is_some() {
+            return None;
+        }
+        let mode = match (action, &node.kind) {
+            (Action::AlterUser, NodeKind::Object(ObjectRef::Schema(name))) => {
+                oracle_user::Mode::Alter(name.clone())
+            }
+            (Action::CreateUser, _) => oracle_user::Mode::Create,
+            _ => return None,
+        };
+        let connections = self.connections.read(cx);
+        let (saved, meta) = (
+            connections.get(connection)?,
+            connections.meta_session(connection)?,
+        );
+        let (connection_name, environment, role) = (
+            saved.config.name.clone(),
+            saved.config.environment.clone(),
+            saved.config.role(),
+        );
+        let (view, connection, node_id, database) = (
+            cx.entity(),
+            connection.to_string(),
+            node.id.clone(),
+            node.database.clone(),
+        );
+        let creates = matches!(mode, oracle_user::Mode::Create);
+        let form = oracle_user::open(meta, mode, window, cx, move |made, window, cx| {
+            let (title, explanation, button, done, doing, failed, after) = if creates {
+                (
+                    "Create user",
+                    "A user who logs in with this password. The password is shown as \"***\" here \
+                     and is kept nowhere: only the statement sent to the server holds it.",
+                    "Create user",
+                    "Created the user.",
+                    "Creating the user…",
+                    "The user was not created, or not all its grants were given.",
+                    After::Refresh(Some(format!("db:{database}"))),
+                )
+            } else {
+                (
+                    "Change user",
+                    "The user's password, account or quota as written below. A new password is \
+                     shown as \"***\" here and is kept nowhere.",
+                    "Change user",
+                    "Changed the user.",
+                    "Changing the user…",
+                    "The user was not changed.",
+                    After::Refresh(None),
+                )
+            };
+            let (view, connection, node_id, database) = (
+                view.clone(),
+                connection.clone(),
+                node_id.clone(),
+                database.clone(),
+            );
+            let run = made.run.clone();
+            sql_confirm::open(
+                Confirmation {
+                    title: title.into(),
+                    explanation: explanation.into(),
+                    statement: Statement::Fixed(made.shown.join(";\n")),
+                    action: button,
+                    destructive: false,
+                    connection: connection_name.clone(),
+                    environment: environment.clone(),
+                    role: role.clone(),
+                    writes: true,
+                },
+                window,
+                cx,
+                // What the dialog shows is not what runs: the statements
+                // with the password are the form's own.
+                move |_shown, window, cx| {
+                    let plan = Plan {
+                        connection: connection.clone(),
+                        database: Some(database.clone()),
+                        release: None,
+                        after: after.clone(),
+                        done: done.into(),
+                        node: node_id.clone(),
+                        doing: doing.into(),
+                        failed: failed.into(),
+                    };
+                    let run = run.clone();
+                    view.update(cx, |this, cx| this.execute_all(run, plan, window, cx));
                 },
             );
         });
@@ -2965,6 +3087,19 @@ impl Navigator {
     /// of the tree's would also hold the loads queued behind a statement
     /// waiting for a lock, and a cancel would fail them too.
     fn execute(&mut self, sql: String, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
+        self.execute_all(vec![sql], plan, window, cx);
+    }
+
+    /// As [`Self::execute`], statements run one after the other on that
+    /// session, stopping at the first that fails: Oracle's user form, whose
+    /// `CREATE USER` and grants are statements of their own (D-178).
+    fn execute_all(
+        &mut self,
+        statements: Vec<String>,
+        plan: Plan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Plan {
             connection,
             database,
@@ -3034,11 +3169,13 @@ impl Navigator {
                     let go_on = matches!(go_on, Ok(true));
                     let running = cx.update(|_, cx| {
                         bridge::spawn(cx, async move {
-                            let outcome = if go_on {
-                                exec::collect(session.clone(), sql).await.map(drop)
-                            } else {
-                                Err(Error::Cancelled)
-                            };
+                            let mut outcome = if go_on { Ok(()) } else { Err(Error::Cancelled) };
+                            for sql in statements {
+                                if outcome.is_err() {
+                                    break;
+                                }
+                                outcome = exec::collect(session.clone(), sql).await.map(drop);
+                            }
                             session.close().await;
                             outcome
                         })
@@ -3116,6 +3253,12 @@ impl Navigator {
         self.writes
             .iter()
             .find(|write| write.connection == connection && write.node == node)
+    }
+
+    /// Whether a statement of the tree's runs now; for tests.
+    #[cfg(test)]
+    pub fn writing(&self) -> bool {
+        !self.writes.is_empty()
     }
 
     /// The databases the tree of `connection` holds a session in or reads
@@ -3574,7 +3717,8 @@ impl Navigator {
                 .any(|(entry, reason)| same_tool(entry, &tool) && reason.is_none())
         });
         if !in_tools
-            && !actions(node, self.has_schemas(connection, cx))
+            && !self
+                .menu_actions(connection, node, cx)
                 .concat()
                 .contains(&action)
         {
@@ -4723,21 +4867,21 @@ fn object_menu(
         return menu;
     };
     // Read first; the Tools submenu is built afterwards.
-    let groups: Vec<Vec<(Action, Option<&'static str>)>> =
-        actions(&node, navigator.has_schemas(&connection, cx))
-            .into_iter()
-            .map(|group| {
-                group
-                    .into_iter()
-                    .map(|action| {
-                        (
-                            action,
-                            navigator.unavailable(&connection, action, &node, cx),
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
+    let groups: Vec<Vec<(Action, Option<&'static str>)>> = navigator
+        .menu_actions(&connection, &node, cx)
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|action| {
+                    (
+                        action,
+                        navigator.unavailable(&connection, action, &node, cx),
+                    )
+                })
+                .collect()
+        })
+        .collect();
     let tools = navigator.tool_menu(&connection, &node, cx);
     let filters: Vec<(FilterAction, Option<&'static str>)> = filter_actions(&node)
         .into_iter()

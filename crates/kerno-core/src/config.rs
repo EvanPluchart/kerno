@@ -913,6 +913,9 @@ pub struct Secrets {
     pub ssh_password: Option<Secret>,
     /// Passphrase of the SSH private key file.
     pub ssh_key_passphrase: Option<Secret>,
+    /// Oracle: the password of the wallet's `ewallet.pem` (its encrypted
+    /// private key), D-178.
+    pub wallet_password: Option<Secret>,
 }
 
 /// What a driver needs to open one session: where the server is, how to
@@ -942,6 +945,8 @@ pub struct ConnectParams {
     pub read_only: bool,
     /// Extra driver options.
     pub options: BTreeMap<String, String>,
+    /// Oracle: the password of the wallet folder's `ewallet.pem` (D-178).
+    pub wallet_password: Option<Secret>,
 }
 
 /// Whether an option's name says its value is a secret. Options are stored
@@ -1915,7 +1920,7 @@ pub fn parse_oracle_connect_string(input: &str) -> Option<Result<ParsedUrl>> {
         _ => {
             return refuse(
                 "write it as @//host:port/service or @host:port:SID (a tnsnames.ora alias is \
-                 not read: give the host, port and service)",
+                 picked from the list beside the Host field, not pasted)",
             );
         }
     };
@@ -2026,6 +2031,11 @@ fn parse_descriptor(text: &str) -> Result<ParsedUrl> {
             | "CONNECT_TIMEOUT"
             | "TRANSPORT_CONNECT_TIMEOUT"
             | "SERVER" => {}
+            // Oracle's driver always checks the server's name (D-178): a
+            // `tnsnames.ora` entry that asks for it changes nothing; one that
+            // turns it off asks for what Kerno does not do.
+            "SSL_SERVER_DN_MATCH"
+                if matches!(value.to_ascii_lowercase().as_str(), "yes" | "on" | "true") => {}
             other => return Err(refuse(format!("Kerno does not read its {other}"))),
         }
     }
@@ -2133,8 +2143,22 @@ mod tests {
             ),
             sid(Some(TlsMode::VerifyFull))
         );
+        // A `tnsnames.ora` entry's request for the name check is what the
+        // driver always does (D-178); turning it off is refused.
+        assert_eq!(
+            target(
+                "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db.example)(PORT=1521))\
+                 (CONNECT_DATA=(SID=FREE))(SECURITY=(SSL_SERVER_DN_MATCH=yes)))"
+            ),
+            sid(Some(TlsMode::VerifyFull))
+        );
         // What Kerno cannot hand its relay or a tunnel is refused in words.
         for (text, words) in [
+            (
+                "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=a)(PORT=1))\
+                 (CONNECT_DATA=(SID=x))(SECURITY=(SSL_SERVER_DN_MATCH=no)))",
+                "SSL_SERVER_DN_MATCH",
+            ),
             (
                 "jdbc:oracle:thin:kerno/secret@//db.example:1521/FREEPDB1",
                 "own fields",
@@ -2363,6 +2387,7 @@ mod tests {
             password: Some(Secret::new("hunter2-db")),
             ssh_password: Some(Secret::new("hunter2-ssh")),
             ssh_key_passphrase: Some(Secret::new("hunter2-key")),
+            wallet_password: Some(Secret::new("hunter2-wallet")),
         };
         let parsed = parse_connection_url("postgres://u:hunter2-url@h/d").unwrap();
         let debug = format!("{secrets:?} {parsed:?}");

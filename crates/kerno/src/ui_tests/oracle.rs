@@ -194,7 +194,7 @@ fn an_oracle_connection_is_made_tested_and_opened(cx: &mut TestAppContext) {
     assert!(paints(
         &app,
         cx,
-        "Wallets and tnsnames.ora aliases are not read"
+        "A tnsnames.ora alias fills the fields from the menu beside Host"
     ));
 
     // A connect descriptor naming a service fills the fields (a JDBC URL
@@ -1265,4 +1265,502 @@ fn without_a_role_nothing_is_badged_or_asked(cx: &mut TestAppContext) {
         assert!(!app.has(cx, "status-connection-role"), "{engine:?}");
         assert!(!app.has(cx, "toolbar-role"), "{engine:?}");
     }
+}
+
+/// D-178: Oracle's Host has a menu of the aliases of the `tnsnames.ora`
+/// Oracle's own client would read (here `TNS_ADMIN`'s, a file of the
+/// test's); a picked alias fills host, port, SID and TLS through the parser
+/// a pasted descriptor goes through, and names the connection; an alias that
+/// parser refuses is refused under Host, in its words, and changes nothing.
+/// PostgreSQL's dialog has no such menu. No server needed. Mutation:
+/// `pick_alias` not filling the form (`apply_url` skipped).
+#[gpui_kit::test]
+fn a_tnsnames_alias_fills_the_fields_and_a_refused_one_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tnsnames.ora"),
+        "# The test's own file\n\
+         KERNO_TLS =\n\
+         \x20 (DESCRIPTION =\n\
+         \x20   (ADDRESS = (PROTOCOL = TCPS)(HOST = db.example)(PORT = 2484))\n\
+         \x20   (CONNECT_DATA = (SID = FREE))\n\
+         \x20 )\n\
+         KERNO_TWO = (DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1521))\n\
+         \x20 (ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1521)))(CONNECT_DATA=(SERVICE_NAME=s)))\n",
+    )
+    .unwrap();
+    let app = open(cx, memory_storage());
+    let env = kerno_core::tnsnames::TnsEnv {
+        tns_admin: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        app.connections
+            .update(cx, |connections, _| connections.set_tns_env(env))
+    });
+    app.press(cx, &["secondary-n"]);
+    app.click(cx, "engine-postgres");
+    assert!(
+        !app.has(cx, "conn-oracle-alias"),
+        "PostgreSQL has no aliases"
+    );
+    app.click(cx, "engine-oracle");
+    app.wait_until(cx, "the aliases", |app, cx| paints(app, cx, "2 aliases in"));
+
+    app.click(cx, "conn-oracle-alias");
+    app.click_label(cx, "KERNO_TWO");
+    assert!(
+        paints(&app, cx, "The alias “KERNO_TWO” cannot be used"),
+        "{}",
+        app.situation(cx)
+    );
+
+    app.click(cx, "conn-oracle-alias");
+    app.click_label(cx, "KERNO_TLS");
+    assert!(!paints(&app, cx, "cannot be used"), "the error goes");
+    app.click(cx, "conn-user");
+    app.type_text(cx, "kerno");
+    app.click(cx, "conn-save");
+    app.wait_until(cx, "the saved connection", |app, _| {
+        app.storage.connections().unwrap().len() == 1
+    });
+    let saved = app.first_stored();
+    assert_eq!(
+        (
+            saved.name.as_str(),
+            saved.host.as_str(),
+            saved.port,
+            saved.options.get("sid").map(String::as_str),
+            saved.tls.mode,
+        ),
+        (
+            "KERNO_TLS",
+            "db.example",
+            2484,
+            Some("FREE"),
+            kerno_core::TlsMode::VerifyFull
+        )
+    );
+}
+
+/// Drops the scratch user `name` (its sessions killed first), when the test
+/// ends and before it starts.
+fn dropped_user(name: &str) -> SystemScratch {
+    let drop = format!(
+        "BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session \
+         WHERE username = UPPER('{name}')) LOOP EXECUTE IMMEDIATE \
+         'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial || ''' IMMEDIATE'; \
+         END LOOP; EXECUTE IMMEDIATE 'DROP USER {name} CASCADE'; END;"
+    );
+    SystemScratch::new(&[&drop], &[])
+}
+
+/// Whether `user` logs in with `password` through Kerno's own driver: `Ok`
+/// with what it could do, else the server's words.
+fn logs_in(user: &str, password: &str, sql: &str) -> Result<String, String> {
+    use kerno_core::Driver as _;
+    let (user, password, sql) = (user.to_string(), password.to_string(), sql.to_string());
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let params = kerno_core::config::ConnectParams {
+                user,
+                password: Some(Secret::new(password)),
+                ..testing::params(ORA)
+            };
+            let session = kerno_oracle::OracleDriver
+                .connect(&params)
+                .await
+                .map_err(|error| error.to_string())?;
+            let done = kerno_core::exec::collect(session.clone(), sql).await;
+            session.close().await;
+            done.map(|_| "ok".to_string())
+                .map_err(|error| error.to_string())
+        })
+    })
+    .join()
+    .expect("the login ran")
+}
+
+/// D-178, the form for a user who logs in: from the database's menu, on a
+/// production connection as SYSTEM; the password typed twice (a difference
+/// said), the default tablespace from the server's list, a quota, a
+/// privilege ticked, then the preview and the confirmation (asked twice on
+/// production) write `IDENTIFIED BY "***"`, and nothing painted, no history
+/// entry and no notification holds the password; the user then logs in and
+/// creates a table in its quota. From its schema's menu, "Change user…"
+/// locks the account (the login refused, ORA-28000), then gives a new
+/// password and unlocks it (the new one logs in, the old one no more).
+/// PostgreSQL's menu has no such entry. Mutations: the preview built from
+/// `run` instead of `shown` (the password painted), `execute_all` running
+/// the shown statements (the login refused: the password is `***`).
+#[gpui_kit::test]
+fn the_user_form_makes_a_user_who_logs_in_and_never_shows_its_password(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_FORM";
+    const PASSWORD: &str = "Kerno_form_pw_7";
+    const NEW: &str = "Kerno_new_pw_8";
+    let _user = dropped_user(USER);
+    let (mut config, secrets) = as_admin("system", None);
+    config.environment = "production".into();
+    let app = connected_with(cx, config, secrets);
+    let db = testing::ORACLE_SERVICE;
+    app.wait_until(cx, "the schemas", |app, cx| {
+        app.tree(cx).iter().any(|row| row.trim() == "SHOP")
+    });
+    assert_eq!(app.why_not(cx, Action::CreateUser, &[db]), None);
+    app.act(cx, Action::CreateUser, &[db]);
+    app.wait_until(cx, "the form", |app, cx| app.has(cx, "user-form"));
+    app.wait_until(cx, "the tablespaces", |app, cx| !app.has(cx, "user-status"));
+    for (field, text) in [
+        ("user-name", USER),
+        ("user-password", PASSWORD),
+        ("user-password-again", "not the same"),
+    ] {
+        app.click(cx, field);
+        app.type_text(cx, text);
+    }
+    assert!(paints(&app, cx, "The two passwords differ."));
+    app.click(cx, "user-password-again");
+    app.press(cx, &["secondary-a", "backspace"]);
+    app.type_text(cx, PASSWORD);
+    app.click(cx, "user-default-tablespace");
+    app.click_label(cx, "USERS");
+    app.click(cx, "user-quota");
+    app.type_text(cx, "10M");
+    app.click(cx, "user-grant-CREATE TABLE");
+    let shown = "CREATE USER KERNO_TEST_FORM IDENTIFIED BY \"***\" DEFAULT TABLESPACE USERS \
+                 QUOTA 10M ON USERS";
+    assert!(paints(&app, cx, shown), "{}", app.situation(cx));
+    assert!(paints(
+        &app,
+        cx,
+        "GRANT CREATE SESSION, CREATE TABLE TO KERNO_TEST_FORM"
+    ));
+    assert!(!paints(&app, cx, PASSWORD));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, shown));
+    assert!(!paints(&app, cx, PASSWORD));
+    // Production asks twice; nothing is sent before the second yes.
+    app.click(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-production"));
+    assert_eq!(
+        as_system(&format!(
+            "SELECT COUNT(*) FROM dba_users WHERE username = '{USER}'"
+        ))
+        .unwrap(),
+        "0"
+    );
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the user", |_, _| {
+        as_system(&format!(
+            "SELECT COUNT(*) FROM dba_sys_privs WHERE grantee = '{USER}'"
+        ))
+        .is_ok_and(|count| count == "2")
+    });
+    let idle = |app: &Fixture, cx: &mut TestAppContext| {
+        !cx.update(|cx| app.workspace.read(cx).navigator(cx).read(cx).writing())
+    };
+    app.wait_until(cx, "the end of the write", idle);
+    assert_eq!(
+        logs_in(USER, PASSWORD, "CREATE TABLE kerno_test_form_t (id NUMBER)"),
+        Ok("ok".to_string())
+    );
+    assert!(!paints(&app, cx, PASSWORD));
+    assert!(
+        app.storage
+            .history(None, "", 1000)
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.sql.contains(PASSWORD)),
+        "a password in the history"
+    );
+
+    // Its schema's menu changes it: locked, then a new password, unlocked.
+    let schema = [db, USER];
+    app.wait_until(cx, "its schema", |app, cx| {
+        cx.update(|cx| {
+            app.workspace
+                .read(cx)
+                .navigator(cx)
+                .read(cx)
+                .row_of(&schema, cx)
+                .is_some()
+        })
+    });
+    assert_eq!(app.why_not(cx, Action::AlterUser, &schema), None);
+    app.act(cx, Action::AlterUser, &schema);
+    app.wait_until(cx, "the lock form", |app, cx| app.has(cx, "user-form"));
+    assert!(paints(&app, cx, "Nothing to change yet."));
+    app.click_label(cx, "Locked");
+    assert!(paints(&app, cx, "ALTER USER KERNO_TEST_FORM ACCOUNT LOCK"));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the lock", |_, _| {
+        logs_in(USER, PASSWORD, "SELECT 1 FROM dual").is_err_and(|e| e.contains("locked"))
+    });
+    app.wait_until(cx, "the end of the lock", idle);
+
+    app.act(cx, Action::AlterUser, &schema);
+    app.wait_until(cx, "the password form", |app, cx| app.has(cx, "user-form"));
+    for field in ["user-password", "user-password-again"] {
+        app.click(cx, field);
+        app.type_text(cx, NEW);
+    }
+    app.click_label(cx, "Unlocked");
+    let changed = "ALTER USER KERNO_TEST_FORM IDENTIFIED BY \"***\" ACCOUNT UNLOCK";
+    assert!(paints(&app, cx, changed));
+    assert!(!paints(&app, cx, NEW));
+    app.click(cx, "user-review");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, changed) && !paints(&app, cx, NEW));
+    app.click(cx, "sql-confirm");
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the new password", |_, _| {
+        logs_in(USER, NEW, "SELECT 1 FROM dual").is_ok()
+    });
+    assert!(logs_in(USER, PASSWORD, "SELECT 1 FROM dual").is_err());
+    assert!(!paints(&app, cx, NEW));
+}
+
+/// D-178, a wallet folder on Oracle's TLS tab: typed with its password, the
+/// connection keeps the folder as its `wallet` option and the password in
+/// the secret store only (not in the saved settings nor in an export), and it
+/// connects over TCPS (`kerno-oracle`'s listener) trusting the wallet's
+/// certificate; PostgreSQL's TLS tab has no wallet. Mutation: `build` not
+/// writing the `wallet` option (the connection fails on the server's
+/// certificate).
+#[gpui_kit::test]
+fn a_wallet_folder_on_the_tls_tab_is_kept_and_connects(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    if std::net::TcpStream::connect(("127.0.0.1", testing::ORACLE_TCPS_PORT)).is_err() {
+        eprintln!("SKIPPED: kerno-oracle has no TCPS listener: scripts/test-env.sh up --oracle");
+        return;
+    }
+    const SECRET: &str = "kerno_wallet_secret";
+    let wallet = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        testing::generated("tls/ca.crt"),
+        wallet.path().join("ewallet.pem"),
+    )
+    .unwrap();
+    let app = open(cx, memory_storage());
+    app.press(cx, &["secondary-n"]);
+    app.click(cx, "engine-postgres");
+    app.click_label(cx, "SSL / TLS");
+    assert!(!app.has(cx, "conn-wallet"), "PostgreSQL has no wallet");
+    app.click_label(cx, "General");
+    app.click(cx, "engine-oracle");
+    let port = testing::ORACLE_TCPS_PORT.to_string();
+    for (field, text) in [
+        ("conn-name", "through a wallet"),
+        ("conn-host", "localhost"),
+        ("conn-port", port.as_str()),
+        ("conn-user", "kerno"),
+        ("conn-password", testing::DB_PASSWORD),
+        ("conn-database", testing::ORACLE_SERVICE),
+    ] {
+        app.click(cx, field);
+        app.press(cx, &["secondary-a", "backspace"]);
+        app.type_text(cx, text);
+    }
+    app.click_label(cx, "SSL / TLS");
+    app.click_label(cx, "verify-full");
+    assert!(paints(&app, cx, "a wallet folder that holds ewallet.pem"));
+    app.click(cx, "conn-wallet");
+    app.type_text(cx, &wallet.path().display().to_string());
+    app.click(cx, "conn-wallet-password");
+    app.type_text(cx, SECRET);
+    app.click(cx, "conn-save");
+    app.wait_until(cx, "the saved connection", |app, _| {
+        app.storage.connections().unwrap().len() == 1
+    });
+    let saved = app.storage.connections().unwrap()[0].clone();
+    assert_eq!(
+        saved.config.options.get("wallet").map(String::as_str),
+        Some(wallet.path().display().to_string().as_str())
+    );
+    let exported =
+        kerno_core::config::export_connections(std::slice::from_ref(&saved.config)).unwrap();
+    assert!(!exported.contains(SECRET), "{exported}");
+    assert!(
+        !serde_json::to_string(&saved.config)
+            .unwrap()
+            .contains(SECRET)
+    );
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    let kept = kerno_core::secrets::load_secrets(store.as_ref(), &saved.id).unwrap();
+    assert_eq!(
+        kept.wallet_password.as_ref().map(Secret::expose),
+        Some(SECRET)
+    );
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the connection over TCPS", |app, cx| {
+        assert!(
+            !matches!(app.status(cx, 0), Status::Failed { .. }),
+            "{:?}",
+            app.status(cx, 0)
+        );
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+}
+
+/// D-178, ORA-28001 in the app: connecting as a user whose password has
+/// expired asks for a new one in plain words; the new one is sent with the
+/// old in the login, the connection opens, keeps the new password in the
+/// secret store, and the server takes the new one only. Mutation: the
+/// failure arm of `finish_attempt` for ORA-28001 removed (the connection
+/// fails, nothing is asked).
+#[gpui_kit::test]
+fn an_expired_password_is_changed_when_connecting(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_UIRENEW";
+    let _user = dropped_user(USER);
+    as_system(&format!(
+        "CREATE USER {USER} IDENTIFIED BY \"Old_pw_1\" PASSWORD EXPIRE"
+    ))
+    .unwrap();
+    as_system(&format!("GRANT CREATE SESSION TO {USER}")).unwrap();
+    let (config, secrets) = as_user(USER, "Old_pw_1");
+    let storage = memory_storage();
+    let id = storage.save_connection(None, &config).unwrap();
+    let app = open(cx, storage);
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    kerno_core::secrets::save_secrets(store.as_ref(), &id, &secrets).unwrap();
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the question", |app, cx| app.has(cx, "secret-input"));
+    assert!(
+        paints(&app, cx, "has expired. Type a new one"),
+        "{}",
+        app.situation(cx)
+    );
+    app.click(cx, "secret-input");
+    app.type_text(cx, "New_pw_2");
+    app.click(cx, "secret-ok");
+    app.wait_until(cx, "the connection", |app, cx| {
+        assert!(
+            !matches!(app.status(cx, 0), Status::Failed { .. }),
+            "{:?}",
+            app.status(cx, 0)
+        );
+        matches!(app.status(cx, 0), Status::Connected { .. })
+    });
+    app.wait_until(cx, "the new password kept", |_, _| {
+        kerno_core::secrets::load_secrets(store.as_ref(), &id)
+            .unwrap()
+            .password
+            .is_some_and(|password| password.expose() == "New_pw_2")
+    });
+    assert_eq!(
+        logs_in(USER, "New_pw_2", "SELECT 1 FROM dual"),
+        Ok("ok".to_string())
+    );
+    assert!(logs_in(USER, "Old_pw_1", "SELECT 1 FROM dual").is_err());
+}
+
+/// D-178, ORA-28002 in the app: a password in its grace period logs in, and
+/// the app says once, after connecting, that it has expired and the day it
+/// stops working. Mutation: `check_password_expiry` not called.
+#[gpui_kit::test]
+fn a_password_in_its_grace_period_is_said_after_connecting(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const USER: &str = "KERNO_TEST_UIGRACE";
+    let _profile = SystemScratch::new(&["DROP PROFILE kerno_test_uigrace CASCADE"], &[]);
+    let _user = dropped_user(USER);
+    for sql in [
+        "CREATE PROFILE kerno_test_uigrace LIMIT PASSWORD_LIFE_TIME 1/86400 \
+         PASSWORD_GRACE_TIME 3"
+            .to_string(),
+        format!("CREATE USER {USER} IDENTIFIED BY \"Grace_pw_1\" PROFILE kerno_test_uigrace"),
+        format!("GRANT CREATE SESSION TO {USER}"),
+    ] {
+        as_system(&sql).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let (config, secrets) = as_user(USER, "Grace_pw_1");
+    let storage = memory_storage();
+    let id = storage.save_connection(None, &config).unwrap();
+    let app = open(cx, storage);
+    let store = cx.update(|cx| AppState::get(cx).secrets.clone());
+    kerno_core::secrets::save_secrets(store.as_ref(), &id, &secrets).unwrap();
+    let warned = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = warned.clone();
+    cx.update(|cx| {
+        cx.subscribe(&app.connections, move |_, event, _| {
+            if let crate::connections::manager::ConnectionsEvent::Warned { message } = event {
+                seen.borrow_mut().push(message.clone());
+            }
+        })
+        .detach()
+    });
+    app.step(cx, |window, cx| {
+        window.double_click(("connection", 0usize), cx)
+    });
+    app.wait_until(cx, "the warning", |_, _| !warned.borrow().is_empty());
+    let said = warned.borrow().join("\n");
+    assert!(
+        said.contains(
+            "“KERNO_TEST_UIGRACE” has expired and is in its grace period: it stops \
+                       working on 20"
+        ),
+        "{said}"
+    );
+    assert!(matches!(app.status(cx, 0), Status::Connected { .. }));
+}
+
+/// D-166 "Not tried", D-178: an administrator kills a tab's session from a
+/// second session (`ALTER SYSTEM KILL SESSION … IMMEDIATE`, as SYSTEM): the
+/// connection stays, and the tab runs again on a new session, at its next
+/// statement or the one after (the first may be told the session is gone).
+#[gpui_kit::test]
+fn a_tab_whose_session_was_killed_runs_again(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    const OWN: &str = "SELECT sid || ',' || serial# FROM v$session \
+                       WHERE sid = SYS_CONTEXT('USERENV', 'SID')";
+    let app = connected(cx, ORA);
+    let ran = |app: &Fixture, cx: &mut TestAppContext| {
+        app.wait_until(cx, "the run", |app, cx| {
+            !app.running(cx) && !app.outcomes(cx).is_empty()
+        });
+    };
+    app.run_in_new_tab(cx, OWN, "secondary-enter");
+    ran(&app, cx);
+    let first = app.result(cx, 0, 1).1[0][0].clone().unwrap();
+    as_system(&format!("ALTER SYSTEM KILL SESSION '{first}' IMMEDIATE")).unwrap();
+    let mut again = None;
+    for _ in 0..3 {
+        app.click(cx, "query-editor");
+        app.press(cx, &["secondary-a"]);
+        app.type_text(cx, OWN);
+        app.press(cx, &["secondary-enter"]);
+        ran(&app, cx);
+        let tab = app.tab(cx);
+        if cx.update(|cx| tab.read(cx).failures()).is_empty() {
+            again = app.result(cx, 0, 1).1[0][0].clone();
+            break;
+        }
+    }
+    let again = again.expect("the tab ran again");
+    assert_ne!(again, first, "a new session");
+    assert!(matches!(app.status(cx, 0), Status::Connected { .. }));
 }

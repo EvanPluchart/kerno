@@ -2843,3 +2843,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   dir`, look-alike letters, the preview's missing scrollbar.
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 909 and its integration binaries,
   twice; `kerno-redis` 8 + 2 + 1 + 15, twice; the app's test binary in pieces (D-179's counts).
+
+## 2026-12-01 — K89 O5c: Oracle's connection side (D-178)
+
+- `tnsnames.ora` aliases in a menu beside Host (`TNS_ADMIN`, `ORACLE_HOME`, `~/.tnsnames.ora`, or a file picked),
+  read into the fields through the existing descriptor parser, what it refuses said under Host.
+- Create user… and Change user… on Oracle: a form whose password is typed twice and shown `***` in its preview
+  and the confirmation; only the statements sent hold it.
+- `kerno-oracle` has a TCPS listener (host port 52484), its auto-login wallet written by `scripts/test-env.sh`
+  without orapki; require, verify-ca and verify-full proved to check the certificate and the name; Stop over TCPS
+  proved.
+- A wallet folder (`ewallet.pem`) and its password on Oracle's TLS tab; `cwallet.sso` and `ewallet.p12` refused
+  with the command that converts them; mutual TLS against a private CA proved impossible with the driver.
+- An expired password changed as the user logs in; a grace period said after connecting.
+- D-166's three: a killed session, a run beside PostgreSQL, the assistant's context.
+- The Docker daemon stopped answering at about 20:16: the whole Oracle suite, the app's oracle module run whole
+  and three captures (user form, its confirmation, the expired question) were not done; each new test had passed
+  alone before then. Captures taken: `docs/screenshots/final/m14-oracle-connect-*`.

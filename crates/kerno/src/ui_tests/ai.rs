@@ -684,3 +684,37 @@ fn an_ai_command_outside_a_query_tab_says_what_it_needs(cx: &mut TestAppContext)
     assert!(panel(&app, cx).is_some());
     assert!(app.has(cx, "ai-sentence"));
 }
+
+/// D-166 "Not tried", D-178: the assistant's context for an Oracle
+/// connection, against the fake endpoint: it names Oracle, its schemas and
+/// tables, and holds no password, no verifier (`IDENTIFIED BY`, `VALUES`) and
+/// no row; the body sent is the preview byte for byte.
+#[gpui_kit::test]
+fn the_context_of_an_oracle_connection_holds_names_only(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let fake = FakeAi::start(ANSWER);
+    let app = connected(cx, Engine::Oracle);
+    new_tab_with_catalog(&app, cx);
+    enable(cx, &fake.base(), true);
+    write_sql(&app, cx, "count the rows of sample_types");
+    let preview = previewed(&app, cx).unwrap();
+    println!("--- Oracle's Write SQL payload ---\n{preview}\n---");
+    for name in ["Database engine: Oracle", "Schemas:", "SAMPLE_TYPES"] {
+        assert!(preview.contains(name), "{name} missing:\n{preview}");
+    }
+    for never in [
+        testing::DB_PASSWORD,
+        "IDENTIFIED BY",
+        "VALUES '",
+        "PASSWORD",
+        "SPARE4",
+    ] {
+        assert!(!preview.contains(never), "{never}:\n{preview}");
+    }
+    send_and_wait(&app, cx);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, preview.as_bytes());
+}
