@@ -315,7 +315,10 @@ pub struct QueryFacts {
 /// sidebar's connection menu and of the status bar's menus.
 pub fn why_not(item: Item, facts: Facts) -> Option<&'static str> {
     if hidden_for(item, facts) {
-        return Some(NOT_FOR_REDIS);
+        return Some(match item {
+            NewConsole => "Redis connections only",
+            _ => NOT_FOR_REDIS,
+        });
     }
     let no_query = facts.query.is_none().then_some("no query tab");
     // The pickers show where any tab is; only a query tab's can change
@@ -1202,7 +1205,7 @@ mod tests {
                 _ => panic!("{item:?}: a command without its action"),
             }
         }
-        assert_eq!(Item::all().count(), 15);
+        assert_eq!(Item::all().count(), 16);
     }
 
     #[test]
@@ -1210,7 +1213,7 @@ mod tests {
         let mut keys: Vec<&str> = Item::all().map(Item::key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 15);
+        assert_eq!(keys.len(), 16);
         // Tests and screen readers find a menu's entries by their words:
         // the toolbar never takes them.
         let words = [
@@ -1248,8 +1251,10 @@ mod tests {
         }
     }
 
+    /// Why each drawn item is greyed (a hidden one is not drawn).
     fn reasons(facts: Facts) -> Vec<(Item, &'static str)> {
         Item::all()
+            .filter(|item| !hidden_for(*item, facts))
             .filter_map(|item| why_not(item, facts).map(|reason| (item, reason)))
             .collect()
     }

@@ -8138,7 +8138,8 @@ below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0
   the old one; Kerno never sends `SELECT` (proved: `CLIENT INFO` says `db=2`, the recorder has no `SELECT`).
   Entry points: a database's menu **New console** (no longer greyed), the toolbar's `Item::NewConsole` and the
   palette's `new_redis_console` (both shown for a Redis connection only; the SQL ones stay hidden there), and
-  Cmd+T on a Redis connection (it said "no SQL editor"; `NO_SQL_EDITOR` is gone). The palette and toolbar of a
+  Cmd+T on a Redis connection (it said "no SQL editor"; `NO_SQL_EDITOR` is gone); the macOS menu bar's File ▸
+  New Console, which on a SQL connection says to choose a Redis one. The palette and toolbar of a
   SQL connection are unchanged (`sql_surfaces_are_hidden_for_a_redis_connection`, and the toolbar, palette, tabs
   and query-tab UI suites).
 - **The door, widened.** `Reader::open_console` returns `redis::ConsoleDoor`, which classifies every command on
@@ -8211,3 +8212,8 @@ below was asked of `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0
   cut string; Stop pressed in the instant before the command reaches the console's connection stops the run
   after it but not that command; the snapshot keeps the text, not the results; a network cut was not simulated
   (a closed connection was).
+- **Checks run** (2026-12-01): fmt; clippy `-D warnings` on the workspace (all targets); `cargo deny check`;
+  `kerno-core` 885 unit tests; `kerno-redis` 8 unit, `lying_table` 1, `read_sweep` 1, `redis` 14 (both servers
+  required); the app's whole test binary 1,134/1,134 (the Redis UI module 27, the toolbar, tabs, palette and
+  query-tab tests in it); `tests/cli.rs` 33/33, `tests/mcp.rs` 19/19. The toolbar's tests count 16 items and
+  read the reasons of drawn items only; the menu bar holds New Console (`every_command_is_in_a_menu`).

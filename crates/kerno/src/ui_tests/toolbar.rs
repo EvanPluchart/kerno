@@ -4,7 +4,7 @@
 //! customisation, "Show main toolbar" and the overflow of a narrow window.
 
 use super::*;
-use crate::workspace::toolbar::{Facts, Item, why_not};
+use crate::workspace::toolbar::{Facts, Item, hidden_for, why_not};
 use gpui_kit::test::ElementSnapshot;
 use kerno_core::IsolationLevel;
 
@@ -47,7 +47,9 @@ fn open_split(app: &Fixture, cx: &mut TestAppContext, split: &'static str) {
 fn every_item_is_there_and_greyed_with_its_reason_when_nothing_is_open(cx: &mut TestAppContext) {
     let app = open(cx, memory_storage());
     let now = facts(&app, cx);
-    for of in Item::all() {
+    // Drawn: all but the console's, a Redis connection's only (D-171).
+    assert!(hidden_for(Item::NewConsole, now));
+    for of in Item::all().filter(|of| !hidden_for(*of, now)) {
         let element = item(&app, cx, of);
         assert_eq!(element.label(), Some(of.name()), "{of:?}");
         let (greyed, tooltip) = state(&app, cx, of);
@@ -65,7 +67,7 @@ fn every_item_is_there_and_greyed_with_its_reason_when_nothing_is_open(cx: &mut 
     }
     // Only the two new items apply.
     let applying: Vec<Item> = Item::all()
-        .filter(|of| why_not(*of, now).is_none())
+        .filter(|of| !hidden_for(*of, now) && why_not(*of, now).is_none())
         .collect();
     assert_eq!(applying, [Item::NewConnection, Item::NewEditor]);
     // No tab: nowhere to show.
@@ -433,11 +435,10 @@ fn a_narrow_window_puts_the_rightmost_items_under_more(cx: &mut TestAppContext) 
         if let Some(more) = &more {
             assert!(more.bounds().right() <= end, "» cut at {width} px");
         }
-        assert_eq!(
-            more.is_some(),
-            shown.len() < Item::all().count(),
-            "{width} px"
-        );
+        let drawn = Item::all()
+            .filter(|of| !hidden_for(*of, facts(&app, cx)))
+            .count();
+        assert_eq!(more.is_some(), shown.len() < drawn, "{width} px");
     }
     assert!(app.has(cx, "toolbar-search") && !app.has(cx, "toolbar-more"));
 }

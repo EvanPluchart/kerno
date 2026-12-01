@@ -385,7 +385,7 @@ the sidebar, then Refresh); the tab never errors on a key that is gone. A comman
 (`NOPERM`) is said with its name.
 
 **The console** (sketch B of the plan) is a tab of commands for one database: a database's menu **New console**,
-the toolbar's console button, the palette's **New Console**, or Cmd+T on a Redis connection. It has its own
+the toolbar's console button, the palette's or the File menu's **New Console**, or Cmd+T on a Redis connection. It has its own
 connection to the server, closed with the tab, so a command that waits does not hold the tree; its database
 picker (`db0 ▾`) opens a new connection on the other database (Kerno never sends `SELECT`). Type one command per
 line, as `redis-cli` reads it: `"…"` with `\n` and `\xff`, `'…'`, so `GET "odd\xff"` reads a key whose name is

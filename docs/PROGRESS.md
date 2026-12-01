@@ -2730,3 +2730,5 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - 9 new UI tests on both servers, 5 core and 4 app unit tests, each seen failing under a named mutation;
   captures `docs/screenshots/final/m14-redis-console-*` light and dark, looked at and fixed (the tint missing on a
   text set from outside; a title said twice; AUTH's refusal speaking of this version).
+- Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; `kerno-core` 885; `kerno-redis` 8 + 1 + 1 + 14; the app's
+  test binary 1,134/1,134; `tests/cli.rs` 33, `tests/mcp.rs` 19.
