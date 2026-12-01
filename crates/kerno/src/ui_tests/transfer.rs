@@ -32,14 +32,23 @@ async fn session(engine: Engine) -> Arc<dyn Session> {
     match engine {
         Engine::Postgres => kerno_postgres::PostgresDriver.connect(&params).await,
         Engine::MySql | Engine::MariaDb => kerno_mysql::MysqlDriver.connect(&params).await,
-        kerno_core::Engine::Sqlite
-        | kerno_core::Engine::SqlServer
-        | kerno_core::Engine::Oracle
-        | kerno_core::Engine::Redis => {
-            unreachable!("these tests run on PostgreSQL, MySQL and MariaDB")
+        Engine::SqlServer => kerno_mssql::MssqlDriver.connect(&params).await,
+        kerno_core::Engine::Sqlite | kerno_core::Engine::Oracle | kerno_core::Engine::Redis => {
+            unreachable!("these tests run on PostgreSQL, MySQL, MariaDB and SQL Server")
         }
     }
     .expect("the test server")
+}
+
+/// A session of the SQL Server test server opened on `database` (D-157:
+/// a session per database).
+async fn mssql_on(database: &str) -> Arc<dyn Session> {
+    let mut params = testing::params(Engine::SqlServer);
+    params.database = Some(database.into());
+    kerno_mssql::MssqlDriver
+        .connect(&params)
+        .await
+        .expect("the test server")
 }
 
 /// Every row `sql` returns on `session`.
@@ -1018,4 +1027,551 @@ fn the_mapping_page_builds_its_plan_once_per_change(cx: &mut TestAppContext) {
         app.step(cx, |window, _| window.refresh());
     }
     assert_eq!(builds(cx), after, "frames build nothing");
+}
+
+// SQL Server on either side (D-172) ----------------------------------------------
+
+const PG_EXTREMES: &str = "kerno_test_xfer_pgx";
+
+/// The SQL Server scratch database `name`, dropped at the end.
+fn mssql_scratch(name: &str, setup: &[&str]) -> Scratch {
+    super::mssql::scratch_database(name, setup)
+}
+
+/// D-172: every type PostgreSQL gives SQL Server, at its extremes (min,
+/// max, NULL, the empty string and bytes, a character outside the BMP, the
+/// year 1), goes to SQL Server and back unchanged; the identity goes on
+/// after the copied ids; the target refuses an over-long text instead of
+/// cutting it (ANSI_WARNINGS on). Mutations: `to_sql_server`'s varchar as
+/// `nvarchar(n)` (the emoji row fails, 2628), `IDENTITY_INSERT` never
+/// turned on (544). An XML declaration naming UTF-8 is taken as it is (no 9402).
+#[test]
+fn postgres_extremes_go_to_sql_server_and_back_unchanged() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &[
+            &format!("DROP SCHEMA IF EXISTS {PG_EXTREMES} CASCADE"),
+            "DROP SCHEMA IF EXISTS kerno_test_xfer_pgback CASCADE",
+        ],
+        &[
+            &format!("CREATE SCHEMA {PG_EXTREMES}"),
+            "CREATE SCHEMA kerno_test_xfer_pgback",
+            &format!("CREATE TYPE {PG_EXTREMES}.mood AS ENUM ('sad', 'happy')"),
+            &format!(
+                "CREATE TABLE {PG_EXTREMES}.typed (
+                    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    c_smallint smallint, c_integer integer, c_bigint bigint,
+                    c_numeric numeric(38,10), c_free numeric, c_real real,
+                    c_double double precision, c_bool boolean, c_varchar varchar(4),
+                    c_char char(4), c_text text, c_bytea bytea, c_date date, c_time time,
+                    c_ts timestamp, c_tstz timestamptz, c_uuid uuid, c_json jsonb,
+                    c_xml xml, c_enum {PG_EXTREMES}.mood)"
+            ),
+            &format!(
+                "INSERT INTO {PG_EXTREMES}.typed (c_smallint, c_integer, c_bigint, c_numeric, \
+                 c_free, c_real, c_double, c_bool, c_varchar, c_char, c_text, c_bytea, c_date, \
+                 c_time, c_ts, c_tstz, c_uuid, c_json, c_xml, c_enum) VALUES \
+                 (-32768, -2147483648, -9223372036854775808, \
+                  -9999999999999999999999999999.9999999999, -123.4567890123, -3.4028235e38, \
+                  -1.7976931348623157e308, false, '😀😀😀😀', 'é', '', '\\x', '0001-01-01', \
+                  '00:00:00', '0001-01-01 00:00:00', '0001-01-01 00:00:00+00', \
+                  '00000000-0000-0000-0000-000000000000', '{{}}', '<a/>', 'sad'), \
+                 (32767, 2147483647, 9223372036854775807, \
+                  9999999999999999999999999999.9999999999, 0.1234567890, 3.4028235e38, \
+                  1.7976931348623157e308, true, 'abcd', 'abcd', E'line1\\nline2 😀 it''s', \
+                  '\\xdeadbeef00', '9999-12-31', '23:59:59.999999', \
+                  '9999-12-31 23:59:59.999999', '9999-12-31 23:59:59.999999+00', \
+                  'ffffffff-ffff-ffff-ffff-ffffffffffff', '{{\"a\": [1, \"😀\"], \"b\": null}}', \
+                  '<?xml version=\"1.0\" encoding=\"UTF-8\"?><r a=\"1\">x &amp; 😀</r>', 'happy')"
+            ),
+            &format!("INSERT INTO {PG_EXTREMES}.typed DEFAULT VALUES"),
+        ],
+    );
+    let database = "kerno_test_xfer_pg2ms";
+    let _target = mssql_scratch(database, &[]);
+    block_on(async move {
+        let (postgres, sql_server) = (session(Engine::Postgres).await, mssql_on(database).await);
+        let table = TableRef::new(PG_EXTREMES, "typed");
+        let plan = plan_for(&postgres, &sql_server, &[table], "dbo").await;
+        assert_eq!(plan.problems(), Vec::<String>::new());
+        let report = copy(&postgres, &sql_server, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        assert_eq!(report.written(), 3);
+        // What changes on the way is said: JSON as text, the zone at UTC.
+        let text = report.text();
+        assert!(
+            text.contains("Converted: `c_json` jsonb → nvarchar(max)"),
+            "{text}"
+        );
+        assert!(text.contains("stored at UTC"), "{text}");
+
+        // On SQL Server itself: the emoji whole, the year 1, the identity.
+        let read = rows(
+            &sql_server,
+            "SELECT c_varchar, CONVERT(varchar(30), c_ts, 121), c_real, \
+             CAST(c_xml AS nvarchar(max)), SESSIONPROPERTY('ANSI_WARNINGS') \
+             FROM dbo.typed ORDER BY id",
+        )
+        .await;
+        assert_eq!(read[0][0].as_deref(), Some("😀😀😀😀"));
+        assert_eq!(read[0][1].as_deref(), Some("0001-01-01 00:00:00.000000"));
+        assert_eq!(read[1][2].as_deref(), Some("3.4028235e38"));
+        assert_eq!(read[1][3].as_deref(), Some("<r a=\"1\">x &amp; 😀</r>"));
+        assert_eq!(read[0][4].as_deref(), Some("1"), "ANSI_WARNINGS");
+        let next = rows(
+            &sql_server,
+            "INSERT INTO dbo.typed (c_text) OUTPUT inserted.id VALUES (N'next')",
+        )
+        .await;
+        assert_eq!(next[0][0].as_deref(), Some("4"));
+        let refused = kerno_core::exec::collect(
+            sql_server.clone(),
+            "UPDATE dbo.typed SET c_varchar = N'123456789' WHERE id = 1",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("truncated"), "{refused}");
+        kerno_core::exec::collect(sql_server.clone(), "DELETE FROM dbo.typed WHERE id = 4")
+            .await
+            .unwrap();
+
+        // And back: compared in PostgreSQL, value for value.
+        let back = plan_for(
+            &sql_server,
+            &postgres,
+            &[TableRef::new("dbo", "typed")],
+            "kerno_test_xfer_pgback",
+        )
+        .await;
+        assert_eq!(back.problems(), Vec::<String>::new());
+        let report = copy(&sql_server, &postgres, back, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        // The XML declaration is SQL Server's to drop: it keeps none.
+        let columns = "id, c_smallint, c_integer, c_bigint, c_numeric::numeric, \
+                       c_free::numeric, c_real, c_double, c_bool, c_varchar::text, \
+                       c_char::text, c_text, c_bytea, c_date, c_time, c_ts, c_tstz, c_uuid, \
+                       c_json::jsonb, \
+                       regexp_replace(c_xml::text, '^<\\?xml[^>]*\\?>', ''), c_enum::text";
+        for (a, b) in [
+            (PG_EXTREMES, "kerno_test_xfer_pgback"),
+            ("kerno_test_xfer_pgback", PG_EXTREMES),
+        ] {
+            let differ = rows(
+                &postgres,
+                &format!(
+                    "SELECT count(*) FROM (SELECT {columns} FROM {a}.typed EXCEPT ALL \
+                     SELECT {columns} FROM {b}.typed) d"
+                ),
+            )
+            .await;
+            assert_eq!(differ[0][0].as_deref(), Some("0"), "{a} against {b}");
+        }
+        postgres.close().await;
+        sql_server.close().await;
+    });
+}
+
+/// D-172: MySQL's and MariaDB's types at their extremes go to SQL Server
+/// and back unchanged (a FLOAT read whole, a signed tinyint as smallint, an
+/// unsigned bigint as decimal(20,0), the year 1); a tinyint(1) holding 2,
+/// which a bit would store as 1, is refused in words. Mutations: the FLOAT
+/// read without `+ 0e0` (6 digits: the floats differ), `fitted`'s bit rule
+/// off (the 2 copied as 1).
+#[test]
+fn mysql_and_mariadb_extremes_go_to_sql_server_and_back_unchanged() {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let columns = "id, c_tiny, c_utiny, c_bool, c_small, c_medium, c_int, c_big, c_ubig, c_dec, \
+                   c_float + 0e0, c_double, c_char, c_varchar, c_text, HEX(c_bin), \
+                   HEX(c_varbin), HEX(c_blob), c_date, c_time, c_dt, c_ts, \
+                   CAST(c_json AS CHAR), c_enum, c_set, c_year";
+    for (engine, source_db, back_db, middle) in [
+        (
+            Engine::MySql,
+            "kerno_test_xfer_mysrc",
+            "kerno_test_xfer_myback",
+            "kerno_test_xfer_my2ms",
+        ),
+        (
+            Engine::MariaDb,
+            "kerno_test_xfer_mariasrc",
+            "kerno_test_xfer_mariaback",
+            "kerno_test_xfer_maria2ms",
+        ),
+    ] {
+        if !testing::available(engine) {
+            continue;
+        }
+        let _source = Scratch::new(
+            engine,
+            &[
+                &format!("DROP DATABASE IF EXISTS {source_db}"),
+                &format!("DROP DATABASE IF EXISTS {back_db}"),
+            ],
+            &[
+                &format!("CREATE DATABASE {source_db} CHARACTER SET utf8mb4"),
+                &format!("CREATE DATABASE {back_db} CHARACTER SET utf8mb4"),
+                &format!(
+                    "CREATE TABLE {source_db}.typed (id int AUTO_INCREMENT PRIMARY KEY, \
+                     c_tiny tinyint, c_utiny tinyint unsigned, c_bool tinyint(1), \
+                     c_small smallint unsigned, c_medium mediumint, c_int int unsigned, \
+                     c_big bigint, c_ubig bigint unsigned, c_dec decimal(38,10), c_float float, \
+                     c_double double, c_char char(3), c_varchar varchar(4), c_text mediumtext, \
+                     c_bin binary(4), c_varbin varbinary(8), c_blob blob, c_date date, \
+                     c_time time(6), c_dt datetime(6), c_ts timestamp(6) NULL, c_json json, \
+                     c_enum enum('a','bb'), c_set set('x','y'), c_year year)"
+                ),
+                &format!(
+                    "INSERT INTO {source_db}.typed (c_tiny, c_utiny, c_bool, c_small, c_medium, \
+                     c_int, c_big, c_ubig, c_dec, c_float, c_double, c_char, c_varchar, c_text, \
+                     c_bin, c_varbin, c_blob, c_date, c_time, c_dt, c_ts, c_json, c_enum, c_set, \
+                     c_year) VALUES \
+                     (-128, 0, 0, 0, -8388608, 0, -9223372036854775808, 0, \
+                      -9999999999999999999999999999.9999999999, -1.17549435e-38, \
+                      -1.7976931348623157e308, '', '😀😀😀😀', '', X'00000000', X'', X'', \
+                      '0001-01-01', '00:00:00', '0001-01-01 00:00:00', '2000-01-01 00:00:00', \
+                      '{{}}', 'a', '', 1901), \
+                     (127, 255, 1, 65535, 8388607, 4294967295, 9223372036854775807, \
+                      18446744073709551615, 9999999999999999999999999999.9999999999, \
+                      1.2345678, 1.7976931348623157e308, 'abc', 'abcd', 'multi\\nline é 😀', \
+                      X'ffffffff', X'deadbeef00', X'deadbeef', '9999-12-31', \
+                      '23:59:59.999999', '9999-12-31 23:59:59.999999', \
+                      '2038-01-19 03:14:07.999999', '{{\"a\": [1, \"😀\"]}}', 'bb', 'x,y', \
+                      2155)"
+                ),
+                &format!("INSERT INTO {source_db}.typed () VALUES ()"),
+                &format!("CREATE TABLE {source_db}.flags (id int PRIMARY KEY, f tinyint(1))"),
+                &format!("INSERT INTO {source_db}.flags VALUES (1, 1), (2, 2)"),
+            ],
+        );
+        let _middle = mssql_scratch(middle, &[]);
+        block_on(async move {
+            let (mysql, sql_server) = (session(engine).await, mssql_on(middle).await);
+            let plan = plan_for(
+                &mysql,
+                &sql_server,
+                &[TableRef::new(source_db, "typed")],
+                "dbo",
+            )
+            .await;
+            assert_eq!(plan.problems(), Vec::<String>::new());
+            let report = copy(&mysql, &sql_server, plan, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            let middle_rows = rows(
+                &sql_server,
+                "SELECT c_tiny, c_varchar, CONVERT(varchar(10), c_date, 121) FROM dbo.typed \
+                 ORDER BY id",
+            )
+            .await;
+            assert_eq!(middle_rows[0][0].as_deref(), Some("-128"));
+            assert_eq!(middle_rows[0][1].as_deref(), Some("😀😀😀😀"));
+            assert_eq!(middle_rows[0][2].as_deref(), Some("0001-01-01"));
+
+            let back = plan_for(
+                &sql_server,
+                &mysql,
+                &[TableRef::new("dbo", "typed")],
+                back_db,
+            )
+            .await;
+            assert_eq!(back.problems(), Vec::<String>::new());
+            let report = copy(&sql_server, &mysql, back, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            let read = |db: &str| format!("SELECT {columns} FROM {db}.typed ORDER BY id");
+            let (before, after) = (
+                rows(&mysql, &read(source_db)).await,
+                rows(&mysql, &read(back_db)).await,
+            );
+            assert_eq!(before.len(), 3);
+            assert_eq!(after, before, "{engine:?}");
+
+            // A bit holds 0 and 1: the 2 is refused, never stored as 1.
+            let flags = plan_for(
+                &mysql,
+                &sql_server,
+                &[TableRef::new(source_db, "flags")],
+                "dbo",
+            )
+            .await;
+            let report = copy(&mysql, &sql_server, flags, Arc::default(), |_| {}).await;
+            match &report.tables[0].status {
+                TableStatus::Failed { error, .. } => {
+                    assert!(error.contains("column `f`: the value 2"), "{error}")
+                }
+                other => panic!("{engine:?}: {other:?}"),
+            }
+            let copied = rows(&sql_server, "SELECT COUNT(*) FROM dbo.flags").await;
+            assert_eq!(copied[0][0].as_deref(), Some("0"));
+            mysql.close().await;
+            sql_server.close().await;
+        });
+    }
+}
+
+/// D-172: a batch of more rows than SQL Server takes in one `VALUES`
+/// (1,000) is written as several `INSERT`s in its transaction. Mutation:
+/// `SQL_SERVER_ROWS` as `usize::MAX` (error 10738).
+#[test]
+fn a_batch_past_a_thousand_rows_is_split_for_sql_server() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_test_xfer_pgbig CASCADE"],
+        &[
+            "CREATE SCHEMA kerno_test_xfer_pgbig",
+            "CREATE TABLE kerno_test_xfer_pgbig.lines AS \
+             SELECT n AS id, 'line ' || n AS label FROM generate_series(1, 2500) AS n",
+        ],
+    );
+    let database = "kerno_test_xfer_big2ms";
+    let _target = mssql_scratch(database, &[]);
+    block_on(async move {
+        let (postgres, sql_server) = (session(Engine::Postgres).await, mssql_on(database).await);
+        let mut plan = plan_for(
+            &postgres,
+            &sql_server,
+            &[TableRef::new("kerno_test_xfer_pgbig", "lines")],
+            "dbo",
+        )
+        .await;
+        plan.batch_rows = 2_500;
+        let report = copy(&postgres, &sql_server, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        let count = rows(&sql_server, "SELECT COUNT(*), MAX(label) FROM dbo.lines").await;
+        assert_eq!(count[0][0].as_deref(), Some("2500"));
+        assert_eq!(count[0][1].as_deref(), Some("line 999"));
+        assert_eq!(sql_server.tx_state(), kerno_core::TxState::Idle);
+        postgres.close().await;
+        sql_server.close().await;
+    });
+}
+
+const MS_SOURCE: &str = "kerno_test_xfer_mssrc";
+
+/// The SQL Server source of [`sql_server_extremes_reach_every_engine`]:
+/// one column per type, a row of minimums, one of maximums, one of NULLs.
+fn sql_server_source() -> Scratch {
+    mssql_scratch(
+        MS_SOURCE,
+        &[
+            "CREATE TABLE dbo.typed (id int IDENTITY(1, 1) PRIMARY KEY, c_tiny tinyint, \
+             c_small smallint, c_int int, c_big bigint, c_bit bit, c_dec decimal(38, 10), \
+             c_money money, c_smallmoney smallmoney, c_real real, c_float float, \
+             c_char char(4), c_nchar nchar(4), c_varchar varchar(10), c_nvarchar nvarchar(10), \
+             c_nmax nvarchar(max), c_text text, c_ntext ntext, c_bin binary(4), \
+             c_varbin varbinary(8), c_vmax varbinary(max), c_image image, c_date date, \
+             c_time time(7), c_dt datetime, c_dt2 datetime2(7), c_sdt smalldatetime, \
+             c_dto datetimeoffset(7), c_guid uniqueidentifier, c_xml xml, c_hid hierarchyid, \
+             c_computed AS (c_int * 2), c_rv rowversion, c_variant sql_variant, \
+             c_geo geography)",
+            "INSERT INTO dbo.typed (c_tiny, c_small, c_int, c_big, c_bit, c_dec, c_money, \
+             c_smallmoney, c_real, c_float, c_char, c_nchar, c_varchar, c_nvarchar, c_nmax, \
+             c_text, c_ntext, c_bin, c_varbin, c_vmax, c_image, c_date, c_time, c_dt, c_dt2, \
+             c_sdt, c_dto, c_guid, c_xml, c_hid, c_variant, c_geo) VALUES \
+             (0, -32768, -2147483648, -9223372036854775808, 0, \
+              -9999999999999999999999999999.9999999999, -922337203685477.5808, \
+              -214748.3648, -3.4028235e38, -1.7976931348623157e308, '', N'', '', N'😀', N'', \
+              '', N'', 0x00000000, 0x, 0x, 0x, '0001-01-01', '00:00:00', \
+              '1753-01-01 00:00:00', '0001-01-01 00:00:00', '1900-01-01 00:00', \
+              '0001-01-01 00:00:00 -14:00', '00000000-0000-0000-0000-000000000000', N'', \
+              hierarchyid::GetRoot(), CAST(42 AS sql_variant), geography::Point(48.85, 2.35, 4326)), \
+             (255, 32767, 2147483647, 9223372036854775807, 1, \
+              9999999999999999999999999999.9999999999, 922337203685477.5807, 214748.3647, \
+              3.4028235e38, 1.7976931348623157e308, 'abcd', N'é😀', 'abc', \
+              N'😀😀😀😀😀', N'line1' + NCHAR(10) + N'😀', 'x', N'é', 0xFFFFFFFF, \
+              0xDEADBEEF00, 0xDEADBEEF, 0x01, '9999-12-31', '23:59:59.9999999', \
+              '9999-12-31 23:59:59.997', '9999-12-31 23:59:59.9999999', \
+              '2079-06-06 23:59', '9999-12-31 23:59:59.9999999 +14:00', \
+              'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF', N'<r a=\"1\">x &amp; 😀</r>', \
+              hierarchyid::Parse('/1/2.5/3/'), CAST(N'text' AS sql_variant), NULL)",
+            "INSERT INTO dbo.typed DEFAULT VALUES",
+        ],
+    )
+}
+
+/// What a round trip of [`sql_server_source`] through another engine is
+/// compared on, in SQL Server: each column as text, a time cut to the 6
+/// digits the other engine holds, a datetimeoffset as its UTC instant (the
+/// offset is not kept), what T-SQL cannot compare (`text`, `image`, `xml`)
+/// cast. `back` reads the table that came back, where a hierarchyid is its
+/// text already.
+fn compared(back: bool) -> String {
+    let hid = if back {
+        "CAST(c_hid AS nvarchar(max))"
+    } else {
+        "c_hid.ToString()"
+    };
+    format!(
+        "id, c_tiny, c_small, c_int, c_big, c_bit, c_dec, c_money, c_smallmoney, c_real, \
+         c_float, RTRIM(c_char), RTRIM(c_nchar), c_varchar, c_nvarchar, c_nmax, \
+         CAST(c_text AS nvarchar(max)), CAST(c_ntext AS nvarchar(max)), \
+         CAST(c_bin AS varbinary(4)), c_varbin, c_vmax, CAST(c_image AS varbinary(max)), \
+         c_date, LEFT(CONVERT(varchar(30), c_time, 121), 15), CONVERT(varchar(30), c_dt, 121), \
+         LEFT(CONVERT(varchar(30), c_dt2, 121), 26), LEFT(CONVERT(varchar(30), c_sdt, 120), 19), \
+         LEFT(CONVERT(varchar(40), SWITCHOFFSET(c_dto, '+00:00'), 121), 26), \
+         LOWER(CAST(c_guid AS nvarchar(36))), CAST(c_xml AS nvarchar(max)), {hid}"
+    )
+}
+
+/// D-172: every SQL Server type at its extremes reaches PostgreSQL, MySQL,
+/// MariaDB and another SQL Server database: sql_variant and geography are
+/// refused in words until skipped (SQL Server to SQL Server copies the
+/// geography), the computed column and the row version are left out and
+/// said, 7-digit fractions are cut (never rounded into the next day), money
+/// is exact to its last digit, a hierarchyid goes as its text; each round
+/// trip back compares equal in SQL Server. Mutations: `select_sql` without
+/// the dialect's money reading (the `≈` value fails), `cut_fraction`
+/// keeping every digit (PostgreSQL rounds 23:59:59.9999999 to 24:00:00),
+/// the `SWITCHOFFSET` to MySQL left out (the offset's wall clock).
+#[test]
+fn sql_server_extremes_reach_every_engine() {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = sql_server_source();
+    let source_table = TableRef::new("dbo", "typed");
+    // Skips what has no form on the target, after checking it is refused.
+    let refused_then_skipped = |plan: &mut TransferPlan, refused: &[&str]| {
+        let problems = plan.problems().join("\n");
+        for column in refused {
+            assert!(problems.contains(&format!("`{column} ")), "{problems}");
+        }
+        for column in &mut plan.tables[0].columns {
+            if refused.contains(&column.source.name.as_str()) {
+                column.skip = true;
+            }
+        }
+        assert_eq!(plan.problems(), Vec::<String>::new());
+        let skipped: Vec<&str> = plan.tables[0]
+            .columns
+            .iter()
+            .filter(|column| column.skip)
+            .map(|column| column.source.name.as_str())
+            .collect();
+        assert!(skipped.contains(&"c_computed") && skipped.contains(&"c_rv"));
+    };
+
+    // To another SQL Server database: everything but the sql_variant, the
+    // identity's values kept.
+    let copy_db = "kerno_test_xfer_ms2ms";
+    let _copy = mssql_scratch(copy_db, &[]);
+    let table = source_table.clone();
+    block_on(async move {
+        let (source, target) = (mssql_on(MS_SOURCE).await, mssql_on(copy_db).await);
+        let mut plan = plan_for(&source, &target, &[table], "dbo").await;
+        refused_then_skipped(&mut plan, &["c_variant"]);
+        let report = copy(&source, &target, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        let text = report.text();
+        assert!(
+            text.contains("column c_computed (generated column"),
+            "{text}"
+        );
+        assert!(text.contains("column c_rv (row version"), "{text}");
+        assert!(text.contains("column c_variant"), "{text}");
+        let same = format!("{}, c_geo.STAsText(), c_geo.STSrid", compared(false));
+        let differ = rows(
+            &target,
+            &format!(
+                "SELECT {same} FROM {MS_SOURCE}.dbo.typed EXCEPT \
+                 SELECT {same} FROM {copy_db}.dbo.typed"
+            ),
+        )
+        .await;
+        assert!(differ.is_empty(), "{differ:?}");
+        source.close().await;
+        target.close().await;
+    });
+
+    // To PostgreSQL, MySQL and MariaDB, and back into SQL Server.
+    for (engine, place, back_db) in [
+        (
+            Engine::Postgres,
+            "kerno_test_xfer_ms2pg",
+            "kerno_test_xfer_pgms",
+        ),
+        (
+            Engine::MySql,
+            "kerno_test_xfer_ms2my",
+            "kerno_test_xfer_myms",
+        ),
+        (
+            Engine::MariaDb,
+            "kerno_test_xfer_ms2maria",
+            "kerno_test_xfer_mariams",
+        ),
+    ] {
+        if !testing::available(engine) {
+            continue;
+        }
+        let _middle = if engine == Engine::Postgres {
+            Scratch::new(
+                engine,
+                &[&format!("DROP SCHEMA IF EXISTS {place} CASCADE")],
+                &[&format!("CREATE SCHEMA {place}")],
+            )
+        } else {
+            Scratch::new(
+                engine,
+                &[&format!("DROP DATABASE IF EXISTS {place}")],
+                &[&format!("CREATE DATABASE {place} CHARACTER SET utf8mb4")],
+            )
+        };
+        let _back = mssql_scratch(back_db, &[]);
+        let table = source_table.clone();
+        block_on(async move {
+            let (source, middle) = (mssql_on(MS_SOURCE).await, session(engine).await);
+            let mut plan = plan_for(&source, &middle, &[table], place).await;
+            refused_then_skipped(&mut plan, &["c_variant", "c_geo"]);
+            let report = copy(&source, &middle, plan, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            let text = report.text();
+            assert!(
+                text.contains("`c_dt2` datetime2(7) → ") && text.contains("cut to 6 digits"),
+                "{text}"
+            );
+            // The cut, on the other engine itself: never the next day.
+            let cut = rows(
+                &middle,
+                &format!("SELECT c_dt2, c_time, c_money FROM {place}.typed ORDER BY id"),
+            )
+            .await;
+            assert_eq!(cut[1][0].as_deref(), Some("9999-12-31 23:59:59.999999"));
+            assert_eq!(cut[1][1].as_deref(), Some("23:59:59.999999"));
+            assert_eq!(cut[1][2].as_deref(), Some("922337203685477.5807"));
+
+            let back_session = mssql_on(back_db).await;
+            let back = plan_for(
+                &middle,
+                &back_session,
+                &[TableRef::new(place, "typed")],
+                "dbo",
+            )
+            .await;
+            assert_eq!(back.problems(), Vec::<String>::new(), "{engine:?}");
+            let report = copy(&middle, &back_session, back, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            let differ = rows(
+                &back_session,
+                &format!(
+                    "SELECT {} FROM {MS_SOURCE}.dbo.typed EXCEPT \
+                     SELECT {} FROM {back_db}.dbo.typed",
+                    compared(false),
+                    compared(true)
+                ),
+            )
+            .await;
+            assert!(differ.is_empty(), "{engine:?}: {differ:?}");
+            source.close().await;
+            middle.close().await;
+            back_session.close().await;
+        });
+    }
 }

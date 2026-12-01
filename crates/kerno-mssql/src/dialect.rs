@@ -1262,6 +1262,58 @@ mod tests {
         assert!(d.create_table_sql(&draft).is_err());
     }
 
+    /// D-172: a table copied to SQL Server keeps one identity (the first
+    /// column that numbers its rows), and the confirmation shows the
+    /// `IDENTITY_INSERT` the copy turns on and off around its rows.
+    #[test]
+    fn a_copied_table_keeps_one_identity_under_identity_insert() {
+        use kerno_core::schema::{ColumnGeneration, TableStructure};
+        use kerno_core::transfer::{TableTransfer, TransferPlan, create_statements, statements};
+        let numbered = |name: &str, generation| ColumnInfo {
+            name: name.into(),
+            generation: Some(generation),
+            nullable: false,
+            ..column("integer", TypeKind::Integer)
+        };
+        let mut id = numbered("id", ColumnGeneration::IdentityAlways);
+        id.primary_key_position = Some(1);
+        let structure = TableStructure {
+            columns: vec![
+                id,
+                numbered("seq", ColumnGeneration::IdentityByDefault),
+                ColumnInfo {
+                    name: "name".into(),
+                    ..column("text", TypeKind::Text)
+                },
+            ],
+            ..TableStructure::default()
+        };
+        let table = TableTransfer::new(
+            Engine::Postgres,
+            Engine::SqlServer,
+            TableRef::new("public", "t"),
+            &structure,
+        );
+        let d = MssqlDialect;
+        assert_eq!(
+            create_statements(&table, "dbo", &d).unwrap(),
+            [
+                "CREATE TABLE [dbo].[t] (\n    [id] int IDENTITY(1, 1) NOT NULL,\n    [seq] int \
+              NOT NULL,\n    [name] nvarchar(max) NULL,\n    PRIMARY KEY ([id])\n)"
+            ]
+        );
+        let plan = TransferPlan::new(vec![table], "dbo");
+        let sql = statements(&plan, &d, &[]).unwrap();
+        assert_eq!(
+            sql[1..],
+            [
+                "SET IDENTITY_INSERT [dbo].[t] ON",
+                "INSERT INTO [dbo].[t] ([id], [seq], [name]) VALUES (…), (…)",
+                "SET IDENTITY_INSERT [dbo].[t] OFF",
+            ]
+        );
+    }
+
     /// D-156: a money cell shown rounded is no value: refused in words, never
     /// written or matched; the table view reads money exactly.
     #[test]

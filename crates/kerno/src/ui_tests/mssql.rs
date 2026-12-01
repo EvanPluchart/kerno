@@ -895,7 +895,7 @@ fn a_session_the_server_killed_is_said_and_replaced(cx: &mut TestAppContext) {
 
 /// A scratch database of one test: made empty, dropped at the end whether
 /// the test passed or not (its sessions closed first).
-fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
+pub(super) fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
     assert!(name.starts_with("kerno_test_"), "{name}");
     let drop = format!(
         "IF DB_ID(N'{name}') IS NOT NULL BEGIN \
