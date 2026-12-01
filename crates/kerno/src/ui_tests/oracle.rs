@@ -21,7 +21,7 @@ const SYSTEM_PASSWORD: &str = "kerno_test_pw";
 
 /// Runs `sql` as SYSTEM through Kerno's own driver; `Err` with the server's
 /// words when it fails.
-fn as_system(sql: &str) -> Result<String, String> {
+pub(super) fn as_system(sql: &str) -> Result<String, String> {
     use kerno_core::Driver as _;
     let sql = sql.to_string();
     std::thread::spawn(move || {
@@ -57,7 +57,7 @@ fn as_system(sql: &str) -> Result<String, String> {
 /// Users and objects of one test made as SYSTEM, dropped when it ends,
 /// whether it passed or not (errors of the cleanup ignored: an earlier run
 /// may have left nothing).
-struct SystemScratch(Vec<String>);
+pub(super) struct SystemScratch(Vec<String>);
 
 impl SystemScratch {
     fn new(cleanup: &[&str], setup: &[&str]) -> Self {
@@ -96,7 +96,7 @@ impl Drop for SystemScratch {
 }
 
 /// A scratch user named `KERNO_TEST_*` that may log in, with `grants`.
-fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
+pub(super) fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
     // Its sessions end first: the app's close their connections on their
     // own time, and a user with a session is not dropped (ORA-01940).
     let drop = format!(

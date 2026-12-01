@@ -1786,3 +1786,603 @@ fn the_wizard_copies_from_sql_server(cx: &mut TestAppContext) {
         "one"
     );
 }
+
+// Oracle (K89 O5a, D-174) ----------------------------------------------------
+
+/// The password of every scratch Oracle user of these tests.
+const ORA_PASSWORD: &str = "kerno_test_pw";
+
+/// A scratch Oracle user named `KERNO_TEST_*` that owns the tables it gets:
+/// it may create tables (identities included) in its own schema.
+fn oracle_user(name: &str) -> super::oracle::SystemScratch {
+    super::oracle::scratch_user(
+        name,
+        &[
+            "GRANT CREATE TABLE, CREATE SEQUENCE TO {user}",
+            "ALTER USER {user} QUOTA UNLIMITED ON users",
+        ],
+    )
+}
+
+/// A session of the Oracle test server as the scratch user `user`.
+async fn oracle_as(user: &str) -> Arc<dyn Session> {
+    let params = kerno_core::config::ConnectParams {
+        user: user.into(),
+        password: Some(Secret::new(ORA_PASSWORD)),
+        ..testing::params(Engine::Oracle)
+    };
+    kerno_oracle::OracleDriver
+        .connect(&params)
+        .await
+        .expect("the test server")
+}
+
+/// Runs each of `sql` as SYSTEM, failing the test on an error.
+fn as_system(sql: &[&str]) {
+    for sql in sql {
+        super::oracle::as_system(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+const PG_ORA: &str = "kerno_test_xfer_pgora";
+
+/// D-174: every type PostgreSQL gives Oracle, at its extremes, goes to
+/// Oracle and back unchanged; the names folded to Oracle's upper case and
+/// back; the identity goes on after the copied ids (`START WITH LIMIT
+/// VALUE`); an empty text in a CLOB and empty bytes in a BLOB stay empty,
+/// and an empty text in a VARCHAR2 becomes NULL, counted in the report's
+/// first line. Mutations: the `EMPTY_CLOB()` of `tuple` left out (the
+/// CLOB's '' comes back NULL), the identity statement left out (the next id
+/// is 1), the empty count left out (no "stored as NULL" line).
+#[test]
+fn postgres_extremes_go_to_oracle_and_back_unchanged() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
+        return;
+    }
+    let back_schema = "kerno_test_xfer_orapgback";
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &[
+            &format!("DROP SCHEMA IF EXISTS {PG_ORA} CASCADE"),
+            &format!("DROP SCHEMA IF EXISTS {back_schema} CASCADE"),
+        ],
+        &[
+            &format!("CREATE SCHEMA {PG_ORA}"),
+            &format!("CREATE SCHEMA {back_schema}"),
+            &format!("CREATE TYPE {PG_ORA}.mood AS ENUM ('sad', 'happy')"),
+            &format!(
+                "CREATE TABLE {PG_ORA}.typed (
+                    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    c_smallint smallint, c_integer integer, c_bigint bigint,
+                    c_numeric numeric(38,10), c_free numeric, c_real real,
+                    c_double double precision, c_bool boolean, c_varchar varchar(4),
+                    c_char char(4), c_text text, c_bytea bytea, c_date date,
+                    c_ts timestamp, c_tstz timestamptz, c_uuid uuid, c_json jsonb,
+                    c_enum {PG_ORA}.mood, c_empty varchar(10))"
+            ),
+            &format!(
+                "INSERT INTO {PG_ORA}.typed (c_smallint, c_integer, c_bigint, c_numeric, c_free, \
+                 c_real, c_double, c_bool, c_varchar, c_char, c_text, c_bytea, c_date, c_ts, \
+                 c_tstz, c_uuid, c_json, c_enum, c_empty) VALUES \
+                 (-32768, -2147483648, -9223372036854775808, \
+                  -9999999999999999999999999999.9999999999, -123.4567890123, -3.4028235e38, \
+                  -1.7976931348623157e308, false, '😀😀😀😀', 'é', '', '\\x', '0001-01-01', \
+                  '0001-01-01 00:00:00', '0001-01-01 00:00:00+00', \
+                  '00000000-0000-0000-0000-000000000000', '{{}}', 'sad', ''), \
+                 (32767, 2147483647, 9223372036854775807, \
+                  9999999999999999999999999999.9999999999, 1e125, 3.4028235e38, \
+                  1.7976931348623157e308, true, 'abcd', 'abcd', E'line1\\nline2 😀 it''s', \
+                  '\\xdeadbeef00', '9999-12-31', '9999-12-31 23:59:59.999999', \
+                  '9999-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff', \
+                  '{{\"a\": [1, \"😀\"], \"b\": null}}', 'happy', 'x'), \
+                 (NULL, NULL, NULL, NULL, 1e-130, 'NaN', '-Infinity', NULL, NULL, NULL, NULL, \
+                  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+            ),
+            &format!("INSERT INTO {PG_ORA}.typed DEFAULT VALUES"),
+        ],
+    );
+    let user = "kerno_test_xora_pg";
+    let _user = oracle_user(user);
+    let schema = user.to_ascii_uppercase();
+    block_on(async move {
+        let (postgres, oracle) = (session(Engine::Postgres).await, oracle_as(user).await);
+        let plan = plan_for(
+            &postgres,
+            &oracle,
+            &[TableRef::new(PG_ORA, "typed")],
+            &schema,
+        )
+        .await;
+        assert_eq!(plan.problems(), Vec::<String>::new());
+        // The names Oracle stores without quotes, shown before the run.
+        assert_eq!(plan.tables[0].target_name, "TYPED");
+        assert_eq!(plan.tables[0].columns[1].target_name, "C_SMALLINT");
+        let statements =
+            transfer::statements(&plan, oracle.dialect(), &[]).expect("the statements");
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("START WITH LIMIT VALUE")),
+            "{statements:?}"
+        );
+        let report = copy(&postgres, &oracle, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        assert_eq!(report.written(), 4);
+        let text = report.text();
+        let first = text
+            .lines()
+            .find(|line| line.contains("Converted:"))
+            .unwrap_or_default();
+        assert!(
+            first.contains(
+                "`c_empty` character varying(10) → VARCHAR2(10 CHAR): 1 empty value(s) stored \
+                 as NULL"
+            ),
+            "{text}"
+        );
+
+        // On Oracle itself: the emoji whole, the CLOB's and BLOB's empty
+        // values kept, the empty VARCHAR2 NULL.
+        let read = rows(
+            &oracle,
+            "SELECT C_VARCHAR, NVL2(C_TEXT, DBMS_LOB.GETLENGTH(C_TEXT), -1), \
+             NVL2(C_BYTEA, DBMS_LOB.GETLENGTH(C_BYTEA), -1), NVL(C_EMPTY, 'null'), \
+             TO_CHAR(C_DATE, 'YYYY-MM-DD HH24:MI:SS') FROM TYPED ORDER BY ID",
+        )
+        .await;
+        assert_eq!(read[0][0].as_deref(), Some("😀😀😀😀"));
+        assert_eq!(read[0][1].as_deref(), Some("0"));
+        assert_eq!(read[0][2].as_deref(), Some("0"));
+        assert_eq!(read[0][3].as_deref(), Some("null"));
+        assert_eq!(read[0][4].as_deref(), Some("0001-01-01 00:00:00"));
+        assert_eq!(read[3][1].as_deref(), Some("-1"), "NULL stays NULL");
+        kerno_core::exec::collect(oracle.clone(), "INSERT INTO TYPED (C_TEXT) VALUES ('next')")
+            .await
+            .unwrap();
+        let next = rows(&oracle, "SELECT MAX(ID) FROM TYPED").await;
+        assert_eq!(
+            next[0][0].as_deref(),
+            Some("5"),
+            "the identity moved past 4"
+        );
+        kerno_core::exec::collect(oracle.clone(), "DELETE FROM TYPED WHERE ID = 5")
+            .await
+            .unwrap();
+
+        // And back, the names folded to lower case: compared in
+        // PostgreSQL, value for value, the empty text aside.
+        let back = plan_for(
+            &oracle,
+            &postgres,
+            &[TableRef::new(&schema, "TYPED")],
+            back_schema,
+        )
+        .await;
+        assert_eq!(back.problems(), Vec::<String>::new());
+        assert_eq!(back.tables[0].target_name, "typed");
+        let report = copy(&oracle, &postgres, back, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        let columns = "id, c_smallint, c_integer, c_bigint, c_numeric::numeric, \
+                       c_free::numeric, c_real, c_double, c_bool, c_varchar::text, \
+                       c_char::text, c_text, c_bytea, c_date::date, c_ts, c_tstz, \
+                       c_uuid::text, c_json::jsonb, c_enum::text";
+        for (a, b) in [(PG_ORA, back_schema), (back_schema, PG_ORA)] {
+            let differ = rows(
+                &postgres,
+                &format!(
+                    "SELECT count(*) FROM (SELECT {columns} FROM {a}.typed EXCEPT ALL \
+                     SELECT {columns} FROM {b}.typed) d"
+                ),
+            )
+            .await;
+            assert_eq!(differ[0][0].as_deref(), Some("0"), "{a} against {b}");
+        }
+        let empty = rows(
+            &postgres,
+            &format!("SELECT count(*) FROM {back_schema}.typed WHERE c_empty IS NULL"),
+        )
+        .await;
+        assert_eq!(empty[0][0].as_deref(), Some("3"));
+        postgres.close().await;
+        oracle.close().await;
+    });
+}
+
+/// The Oracle source of [`oracle_extremes_reach_every_engine`], in the
+/// scratch user `schema`: each type at its least and greatest, and NULLs.
+fn oracle_samples(schema: &str) {
+    as_system(&[
+        &format!(
+            "CREATE TABLE {schema}.SAMPLES (ID NUMBER(10) GENERATED BY DEFAULT AS IDENTITY \
+             PRIMARY KEY, N5 NUMBER(5), N10 NUMBER(10), N19 NUMBER(19), N20_6 NUMBER(20,6), \
+             BF BINARY_FLOAT, BD BINARY_DOUBLE, BOOL BOOLEAN, CHR CHAR(5), NCHR NCHAR(5), \
+             VC VARCHAR2(10 CHAR), NVC NVARCHAR2(10), CL CLOB, RW RAW(16), BL BLOB, DT DATE, \
+             TS TIMESTAMP(6), TZ TIMESTAMP(6) WITH TIME ZONE, \
+             LTZ TIMESTAMP(6) WITH LOCAL TIME ZONE, JS JSON)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.SAMPLES VALUES (1, -99999, -9999999999, -9999999999999999999, \
+             -99999999999999.999999, -3.4028235E38F, -1.7976931348623157E308D, FALSE, 'a', \
+             UNISTR('\\00E9'), RPAD(UNISTR('\\D83D\\DE00'), 20, UNISTR('\\D83D\\DE00')), \
+             UNISTR('\\D83D\\DE00\\D83D\\DE00\\D83D\\DE00\\D83D\\DE00\\D83D\\DE00'), \
+             TO_CLOB('line1' || CHR(10) || 'line2 ') || UNISTR('\\D83D\\DE00') || ' it''s', \
+             HEXTORAW('00'), TO_BLOB(HEXTORAW('DEADBEEF00')), DATE '0001-01-01', \
+             TIMESTAMP '0001-01-01 00:00:00', TIMESTAMP '0001-01-01 00:00:00 +00:00', \
+             TIMESTAMP '0001-01-02 00:00:00 +00:00', JSON('{{}}'))"
+        ),
+        &format!(
+            "INSERT INTO {schema}.SAMPLES VALUES (2, 99999, 9999999999, 9999999999999999999, \
+             99999999999999.999999, 3.4028235E38F, 1.7976931348623157E308D, TRUE, 'abcde', \
+             'abcde', 'abcdefghij', 'x', EMPTY_CLOB(), \
+             HEXTORAW('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'), EMPTY_BLOB(), \
+             CAST(TIMESTAMP '9999-12-31 23:59:59' AS DATE), \
+             TIMESTAMP '9999-12-31 23:59:59.999999', \
+             TIMESTAMP '9999-12-30 23:59:59.999999 Europe/Paris', \
+             TIMESTAMP '9999-12-30 23:59:59.999999 +02:00', \
+             JSON('{{\"a\":[1,\"' || UNISTR('\\D83D\\DE00') || '\"],\"b\":null}}'))"
+        ),
+        &format!("INSERT INTO {schema}.SAMPLES (ID) VALUES (3)"),
+    ]);
+}
+
+/// What tells two rows of `SAMPLES` apart, for the one that came back
+/// through `engine` as `back`: every column null-safe, LOBs by
+/// `DBMS_LOB.COMPARE`, JSON by `JSON_EQUAL`, the zoned times by their
+/// instant (MySQL keeps it as a plain UTC time). Counts the rows joined,
+/// then those that differ.
+fn samples_differ(engine: Engine, back: &str) -> String {
+    let same = |test: String, column: &str| {
+        format!("({test} OR (a.{column} IS NULL AND b.{column} IS NULL))")
+    };
+    let mut tests: Vec<String> = [
+        "N5", "N10", "N19", "N20_6", "BF", "BD", "BOOL", "CHR", "NCHR", "VC", "NVC", "DT", "TS",
+    ]
+    .iter()
+    .map(|column| same(format!("a.{column} = b.{column}"), column))
+    .collect();
+    // PostgreSQL's bytea comes back a BLOB.
+    tests.push(same(
+        if engine == Engine::Postgres {
+            "DBMS_LOB.COMPARE(TO_BLOB(a.RW), b.RW) = 0".into()
+        } else {
+            "a.RW = b.RW".into()
+        },
+        "RW",
+    ));
+    for column in ["CL", "BL"] {
+        tests.push(same(
+            format!("DBMS_LOB.COMPARE(a.{column}, b.{column}) = 0"),
+            column,
+        ));
+    }
+    tests.push(same("JSON_EQUAL(a.JS, b.JS)".into(), "JS"));
+    for column in ["TZ", "LTZ"] {
+        let theirs = if matches!(engine, Engine::MySql | Engine::MariaDb) {
+            format!("b.{column}")
+        } else {
+            format!("SYS_EXTRACT_UTC(b.{column})")
+        };
+        tests.push(same(
+            format!("SYS_EXTRACT_UTC(a.{column}) = {theirs}"),
+            column,
+        ));
+    }
+    // Then each test's own count, to name what differs.
+    let each: Vec<String> = tests
+        .iter()
+        .map(|test| {
+            format!(
+                "'{}: ' || SUM(CASE WHEN {test} THEN 0 ELSE 1 END)",
+                &test[1..12]
+            )
+        })
+        .collect();
+    format!(
+        "SELECT COUNT(*), SUM(CASE WHEN {} THEN 0 ELSE 1 END), {} FROM SAMPLES a JOIN {back} b \
+         ON a.ID = b.ID",
+        tests.join(" AND "),
+        each.join(", ")
+    )
+}
+
+/// D-174: every Oracle type the others hold, at its extremes (the year 1
+/// and 9999, the binary floats' largest, a VARCHAR2 of ten emoji, an
+/// NVARCHAR2 of five, an empty CLOB and BLOB, a zone by its region), reaches
+/// PostgreSQL, MySQL, MariaDB and SQL Server and comes back into Oracle
+/// unchanged, compared on Oracle. Mutations: the zoned time read without
+/// its offset to SQL Server (the region's +01:00 lost: the instants
+/// differ), the single float to MySQL left as Oracle prints it,
+/// `VARCHAR2(n CHAR)` to SQL Server as `nvarchar(n)` (ten emoji refused
+/// there).
+#[test]
+fn oracle_extremes_reach_every_engine() {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let user = "kerno_test_xora_all";
+    let _user = oracle_user(user);
+    let schema = user.to_ascii_uppercase();
+    oracle_samples(&schema);
+    for (engine, place, back) in [
+        (Engine::Postgres, "kerno_test_xfer_ora2pg", "BACK_PG"),
+        (Engine::MySql, "kerno_test_xfer_ora2my", "BACK_MY"),
+        (Engine::MariaDb, "kerno_test_xfer_ora2maria", "BACK_MARIA"),
+        (Engine::SqlServer, "kerno_test_xfer_ora2ms", "BACK_MS"),
+    ] {
+        if !testing::available(engine) {
+            continue;
+        }
+        let _middle = match engine {
+            Engine::Postgres => Scratch::new(
+                engine,
+                &[&format!("DROP SCHEMA IF EXISTS {place} CASCADE")],
+                &[&format!("CREATE SCHEMA {place}")],
+            ),
+            Engine::SqlServer => mssql_scratch(place, &[]),
+            _ => Scratch::new(
+                engine,
+                &[&format!("DROP DATABASE IF EXISTS {place}")],
+                &[&format!("CREATE DATABASE {place} CHARACTER SET utf8mb4")],
+            ),
+        };
+        let schema = schema.clone();
+        block_on(async move {
+            let oracle = oracle_as(user).await;
+            let (middle, at) = match engine {
+                Engine::SqlServer => (mssql_on(place).await, "dbo"),
+                _ => (session(engine).await, place),
+            };
+            let plan = plan_for(&oracle, &middle, &[TableRef::new(&schema, "SAMPLES")], at).await;
+            assert_eq!(plan.problems(), Vec::<String>::new(), "{engine:?}");
+            let report = copy(&oracle, &middle, plan, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            assert_eq!(report.written(), 3);
+            let text = report.text();
+            assert!(text.contains("Converted: `DT` DATE → "), "{text}");
+
+            let mut back_plan =
+                plan_for(&middle, &oracle, &[TableRef::new(at, "samples")], &schema).await;
+            back_plan.tables[0].target_name = back.into();
+            assert_eq!(back_plan.problems(), Vec::<String>::new(), "{engine:?}");
+            let report = copy(&middle, &oracle, back_plan, Arc::default(), |_| {}).await;
+            assert!(report.succeeded(), "{engine:?}: {}", report.text());
+            let differ = rows(&oracle, &samples_differ(engine, back)).await;
+            assert_eq!(
+                (differ[0][0].as_deref(), differ[0][1].as_deref()),
+                (Some("3"), Some("0")),
+                "{engine:?}: {:?}",
+                &differ[0][2..]
+            );
+            oracle.close().await;
+            middle.close().await;
+        });
+    }
+}
+
+/// D-174: between two Oracle schemas every type keeps its type and value:
+/// a zone by its region, both intervals, a vector, nine digits of a second,
+/// a NUMBER of 1E125 and 1E-130, the binary floats' NaN and infinities, a
+/// date of 4712 BC. To PostgreSQL the same values arrive as numeric,
+/// interval, a cut timestamp and NaN; the year before 1 is refused there
+/// in words. Mutations: the zoned time read by the driver (its region
+/// lost: `TZR` differs), `interval_for_postgres` not used (PostgreSQL
+/// refuses `-01-02`).
+#[test]
+fn oracle_to_oracle_keeps_every_type_and_postgres_gets_what_it_holds() {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (from_user, to_user) = ("kerno_test_xora_src", "kerno_test_xora_dst");
+    let (_from, _to) = (oracle_user(from_user), oracle_user(to_user));
+    let (from, to) = (from_user.to_ascii_uppercase(), to_user.to_ascii_uppercase());
+    as_system(&[
+        &format!(
+            "CREATE TABLE {from}.ODD (ID NUMBER(10) PRIMARY KEY, TZ TIMESTAMP(9) WITH TIME ZONE, \
+             YM INTERVAL YEAR(4) TO MONTH, DS INTERVAL DAY(3) TO SECOND(9), V VECTOR(3, FLOAT32), \
+             TS TIMESTAMP(9), N NUMBER, F FLOAT(126), BF BINARY_FLOAT, BD BINARY_DOUBLE)"
+        ),
+        &format!(
+            "INSERT INTO {from}.ODD VALUES (1, TIMESTAMP '2024-02-29 13:37:42.123456789 \
+             Europe/Paris', INTERVAL '-1-2' YEAR(4) TO MONTH, \
+             INTERVAL '-3 04:05:06.123456789' DAY(3) TO SECOND(9), TO_VECTOR('[1.5,-2.25,3]'), \
+             TIMESTAMP '9999-12-31 23:59:59.999999999', 1E125, 1E-130, BINARY_FLOAT_NAN, \
+             -BINARY_DOUBLE_INFINITY)"
+        ),
+        &format!("INSERT INTO {from}.ODD (ID) VALUES (2)"),
+        &format!("CREATE TABLE {from}.OLD (ID NUMBER(10) PRIMARY KEY, D DATE)"),
+        &format!("INSERT INTO {from}.OLD VALUES (1, DATE '-4712-01-01')"),
+    ]);
+    let place = "kerno_test_xfer_oraodd";
+    let _postgres = testing::available(Engine::Postgres).then(|| {
+        Scratch::new(
+            Engine::Postgres,
+            &[&format!("DROP SCHEMA IF EXISTS {place} CASCADE")],
+            &[&format!("CREATE SCHEMA {place}")],
+        )
+    });
+    block_on(async move {
+        let source = oracle_as(from_user).await;
+        let target = oracle_as(to_user).await;
+        let tables = [TableRef::new(&from, "ODD"), TableRef::new(&from, "OLD")];
+        let plan = plan_for(&source, &target, &tables, &to).await;
+        assert_eq!(plan.problems(), Vec::<String>::new());
+        let report = copy(&source, &target, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        // Both users' tables are read by SYSTEM.
+        let same = format!(
+            "SELECT COUNT(*) FROM {from}.ODD a JOIN {to}.ODD b ON a.ID = b.ID WHERE \
+             (TO_CHAR(a.TZ, 'YYYY-MM-DD HH24:MI:SS.FF9 TZR') = TO_CHAR(b.TZ, 'YYYY-MM-DD \
+             HH24:MI:SS.FF9 TZR') AND a.YM = b.YM AND a.DS = b.DS AND VECTOR_DISTANCE(a.V, b.V, EUCLIDEAN) \
+             = 0 AND a.TS = b.TS AND a.N = b.N AND a.F = b.F AND a.BF = b.BF AND a.BD = b.BD) \
+             OR (a.ID = 2 AND b.TZ IS NULL AND b.N IS NULL)"
+        );
+        let shown = super::oracle::as_system(&format!(
+            "SELECT TO_CHAR(a.TZ,'YYYY-MM-DD HH24:MI:SS.FF9 TZR')||'|'||TO_CHAR(b.TZ,'YYYY-MM-DD HH24:MI:SS.FF9 TZR')||'|'||a.YM||'|'||b.YM||'|'||a.DS||'|'||b.DS||'|'||TO_CHAR(a.TS)||'|'||TO_CHAR(b.TS)||'|'||TO_CHAR(a.N)||'|'||TO_CHAR(b.N)||'|'||TO_CHAR(a.F)||'|'||TO_CHAR(b.F)||'|'||TO_CHAR(a.BF)||'|'||TO_CHAR(b.BF)||'|'||TO_CHAR(a.BD)||'|'||TO_CHAR(b.BD)||'|'||VECTOR_DISTANCE(a.V,b.V) FROM {from}.ODD a JOIN {to}.ODD b ON a.ID = b.ID WHERE a.ID = 1"
+        ));
+        assert_eq!(
+            super::oracle::as_system(&same).as_deref(),
+            Ok("2"),
+            "{shown:?}"
+        );
+        assert_eq!(
+            super::oracle::as_system(&format!("SELECT TO_CHAR(D, 'SYYYY-MM-DD') FROM {to}.OLD"))
+                .as_deref(),
+            Ok("-4712-01-01")
+        );
+
+        if testing::available(Engine::Postgres) {
+            let postgres = session(Engine::Postgres).await;
+            let mut plan = plan_for(&source, &postgres, &tables, place).await;
+            plan.on_error = transfer::OnError::SkipTable;
+            // A vector has no PostgreSQL type (without pgvector): refused,
+            // then skipped.
+            let problems = plan.problems().join("\n");
+            assert!(problems.contains("`V VECTOR"), "{problems}");
+            for column in &mut plan.tables[0].columns {
+                column.skip |= column.source.name == "V";
+            }
+            let report = copy(&source, &postgres, plan, Arc::default(), |_| {}).await;
+            let text = report.text();
+            assert!(
+                matches!(report.tables[0].status, TableStatus::Copied),
+                "{text}"
+            );
+            assert!(
+                text.contains("the date -4712-01-01 00:00:00 is before the year 1"),
+                "{text}"
+            );
+            assert!(text.contains("cut to 6 digits"), "{text}");
+            let read = rows(
+                &postgres,
+                &format!(
+                    "SELECT (tz AT TIME ZONE 'UTC')::text, ym::text, ds::text, ts::text, \
+                     n::text, f::text, bf::text, bd::text FROM {place}.odd WHERE id = 1"
+                ),
+            )
+            .await;
+            let expected: Vec<Option<String>> = [
+                "2024-02-29 12:37:42.123456".to_string(),
+                "-1 years -2 mons".into(),
+                "-3 days -04:05:06.123456".into(),
+                "9999-12-31 23:59:59.999999".into(),
+                format!("1{}", "0".repeat(125)),
+                format!("0.{}1", "0".repeat(129)),
+                "NaN".into(),
+                "-Infinity".into(),
+            ]
+            .into_iter()
+            .map(Some)
+            .collect();
+            assert_eq!(read[0], expected);
+            postgres.close().await;
+        }
+        source.close().await;
+        target.close().await;
+    });
+}
+
+/// D-174: what Oracle would change or Kerno cannot write is refused before
+/// anything is written: an empty text bound for a NOT NULL column (Oracle
+/// stores it as NULL), bytes past what an Oracle literal holds, a value for
+/// an identity Oracle always makes; the table is not even created. A
+/// MySQL `tinyint(1)` holding 2 is refused for a BOOLEAN. Mutations: the
+/// pre-scan's NOT NULL check off (the server's ORA-01400 once the table
+/// is created), its byte check off (the batch fails with "invalid number").
+#[test]
+fn what_oracle_would_change_is_refused_before_anything_is_written() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::Oracle) {
+        return;
+    }
+    let place = "kerno_test_xfer_pgoraref";
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &[&format!("DROP SCHEMA IF EXISTS {place} CASCADE")],
+        &[
+            &format!("CREATE SCHEMA {place}"),
+            &format!(
+                "CREATE TABLE {place}.named (id integer PRIMARY KEY, name varchar(10) NOT NULL)"
+            ),
+            &format!("INSERT INTO {place}.named VALUES (1, 'a'), (2, ''), (3, '')"),
+            &format!("CREATE TABLE {place}.blobs (id integer PRIMARY KEY, data bytea)"),
+            &format!(
+                "INSERT INTO {place}.blobs VALUES (1, '\\x00'), \
+                 (2, decode(repeat('ab', 2001), 'hex'))"
+            ),
+            &format!("CREATE TABLE {place}.always_t (id integer PRIMARY KEY, label text)"),
+            &format!("INSERT INTO {place}.always_t VALUES (1, 'one')"),
+        ],
+    );
+    let user = "kerno_test_xora_ref";
+    let _user = oracle_user(user);
+    let schema = user.to_ascii_uppercase();
+    as_system(&[&format!(
+        "CREATE TABLE {schema}.ALWAYS_T (ID NUMBER GENERATED ALWAYS AS IDENTITY, LABEL CLOB)"
+    )]);
+    let owner = schema.clone();
+    block_on(async move {
+        let (postgres, oracle) = (session(Engine::Postgres).await, oracle_as(user).await);
+        let tables = [TableRef::new(place, "named"), TableRef::new(place, "blobs")];
+        let mut plan = plan_for(&postgres, &oracle, &tables, &owner).await;
+        plan.on_error = transfer::OnError::SkipTable;
+        let report = copy(&postgres, &oracle, plan, Arc::default(), |_| {}).await;
+        let text = report.text();
+        assert!(
+            text.contains(
+                "failed: nothing written: 2 empty value(s) of `name` would go into `NAME`, \
+                 which is NOT NULL"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 value(s) of `data` have more than 2,000 bytes"),
+            "{text}"
+        );
+        let created = rows(
+            &oracle,
+            "SELECT COUNT(*) FROM USER_TABLES WHERE TABLE_NAME <> 'ALWAYS_T'",
+        )
+        .await;
+        assert_eq!(created[0][0].as_deref(), Some("0"), "nothing created");
+
+        let mut plan = plan_for(
+            &postgres,
+            &oracle,
+            &[TableRef::new(place, "always_t")],
+            &owner,
+        )
+        .await;
+        plan.mode = TransferMode::Append;
+        let report = copy(&postgres, &oracle, plan, Arc::default(), |_| {}).await;
+        let text = report.text();
+        assert!(
+            text.contains("column `ID` is GENERATED ALWAYS AS IDENTITY: Oracle takes no value"),
+            "{text}"
+        );
+        postgres.close().await;
+        oracle.close().await;
+    });
+    if testing::available(Engine::MySql) {
+        let place = "kerno_test_xfer_myoraref";
+        let _source = Scratch::new(
+            Engine::MySql,
+            &[&format!("DROP DATABASE IF EXISTS {place}")],
+            &[
+                &format!("CREATE DATABASE {place}"),
+                &format!("CREATE TABLE {place}.flags (id int PRIMARY KEY, flag tinyint(1))"),
+                &format!("INSERT INTO {place}.flags VALUES (1, 1), (2, 2)"),
+            ],
+        );
+        block_on(async move {
+            let (mysql, oracle) = (session(Engine::MySql).await, oracle_as(user).await);
+            let plan = plan_for(&mysql, &oracle, &[TableRef::new(place, "flags")], &schema).await;
+            let report = copy(&mysql, &oracle, plan, Arc::default(), |_| {}).await;
+            let text = report.text();
+            assert!(
+                text.contains("the value 2 is not 0 or 1: an Oracle BOOLEAN holds true and false"),
+                "{text}"
+            );
+            mysql.close().await;
+            oracle.close().await;
+        });
+    }
+}

@@ -31,6 +31,9 @@ use crate::schema::{ColumnGeneration, ColumnInfo, ConstraintKind, TableRef, Tabl
 use crate::sql::edits::CellValue;
 use crate::table_draft::{AutoIncrement, ColumnDraft, TableDraft};
 
+mod oracle;
+use oracle::OracleType;
+
 /// Rows per `INSERT` and per transaction, unless the plan says otherwise.
 pub const DEFAULT_BATCH_ROWS: usize = 1_000;
 
@@ -41,6 +44,14 @@ const FIRST_ROW_CHARS: usize = 300;
 /// Kerno writes literals, not parameters: the 2,100 parameters of a
 /// statement do not apply.
 const SQL_SERVER_ROWS: usize = 1_000;
+
+/// Rows Kerno writes in one 23ai multi-row `INSERT … VALUES` (before 23ai
+/// Oracle takes one row a `VALUES`).
+const ORACLE_ROWS: usize = 1_000;
+
+/// The most of one LOB the Oracle driver reads into a cell (its
+/// `CELL_LIMIT`): past it the value is cut.
+const ORACLE_CELL_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// A target type found for a source column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,16 +156,12 @@ fn longest_label(column: &ColumnInfo) -> usize {
 /// and other types that have no counterpart.
 pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> {
     match (from, to) {
-        // ponytail: no copy to or from Oracle yet (`NUMBER`, a `DATE` that
-        // holds a time, `''` stored as NULL): K89's part O5 maps them.
-        (Engine::Oracle, _) | (_, Engine::Oracle) => Err(Unmapped(
-            "copying tables to or from Oracle is still to come in Kerno".into(),
-        )),
         // A key-value server has no tables: nothing to map (K90).
         (Engine::Redis, _) | (_, Engine::Redis) => Err(Unmapped(
             "Redis has no tables: nothing can be copied to or from it as a table".into(),
         )),
         (Engine::SqlServer, Engine::SqlServer) => sql_server_to_itself(column),
+        (Engine::Oracle, Engine::Oracle) => oracle::oracle_to_itself(column),
         _ if from == to => match column.kind {
             TypeKind::Enum if to == Engine::Postgres => noted(
                 column.data_type.clone(),
@@ -168,6 +175,8 @@ pub fn map_type(from: Engine, to: Engine, column: &ColumnInfo) -> Result<Mapped,
             "copying tables between SQLite and {} is still to come in Kerno",
             if from == Engine::Sqlite { to } else { from }.label()
         ))),
+        (Engine::Oracle, _) => oracle::from_oracle(to, column),
+        (_, Engine::Oracle) => oracle::to_oracle(from, column),
         (Engine::SqlServer, _) => from_sql_server(to, column),
         (_, Engine::SqlServer) => to_sql_server(from, column),
         (Engine::Postgres, _) => postgres_to_mysql(to, column),
@@ -703,7 +712,7 @@ impl ColumnMapping {
         };
         Self {
             source: column.clone(),
-            target_name: column.name.clone(),
+            target_name: oracle::folded(from, to, &column.name),
             target_type,
             skip: skipped.is_some(),
             note: skipped.map(String::from).or(note),
@@ -756,6 +765,26 @@ impl TableTransfer {
     /// writes it (`jsonb` from PostgreSQL 9.4, `json` from 9.2, `text`
     /// before), with a note; a column the user retypes keeps their type.
     pub fn for_target(mut self, target: &dyn Dialect) -> Self {
+        if target.engine() == Engine::Oracle {
+            // `BOOLEAN` from 23ai, `JSON` from 21c (the dialect's own
+            // choice of types says which this server has).
+            for column in &mut self.columns {
+                let mapped = column.target_type.trim().to_ascii_uppercase();
+                let (held, why) = match mapped.as_str() {
+                    "BOOLEAN" if target.type_for(TypeKind::Boolean) != "BOOLEAN" => (
+                        "NUMBER(1)",
+                        "true and false as 1 and 0: Oracle before 23ai has no BOOLEAN",
+                    ),
+                    "JSON" if target.type_for(TypeKind::Json) != "JSON" => {
+                        ("CLOB", "JSON as text: Oracle before 21c has no JSON type")
+                    }
+                    _ => continue,
+                };
+                column.target_type = held.into();
+                column.note = Some(why.into());
+            }
+            return self;
+        }
         if target.engine() != Engine::Postgres {
             return self;
         }
@@ -812,7 +841,7 @@ impl TableTransfer {
             not_copied.push("column defaults".into());
         }
         Self {
-            target_name: source.name.clone(),
+            target_name: oracle::folded(from, to, &source.name),
             source,
             columns: structure
                 .columns
@@ -1055,7 +1084,8 @@ fn numbers_rows_on(table: &TableTransfer, column: &ColumnMapping, to: Engine) ->
     column.numbers_rows()
         && match to {
             Engine::Postgres => true,
-            Engine::SqlServer => table
+            // One identity a table on both.
+            Engine::SqlServer | Engine::Oracle => table
                 .copied()
                 .find(|c| c.numbers_rows())
                 .is_some_and(|first| std::ptr::eq(first, column)),
@@ -1084,10 +1114,26 @@ pub fn sequence_statements(
     schema: &str,
     dialect: &dyn Dialect,
 ) -> Vec<String> {
-    if dialect.engine() != Engine::Postgres {
+    let to = dialect.engine();
+    let target = dialect.table_name(&table.target(schema));
+    if to == Engine::Oracle {
+        // Oracle moves the identity past the largest value itself (`START
+        // WITH LIMIT VALUE`), which needs the right to alter the table.
+        return table
+            .copied()
+            .filter(|column| numbers_rows_on(table, column, to))
+            .map(|column| {
+                format!(
+                    "ALTER TABLE {target} MODIFY ({} GENERATED BY DEFAULT AS IDENTITY (START \
+                     WITH LIMIT VALUE))",
+                    dialect.quote_ident(column.target_name.trim())
+                )
+            })
+            .collect();
+    }
+    if to != Engine::Postgres {
         return Vec::new();
     }
-    let target = dialect.table_name(&table.target(schema));
     table
         .copied()
         .filter(|column| numbers_rows_on(table, column, Engine::Postgres))
@@ -1474,6 +1520,23 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         };
         let estimate = self.estimate(&table.source).await;
         (self.progress)(TransferEvent::Table { index, estimate });
+        // Into a table that is there, its columns are read first: what the
+        // copy checks before writing depends on them.
+        let mut targets = Vec::new();
+        if !creates {
+            targets = match self.target_columns(table, &target).await {
+                Ok(targets) => targets,
+                Err(status) => return (status, false),
+            };
+        }
+        // Before anything is written (D-174): what Oracle would change or
+        // Kerno could not write, counted on the source.
+        if let Some(why) = self
+            .prescan(table, (!creates).then_some(&targets[..]))
+            .await
+        {
+            return (failed(why), false);
+        }
         if creates {
             (self.progress)(TransferEvent::Log(format!(
                 "Creating {}…",
@@ -1488,28 +1551,11 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                     return (failed(message(&error)), false);
                 }
             }
-        }
-        // The target's own columns decide how each value is written.
-        let columns = match self.target.table_structure(&target).await {
-            Ok(structure) => structure.columns,
-            Err(error) => return (failed(message(&error)), false),
-        };
-        let mut targets = Vec::new();
-        for column in table.copied() {
-            let name = column.target_name.trim();
-            let found = columns
-                .iter()
-                .find(|c| c.name == name)
-                .or_else(|| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
-            match found {
-                Some(found) => targets.push(found.clone()),
-                None => {
-                    return (
-                        failed(format!("the target table has no column `{name}`")),
-                        false,
-                    );
-                }
-            }
+            // The target's own columns decide how each value is written.
+            targets = match self.target_columns(table, &target).await {
+                Ok(targets) => targets,
+                Err(status) => return (status, false),
+            };
         }
         // Into a table that was there, the mapping's notes do not describe
         // its columns: what they change is worked out from them.
@@ -1536,7 +1582,25 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         {
             return (failed(message(&error)), false);
         }
-        let ended = self.fill(index, table, outcome, &targets).await;
+        let mut emptied = vec![0; targets.len()];
+        let ended = self
+            .fill(index, table, outcome, &targets, &mut emptied)
+            .await;
+        // An empty text Oracle stored as NULL changed the data: said first.
+        let emptied: Vec<String> = table
+            .copied()
+            .zip(&targets)
+            .zip(&emptied)
+            .filter(|(_, count)| **count > 0)
+            .map(|((column, target), count)| {
+                format!(
+                    "`{}` {} → {}: {count} empty value(s) stored as NULL (Oracle stores an empty \
+                     text as NULL)",
+                    column.source.name, column.source.data_type, target.data_type
+                )
+            })
+            .collect();
+        outcome.converted.splice(0..0, emptied);
         if identity
             && let Err(error) =
                 run_sql(&self.target, &identity_insert_sql(&target, dialect, false)).await
@@ -1559,19 +1623,189 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         (TableStatus::Copied, false)
     }
 
+    /// The target table's columns, one per copied column, found by name.
+    async fn target_columns(
+        &self,
+        table: &TableTransfer,
+        target: &TableRef,
+    ) -> Result<Vec<ColumnInfo>, TableStatus> {
+        let columns = match self.target.table_structure(target).await {
+            Ok(structure) => structure.columns,
+            Err(error) => return Err(failed(message(&error))),
+        };
+        let mut targets = Vec::new();
+        for column in table.copied() {
+            let name = column.target_name.trim();
+            let found = columns
+                .iter()
+                .find(|c| c.name == name)
+                .or_else(|| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+            match found {
+                Some(found) => targets.push(found.clone()),
+                None => return Err(failed(format!("the target table has no column `{name}`"))),
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Why `table` is not copied at all, when Oracle is on a side (D-174):
+    /// an empty value bound for an Oracle column that is NOT NULL (Oracle
+    /// stores it as NULL), bytes past what an Oracle literal holds, an
+    /// Oracle LOB longer than its driver reads whole, a value for an
+    /// identity Oracle always makes. Counted on the source before anything
+    /// is written; `existing` holds the target's columns when the table is
+    /// there, else the created ones are the mapping's.
+    async fn prescan(
+        &self,
+        table: &TableTransfer,
+        existing: Option<&[ColumnInfo]>,
+    ) -> Option<String> {
+        let (from, to) = (self.source.engine(), self.target.engine());
+        if from != Engine::Oracle && to != Engine::Oracle {
+            return None;
+        }
+        let source = self.source.dialect();
+        // A value's length in bytes as the driver reads it: PostgreSQL's
+        // `char(n)` with its padding (its text form drops it), anything but
+        // bytes as its text; SQL Server's `=` and `LEN` would ignore
+        // trailing spaces.
+        let length = |name: &str, column: &ColumnInfo| match from {
+            Engine::Postgres
+                if column.kind == TypeKind::Binary
+                    || matches!(
+                        split_type(&column.data_type).0.as_str(),
+                        "character" | "char" | "bpchar"
+                    ) =>
+            {
+                format!("octet_length({name})")
+            }
+            Engine::Postgres => format!("octet_length(({name})::text)"),
+            Engine::SqlServer => format!("DATALENGTH({name})"),
+            Engine::Oracle => format!("DBMS_LOB.GETLENGTH({name})"),
+            _ => format!("OCTET_LENGTH({name})"),
+        };
+        // (condition on the source, why a value meeting it is refused)
+        let mut checks: Vec<(String, String)> = Vec::new();
+        for (at, column) in table.copied().enumerate() {
+            let name = source.quote_ident(&column.source.name);
+            let (target_type, nullable, always) = match existing {
+                Some(columns) => {
+                    let target = &columns[at];
+                    let always = target.generation == Some(ColumnGeneration::IdentityAlways);
+                    (target.data_type.as_str(), target.nullable, always)
+                }
+                None => (column.target_type.as_str(), column.source.nullable, false),
+            };
+            let target_name = column.target_name.trim();
+            if to == Engine::Oracle && always {
+                return Some(format!(
+                    "column `{target_name}` is GENERATED ALWAYS AS IDENTITY: Oracle takes no \
+                     value for it; skip the column, or make it GENERATED BY DEFAULT"
+                ));
+            }
+            let ty = OracleType::of(target_type);
+            let valued = matches!(
+                column.source.kind,
+                TypeKind::Text | TypeKind::Binary | TypeKind::Enum | TypeKind::Json
+            );
+            let read = OracleType::of(&column.source.data_type);
+            // Oracle holds no empty text: a copy from it brings none.
+            if to == Engine::Oracle
+                && from != Engine::Oracle
+                && valued
+                && ty.empty_is_null()
+                && !nullable
+            {
+                checks.push((
+                    format!("{} = 0", length(&name, &column.source)),
+                    format!(
+                        "empty value(s) of `{}` would go into `{target_name}`, which is NOT \
+                         NULL: Oracle stores an empty text as NULL and refuses it there; make \
+                         the column nullable, or skip it",
+                        column.source.name
+                    ),
+                ));
+            }
+            // From Oracle only a BLOB can be longer (a RAW holds 2,000).
+            if to == Engine::Oracle
+                && column.source.kind == TypeKind::Binary
+                && matches!(ty.name.as_str(), "BLOB" | "RAW")
+                && (from != Engine::Oracle || read.name == "BLOB")
+            {
+                checks.push((
+                    format!("{} > 2000", length(&name, &column.source)),
+                    format!(
+                        "value(s) of `{}` have more than 2,000 bytes: an Oracle literal holds no \
+                         more, and Kerno writes literals",
+                        column.source.name
+                    ),
+                ));
+            }
+            if from == Engine::Oracle && read.is_lob() {
+                // ponytail: a CLOB's length is in characters, the driver's
+                // limit in UTF-8 bytes: four bytes a character is assumed,
+                // so a CLOB of 4 to 16 Mi plain characters is refused too.
+                let most = if read.name == "BLOB" {
+                    ORACLE_CELL_LIMIT - 5
+                } else {
+                    ORACLE_CELL_LIMIT / 4
+                };
+                checks.push((
+                    format!("{} > {most}", length(&name, &column.source)),
+                    format!(
+                        "value(s) of `{}` are longer than Kerno reads whole (16 MiB, 4 Mi \
+                         characters of a CLOB): they would be cut",
+                        column.source.name
+                    ),
+                ));
+            }
+        }
+        if checks.is_empty() {
+            return None;
+        }
+        let counts: Vec<String> = checks
+            .iter()
+            .map(|(condition, _)| format!("COUNT(CASE WHEN {condition} THEN 1 END)"))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM {}",
+            counts.join(", "),
+            source.table_name(&table.source)
+        );
+        let read = match exec::collect(self.source.clone(), sql).await {
+            Ok(read) => read,
+            Err(error) => return Some(format!("reading the source: {}", message(&error))),
+        };
+        let row = read.results.last()?.rows().first()?.clone();
+        let found: Vec<String> = checks
+            .iter()
+            .zip(row)
+            .filter_map(|((_, why), count)| {
+                let count = count?;
+                (count.trim() != "0").then(|| format!("{count} {why}"))
+            })
+            .collect();
+        (!found.is_empty()).then(|| format!("nothing written: {}", found.join("; ")))
+    }
+
     /// Reads the source rows of `table` and writes them into the `targets`
-    /// columns; how the table ended when it could not go on.
+    /// columns, counting in `emptied` the empty values Oracle stores as
+    /// NULL; how the table ended when it could not go on.
     async fn fill(
         &self,
         index: usize,
         table: &TableTransfer,
         outcome: &mut TableOutcome,
         targets: &[ColumnInfo],
+        emptied: &mut [u64],
     ) -> Option<(TableStatus, bool)> {
         let plan = self.plan;
         let dialect = self.target.dialect();
         let (from, to) = (self.source.engine(), dialect.engine());
-        let fits = from == Engine::SqlServer || to == Engine::SqlServer;
+        let fits = [from, to]
+            .iter()
+            .any(|engine| matches!(engine, Engine::SqlServer | Engine::Oracle));
+        let source_dialect = self.source.dialect();
         let columns: Vec<(&ColumnInfo, ColumnInfo)> = table
             .copied()
             .map(|column| &column.source)
@@ -1602,7 +1836,8 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                 ExecEvent::Rows(batch) => {
                     for row in 0..batch.row_count() {
                         outcome.read += 1;
-                        match tuple(&batch, row, &binary, &columns, dialect, fits) {
+                        let sides = (source_dialect, dialect);
+                        match tuple(&batch, row, &binary, &columns, sides, fits, emptied) {
                             Ok(tuple) => rows.push(tuple),
                             // Refused before it is written: the batches
                             // before it stay, as after a failed batch.
@@ -1647,6 +1882,12 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         }
         let per_insert = match self.target.engine() {
             Engine::SqlServer => SQL_SERVER_ROWS,
+            // A `VALUES` of several rows is 23ai's, which also brought
+            // `BOOLEAN`: the dialect's types say which server this is.
+            Engine::Oracle if self.target.dialect().type_for(TypeKind::Boolean) == "BOOLEAN" => {
+                ORACLE_ROWS
+            }
+            Engine::Oracle => 1,
             _ => rows.len().max(1),
         };
         let written = async {
@@ -1716,6 +1957,9 @@ fn select_sql(table: &TableTransfer, source: &dyn Dialect, to: Engine) -> String
         .copied()
         .map(|column| {
             let name = source.quote_ident(&column.source.name);
+            if from == Engine::Oracle {
+                return oracle_select(source, &column.source, name, to);
+            }
             let type_name = split_type(&column.source.data_type).0;
             match column.source.kind {
                 TypeKind::DateTimeTz if crossing => format!("({name} AT TIME ZONE 'UTC')"),
@@ -1726,12 +1970,15 @@ fn select_sql(table: &TableTransfer, source: &dyn Dialect, to: Engine) -> String
                 // as a DOUBLE, which SQL Server's real takes back exactly.
                 TypeKind::Float
                     if matches!(from, Engine::MySql | Engine::MariaDb)
-                        && to == Engine::SqlServer
+                        && matches!(to, Engine::SqlServer | Engine::Oracle)
                         && type_name == "float" =>
                 {
                     format!("({name} + 0e0)")
                 }
-                TypeKind::DateTimeTz if leaving && to != Engine::Postgres => {
+                // Its offset kept for Oracle, which holds one too.
+                TypeKind::DateTimeTz
+                    if leaving && !matches!(to, Engine::Postgres | Engine::Oracle) =>
+                {
                     format!("CAST(SWITCHOFFSET({name}, '+00:00') AS datetime2(7))")
                 }
                 _ if leaving && type_name == "hierarchyid" => format!("{name}.ToString()"),
@@ -1747,17 +1994,50 @@ fn select_sql(table: &TableTransfer, source: &dyn Dialect, to: Engine) -> String
     )
 }
 
+/// How an Oracle column is read for a copy to `to` (D-174): a zoned time
+/// with its zone as stored to Oracle (the dialect's own reading: the driver
+/// drops the zone), with the offset of its instant to PostgreSQL and SQL
+/// Server, as its instant in UTC to MySQL and MariaDB; JSON as the server
+/// writes it. `SYYYY` keeps the sign of a year before 1 (refused later) and
+/// writes a space before a later one, trimmed.
+fn oracle_select(source: &dyn Dialect, column: &ColumnInfo, name: String, to: Engine) -> String {
+    let zoned = matches!(
+        OracleType::of(&column.data_type).name.as_str(),
+        "TIMESTAMP WITH TIME ZONE" | "TIMESTAMP WITH LOCAL TIME ZONE"
+    );
+    let text = |value: String, zone: &str| {
+        format!("LTRIM(TO_CHAR({value}, 'SYYYY-MM-DD HH24:MI:SS.FF9{zone}'))")
+    };
+    match to {
+        // Cast with nine digits: the type's default (6) would round them.
+        Engine::Postgres | Engine::SqlServer if zoned => text(
+            format!("CAST({name} AS TIMESTAMP(9) WITH TIME ZONE)"),
+            " TZH:TZM",
+        ),
+        Engine::MySql | Engine::MariaDb if zoned => text(format!("SYS_EXTRACT_UTC({name})"), ""),
+        _ => source.select_column(column).unwrap_or(name),
+    }
+}
+
 /// `(v1, v2, …)`: one row of `batch` as the target writes it, each value a
 /// literal of the target's column. With SQL Server on a side (`fits`),
 /// each text value is first [`fitted`] to its target column, or refused.
+///
+/// Into Oracle (D-174) an empty text or value is NULL, counted per column in
+/// `emptied` (refused into a NOT NULL column, which the copy's pre-scan
+/// already did), except in a LOB, which holds an empty value; a value Kerno
+/// did not read whole or cannot write as a literal (an Oracle LOB past the
+/// driver's limit, bytes past an Oracle literal) is refused in words.
 fn tuple(
     batch: &RowBatch,
     row: usize,
     binary: &[bool],
     columns: &[(&ColumnInfo, ColumnInfo)],
-    dialect: &dyn Dialect,
+    (source_dialect, dialect): (&dyn Dialect, &dyn Dialect),
     fits: bool,
+    emptied: &mut [u64],
 ) -> Result<String, String> {
+    let (from, to) = (source_dialect.engine(), dialect.engine());
     let mut tuple = String::from("(");
     for (column, (source, target)) in columns.iter().enumerate() {
         if column > 0 {
@@ -1770,10 +2050,58 @@ fn tuple(
                 String::from_utf8_lossy(bytes).into_owned(),
                 source,
                 target,
-                dialect.engine(),
+                from,
+                to,
             )?),
             Some(bytes) => CellValue::Text(String::from_utf8_lossy(bytes).into_owned()),
         };
+        let size = match &value {
+            CellValue::Text(text) => text.len(),
+            CellValue::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        };
+        // The driver cuts a LOB at its limit (the pre-scan refused those
+        // it could count; this catches the rest).
+        let cut = from == Engine::Oracle
+            && size as u64 >= ORACLE_CELL_LIMIT - 4
+            && OracleType::of(&source.data_type).is_lob();
+        let unwritable = match &value {
+            _ if cut => Some(format!(
+                "column `{}`: a value longer than the 16 MiB Kerno reads of it would be cut",
+                source.name
+            )),
+            CellValue::Bytes(_) if to == Engine::Oracle => dialect.unwritable(&value, target),
+            _ => None,
+        };
+        if let Some(why) = unwritable {
+            return Err(why);
+        }
+        let empty = match &value {
+            CellValue::Text(text) => text.is_empty(),
+            CellValue::Bytes(bytes) => bytes.is_empty(),
+            _ => false,
+        };
+        if to == Engine::Oracle && empty {
+            let ty = OracleType::of(&target.data_type);
+            if ty.is_lob() {
+                tuple.push_str(if ty.name == "BLOB" {
+                    "EMPTY_BLOB()"
+                } else {
+                    "EMPTY_CLOB()"
+                });
+                continue;
+            }
+            if !target.nullable {
+                return Err(format!(
+                    "column `{}`: an empty value, which Oracle stores as NULL, into a NOT NULL \
+                     column",
+                    target.name
+                ));
+            }
+            emptied[column] += 1;
+            tuple.push_str("NULL");
+            continue;
+        }
         tuple.push_str(&dialect.literal(&value, target));
     }
     tuple.push(')');
@@ -1792,6 +2120,8 @@ fn fraction_digits(to: Engine, data_type: &str) -> usize {
         (Engine::SqlServer, "smalldatetime") => 0,
         (Engine::SqlServer, _) => 7,
         (Engine::Postgres, _) => 6,
+        (Engine::Oracle, "date") => 0,
+        (Engine::Oracle, _) => 6,
         _ => 0,
     }
 }
@@ -1836,7 +2166,10 @@ fn appended_change(
             TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz
         )
     };
-    if !(from == Engine::SqlServer || to == Engine::SqlServer) || !timed(source) || !timed(target) {
+    let fits = [from, to]
+        .iter()
+        .any(|engine| matches!(engine, Engine::SqlServer | Engine::Oracle));
+    if !fits || !timed(source) || !timed(target) {
         return None;
     }
     let (kept, target_name) = (
@@ -1877,13 +2210,79 @@ fn in_code_page(column: &ColumnInfo) -> bool {
 /// number as 1, a `decimal` rounds digits past its scale, a `varchar` in a
 /// code page stores a character it lacks as `?` (refused unless the value
 /// comes from a column of the same collation).
+///
+/// With Oracle on a side (D-174), also: a year before 1 refused on its way
+/// out of Oracle, NaN and the infinities refused where the target has none,
+/// digits Oracle (or the target, from Oracle) would round refused, a
+/// boolean that is not one refused, an Oracle interval written as an ISO
+/// 8601 duration for PostgreSQL.
 fn fitted(
     text: String,
     source: &ColumnInfo,
     target: &ColumnInfo,
+    from: Engine,
     to: Engine,
 ) -> Result<String, String> {
     let refuse = |why: String| Err(format!("column `{}`: {why}", target.name));
+    let oracle = from == Engine::Oracle || to == Engine::Oracle;
+    let temporal = |kind: TypeKind| {
+        matches!(
+            kind,
+            TypeKind::Date | TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz
+        )
+    };
+    if from == Engine::Oracle
+        && to != Engine::Oracle
+        && temporal(source.kind)
+        && text.trim_start().starts_with('-')
+    {
+        return refuse(format!(
+            "the date {text} is before the year 1, which Kerno does not copy out of Oracle: \
+             {} counts those years its own way",
+            to.label()
+        ));
+    }
+    let special = [
+        "nan",
+        "inf",
+        "-inf",
+        "infinity",
+        "-infinity",
+        "+inf",
+        "+infinity",
+    ]
+    .contains(&text.trim().to_ascii_lowercase().as_str());
+    if oracle
+        && target.kind == TypeKind::Float
+        && special
+        && matches!(to, Engine::MySql | Engine::MariaDb | Engine::SqlServer)
+    {
+        return refuse(format!(
+            "the value {text} is not a number {} holds: it has no NaN or infinity",
+            to.label()
+        ));
+    }
+    if from == Engine::Oracle && to == Engine::Postgres && target.kind == TypeKind::Interval {
+        return match oracle::interval_for_postgres(&text, fraction_digits(to, &target.data_type)) {
+            Some(duration) => Ok(duration),
+            None => refuse(format!("the interval {text} is not one Kerno reads")),
+        };
+    }
+    if to == Engine::Oracle && target.kind.is_numeric() && target.kind != TypeKind::Float {
+        if let Some(why) = oracle::number_change(&text, &OracleType::of(&target.data_type)) {
+            return refuse(format!("the value {text} {why}"));
+        }
+        return Ok(text);
+    }
+    if oracle && target.kind == TypeKind::Integer {
+        let fraction = text.trim().split_once('.').map_or("", |(_, f)| f);
+        if fraction.chars().any(|digit| digit != '0') {
+            return refuse(format!(
+                "the value {text} is not a whole number: {} would round it",
+                to.label()
+            ));
+        }
+    }
     if to == Engine::SqlServer
         && target.kind == TypeKind::Text
         && in_code_page(target)
@@ -1912,32 +2311,54 @@ fn fitted(
     {
         return Ok(format!("{:e}", f64::from(single)));
     }
+    // Oracle's driver writes a binary float out in full (309 digits for
+    // the largest double), which MySQL reads as a decimal and rounds: its
+    // shortest exact text instead.
+    if from == Engine::Oracle
+        && to != Engine::Oracle
+        && target.kind == TypeKind::Float
+        && !special
+        && let Ok(double) = text.trim().parse::<f64>()
+    {
+        return Ok(format!("{double:e}"));
+    }
     match target.kind {
         TypeKind::Time | TypeKind::DateTime | TypeKind::DateTimeTz => {
             Ok(cut_fraction(&text, fraction_digits(to, &target.data_type)))
         }
         TypeKind::Boolean
-            if to == Engine::SqlServer
+            if matches!(to, Engine::SqlServer | Engine::Oracle)
                 && !["0", "1", "t", "f", "true", "false"]
                     .iter()
                     .any(|spelling| text.trim().eq_ignore_ascii_case(spelling)) =>
         {
             refuse(format!(
-                "the value {text} is not 0 or 1: a SQL Server bit would store it as 1"
+                "the value {text} is not 0 or 1: {}",
+                if to == Engine::Oracle {
+                    "an Oracle BOOLEAN holds true and false"
+                } else {
+                    "a SQL Server bit would store it as 1"
+                }
             ))
         }
-        TypeKind::Decimal if to == Engine::SqlServer => {
+        // PostgreSQL and MySQL round digits past a scale too: from Oracle,
+        // whose NUMBER may hold more, they are refused.
+        TypeKind::Decimal if to == Engine::SqlServer || from == Engine::Oracle => {
             let (name, args, _) = split_type(&target.data_type);
             let scale = match (name.as_str(), args.as_slice()) {
                 ("money" | "smallmoney", _) => 4,
                 (_, [_, scale]) => *scale as usize,
-                _ => 0,
+                (_, [_]) => 0,
+                _ if to == Engine::SqlServer => 0,
+                // PostgreSQL's numeric without a precision keeps them all.
+                _ => return Ok(text),
             };
             let fraction = text.trim().split_once('.').map_or("", |(_, f)| f);
             if fraction.chars().skip(scale).any(|digit| digit != '0') {
                 return refuse(format!(
-                    "the value {text} has more than {scale} digits after the point: SQL \
-                     Server would round it"
+                    "the value {text} has more than {scale} digits after the point: {} would \
+                     round it",
+                    to.label()
                 ));
             }
             Ok(text)
@@ -2121,23 +2542,150 @@ mod tests {
         );
     }
 
-    /// Nor Oracle before its mapping exists (K89's part O5).
+    /// Oracle both ways and to itself (D-174, each row in
+    /// `transfer::oracle`'s tests); with SQLite, refused as every engine is.
     #[test]
-    fn oracle_is_refused_both_ways_and_to_itself() {
-        use Engine::{MySql, Oracle, Postgres};
-        for (from, to) in [(Postgres, Oracle), (Oracle, MySql), (Oracle, Oracle)] {
+    fn oracle_is_mapped_both_ways_and_to_itself() {
+        use Engine::{MySql, Oracle, Postgres, Sqlite};
+        assert_eq!(
+            map(Postgres, Oracle, "integer", TypeKind::Integer),
+            Ok("NUMBER(10)".into())
+        );
+        assert_eq!(
+            map(Oracle, MySql, "NUMBER(10)", TypeKind::Integer),
+            Ok("bigint".into())
+        );
+        assert_eq!(
+            map(Oracle, Oracle, "NUMBER(10)", TypeKind::Integer),
+            Ok("NUMBER(10)".into())
+        );
+        for (from, to) in [(Oracle, Sqlite), (Sqlite, Oracle)] {
             let refused = map(from, to, "NUMBER(10)", TypeKind::Integer).unwrap_err();
-            assert!(refused.contains("Oracle is still to come"), "{refused}");
+            assert!(refused.contains("still to come"), "{refused}");
         }
+        // Names as the target folds them, shown on the mapping page.
+        let mut structure = orders();
+        structure.columns[0].name = "order_id".into();
+        let table = TableTransfer::new(
+            Postgres,
+            Oracle,
+            TableRef::new("shop", "orders"),
+            &structure,
+        );
+        assert_eq!(table.target_name, "ORDERS");
+        assert_eq!(table.columns[0].target_name, "ORDER_ID");
+    }
+
+    /// What Oracle (or a target, from Oracle) would change without a word
+    /// is refused, cut or said (D-174).
+    #[test]
+    fn a_value_oracle_would_change_is_refused() {
+        use Engine::{MySql, Oracle, Postgres, SqlServer};
+        let fit = |from: Engine, to: Engine, data_type: &str, kind: TypeKind, text: &str| {
+            fitted(
+                text.into(),
+                &column("s", "x", kind),
+                &column("c", data_type, kind),
+                from,
+                to,
+            )
+        };
+        let into = |data_type: &str, kind: TypeKind, text: &str| {
+            fit(Postgres, Oracle, data_type, kind, text)
+        };
+        assert_eq!(
+            into("NUMBER(5,2)", TypeKind::Decimal, "1.23"),
+            Ok("1.23".into())
+        );
+        assert!(
+            into("NUMBER(5,2)", TypeKind::Decimal, "1.239")
+                .unwrap_err()
+                .contains("round")
+        );
+        assert!(into("NUMBER(10)", TypeKind::Integer, "1.5").is_err());
+        assert!(into("NUMBER", TypeKind::Decimal, &"9".repeat(39)).is_err());
+        assert!(into("BOOLEAN", TypeKind::Boolean, "2").is_err());
+        assert_eq!(into("BOOLEAN", TypeKind::Boolean, "t"), Ok("t".into()));
+        // Cut, never rounded: 23:59:59.9 into a DATE stays on its day.
+        assert_eq!(
+            into("DATE", TypeKind::DateTime, "9999-12-31 23:59:59.9"),
+            Ok("9999-12-31 23:59:59".into())
+        );
+        assert_eq!(
+            into(
+                "TIMESTAMP(3)",
+                TypeKind::DateTime,
+                "2024-01-01 00:00:00.12399"
+            ),
+            Ok("2024-01-01 00:00:00.123".into())
+        );
+        // Out of Oracle: a year before 1, NaN where none is held, digits
+        // the target would round.
+        let out = |to: Engine, data_type: &str, kind: TypeKind, text: &str| {
+            fit(Oracle, to, data_type, kind, text)
+        };
+        assert!(
+            out(
+                Postgres,
+                "timestamp(0)",
+                TypeKind::DateTime,
+                "-4712-01-01 00:00:00"
+            )
+            .is_err()
+        );
+        assert!(out(MySql, "double", TypeKind::Float, "Nan").is_err());
+        assert!(out(SqlServer, "real", TypeKind::Float, "-Inf").is_err());
+        assert_eq!(
+            out(Postgres, "double precision", TypeKind::Float, "Inf"),
+            Ok("Inf".into())
+        );
+        assert!(
+            out(
+                MySql,
+                "decimal(65,30)",
+                TypeKind::Decimal,
+                &format!("0.{}1", "0".repeat(30))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            out(
+                Postgres,
+                "numeric",
+                TypeKind::Decimal,
+                &format!("0.{}1", "0".repeat(129))
+            ),
+            Ok(format!("0.{}1", "0".repeat(129)))
+        );
+        assert!(out(Postgres, "numeric(10,2)", TypeKind::Decimal, "1.239").is_err());
+        assert_eq!(
+            out(
+                Postgres,
+                "interval",
+                TypeKind::Interval,
+                "+03 04:05:06.123456789"
+            ),
+            Ok("P3DT4H5M6.123456S".into())
+        );
+        assert_eq!(
+            out(
+                Postgres,
+                "timestamp(6) with time zone",
+                TypeKind::DateTimeTz,
+                "2024-02-29 13:37:42.123456789 +01:00"
+            ),
+            Ok("2024-02-29 13:37:42.123456 +01:00".into())
+        );
+        // Between other engines nothing of this applies.
+        assert_eq!(
+            fit(Postgres, MySql, "decimal(10,2)", TypeKind::Decimal, "1.239"),
+            Ok("1.239".into())
+        );
     }
 
     #[test]
     fn the_same_engine_keeps_the_type() {
-        // Oracle's copies are refused until part O5 (the test above).
-        for engine in Engine::ALL
-            .into_iter()
-            .filter(|engine| *engine != Engine::Oracle && engine.is_sql())
-        {
+        for engine in Engine::ALL.into_iter().filter(|engine| engine.is_sql()) {
             assert_eq!(
                 map(engine, engine, "text[]", TypeKind::Array),
                 Ok("text[]".into())
@@ -2873,6 +3421,7 @@ mod tests {
                 text.into(),
                 &source,
                 &column("c", data_type, kind),
+                Engine::Postgres,
                 Engine::SqlServer,
             )
         };
@@ -2907,6 +3456,7 @@ mod tests {
                 "2".into(),
                 &source,
                 &column("c", "tinyint(1)", TypeKind::Boolean),
+                Engine::Postgres,
                 Engine::MySql
             ),
             Ok("2".into())
@@ -2916,7 +3466,13 @@ mod tests {
         let mut latin = column("c", "varchar(10)", TypeKind::Text);
         latin.collation = Some("SQL_Latin1_General_CP1_CI_AS".into());
         let into_latin = |source: &ColumnInfo, text: &str| {
-            fitted(text.into(), source, &latin, Engine::SqlServer)
+            fitted(
+                text.into(),
+                source,
+                &latin,
+                Engine::Postgres,
+                Engine::SqlServer,
+            )
         };
         assert_eq!(into_latin(&source, "plain"), Ok("plain".into()));
         assert!(
@@ -2928,12 +3484,24 @@ mod tests {
         let mut utf8 = latin.clone();
         utf8.collation = Some("Latin1_General_100_CI_AS_SC_UTF8".into());
         assert_eq!(
-            fitted("😀".into(), &source, &utf8, Engine::SqlServer),
+            fitted(
+                "😀".into(),
+                &source,
+                &utf8,
+                Engine::Postgres,
+                Engine::SqlServer
+            ),
             Ok("😀".into())
         );
         let nvarchar = column("c", "nvarchar(10)", TypeKind::Text);
         assert_eq!(
-            fitted("😀".into(), &source, &nvarchar, Engine::SqlServer),
+            fitted(
+                "😀".into(),
+                &source,
+                &nvarchar,
+                Engine::Postgres,
+                Engine::SqlServer
+            ),
             Ok("😀".into())
         );
     }
