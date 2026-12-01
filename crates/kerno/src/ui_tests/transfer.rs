@@ -1577,6 +1577,63 @@ fn sql_server_extremes_reach_every_engine() {
     }
 }
 
+/// D-172: a copy to SQL Server cancelled during a table with an identity
+/// stops between two batches, leaves no transaction open and turns
+/// `IDENTITY_INSERT` off: the next table with an identity is copied on the
+/// same session. Mutation: the `OFF` skipped when the table ended early
+/// (the second copy fails, 8107).
+#[test]
+fn a_cancelled_copy_to_sql_server_turns_identity_insert_off() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_test_xfer_mscancel CASCADE"],
+        &[
+            "CREATE SCHEMA kerno_test_xfer_mscancel",
+            "CREATE TABLE kerno_test_xfer_mscancel.first (id integer GENERATED ALWAYS AS \
+             IDENTITY PRIMARY KEY, label text)",
+            "INSERT INTO kerno_test_xfer_mscancel.first (label) \
+             SELECT 'line ' || n FROM generate_series(1, 5000) AS n",
+            "CREATE TABLE kerno_test_xfer_mscancel.second (id integer GENERATED ALWAYS AS \
+             IDENTITY PRIMARY KEY, label text)",
+            "INSERT INTO kerno_test_xfer_mscancel.second (label) VALUES ('a'), ('b')",
+        ],
+    );
+    let database = "kerno_test_xfer_mscancel";
+    let _target = mssql_scratch(database, &[]);
+    block_on(async move {
+        let (postgres, sql_server) = (session(Engine::Postgres).await, mssql_on(database).await);
+        let table = |name: &str| TableRef::new("kerno_test_xfer_mscancel", name);
+        let plan = plan_for(&postgres, &sql_server, &[table("first")], "dbo").await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let asked = cancel.clone();
+        let report = copy(&postgres, &sql_server, plan, cancel, move |event| {
+            if matches!(event, TransferEvent::Rows { .. }) {
+                asked.store(true, Ordering::Release);
+            }
+        })
+        .await;
+        assert_eq!(
+            report.tables[0].status,
+            TableStatus::Cancelled,
+            "{}",
+            report.text()
+        );
+        assert_eq!(report.tables[0].written, 1_000);
+        assert_eq!(sql_server.tx_state(), kerno_core::TxState::Idle);
+
+        let plan = plan_for(&postgres, &sql_server, &[table("second")], "dbo").await;
+        let report = copy(&postgres, &sql_server, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        let ids = rows(&sql_server, "SELECT MIN(id), MAX(id) FROM dbo.second").await;
+        assert_eq!(ids[0], [Some("1".to_string()), Some("2".to_string())]);
+        postgres.close().await;
+        sql_server.close().await;
+    });
+}
+
 /// D-172: the wizard with SQL Server as the target, a production one: its
 /// Database and Schema fields (a session per database), the mapping in
 /// T-SQL types, a column without a counterpart blocking Start until
