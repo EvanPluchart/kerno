@@ -2967,13 +2967,15 @@ mod tests {
             ),
             "{error}"
         );
-        let error = import_connections_file(&file("sqlserver", script))
+        // Oracle has no client tools yet (SQL Server's are D-176's).
+        let error = import_connections_file(&file("oracle", script))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("no task runs on a SQL Server connection"),
+            error.contains("no task runs on a Oracle connection"),
             "{error}"
         );
+        assert!(import_connections_file(&file("sqlserver", script)).is_ok());
 
         // The connection of the file, or the saved one, decides.
         let mut mysql = ConnectionConfig::new(Engine::MySql);
