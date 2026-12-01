@@ -1642,8 +1642,12 @@ impl Workspace {
                 self.tabs[index].redis_key().expect("a key tab").clone()
             }
             None => {
-                let connections = self.connections.clone();
-                let tab = cx.new(|cx| KeyTab::new(target, name, connections, window, cx));
+                let (connections, navigator) = (
+                    self.connections.clone(),
+                    self.sidebar.read(cx).navigator().downgrade(),
+                );
+                let tab =
+                    cx.new(|cx| KeyTab::new(target, name, connections, navigator, window, cx));
                 self.tabs.push(OpenTab::RedisKey(tab.clone()));
                 self.adopt_last_tab();
                 self.activate_tab(self.active_index(), window, cx);
@@ -1707,8 +1711,7 @@ impl Workspace {
         self.active_open().and_then(OpenTab::redis_console)
     }
 
-    /// The key tabs open, in order; for tests.
-    #[cfg(test)]
+    /// The key tabs open, in order.
     pub fn redis_key_tabs(&self) -> Vec<Entity<KeyTab>> {
         self.tabs
             .iter()
@@ -3400,6 +3403,15 @@ impl Workspace {
             }
             NavigatorEvent::NewConsole { target } => {
                 self.open_redis_console(target.clone(), "", window, cx);
+            }
+            // The key tabs of the database a tree edit wrote to read again
+            // (D-173): a renamed or deleted key says it is gone.
+            NavigatorEvent::RedisChanged { target } => {
+                for tab in self.redis_key_tabs() {
+                    if tab.read(cx).target() == target {
+                        tab.update(cx, |tab, cx| tab.refresh(window, cx));
+                    }
+                }
             }
             NavigatorEvent::SetDefault { target } => {
                 let tab = self.active_query_tab().filter(|tab| {

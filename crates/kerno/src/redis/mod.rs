@@ -1,6 +1,6 @@
 //! Redis and Valkey in the app (K90): the key browser of the sidebar
 //! ([`tree`], part R2, D-164), a tab per key ([`key_tab`]) with its edits
-//! (part R4, D-173) and the command console ([`console`], part
+//! ([`edit`], part R4, D-173) and the command console ([`console`], part
 //! R3, D-171). Every command leaves through [`Reader`] (or the
 //! [`ConsoleDoor`] it opens). A view's read is sent when the server's own
 //! command table counts it as one on a read-only connection, whatever the
@@ -11,6 +11,7 @@
 
 pub mod browse;
 pub mod console;
+pub mod edit;
 mod filter_dialog;
 pub mod key_tab;
 pub mod tree;
@@ -357,6 +358,22 @@ impl Reader {
                 Self::check(kv, args)?;
             }
             kv.run_many(db, &commands, false).await
+        }
+    }
+
+    /// The one command a [`Yes`] allows, in database `db` on the connection
+    /// the app shares for it, the gate asked again first: a yes never
+    /// passes a refusal (a read-only connection sends no write).
+    pub fn write(
+        &self,
+        db: u32,
+        yes: Yes,
+    ) -> impl Future<Output = Result<RespValue>> + Send + 'static {
+        let session = self.session.clone();
+        async move {
+            let kv = Self::kv(&session)?;
+            let args = spend_one(kv, yes)?;
+            kv.run(db, &args, true).await
         }
     }
 

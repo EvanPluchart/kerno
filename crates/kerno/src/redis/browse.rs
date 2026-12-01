@@ -13,12 +13,14 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity,
+    Window, div, px,
 };
 use kerno_core::describe;
-use kerno_core::keyvalue::{AdminRead, KeyKind, KeyName, cli_quote};
+use kerno_core::keyvalue::{AdminRead, KeyKind, KeyName, RespValue, cli_quote};
+use std::rc::Rc;
 
+use super::edit::{self, After, EditForm, Field, Plan, Where};
 use super::tree::{self, KeyFilter, Row, kind_word, thousands, ttl_text};
 use super::{PAGE, Reader};
 use crate::bridge;
@@ -27,9 +29,6 @@ use crate::navigator::view::{Navigator, NavigatorEvent, line_text};
 use crate::state::AppState;
 use crate::tabs::Target;
 use gpui_kit::assets::IconName as Glyph;
-
-/// What the key menu says of editing.
-pub const EDIT_LATER: &str = "Edit, rename or delete: in a later version";
 
 /// What a menu entry of the key browser does.
 type Act = Box<dyn Fn(&mut Navigator, &mut Window, &mut Context<Navigator>)>;
@@ -281,6 +280,14 @@ impl Navigator {
             (Action::OpenData | Action::OpenStructure, Some(Row::Key { db, name })) => {
                 self.redis_open_key(&connection, db, name, cx)
             }
+            // The tree's keys for renaming and dropping (F2, Delete) do the
+            // key's edits, asked first (D-173).
+            (Action::Rename, Some(Row::Key { db, name })) => {
+                self.redis_edit_key(&connection, db, name, KeyEdit::Rename, window, cx);
+            }
+            (Action::Drop | Action::DropCascade, Some(Row::Key { db, name })) => {
+                self.redis_edit_key(&connection, db, name, KeyEdit::Delete, window, cx);
+            }
             // Nothing else applies to keys.
             (_, Some(Row::Key { .. })) => window.push_notification(
                 Notification::warning(
@@ -337,6 +344,20 @@ impl Navigator {
                 },
             ) as Act
         };
+        // An entry that writes: greyed with the reason on a read-only
+        // connection (D-173), as the SQL data tab says it.
+        let read_only = Where {
+            connections: navigator.connections().clone(),
+            connection: connection.clone(),
+            db: 0,
+        }
+        .read_only_reason(cx);
+        let editing = |label: &str, why: Option<String>, act: Act| match why {
+            Some(why) => {
+                PopupMenuItem::new(SharedString::from(format!("{label} ({why})"))).disabled(true)
+            }
+            None => item(label, act),
+        };
         let more_possible = |db: u32| {
             tree.database(db)
                 .is_some_and(|database| !database.scan.done && database.scan.running.is_none())
@@ -376,7 +397,17 @@ impl Navigator {
                                 this.redis_new_console(&connection, db, cx)
                             }),
                         )
-                    });
+                    })
+                    .item(editing(
+                        "New key…",
+                        read_only.clone(),
+                        Box::new({
+                            let connection = connection.clone();
+                            move |this, window, cx| {
+                                this.redis_new_key(&connection, db, Vec::new(), window, cx);
+                            }
+                        }),
+                    ));
             }
             Some(Row::Group { db, prefix }) => {
                 menu = menu
@@ -386,7 +417,18 @@ impl Navigator {
                     })
                     .separator()
                     .item(item("Copy prefix", copy(KeyName(prefix.clone()).display())))
-                    .item(item("Copy prefix for redis-cli", copy(cli_quote(&prefix))));
+                    .item(item("Copy prefix for redis-cli", copy(cli_quote(&prefix))))
+                    .separator()
+                    .item(editing(
+                        "New key here…",
+                        read_only.clone(),
+                        Box::new({
+                            let connection = connection.clone();
+                            move |this, window, cx| {
+                                this.redis_new_key(&connection, db, prefix.clone(), window, cx);
+                            }
+                        }),
+                    ));
             }
             Some(Row::Key { db, name }) => {
                 let kind = tree.key(db, &name).map(|key| key.kind.clone());
@@ -421,8 +463,22 @@ impl Navigator {
                 menu = menu
                     .separator()
                     .item(item("Refresh", refresh(db, connection.clone())))
-                    .separator()
-                    .item(PopupMenuItem::new(EDIT_LATER).disabled(true));
+                    .separator();
+                for what in [
+                    KeyEdit::Rename,
+                    KeyEdit::Ttl,
+                    KeyEdit::Duplicate,
+                    KeyEdit::Delete,
+                ] {
+                    let (connection, name) = (connection.clone(), name.clone());
+                    menu = menu.item(editing(
+                        what.label(),
+                        read_only.clone(),
+                        Box::new(move |this, window, cx| {
+                            this.redis_edit_key(&connection, db, name.clone(), what, window, cx);
+                        }),
+                    ));
+                }
             }
             Some(Row::More(db)) => {
                 menu = menu.item(item("Load more keys", load_more(db, connection.clone())));
@@ -704,6 +760,228 @@ impl Navigator {
             }
             None => base,
         }
+    }
+}
+
+/// A key edit offered by the tree's key menu (D-173).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEdit {
+    Rename,
+    Ttl,
+    Duplicate,
+    Delete,
+}
+
+impl KeyEdit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rename => "Rename…",
+            Self::Ttl => "Set or remove the expiry…",
+            Self::Duplicate => "Duplicate…",
+            Self::Delete => "Delete",
+        }
+    }
+}
+
+/// What a tree write's reply does next.
+#[derive(Debug, Clone)]
+enum Next {
+    /// The database reads again; `zero` is said when nothing was written.
+    Refresh(Option<String>),
+    /// `RENAMENX` from the first name to the second: 0 asks whether to
+    /// replace that key.
+    Rename(Vec<u8>, Vec<u8>),
+    /// A new key: opened in its tab once written.
+    Open(Vec<u8>),
+}
+
+impl Navigator {
+    fn redis_where(&self, connection: &str, db: u32) -> Where {
+        Where {
+            connections: self.connections().clone(),
+            connection: connection.to_string(),
+            db,
+        }
+    }
+
+    /// The reply of a write made from the tree: said when it failed or did
+    /// nothing, the database read again, and the key tabs of that database
+    /// told (a renamed or deleted key's tab says it is gone).
+    fn redis_written(view: WeakEntity<Self>, at: Where, next: Next) -> After {
+        Rc::new(move |reply, window, cx| {
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => return edit::failed(&error, window, cx),
+            };
+            let nothing = matches!(reply, RespValue::Int(0) | RespValue::Nil);
+            match &next {
+                Next::Refresh(Some(_)) | Next::Open(_) if nothing => {
+                    let said = match &next {
+                        Next::Refresh(Some(said)) => said.clone(),
+                        _ => "A key with that name exists: nothing was written.".into(),
+                    };
+                    window.push_notification(Notification::warning(SharedString::from(said)), cx);
+                }
+                Next::Rename(from, to) if nothing => {
+                    let after = Self::redis_written(view.clone(), at.clone(), Next::Refresh(None));
+                    edit::ask_and_write(edit::rename_over(from, to), &at, window, cx, after);
+                    return;
+                }
+                _ => {}
+            }
+            let _ = view.update(cx, |this, cx| {
+                this.redis_refresh(&at.connection, at.db, cx);
+                let target = Target {
+                    connection: at.connection.clone(),
+                    database: Some(at.db.to_string()),
+                    schema: None,
+                };
+                if let Next::Open(name) = &next
+                    && !nothing
+                {
+                    this.redis_open_key(&at.connection, at.db, name.clone(), cx);
+                }
+                cx.emit(NavigatorEvent::RedisChanged { target });
+            });
+        })
+    }
+
+    /// Starts an edit of a key from its menu: its form (returned, for the
+    /// tests), or for a delete its confirmation at once.
+    pub(crate) fn redis_edit_key(
+        &mut self,
+        connection: &str,
+        db: u32,
+        name: Vec<u8>,
+        what: KeyEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditForm>> {
+        let at = self.redis_where(connection, db);
+        if let Some(why) = at.read_only_reason(cx) {
+            window.push_notification(Notification::warning(SharedString::from(why)), cx);
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        let ttl = (self.redis_tree(connection))
+            .and_then(|tree| tree.key(db, &name))
+            .and_then(|key| key.ttl_ms);
+        let review = move |at: Where, view: WeakEntity<Self>, rename: bool| {
+            move |plan: Plan, window: &mut Window, cx: &mut App| {
+                let next = match rename {
+                    true => Next::Rename(plan.command[1].clone(), plan.command[2].clone()),
+                    false => Next::Refresh(Some(
+                        "A key with that name exists: nothing was written.".into(),
+                    )),
+                };
+                let after = Self::redis_written(view.clone(), at.clone(), next);
+                edit::ask_and_write(plan, &at, window, cx, after)
+            }
+        };
+        match what {
+            KeyEdit::Delete => {
+                let after = Self::redis_written(view, at.clone(), Next::Refresh(None));
+                edit::ask_and_write(edit::delete(&name), &at, window, cx, after);
+                None
+            }
+            KeyEdit::Rename => Some(edit::open_form(
+                "Rename the key".into(),
+                vec![Field::name("New name", &name)],
+                window,
+                cx,
+                {
+                    let name = name.clone();
+                    move |e| edit::rename(&name, e[0].bytes())
+                },
+                review(at, view, true),
+            )),
+            KeyEdit::Duplicate => Some(edit::open_form(
+                "Duplicate the key".into(),
+                vec![Field::name(
+                    "Name of the copy",
+                    &[name.as_slice(), b":copy"].concat(),
+                )],
+                window,
+                cx,
+                {
+                    let name = name.clone();
+                    move |e| edit::duplicate(&name, e[0].bytes())
+                },
+                review(at, view, false),
+            )),
+            KeyEdit::Ttl => Some(edit::open_form(
+                "Set or remove the expiry".into(),
+                vec![
+                    Field::choice("Expiry", edit::TTL_CHOICES.to_vec(), 0),
+                    Field::line(
+                        "Seconds from now, or a date as YYYY-MM-DD HH:MM (UTC)",
+                        &ttl.map(|ms| (ms / 1000).max(1).to_string())
+                            .unwrap_or_default(),
+                    ),
+                ],
+                window,
+                cx,
+                move |e| edit::ttl(&name, e[0].choice(), &e[1].text()),
+                review(at, view, false),
+            )),
+        }
+    }
+
+    /// "New key…" of a database or a group: the form, its name started
+    /// with the group's prefix. Its review reads whether the name is taken
+    /// first (`EXISTS`): a key is never replaced by a new one.
+    pub(crate) fn redis_new_key(
+        &mut self,
+        connection: &str,
+        db: u32,
+        prefix: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditForm>> {
+        let at = self.redis_where(connection, db);
+        if let Some(why) = at.read_only_reason(cx) {
+            window.push_notification(Notification::warning(SharedString::from(why)), cx);
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        Some(edit::open_form(
+            format!("New key in db{db}"),
+            edit::new_key_fields(&prefix),
+            window,
+            cx,
+            |e| edit::new_key(e[0].bytes(), e[1].choice(), &e[2].text(), e[3].bytes()),
+            move |plan, window, cx| {
+                let Some(reader) = at.reader(cx) else {
+                    return;
+                };
+                let name = plan.command[1].clone();
+                let exists = bridge::spawn(
+                    cx,
+                    reader.run(at.db, vec![b"EXISTS".to_vec(), name.clone()]),
+                );
+                let (at, view) = (at.clone(), view.clone());
+                window
+                    .spawn(cx, async move |cx| {
+                        let taken = exists.await;
+                        let _ = cx.update(|window, cx| match taken {
+                            Ok(RespValue::Int(0)) => {
+                                let after = Self::redis_written(view, at.clone(), Next::Open(name));
+                                edit::ask_and_write(plan, &at, window, cx, after)
+                            }
+                            Ok(_) => window.push_notification(
+                                Notification::warning(SharedString::from(format!(
+                                    "A key named {} exists: nothing was written. Open it to \
+                                     change it.",
+                                    edit::shown(&name)
+                                ))),
+                                cx,
+                            ),
+                            Err(error) => edit::failed(&error, window, cx),
+                        });
+                    })
+                    .detach();
+            },
+        ))
     }
 }
 
