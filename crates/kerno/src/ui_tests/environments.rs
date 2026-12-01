@@ -415,6 +415,59 @@ fn production_s_second_click_needs_a_second_gesture(cx: &mut TestAppContext) {
     assert!(!app.has(cx, "sql-confirm"));
 }
 
+/// D-180 (the K90 review's open question 8), for every engine: a statement
+/// taller than the confirmation's box shows that it scrolls: the kit's
+/// scrollbar, always drawn, and "N more lines below" under the box, which
+/// goes once the end is in sight. A short one says nothing. No server: the
+/// confirmation alone. Seen failing with the line's condition made false
+/// (nothing said under a 40-line statement).
+#[gpui_kit::test]
+fn a_confirmation_taller_than_its_box_says_it_scrolls(cx: &mut TestAppContext) {
+    let app = open(cx, memory_storage());
+    let ask = |app: &Fixture, cx: &mut TestAppContext, sql: String| {
+        app.step(cx, |window, cx| {
+            crate::sql_confirm::open(
+                crate::sql_confirm::Confirmation {
+                    title: "Run this?".into(),
+                    explanation: "A long statement.".into(),
+                    statement: crate::sql_confirm::Statement::Fixed(sql),
+                    action: "Run",
+                    destructive: false,
+                    connection: "c".into(),
+                    environment: "local".into(),
+                    role: None,
+                    writes: true,
+                },
+                window,
+                cx,
+                |_, _, _| {},
+            )
+        });
+        // The box is laid out once before the count can be read.
+        app.step(cx, |_, _| ());
+    };
+    let long: Vec<String> = (0..40).map(|i| format!("SET k{i} v")).collect();
+    ask(&app, cx, long.join("\n"));
+    assert!(app.has(cx, "sql-preview-more"), "said under the box");
+    let said = app.step(cx, |window, _| {
+        (gpui_kit::base::test_support::texts(window).into_iter())
+            .map(|text| text.text().to_string())
+            .find(|text| text.contains("more lines below"))
+            .expect("the line")
+    });
+    let count: usize = said.split(' ').next().unwrap().parse().unwrap();
+    assert!((20..40).contains(&count), "{said}");
+    app.step(cx, |window, cx| {
+        let delta = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-5000.)));
+        window.scroll("sql-preview", delta, cx)
+    });
+    app.step(cx, |_, _| ());
+    assert!(!app.has(cx, "sql-preview-more"), "the end in sight");
+    app.click(cx, "sql-cancel");
+    ask(&app, cx, "SET k v".into());
+    assert!(!app.has(cx, "sql-preview-more"), "a short one says nothing");
+}
+
 #[gpui_kit::test]
 fn confirm_edits_asks_before_applying(cx: &mut TestAppContext) {
     let engine = Engine::Postgres;
