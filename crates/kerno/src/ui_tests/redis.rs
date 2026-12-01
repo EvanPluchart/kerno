@@ -4146,3 +4146,105 @@ fn a_long_confirmation_scrolls_to_its_last_line(cx: &mut TestAppContext) {
     run_lines(&app, cx, &tab, &["DISCARD"]);
     assert!(!sent_with(server_of(&target), b"kerno_test:review:long"));
 }
+
+/// The K90 review (D-179, D-167's "not tried"): "Copy as redis-cli
+/// commands" read back by `cli_split` and run under another name makes the
+/// same key: the same `DUMP` (string, hash, list, set; a sorted set by its
+/// members and scores), its time to live kept. Odd bytes in names, fields
+/// and values; scores `inf`, `-inf`, `0.1`, `1e300`. Held.
+#[gpui_kit::test]
+fn a_key_copied_as_commands_comes_back_the_same(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let originals: [&'static [u8]; 5] = [
+            b"kerno_test:rt:string",
+            b"kerno_test:rt:hash",
+            b"kerno_test:rt:list",
+            b"kerno_test:rt:set",
+            b"kerno_test:rt:zset",
+        ];
+        let copies: [&'static [u8]; 5] = [
+            b"kerno_test:rt2:string",
+            b"kerno_test:rt2:hash",
+            b"kerno_test:rt2:list",
+            b"kerno_test:rt2:set",
+            b"kerno_test:rt2:zset",
+        ];
+        let mut names = originals.to_vec();
+        names.extend(copies);
+        let _scratch = Scratch {
+            target: &target,
+            names,
+        };
+        let string: &[u8] = b"\x00\xff \"q\" \\ \n\xe2\x80\xae end";
+        on_redis(
+            &target,
+            REDIS_SCRATCH_DB,
+            vec![
+                vec![b"SET", originals[0], string, b"PX", b"600000"],
+                vec![
+                    b"HSET",
+                    originals[1],
+                    b"f\xff",
+                    b"v\x00",
+                    b"auth",
+                    b"x",
+                    b"",
+                    b"empty",
+                ],
+                vec![b"RPUSH", originals[2], b"a", b"a", b"\xff\xfe", b""],
+                vec![b"SADD", originals[3], b"1", b"2", b"x\ny"],
+                vec![
+                    b"ZADD",
+                    originals[4],
+                    b"inf",
+                    b"top",
+                    b"-inf",
+                    b"bottom",
+                    b"0.1",
+                    b"tenth",
+                    b"1e300",
+                    b"huge",
+                ],
+            ],
+        );
+        let app = connected_redis(cx, redis_config(&target, "kerno"), testing::DB_PASSWORD);
+        for (original, copy) in originals.into_iter().zip(copies) {
+            let tab = open_key(&app, cx, REDIS_SCRATCH_DB, original);
+            let commands = cx.update(|cx| tab.read(cx).page_commands());
+            let commands = commands.unwrap_or_else(|| panic!("{name}: {original:?}"));
+            let lines: Vec<Vec<Vec<u8>>> = (commands.lines())
+                .map(|line| {
+                    let mut args = cli_split(line).unwrap();
+                    assert_eq!(args[1], original, "{name}: {line}");
+                    args[1] = copy.to_vec();
+                    args
+                })
+                .collect();
+            let run = (lines.iter())
+                .map(|args| args.iter().map(Vec::as_slice).collect())
+                .collect();
+            on_redis(&target, REDIS_SCRATCH_DB, run);
+            let read = |words: &[&[u8]], key: &[u8]| {
+                let mut words = words.to_vec();
+                words.insert(1, key);
+                on_scratch(&target, &words)
+            };
+            let compare: &[&[u8]] = match original.ends_with(b"zset") {
+                true => &[b"ZRANGE", b"0", b"-1", b"WITHSCORES"],
+                false => &[b"DUMP"],
+            };
+            assert_eq!(
+                read(compare, original),
+                read(compare, copy),
+                "{name}: {original:?}\n{commands}"
+            );
+            let ttl = |key: &[u8]| match read(&[b"PTTL"], key) {
+                RespValue::Int(ms) => ms,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ttl(original) > 0, ttl(copy) > 0, "{name}: {original:?}");
+        }
+    }
+}
