@@ -2711,3 +2711,17 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Version 2026.11.7 in `Cargo.toml`, the four READMEs and `docs/release-notes/v2026.11.7.md`. The release is at
   the owner's word ("lance la release", 2026-11-30). No pass by hand in the real window was made for it.
 
+
+## 2026-12-01 — K88 S5a: SQL Server's copy of tables and its compares (D-172)
+
+- Tables copy to and from SQL Server with PostgreSQL, MySQL, MariaDB and another SQL Server database on the other
+  side; every type is mapped with its range or refused in words, and a value that would change is cut and said
+  (a 7th digit of a second) or refused (a bit's 2, a decimal's extra digits, a code page's missing character).
+  Identities go under `IDENTITY_INSERT`; a batch is split in `INSERT`s of 1,000 rows.
+- The schema compare and the data compare take two SQL Server databases: the T-SQL script in `GO` batches, keys
+  in UTF-8 byte order, money exact, `rowversion` and `sql_variant` left out and said.
+- Proved on `kerno-mssql` with the three other test servers: extremes round-trip through SQL Server both ways,
+  each compare's script runs back and a second compare is empty; each new test seen failing under a mutation.
+  Headless captures light and dark: `docs/screenshots/final/m14-mssql-*`.
+- Not built: a copy between SQL Server and SQLite (SQLite has no mapping to any engine yet). Found, not fixed:
+  on a connection that asks first, the one-statement check refuses the schema script's `CREATE VIEW`.
