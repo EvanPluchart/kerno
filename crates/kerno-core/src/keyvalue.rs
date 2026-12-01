@@ -758,6 +758,52 @@ const SERVER_WRITERS: &[&str] = &[
 
 /// Whether `args`, a command of [`KNOWN_WRITERS`], changes the server
 /// rather than keys ([`SERVER_WRITERS`]).
+/// What `args` makes the server itself do on its machine, said in the ask
+/// (D-180): write a file where its account can, load code, or take another
+/// server's data. Kerno still sends them once asked: an administrator's
+/// console must be able to. A fixed list: `CONFIG SET` of `dir`,
+/// `dbfilename`, `appendfilename`, `appenddirname`; `SAVE`, `BGSAVE`,
+/// `BGREWRITEAOF`; `DEBUG`; `MODULE LOAD`/`LOADEX`; `REPLICAOF`/`SLAVEOF` of
+/// a host.
+pub fn server_side_effect(args: &[Vec<u8>]) -> Option<&'static str> {
+    let word = |at: usize, name: &str| {
+        args.get(at)
+            .is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    let file = "This makes the server write a file wherever its own account can, on its machine";
+    if word(0, "config") && word(1, "set") {
+        let places = ["dir", "dbfilename", "appendfilename", "appenddirname"];
+        return (2..args.len())
+            .step_by(2)
+            .any(|at| places.iter().any(|place| word(at, place)))
+            .then_some(
+                "This sets where the server writes its files: the next save writes there, \
+                 wherever its own account can, on its machine",
+            );
+    }
+    if ["save", "bgsave", "bgrewriteaof"]
+        .iter()
+        .any(|name| word(0, name))
+    {
+        return Some(file);
+    }
+    if word(0, "debug") {
+        return Some(
+            "DEBUG can make the server write or reload its files, hold every client, or stop",
+        );
+    }
+    if word(0, "module") && (word(1, "load") || word(1, "loadex")) {
+        return Some("This makes the server load a file of its machine as code and run it");
+    }
+    if (word(0, "replicaof") || word(0, "slaveof")) && !(word(1, "no") && word(2, "one")) {
+        return Some(
+            "This makes the server copy another server's data over its own, and write it to its \
+             disk",
+        );
+    }
+    None
+}
+
 fn changes_the_server(args: &[Vec<u8>]) -> bool {
     args.first()
         .and_then(|word| std::str::from_utf8(word).ok())
@@ -1096,7 +1142,15 @@ impl CommandTable {
         // Kerno's own list, as on a read-only connection: a table that
         // flags a writer as a read cannot make it run unasked (D-173).
         let writer = is_known_writer(args);
-        if (reads || read_only_script) && !writer {
+        // A read-only script asks here too (D-180): a loop holds the server
+        // for every client whatever the connection's switch says.
+        if read_only_script && !writer {
+            CommandClass::Dangerous(format!(
+                "{shown} runs a script: the server refuses its writes, but a script that loops \
+                 holds the whole server for every client until it ends, and a user without \
+                 SCRIPT KILL cannot stop it"
+            ))
+        } else if reads && !writer {
             CommandClass::Read
         } else if writer && changes_the_server(args) {
             CommandClass::Dangerous(format!(
@@ -1117,6 +1171,20 @@ impl CommandTable {
         } else {
             CommandClass::Write
         }
+    }
+
+    /// Whether `args` changes nothing (D-180): not on Kerno's list of
+    /// writers, no script, and the server's table flags it no write and its
+    /// keys only read. A dangerous command that changes nothing (`CONFIG
+    /// GET`, `ACL LIST`, `KEYS`) is asked about as a read, never as a write.
+    pub fn changes_nothing(&self, args: &[Vec<u8>]) -> bool {
+        !is_known_writer(args)
+            && self.lookup(args).is_some_and(|info| {
+                !info.flag("write")
+                    && !info.category("@write")
+                    && !info.category("@scripting")
+                    && info.keys_only_read()
+            })
     }
 
     /// Why `args` cannot run on a connection the app shares (the tree's,

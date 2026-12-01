@@ -634,22 +634,68 @@ fn gate(kv: &dyn KeyValue, args: &[Vec<u8>]) -> Gate {
             CommandClass::Write => Gate::Refused(READ_ONLY.into()),
         };
     }
-    match (table.classify(args, false), as_read_only) {
+    let gate = match (table.classify(args, false), as_read_only) {
         (CommandClass::Read | CommandClass::ConnectionLocal, _) => Gate::Runs,
         (CommandClass::Refused(why), _) => Gate::Refused(format!("{why}.")),
-        // A read the server counts as dangerous (`KEYS`, `SORT_RO`): asked
-        // with its read-only reason, as no write.
+        // A read the server counts as dangerous (`KEYS`, `SORT_RO`, a
+        // read-only script): asked with its read-only reason, as no write.
         (CommandClass::Dangerous(_), CommandClass::Dangerous(why)) => {
             Gate::Asks { why, writes: false }
         }
+        // A dangerous command that changes nothing (`CONFIG GET`, `ACL
+        // LIST`): asked for what it is, recorded as a read, never asked as a
+        // write nor twice on production (D-180).
+        (CommandClass::Dangerous(_), _) if table.changes_nothing(args) => Gate::Asks {
+            why: format!(
+                "{} changes nothing, but it is an administration command: it can reveal the \
+                 server's configuration, its users or its clients",
+                command_name(args)
+            ),
+            writes: false,
+        },
         (CommandClass::Dangerous(why), _) => Gate::Asks { why, writes: true },
         (CommandClass::Write, _) => Gate::Asks {
-            why: format!(
-                "{} writes on the server",
-                String::from_utf8_lossy(&args[0]).to_ascii_uppercase()
-            ),
+            why: format!("{} writes on the server", command_name(args)),
             writes: true,
         },
+    };
+    // What the server itself does on its machine, said (D-180).
+    match (gate, kerno_core::keyvalue::server_side_effect(args)) {
+        (Gate::Asks { why, writes }, Some(effect)) => Gate::Asks {
+            why: format!("{why}. {effect}"),
+            writes,
+        },
+        (gate, _) => gate,
+    }
+}
+
+/// The command `args` names, in upper case (`CONFIG GET` for a container's
+/// subcommand).
+fn command_name(args: &[Vec<u8>]) -> String {
+    let word = |at: usize| String::from_utf8_lossy(&args[at]).to_ascii_uppercase();
+    match args.len() {
+        0 => String::new(),
+        1 => word(0),
+        _ if matches!(
+            word(0).as_str(),
+            "CONFIG"
+                | "ACL"
+                | "CLIENT"
+                | "CLUSTER"
+                | "MEMORY"
+                | "OBJECT"
+                | "SLOWLOG"
+                | "LATENCY"
+                | "COMMANDLOG"
+                | "FUNCTION"
+                | "SCRIPT"
+                | "MODULE"
+                | "XINFO"
+        ) =>
+        {
+            format!("{} {}", word(0), word(1))
+        }
+        _ => word(0),
     }
 }
 
