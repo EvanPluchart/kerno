@@ -11,6 +11,7 @@ use kerno_core::transfer::{
 };
 use kerno_core::{Driver as _, Session};
 
+use super::tool_wizards::paints;
 use super::*;
 use crate::navigator::actions::ToolEntry;
 use crate::transfer_dialog::{self, TransferDialog};
@@ -1574,4 +1575,157 @@ fn sql_server_extremes_reach_every_engine() {
             back_session.close().await;
         });
     }
+}
+
+/// D-172: the wizard with SQL Server as the target, a production one: its
+/// Database and Schema fields (a session per database), the mapping in
+/// T-SQL types, a column without a counterpart blocking Start until
+/// skipped, the confirmation with the `IDENTITY_INSERT` the copy runs,
+/// asked twice; a read-only SQL Server target refused before anything is
+/// read. Mutations: `has_schemas` without SQL Server (no Database field,
+/// the tables go to the login's database), `statements` without its
+/// `IDENTITY_INSERT` lines.
+#[gpui_kit::test]
+fn the_wizard_copies_to_a_sql_server_production_database(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_ui_xfer_ms_src CASCADE"],
+        &[
+            "CREATE SCHEMA kerno_ui_xfer_ms_src",
+            "CREATE TABLE kerno_ui_xfer_ms_src.t (id integer GENERATED ALWAYS AS IDENTITY \
+             PRIMARY KEY, name varchar(40), at timestamptz, addr inet)",
+            "INSERT INTO kerno_ui_xfer_ms_src.t (name, at, addr) VALUES \
+             ('a 😀', '2024-02-29 13:37:42.123456+02', '10.0.0.1'), (NULL, NULL, NULL)",
+        ],
+    );
+    let database = "kerno_test_ui_xfer_ms";
+    let _target = mssql_scratch(database, &[]);
+    // The connection opens in `kerno`: the Database field picks the scratch one.
+    let mut production = testing::config(Engine::SqlServer);
+    production.name = "prod sql server".into();
+    production.environment = kerno_core::environment::PRODUCTION.into();
+    let app = two_connections(cx, testing::config(Engine::Postgres), production);
+    let dialog = app.transfer_dialog(cx, None, vec![TableRef::new("kerno_ui_xfer_ms_src", "t")]);
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    app.wait_until(cx, "the target connection", |app, cx| {
+        matches!(app.status(cx, 1), Status::Connected { .. })
+    });
+    // A database and its schema, as for PostgreSQL.
+    app.replace_text(cx, "transfer-database", database);
+    app.click(cx, "transfer-next");
+    let blocked = app.wait_transfer(cx, &dialog, "mapping: t: `addr inet`");
+    assert_eq!(
+        blocked,
+        "mapping: t: `addr inet` has no SQL Server equivalent: skip the column or type a target \
+         type."
+    );
+    app.click(cx, ("transfer-skip", 3usize));
+    assert_eq!(app.transfer_state(cx, &dialog), "mapping");
+    assert!(paints(&app, cx, "nvarchar(80)"));
+    assert!(paints(&app, cx, "datetimeoffset(6)"));
+    app.click(cx, "transfer-start");
+    assert!(app.has(cx, "sql-production"));
+    let sql = app.confirmation_sql(cx);
+    assert!(
+        sql.starts_with("CREATE TABLE [dbo].[t] (\n    [id] int IDENTITY(1, 1) NOT NULL,")
+            && sql.contains("SET IDENTITY_INSERT [dbo].[t] ON")
+            && sql.contains("INSERT INTO [dbo].[t] ([id], [name], [at]) VALUES (…)")
+            && sql.contains("SET IDENTITY_INSERT [dbo].[t] OFF"),
+        "{sql}"
+    );
+    // The first click arms, the second copies.
+    app.click(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-confirm"));
+    app.click(cx, "sql-confirm");
+    let done = app.wait_transfer(cx, &dialog, "copied");
+    assert!(done.contains("2 rows read, 2 written"), "{done}");
+    assert!(done.contains("Converted: `at`"), "{done}");
+    assert_eq!(
+        on_database(
+            Engine::SqlServer,
+            Some(database),
+            "SELECT name FROM dbo.t WHERE id = 1"
+        ),
+        "a 😀"
+    );
+    app.click(cx, "transfer-close");
+
+    // A read-only SQL Server target: refused in step 2.
+    cx.update(|cx| {
+        app.connections.update(cx, |connections, cx| {
+            let id = connections.saved()[1].id.clone();
+            connections.set_read_only(&id, true, cx)
+        })
+    });
+    let dialog = app.transfer_dialog(cx, None, vec![TableRef::new("kerno_ui_xfer_ms_src", "t")]);
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    assert_eq!(
+        app.transfer_state(cx, &dialog),
+        "target: “prod sql server” is a read-only connection: nothing can be written to it."
+    );
+}
+
+/// D-172: the wizard opened on a SQL Server database copies its tables
+/// elsewhere: its schemas listed, a sql_variant refused in words until
+/// skipped, a row version left out and said. Mutation: the source's
+/// Schemas column only for PostgreSQL (no schema to tick).
+#[gpui_kit::test]
+fn the_wizard_copies_from_sql_server(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let database = "kerno_test_ui_xfer_ms_src";
+    let _source = mssql_scratch(
+        database,
+        &[
+            "CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, label nvarchar(10), \
+             v sql_variant, rv rowversion)",
+            "INSERT INTO dbo.t (id, label, v) VALUES (1, N'one', CAST(1 AS sql_variant))",
+        ],
+    );
+    let _target = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_ui_xfer_from_ms CASCADE"],
+        &["CREATE SCHEMA kerno_ui_xfer_from_ms"],
+    );
+    let app = two_connections(
+        cx,
+        super::mssql::on_scratch(database),
+        testing::config(Engine::Postgres),
+    );
+    let dialog = app.transfer_dialog(cx, Some("dbo"), Vec::new());
+    app.wait_transfer_exactly(cx, &dialog, "tables");
+    app.wait_until(cx, "the source's schemas", |app, cx| {
+        app.has(cx, ("transfer-schema-name", 0usize))
+    });
+    app.click(cx, "transfer-next");
+    app.click(cx, ("transfer-target", 1usize));
+    app.wait_until(cx, "the target connection", |app, cx| {
+        matches!(app.status(cx, 1), Status::Connected { .. })
+    });
+    app.replace_text(cx, "transfer-schema-field", "kerno_ui_xfer_from_ms");
+    app.click(cx, "transfer-next");
+    let blocked = app.wait_transfer(cx, &dialog, "mapping: t: `v sql_variant`");
+    assert!(blocked.contains("keeps its own type"), "{blocked}");
+    app.click(cx, ("transfer-skip", 2usize));
+    assert_eq!(app.transfer_state(cx, &dialog), "mapping");
+    app.click(cx, "transfer-start");
+    app.click(cx, "sql-confirm");
+    let done = app.wait_transfer(cx, &dialog, "copied");
+    assert!(done.contains("1 rows read, 1 written"), "{done}");
+    assert!(done.contains("column rv (row version"), "{done}");
+    assert_eq!(
+        on_server(
+            Engine::Postgres,
+            "SELECT label FROM kerno_ui_xfer_from_ms.t WHERE id = 1"
+        ),
+        "one"
+    );
 }

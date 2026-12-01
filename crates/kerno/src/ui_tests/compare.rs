@@ -430,3 +430,103 @@ fn a_read_only_target_opens_the_script_and_refuses_it_there(cx: &mut TestAppCont
     assert_eq!(app.outcomes(cx)[0], "failed []");
     assert!(!has_table(&b, "lines"));
 }
+
+/// D-172: two SQL Server databases (a session each) compare in the tab;
+/// the script, T-SQL in batches, opens in a query tab on the target and,
+/// once run there, brings the target to the source: Refresh finds what is
+/// left only in the target (its drop is a comment until asked). (On a
+/// connection that asks first, D-160's one-statement check refuses the
+/// `CREATE VIEW`: said in D-172.) Mutation: the script without `GO` (no
+/// batch ends; on the server a CREATE VIEW must be alone, 111).
+#[gpui_kit::test]
+fn two_sql_server_databases_compare_and_the_script_applies(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let (a, b) = ("kerno_test_cmp_ui_ms_a", "kerno_test_cmp_ui_ms_b");
+    let _a = super::mssql::scratch_database(
+        a,
+        &[
+            "CREATE TABLE dbo.orders (id int NOT NULL CONSTRAINT orders_pkey PRIMARY KEY, \
+             price decimal(12, 2) NULL, note nvarchar(20) NULL)",
+            "CREATE TABLE dbo.lines (id int NOT NULL CONSTRAINT lines_pkey PRIMARY KEY)",
+            "CREATE VIEW dbo.cheap AS SELECT id FROM dbo.orders WHERE price < 10",
+        ],
+    );
+    let _b = super::mssql::scratch_database(
+        b,
+        &[
+            "CREATE TABLE dbo.orders (id int NOT NULL CONSTRAINT orders_pkey PRIMARY KEY, \
+             price decimal(10, 2) NULL)",
+            "CREATE TABLE dbo.old (id int NOT NULL CONSTRAINT old_pkey PRIMARY KEY)",
+        ],
+    );
+    let mut config = super::mssql::on_scratch(a);
+    config.auto_commit = Some(true);
+    let app = connected_as(cx, config);
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |database: &str| Target {
+        connection: connection.clone(),
+        database: Some(database.into()),
+        schema: Some("dbo".into()),
+    };
+    let sides = Sides {
+        source: side(a),
+        target: side(b),
+    };
+    let tab = app.compare_tab(cx, sides.clone());
+    let states = |cx: &mut TestAppContext| -> Vec<(String, kerno_core::compare::State)> {
+        cx.update(|cx| {
+            tab.read(cx)
+                .items()
+                .iter()
+                .map(|item| (item.name.clone(), item.state))
+                .collect()
+        })
+    };
+    use kerno_core::compare::State::*;
+    assert_eq!(
+        states(cx),
+        [
+            ("lines".to_string(), OnlyInSource),
+            ("old".to_string(), OnlyInTarget),
+            ("orders".to_string(), Different),
+            ("cheap".to_string(), OnlyInSource),
+        ]
+    );
+    let script = app.script_of(cx, &tab);
+    assert!(script.contains("\nGO\n"), "{script}");
+    app.click(cx, "compare-open-script");
+    let (_, text) = app.active_query(cx);
+    assert_eq!(text, script);
+    app.press(cx, &["secondary-shift-enter"]);
+    // The ALTERs are shown and asked once.
+    if app.has(cx, "sql-confirm") {
+        app.click(cx, "sql-confirm");
+    }
+    app.wait_until(cx, "the script", |app, cx| {
+        !app.running(cx) && !app.outcomes(cx).is_empty()
+    });
+    let query = app.tab(cx);
+    let failures = cx.update(|cx| query.read(cx).failures());
+    assert!(
+        app.outcomes(cx)
+            .iter()
+            .all(|outcome| !outcome.starts_with("failed")),
+        "{:?} {failures:?}\n{script}",
+        app.outcomes(cx)
+    );
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    assert_eq!(
+        states(cx),
+        [
+            ("lines".to_string(), Same),
+            ("old".to_string(), OnlyInTarget),
+            ("orders".to_string(), Same),
+            ("cheap".to_string(), Same),
+        ]
+    );
+}

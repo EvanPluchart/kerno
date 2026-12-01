@@ -911,7 +911,7 @@ pub(super) fn scratch_database(name: &str, setup: &[&str]) -> Scratch {
 }
 
 /// A connection to the test server opened on `database`.
-fn on_scratch(database: &str) -> ConnectionConfig {
+pub(super) fn on_scratch(database: &str) -> ConnectionConfig {
     ConnectionConfig {
         database: Some(database.into()),
         ..testing::config(Engine::SqlServer)
