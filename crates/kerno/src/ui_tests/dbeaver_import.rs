@@ -83,7 +83,7 @@ fn a_dbeaver_project_is_previewed_then_imported_once(cx: &mut TestAppContext) {
         "Blog Import(true)",
         &format!("Legacy Exists(\"{legacy_id}\")"),
         "Notes Import(true)",
-        "ERP Refused(\"Oracle: not an engine Kerno has.\")",
+        "ERP Refused(\"Db2: not an engine Kerno has.\")",
         "folders [\"Empty\", \"Work\", \"Work/Clients\"]",
         "3 scripts",
         "passwords false",
