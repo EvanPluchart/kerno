@@ -71,6 +71,12 @@ pub const CHILDREN_SHOWN: usize = 100;
 /// Bytes of a string shown on its row; the rest is said, never laid out.
 pub const BYTES_SHOWN: usize = 512;
 
+/// The lines' blocks a frame draws, the newest; the button above them draws
+/// as many again (D-184: 10,000 lines queued in a `MULTI` made 10,000
+/// blocks, and every frame laid them all out, 350 ms each in a debug
+/// build).
+pub const BLOCKS_SHOWN: usize = 200;
+
 /// The most items (every element, entry and member, at every depth) a
 /// console keeps of one reply (D-181).
 pub const KEPT_ITEMS: usize = 100_000;
@@ -225,6 +231,9 @@ pub struct ConsoleTab {
     /// The console's connection, and the reader it was opened through.
     door: Option<(Reader, ConsoleDoor)>,
     pub blocks: Vec<Block>,
+    /// How many of the newest blocks are drawn ([`BLOCKS_SHOWN`] more each
+    /// time the button above them is clicked).
+    drawn: usize,
     run: Option<Run>,
     /// The open transaction: what `MULTI` queued, kept here and sent with
     /// `EXEC` once the user said yes to it all.
@@ -298,6 +307,7 @@ impl ConsoleTab {
             words,
             door: None,
             blocks: Vec::new(),
+            drawn: BLOCKS_SHOWN,
             run: None,
             multi: None,
             continue_on_error: false,
@@ -503,11 +513,18 @@ impl ConsoleTab {
     }
 
     /// Empties the results.
+    /// Draws [`BLOCKS_SHOWN`] more of the earlier lines' blocks.
+    pub fn show_earlier(&mut self, cx: &mut Context<Self>) {
+        self.drawn += BLOCKS_SHOWN;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if self.running() {
             return;
         }
         self.blocks.clear();
+        self.drawn = BLOCKS_SHOWN;
         cx.notify();
     }
 
@@ -2532,15 +2549,25 @@ impl Render for ConsoleTab {
                      bottom; right-click a line of a reply to copy it.",
                 )
                 .into_any_element(),
-            false => v_flex()
-                .children({
-                    let mut blocks = Vec::new();
-                    for index in 0..self.blocks.len() {
-                        blocks.push(self.render_block(index, cx));
-                    }
-                    blocks
-                })
-                .into_any_element(),
+            false => {
+                let first = self.blocks.len().saturating_sub(self.drawn);
+                let earlier = (first > 0).then(|| {
+                    let label = format!(
+                        "{} not drawn: show {} more",
+                        plural(first, "earlier line is", "earlier lines are"),
+                        thousands(first.min(BLOCKS_SHOWN) as u64)
+                    );
+                    Button::new("console-earlier")
+                        .ghost()
+                        .xsmall()
+                        .label(SharedString::from(label))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_earlier(cx)))
+                });
+                v_flex()
+                    .children(earlier)
+                    .children((first..self.blocks.len()).map(|index| self.render_block(index, cx)))
+                    .into_any_element()
+            }
         };
         v_flex()
             .id("redis-console")

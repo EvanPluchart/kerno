@@ -5448,7 +5448,12 @@ fn a_wrapped_reply_and_a_long_error_are_bounded(cx: &mut TestAppContext) {
 /// console, not sent; `EXEC` asks once with all of them (the confirmation
 /// says how many lines lie below), and the yes sends them in one
 /// transaction, each once. On a fake server, read-write; the time each step
-/// takes is printed. Held: nothing to fix.
+/// takes is printed. D-184: a frame draws at most
+/// [`crate::redis::console::BLOCKS_SHOWN`] lines' blocks, the earlier ones
+/// said and offered: the bound is a count of blocks painted (a time bound
+/// would flake under the load of the shared machine); a frame took 350 ms
+/// with the 10,002 blocks drawn (debug). Seen failing with every block drawn
+/// (10,000 painted).
 #[gpui_kit::test]
 fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext) {
     let fake = Fake::start(|command| {
@@ -5467,12 +5472,36 @@ fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext)
     start_lines(&app, cx, &tab, &refs);
     app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
     println!("queued and asked in {:?}", started.elapsed());
+    let queued_painted = |app: &Fixture, cx: &mut TestAppContext| {
+        let started = std::time::Instant::now();
+        let count = app.step(cx, |window, _| {
+            (gpui_kit::base::test_support::texts(window).into_iter())
+                .filter(|text| text.text().starts_with("Queued: sent with EXEC"))
+                .count()
+        });
+        println!("a frame in {:?}", started.elapsed());
+        count
+    };
+    let drawn = queued_painted(&app, cx);
+    assert!(
+        (1..=crate::redis::console::BLOCKS_SHOWN).contains(&drawn),
+        "{drawn}"
+    );
+    assert!(app.has(cx, "console-earlier"));
     assert!(fake.sent("SET").is_empty(), "nothing sent before the yes");
     assert!(paints(&app, cx, "more lines below"));
     let started = std::time::Instant::now();
     app.click(cx, "sql-confirm");
     wait_run(&app, cx, &tab, "the transaction");
     println!("sent and answered in {:?}", started.elapsed());
+    let drawn = queued_painted(&app, cx);
+    assert!(drawn < crate::redis::console::BLOCKS_SHOWN, "{drawn}");
+    // Show earlier lines (its button, at the top of the results): as many
+    // again.
+    app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.show_earlier(cx)));
+    let drawn = queued_painted(&app, cx);
+    assert!(drawn <= 2 * crate::redis::console::BLOCKS_SHOWN, "{drawn}");
+    assert!(drawn > crate::redis::console::BLOCKS_SHOWN, "{drawn}");
     assert_eq!(fake.sent("SET").len(), 10_000);
     assert_eq!(fake.sent("MULTI").len(), 1);
     assert_eq!(fake.sent("EXEC").len(), 1);
