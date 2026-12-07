@@ -349,8 +349,8 @@ fn locks(settings: &TaskSettings, family: ClientFamily) -> bool {
 /// Whether `settings` is a SQL Server backup on the server, run on a
 /// connection whose environment asks twice before a write (production): a
 /// file on the server's disk is a write there even copy only and added
-/// (D-186; the window asks it twice). Elsewhere such a backup runs as a
-/// backup does.
+/// (D-186; the window asks it twice), run only with `--write`. Elsewhere
+/// such a backup runs as a backup does.
 fn server_file_on_production(kerno: &Kerno, settings: &TaskSettings, environment: &str) -> bool {
     let environment = crate::environment::environment(&kerno.environments, environment);
     matches!(settings, TaskSettings::ServerBackup(_))
@@ -404,7 +404,18 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
             }
         )));
     }
-    if writes && let Some(refusal) = kerno.write_refusal(&target) {
+    // D-186, the one exception to D-165's refusal of writes on production:
+    // a copy-only backup added to its file changes no database and no
+    // backup chain (it writes a file on the server's disk), and backing up
+    // production from a scheduled command is what the task is for. With
+    // --write it runs there; a restore, a backup that is not copy only or
+    // replaces its file's sets, and every other write stay refused. A
+    // read-only connection refuses it all the same.
+    let copy_only_backup = server_file && !settings.writes();
+    if writes
+        && let Some(refusal) = kerno.write_refusal(&target)
+        && !(copy_only_backup && matches!(refusal, super::run::Refusal::Environment(_)))
+    {
         return Err(refusal.into());
     }
     // The server's own backup writes a file on the server: never on a
@@ -534,8 +545,14 @@ impl Job<'_> {
             TaskSettings::ServerBackup(options) => {
                 say(&format!(
                     "backs up “{}” of “{name}” to {} on the server's own disk, with the account \
-                     the server runs as",
-                    options.database, options.path
+                     the server runs as{}",
+                    options.database,
+                    options.path,
+                    if options.replace_sets {
+                        "; the backups the file holds are replaced"
+                    } else {
+                        "; the file grows with each backup added to it"
+                    }
                 ));
                 (
                     tools::mssql::server_backup_sql(options).map_err(failed)?,

@@ -4590,7 +4590,9 @@ repository), and a request for the command line.
   shape and exit codes). The rules, decided for the owner: a backup reads and runs on any connection, production
   included, and never replaces a file without `--overwrite` (a folder never). A restore, a script, or a MySQL
   folder backup holding the read lock (the window confirms it as a write) needs `--write`, and is refused on a
-  read-only connection and wherever the environment asks first; no flag lifts that. Standard error says what a
+  read-only connection and wherever the environment asks first; no flag lifts that (one named exception since
+  D-186: SQL Server's copy-only server backup added to its file runs on production with `--write`, as it changes
+  no database and no backup chain; every other write stays refused there). Standard error says what a
   write changes and reads before it runs. `--dry-run` prints the command and runs nothing (it connects: the
   server's version picks the client). The client is picked as the window does (Settings ▸ Local clients, the
   connection's client), the older-client refusal, the script scan, the folder backup and restore of K63/K78 (a
@@ -8623,7 +8625,9 @@ installed here and are written from their documentation only.
   full backup would become the base of the server's own differential backups), checksum, added after the file's
   sets (`NOINIT`). **A copy-only backup that adds its set changes no backup chain and destroys nothing: it runs as
   a backup does; one that is not copy only, or replaces the file's sets, is a write** (confirmed as one, twice on
-  production or under D-168's role; `--write` on the command line). Every server backup is refused on a read-only
+  production or under D-168's role; `--write` on the command line). Changed by D-186: every server backup is
+  asked as a write (twice on production or under a role), and a copy-only one on production needs `--write` on
+  the command line, where it then runs (D-165's one exception). Every server backup is refused on a read-only
   connection (it writes on the server): allowing the copy-only kind there is an option the owner could take, not
   taken. The restore reads `RESTORE HEADERONLY` (the newest full set taken, the others pickable), `FILELISTONLY`
   and the server's `InstanceDefaultDataPath`/`LogPath`; under another name than the set's database every file is

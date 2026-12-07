@@ -262,7 +262,11 @@ what its columns change: a fraction cut to their digits, SQL Server's `datetime`
 (to the minute) rounding. A value that is not plain ASCII going into a `varchar`, `char` or `text` column of a
 code page (a collation that is not UTF-8) is refused unless it comes from a column of the same collation: SQL
 Server would store `?` for a character the code page lacks. A text value a column cannot hold (`nchar(n)` filled
-with characters outside the BMP) is refused by SQL Server itself, which stops the batch.
+with characters outside the BMP) is refused by SQL Server itself, which stops the batch. A SQL Server source is
+only read, at its default isolation: while Kerno writes a batch to the target, the server waits holding a shared
+lock on the page it reached, so a writer of that page waits until the next batch is read (the rest of the table
+is free), and a change of the table's structure (`ALTER TABLE`, `TRUNCATE`, an index rebuild) waits for the whole
+read of that table; with the database's `READ_COMMITTED_SNAPSHOT` on, only the change of structure waits.
 
 **Comparing SQL Server databases.** Names compare without case, as the default collation holds them (a
 case-sensitive database is not read as such yet). The schema compare's script ends each statement with `GO`, as
@@ -312,12 +316,15 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   or one starting with `/`; a network share in any spelling (`\\host\share`, `//host/share`, `\\?\UNC\…`), a
   device (`NUL`) or a drive-relative `C:file` is refused, as another computer or not a file. Backup options:
   **Copy only** (on: the server's own backup plan is left as it was), compression, checksum, and **Replace the
-  backups the file already holds** (off: the new one is added after them). A backup copy only and added runs as
-  any backup does; without copy only, or replacing the file's backups, it is a write: asked twice on production,
-  and every server backup is refused on a read-only connection (it writes a file on the server). The
+  backups the file already holds** (off: the new one is added after them). Each backup added makes the file grow
+  on the server's disk: Kerno never switches to replacing its sets on its own. Every server backup writes a file
+  on the server, so it is asked as a write: twice on production, copy only or not, and refused on a read-only
+  connection. The
   restore reads the file first ("Read the file": its backup sets, the newest full one chosen, and its files), and
   restores into a new database (its files made under the new name in the server's default folders) or, ticked,
-  over an existing one (`REPLACE`, everything it holds is lost: asked twice). A database name with `/`, `\`, `:`,
+  over an existing one (`REPLACE`, everything it holds is lost: asked twice). Whether the database exists is read
+  again on the server when Start is pressed, and `REPLACE` is written only over one it holds: on a new name it
+  would only let the server overwrite files that are not the database's. A database name with `/`, `\`, `:`,
   a leading `.` or a control character is refused: its files are named after it, and each must stay in the
   server's own folders. The statement is shown, then asked;
   it runs in `master` on a session of Kerno's own, the percent done read from another (a login without VIEW
@@ -2097,6 +2104,9 @@ server: its statement, then its percent done). A backup runs on any connection,
 production included, and never replaces a file unless `--overwrite` is given (a folder never: change the name).
 A SQL Server backup on the server that is not copy only (it resets the server's differential base) or replaces
 the backups its file holds (`replace_sets`) is a write, and is refused on a read-only connection even copy only.
+On production a copy-only backup added to its file needs `--write` too, and is then the one write that runs
+there from the command line: it changes no database and no backup chain, only adds to a file on the server's
+disk, which grows with each run (said before it runs).
 A restore (SQL Server's on the server too), such a backup, a script, or a MySQL folder backup that blocks writes
 ("lock all tables") needs `--write`, and is
 refused on a read-only connection and wherever the connection's environment asks before statements run
