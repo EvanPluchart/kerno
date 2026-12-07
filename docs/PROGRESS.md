@@ -2894,3 +2894,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Checks: the app's Redis tests 90/90, core 934, the driver's 9 + 17 + 3 + 1; fmt and clippy `-D warnings`
   (workspace) clean; `cargo deny`: advisories fail on `serde_json` < 1.0.157 (published that day, lockfile
   unchanged), the rest ok.
+
+## 2026-12-07 — K90: what D-181 left (D-184)
+
+- 10,000 lines queued in a console's `MULTI`: the queueing loop is linear (117 ms, debug); the 2.2 s were frames
+  that laid out every line's block (350 ms each). The console draws its newest 200 blocks and offers the earlier
+  ones; a frame takes 22 ms.
+- A key name of 10 MiB is drawn cut past 1,024 bytes with the bytes left out said (tree, tab title, dialogs,
+  notifications), a confirmation's line past 4,096; sent and copied whole.
+- `BF.INFO` of more than 64 fields refused in words; module fields and time-series samples drawn cut.
+- Drag and drop: no drop target sends a command. Quitting with a confirmation open (local, production armed)
+  sends nothing, now tested. The guide says the client library reads a reply whole (no size limit or streaming
+  read in `redis` 1.8.3).
+- Fake servers only; each fix seen failing under its mutation.

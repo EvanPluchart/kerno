@@ -607,12 +607,13 @@ flight). The sidebar's filter looks at the keys already read. To search the serv
 or, with **Pattern**, read as Redis's glob (`cache:*:9f2?`). A filter that matches few keys of a large database
 reads many pages, each shown as it comes.
 
-Key names are bytes: a name that is not printable text is shown escaped (`odd\nname \xff`) and opened by its
-exact bytes. A key's menu: Open, Copy name, Copy name for redis-cli (quoted so that `redis-cli` reads the same
-bytes back), Copy value (a string up to 1 MiB), Refresh, then Rename…, Set or remove the expiry…, Duplicate… and
-Delete (F2 and Delete do the same on a key's row). A database's: Refresh, Filter keys…, Load more keys, Copy name,
-New console, New key…; a group's: Refresh, Load more keys, Copy prefix, New key here… (its name starts with the
-prefix).
+Key names are bytes: a name that is not printable text is shown escaped (`odd\nname \xff`) and opened by its exact
+bytes. A name longer than 1,024 bytes is drawn cut, with the bytes left out said (in the tree, a tab's title, a
+dialog, a notification); it is sent and copied whole. A key's menu: Open, Copy name, Copy name for redis-cli (quoted
+so that `redis-cli` reads the same bytes back), Copy value (a string up to 1 MiB), Refresh, then Rename…, Set or
+remove the expiry…, Duplicate… and Delete (F2 and Delete do the same on a key's row). A database's: Refresh, Filter
+keys…, Load more keys, Copy name, New console, New key…; a group's: Refresh, Load more keys, Copy prefix, New key
+here… (its name starts with the prefix).
 
 **A key's tab** (double click or Enter) shows its type, length, encoding (`OBJECT ENCODING`), memory
 (`MEMORY USAGE`) and TTL, counting down; once it expires, or if the key was deleted, the tab says so. The value
@@ -627,8 +628,9 @@ is read a page at a time, never whole when it is large:
 - a stream newest first, 1,000 entries a page, Older back to the first, with its consumer groups and their
   pending counts;
 - Redis 8's module types by their own read when the server counts it as one (JSON documents up to 1 MiB,
-  Bloom filters' `BF.INFO`, the first 1,000 samples of a time series); a vector set is not read (its reads update
-  it); any other type is shown as `TYPE` names it, not read;
+  Bloom filters' `BF.INFO`, the first 1,000 samples of a time series); a `BF.INFO` of more than 64 fields is
+  refused in words, and each field, value and sample is drawn up to 1,024 bytes, the rest said; a vector set is
+  not read (its reads update it); any other type is shown as `TYPE` names it, not read;
 - a HyperLogLog (a string to the server) says what it is, and its count is **not** read: `PFCOUNT` stores the
   count it computes in the key, so it writes.
 
@@ -686,14 +688,17 @@ the key names the tree has already read (the console never scans on its own); th
 the command at the cursor and its arguments, from the server's own documentation (`COMMAND DOCS`, read once).
 
 Each reply shows under its line as a tree, newest at the bottom, with its type and count: maps with their keys,
-arrays and sets numbered, `(integer)`, `(double) inf`, `(nil)`, `(true)`, `(big number)`, an error inside a reply
-in red, a text with several lines (`INFO`) one line a row. The first 100 children of a node show, then **Show
-100 more**; a long string shows its first 512 bytes and says how many are not shown. A reply is received whole,
-then the console keeps at most 100,000 items and 8 MB of strings of it: past that, its block says what was kept
-(shown and copied) and to narrow the command (a range, a `COUNT`, a `MATCH`); a server's error text is kept to
-its first 2,048 bytes. Click a node to fold it; right-click a line of a reply to copy it as text, as JSON, or as
-`redis-cli` arguments that read back as the same bytes. Each line says how long it took; **Clear** empties the
-results. A server error shows its message and, when Kerno knows it, what it means.
+arrays and sets numbered, `(integer)`, `(double) inf`, `(nil)`, `(true)`, `(big number)`, an error inside a reply in
+red, a text with several lines (`INFO`) one line a row. The first 100 children of a node show, then **Show 100
+more**; a long string shows its first 512 bytes and says how many are not shown. What Kerno bounds is what it keeps
+and draws, not what it receives: the client library reads a reply whole and has no size limit or streaming read, so
+a reply of 1 GB passes through memory once; then the console keeps at most 100,000 items and 8 MB of strings of it:
+past that, its block says what was kept (shown and copied) and to narrow the command (a range, a `COUNT`, a
+`MATCH`); a server's error text is kept to its first 2,048 bytes. Click a node to fold it; right-click a line of a
+reply to copy it as text, as JSON, or as `redis-cli` arguments that read back as the same bytes. Each line says how
+long it took; **Clear** empties the results. The newest 200 lines and their replies are drawn; above them a button
+says how many earlier ones are not and draws 200 more. A server error shows its message and, when Kerno knows it,
+what it means.
 
 **What the console sends.** The same rule as the rest of the app, checked before anything leaves Kerno. On a
 read-only connection a command that writes is refused, with the reason ("Not sent: SET can change keys, the server

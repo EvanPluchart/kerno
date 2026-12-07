@@ -5850,3 +5850,42 @@ fn a_module_read_of_a_hostile_size_is_refused_or_cut(cx: &mut TestAppContext) {
     assert!(longest_painted(&app, cx) < 8192);
     assert_eq!(fake.sent("BF.INFO").len(), 2);
 }
+
+/// D-181's "by reading only": Kerno quits with a write's confirmation open
+/// (a console line; on production with its second click armed), through
+/// the app-wide Quit a dialog's keyboard reaches; the fake server received
+/// no write, before and after the quit's effects ran.
+#[gpui_kit::test]
+fn quitting_with_a_confirmation_open_sends_nothing(cx: &mut TestAppContext) {
+    let fake = Fake::start(|_| None);
+    let writes = || {
+        (fake.received.lock().unwrap().iter())
+            .filter(|command| kerno_core::keyvalue::is_known_writer(command))
+            .map(|command| kerno_core::keyvalue::cli_line(command))
+            .collect::<Vec<_>>()
+    };
+    for environment in ["local", "production"] {
+        let mut config = writable(fake.config(false));
+        config.environment = environment.into();
+        let app = connected_redis(cx, config, "any");
+        let (window, workspace) = (app.window.into(), app.workspace.downgrade());
+        cx.update(|cx| crate::workspace::handle_quit(window, workspace, cx));
+        let tab = open_console(&app, cx, 0);
+        start_lines(&app, cx, &tab, &["SET kerno_test:quit v"]);
+        app.wait_until(cx, "the console's ask", |app, cx| {
+            app.has(cx, "sql-confirm")
+        });
+        if environment == "production" {
+            // Armed: the next click would send it.
+            app.click(cx, "sql-confirm");
+            assert!(app.has(cx, "sql-confirm"), "{environment}");
+        }
+        app.dispatch(cx, actions::Quit);
+        app.wait_until(cx, "the quit", |app, cx| {
+            cx.update(|cx| app.workspace.read(cx).quit_requested())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(writes().is_empty(), "{environment}: {:?}", writes());
+    }
+}
