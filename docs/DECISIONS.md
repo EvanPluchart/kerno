@@ -8975,11 +8975,11 @@ after was proved without a server or is said "not run".
    recorded as `Confirmed`). Replies stay as the server sent them; a reply goes to no history, stored text or log
    (by reading: the history and `stored_text` take the masked line; the console logs no line). Test:
    `what_changes_nothing_and_what_the_server_does_on_its_machine` (recorded tables, no server; seen failing with
-   `changes_nothing` reading Kerno's list alone). **Not run:** the app's ask and the reply's absence from the
-   history against the servers.
+   `changes_nothing` reading Kerno's list alone). **Proved on both servers through the app on 2026-12-07
+   (D-181):** the ask and the reply's absence from the history and the stored text.
 3. **`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO` ask on read-write too**, with the busy-loop reason, as no write. Tests:
    the classifier's table and `refusals_say_why_and_shared_connections_stay_free` (seen failing with the arm
-   taken out). Not run in the app against the servers.
+   taken out). Proved in the app on both servers on 2026-12-07 (D-181).
 4. **An edit writes only if the value is still the one shown.** `Reader::write_if_unchanged` opens a console
    connection of its own: `WATCH` the key(s), the guard's reads (type, then `GET`, `HGET`, `LINDEX`, `ZSCORE`
    compared as a number, `SISMEMBER`, `XRANGE id id`, `EXISTS`), `UNWATCH` and "Changed since Kerno read it, so
@@ -8991,8 +8991,8 @@ after was proved without a server or is said "not run".
    `an_edit_of_a_value_changed_since_it_was_read_writes_nothing` and `each_edit_of_each_type_sends_the_command_
    it_shows` (both servers, before 20:16); unit `a_nil_exec_is_a_change_never_the_command_s_reply` (seen failing
    with the nil arm made `Written(Nil)`), `a_guard_compares_what_the_dialog_showed`,
-   `a_changed_key_is_said_with_what_it_holds_now`. **Not run:** the UI test's own mutation (the comparison made
-   true): its first attempt ran when the servers were already gone (skipped), so it proves nothing.
+   `a_changed_key_is_said_with_what_it_holds_now`. The UI test's own mutation (the comparison made true), not
+   run then, was run with both servers up on 2026-12-07 (D-181): it fails.
 5. **Production's second yes needs a second gesture**, every engine: `sql_confirm::ARM_PAUSE` 600 ms (macOS's
    default double-click interval is 0.5 s), the button drawn disabled and `confirm` refusing meanwhile. Tests:
    `production_s_second_click_needs_a_second_gesture` (PostgreSQL) and `production_s_second_yes_takes_a_second_
@@ -9002,8 +9002,8 @@ after was proved without a server or is said "not run".
    The confirmation-heavy UI modules passed with it before 20:16.
 6. **What makes the server write a file or load code** (`CONFIG SET dir`/`dbfilename`/`appendfilename`/
    `appenddirname`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `DEBUG`, `MODULE LOAD`/`LOADEX`, `REPLICAOF`/`SLAVEOF` a
-   host): still asked, one sentence more (`server_side_effect`). Tested by the same classifier test; not run in
-   the app.
+   host): still asked, one sentence more (`server_side_effect`). Tested by the same classifier test, and in the
+   app on both servers on 2026-12-07 (D-181).
 7. **Look-alike letters**: kept as letters, said in the guide.
 8. **A confirmation taller than its box shows that it scrolls**, every engine: the kit's scrollbar always drawn,
    and "N more lines below: scroll to read them all" from the scroll position (by the lines' average height: a
@@ -9037,4 +9037,129 @@ after was proved without a server or is said "not run".
 35/35; before 20:16, `ui_tests::redis` (with the new tests), `environments`, `backup_simple` and the
 confirmation-heavy modules (257 of 258 then: the one `backup_simple` failure fixed and re-run). **Not run:** the
 `kerno-core` and `kerno-redis` suites twice, the whole app binary, `tests/cli.rs`, `tests/mcp.rs`: the servers
-they need are behind the hung Docker daemon.
+they need are behind the hung Docker daemon. The Redis part of these ran on 2026-12-07 (D-181); the SQL servers'
+part still waits for them.
+
+## D-181 — Redis and Valkey: D-180 proved on the servers, and the attacks it left (K90; 2026-12-07)
+
+D-180 was merged with part of it "written, not run against the servers" (the Docker daemon hung at 20:16 on
+2026-12-01). On 2026-12-07 `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0) were up with their seed
+(and no other test server, on purpose: the owner was importing data on this Mac). First what was merged unproved,
+run on main's code; then the attacks D-180 lists as not done. Every fix has its test, seen failing under the named
+mutation (a temporary switch in the code, taken out before each commit).
+
+**1. Proved on the servers.**
+
+- The suites at the base (765b68a): `kerno-core` unit 933/933 (2 ignored), twice; `kerno-redis` unit 9, `redis`
+  16 (the SSH tunnel part of `tls_is_kerno_s_own_and_checks_what_each_level_promises` skipped: `kerno-ssh` down),
+  `lying_table` 2, `read_sweep` 1, twice each; the app's unit tests 312/312; `ui_tests::redis` 47/47; the other UI
+  modules 847/847, of which 604 printed a SKIPPED line for a SQL server that was down (PostgreSQL 505 lines, MySQL
+  58, SQL Server 30, Oracle 26, MariaDB 15, the legacy ones 32): the confirmation, tabs, admin, query-tab and
+  data-tab tests that need PostgreSQL or MySQL (D-180's item 5 changed `sql_confirm` for every engine) still have
+  to run with those servers up, `production_s_second_click_needs_a_second_gesture` (PostgreSQL) among them.
+- Items 2, 3 and 6 through the app on both servers, read-write, local and production
+  (`reads_scripts_and_server_side_effects_ask_as_what_they_are`): `CONFIG GET` and `ACL LIST` ask "changes nothing,
+  but it is an administration command", never with a write's words nor armed (production: its run ask, then this
+  one, no second click), are recorded as a read's yes, and their reply reaches no history entry and not the stored
+  text; `EVAL_RO` asks on read-write with the busy-loop reason, a no sends nothing, a yes runs it; `CONFIG SET dir`,
+  `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `DEBUG`, `MODULE LOAD`, `REPLICAOF` ask with their sentence, all declined (the
+  servers' configuration never changed), none sent. Seen failing with the gate's `changes_nothing` arm out, with
+  `EVAL_RO` read as a read on read-write (D-173's rule), and with `server_side_effect` answering `None`. A first
+  mutation (the core's read-only-script arm alone) did not fail: the app's gate asks such a script with its
+  read-only reason anyway, the arm is a second lock. No log line holds a reply (by reading: the console logs none).
+- Item 4: `an_edit_of_a_value_changed_since_it_was_read_writes_nothing`, green on both servers, failed with the
+  guard's comparison made true (the other client's value replaced; the refusal never came).
+- `ui_tests::redis` 48/48 then.
+
+**2. The attacks.** A RESP server of the tests' own (`Fake`, replacing D-179's `Slow`) answers Kerno's connect with
+Valkey 9.2.1's saved command table, so every command is classified as on the real server, then each test's own
+answers.
+
+- *A hostile scan* (driver and tree). Broke three ways, fixed: a reply of the wrong shape or a cursor that is not
+  a number made an error holding the whole reply's debug text (a 10 MiB line on screen); a page of 200,000 names
+  was held and 400,000 `TYPE`/`PTTL` pipelined; empty pages whose cursor moves on read on for ever, Stop the only
+  way out. Now `RespValue::shape` says a reply by its kind and size; a `SCAN` page of more than ten times its
+  `COUNT` is refused before any type is asked (`PAGE_OVERSHOOT`); one "Load more" reads at most 256 pages
+  (`PAGES_PER_LOAD`), then pauses, says so and offers Load more again (a `MATCH` on a large database reads many
+  empty pages legitimately). Stop proved between slow pages. Tests `a_hostile_scan_and_a_replica_s_refusal_are_said_
+  in_words` (driver), `a_load_more_pauses_after_its_pages`, `a_hostile_scan_stops_in_words` (GPUI): seen failing
+  with the cap out, the bound out.
+- *The key tab against a hostile server.* Broke: a page larger than asked was held whole, a cursor that was not a
+  number ended the paging silently, a wrong shape showed as an empty page, `WRONGTYPE` was said raw. Each page is
+  now checked (`GETRANGE` at most 64 KiB, `LRANGE` 1,000, `ZRANGE`, `XREVRANGE`, `TS.RANGE`, `HSCAN`/`SSCAN` a
+  numeric cursor and at most ten pages: a small hash comes whole whatever `COUNT` says); a JSON document is checked
+  against the limit by its length too, not only by `MEMORY USAGE`; the server's type and encoding words are kept
+  to 2,048 bytes. Test `the_key_tab_holds_a_page_whatever_the_server_says`: seen failing with the page check out
+  (5,000 items held) and with `WRONGTYPE` raw.
+- *Memory.* A 512 MB string (the fake says `STRLEN`) is read 64 KiB at a time, last page by offset, never `GET`, no
+  whole-value edit offered; a 1,000,000-field hash and a 10,000,000-item list hold one page of 1,000 (same test).
+  The console kept a whole reply and cut only its drawing; it now keeps at most 100,000 items and 8 MB of strings
+  of a reply (`KEPT_ITEMS`, `KEPT_BYTES`), chosen off the UI thread, every kind of reply named in the cut (no
+  catch-all: an attribute-wrapped reply passed whole in the first version, the coordinator's review), and the
+  block says what it kept and to narrow the command; a frame builds rows only for the children shown (it built a
+  row for each of a million). A server's error text is kept to 2,048 bytes (`RespValue::error_text`, in the
+  driver's `db_error` and wherever the app builds one), in the block, the history and every message. **Limit,
+  said:** the client library reads a reply whole before Kerno sees it (`redis` 1.8.3 grows its buffer with what
+  arrives, it allocates nothing from an announced length): a 1 GB reply passes through memory once; what stays is
+  bounded. Tests `the_console_keeps_a_bounded_reply`, `a_wrapped_reply_and_a_long_error_are_bounded` (an
+  attribute around a million items, a 10 MiB error line), `an_attribute_nested_in_a_map_is_cut` (unit: its reply
+  and its own attributes huge): seen failing with the bound out, the attribute passed whole (200,001 items kept),
+  the error text kept whole.
+- *A key whose type changes* after `TYPE` or between two pages: "This key changed type while Kerno read it…
+  Refresh"; while its tab is open, the next read says the same, and an edit is refused by D-180's lock.
+- *`MOVED`, `ASK`, `READONLY`, `LOADING`, `BUSY` through the UI's edit path*, the fake answering as a server does
+  (`MOVED`/`ASK` at `WATCH`, `LOADING`/`BUSY` at the guard's first read since `WATCH` passes both, `READONLY` when
+  the write is queued, then `EXECABORT`). Broke for the replica: "Transaction discarded because of previous
+  errors" was said. The driver now says a queued command's own refusal when `EXEC` aborts, in the edit's lock and
+  the console's transactions. Test `an_edit_refused_by_the_server_s_role_is_said_in_words` (a failed edit's words
+  are recorded for the tests, `record::Said`): seen failing with the queued refusal not looked for.
+- *Passwords.* `AUTH` inside a transaction or a script as a slow log can show it (fake replies; the real servers
+  write `(redacted)` and refuse `AUTH` in scripts): masked, held
+  (`a_password_inside_a_transaction_or_a_script_is_masked_in_the_slow_log`). The table of every `CONFIG GET *`
+  parameter and `INFO everything` field of both servers against the mask (`every_parameter_and_field_that_names_a_
+  secret_is_masked`; seen failing with the mask reading `pass` only): below. Nothing showed. The slow-log test
+  was seen failing with `mask_secrets` left out of `logged_command`.
+- *Read-only.* Three writes pasted into the console and run, then every palette command of a Redis connection
+  (169) and every default shortcut (112), on the console and on a key tab, each followed by Enter and Escape: no
+  write reached the fake, and the sweep ran the console's lines again, each refused
+  (`a_read_only_connection_sends_no_write_from_any_key_or_command`). Held. The test itself broke first: it focused
+  the console without making its tab active, and after a split or a duplicate a run went to another tab, so the
+  sweep ran nothing (it now activates each tab by its entity and asserts the console ran). Seen failing: the paste
+  asks instead of refusing with the read-only door open. With the three read-only checks opened together (the
+  door, the core's writer list and the table's allow-list), the confirmation still held: a write waits for the
+  user's yes, and Enter on it declines. The sweep's own "no write received" assertion never failed under any of
+  these mutations; its strength is the paste's and the "every line the sweep ran was refused" checks. Each check
+  alone was not mutated. The fakes now hold the servers' shared lock: their writes,
+  recorded as Valkey, reached `the_preview_sends_nothing_but_reads` (run alone, it reads the recorder) once.
+- *10,000 lines queued in a `MULTI`.* Broke: the console took each line by calling itself, and 10,000 queued lines
+  overflowed the stack (the app would have crashed). Lines are now taken in a loop. They ask once and are sent
+  once, in one transaction (2.2 s to queue and ask, 3.3 s sent and answered, debug build; the queueing runs on the
+  UI thread). Test `ten_thousand_queued_lines_ask_once_and_are_sent_once`: seen failing (stack overflow) with the
+  recursion back.
+
+**The mask table** (both servers, 833 rows on Valkey 9.2.1, 1,074 on Redis 8.12.0; names only, never values):
+
+| List | Name | Holds | Shown |
+| --- | --- | --- | --- |
+| config | `requirepass` | the default user's password | masked |
+| config | `masterauth`, Valkey's `primaryauth` | the primary's password | masked once set (empty here) |
+| config | `tls-key-file-pass`, `tls-client-key-file-pass`, Valkey's `tls-alt-key-file-pass` | a private key's passphrase | masked once set (empty here) |
+| config | `tls-auth-clients`, `tls-auth-clients-user` | a setting, no secret | masked (the name says `auth`: over-masked) |
+| config | `masteruser`, `primaryuser` | a user name | shown (empty here) |
+| config | `aclfile`, `tls-key-file`, `tls-client-key-file`, `tls-alt-key-file`, `tls-cert-file`, `tls-ca-cert-file`, `tls-dh-params-file`, `dir`, `dbfilename`, `logfile` | the path of a file that holds a secret or data | shown: a path, not the secret |
+| config | Redis 8's modules (`search-*` 70-odd, `ts-*`, `bf-*`, `cf-*`, `json-*`), `search-ext-load`, `search-friso-ini` | settings and paths | shown: none holds a password |
+| info | `cmdstat_auth`, `errorstat_NOAUTH`, `errorstat_WRONGPASS`, `latency_percentiles_usec_auth`, `acl_access_denied_auth` | counters | masked (over-masked, as D-175 chose) |
+| info | every other field of every section, Redis 8's modules' included | figures, names, paths | shown |
+
+Every name that says `pass`, `auth`, `secret`, `token` or `cred` is masked, and no shown value holds a test password
+(`requirepass` is `kerno_test_pw` on both servers).
+
+**Not done.** The SQL servers' UI tests (down on purpose); drag and drop on a read-only connection (no drop target
+takes a Redis command); a key name of 10 MiB in the tree (held, drawn whole: rare, a label cut would be the fix); a
+`BF.INFO` of a hostile size (a map, not paged); the app quitting with a dialog open (by reading, as D-179).
+
+**Checks run** (2026-12-07, at aeef867): the app's Redis tests (`redis` filter: unit and `ui_tests::redis`)
+90/90; `kerno-core` unit 934/934 (2 ignored); `kerno-redis` unit 9, `redis` 17, `lying_table` 3, `read_sweep` 1;
+`cargo fmt --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean; `cargo deny check`: bans,
+licences and sources ok, advisories fail on `serde_json` < 1.0.157 (RUSTSEC-2026-0649, -0650, published that
+day; the lockfile is unchanged since D-180: fixed on main by `cargo update -p serde_json`, 1.0.157, which the merge brings).

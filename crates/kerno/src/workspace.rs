@@ -821,7 +821,7 @@ impl Workspace {
     }
 
     /// The index in `tabs` of the tab `id`.
-    fn index_of(&self, id: EntityId) -> Option<usize> {
+    pub(crate) fn index_of(&self, id: EntityId) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.entity_id() == id)
     }
 
@@ -2334,7 +2334,12 @@ impl Workspace {
 
     /// Shows the tab at `index` in its group, and gives that group and the
     /// tab the keyboard.
-    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.tabs.get(index) {
             self.panes.activate(tab.entity_id());
             tab.reveal(window, cx);

@@ -2876,3 +2876,21 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   attacks and the full suites were not run (D-180 lists them).
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; the server-free unit tests (core 20, driver 9 + 2,
   app 35).
+
+## 2026-12-07 — K90: D-180 proved on both Redis servers, and the attacks it left (D-181)
+
+- D-180's items 2, 3, 4 and 6 run through the app on Valkey 9.2.1 and Redis 8.12.0, each test seen failing under
+  its mutation; the Redis suites twice; the SQL servers' UI tests skipped (down on purpose, listed in D-181).
+- A RESP server of the tests' own drives the app: a hostile scan, the key tab's pages, a 512 MB string, a
+  1,000,000-field hash, a 10,000,000-item list, a console reply of a million items, an attribute-wrapped reply, an
+  error line of 10 MiB, `MOVED`/`ASK`/`READONLY`/`LOADING`/`BUSY` through the edit's lock, 10,000 lines queued in
+  a `MULTI`, every key and palette command on a read-only connection.
+- Broke and fixed: replies said by their debug text (megabytes), an unbounded scan page and scan loop, unchecked
+  key-tab pages, a console reply kept whole, a replica's refusal said as `EXECABORT`, a stack overflow at 10,000
+  queued lines, an attribute that passed the console's bound whole (the coordinator's review), error texts kept
+  whole; and in the tests, a read-only sweep that ran nothing (no tab made active) and a fake's writes reaching a
+  test that reads the recorder alone.
+- The table of every `CONFIG GET *` parameter and `INFO` field of both servers against the mask: nothing showed.
+- Checks: the app's Redis tests 90/90, core 934, the driver's 9 + 17 + 3 + 1; fmt and clippy `-D warnings`
+  (workspace) clean; `cargo deny`: advisories fail on `serde_json` < 1.0.157 (published that day, lockfile
+  unchanged), the rest ok.

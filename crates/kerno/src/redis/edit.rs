@@ -288,6 +288,7 @@ pub fn ask_and_write(plan: Plan, at: &Where, window: &mut Window, cx: &mut App, 
 /// What a failed write says, plain words first.
 pub fn failed(error: &kerno_core::Error, window: &mut Window, cx: &mut App) {
     let said = failed_text(error);
+    super::record::said(&said);
     window.push_notification(Notification::error(SharedString::from(said)), cx);
 }
 

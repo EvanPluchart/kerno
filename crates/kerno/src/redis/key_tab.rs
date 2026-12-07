@@ -725,6 +725,13 @@ fn failure(error: &Error) -> String {
             describe(error)
         ),
         Error::ReadOnly(why) => format!("Not read: {why}"),
+        // Another client gave the key another type after Kerno read its
+        // type, or between two pages (D-181).
+        Error::Db(db) if db.code.as_deref() == Some("WRONGTYPE") => {
+            "This key changed type while Kerno read it: another client wrote it. Refresh to read \
+             it as it is now."
+                .into()
+        }
         other => describe(other).to_string(),
     }
 }
@@ -736,8 +743,55 @@ fn bulk(value: &RespValue) -> Vec<u8> {
         RespValue::Int(number) => number.to_string().into_bytes(),
         RespValue::Double(number) => double_text(*number).into_bytes(),
         RespValue::BigNumber(digits) => digits.clone().into_bytes(),
-        other => format!("{other:?}").into_bytes(),
+        // Its shape, never a debug dump of what may be megabytes (D-181).
+        other => other.shape().into_bytes(),
     }
+}
+
+/// The items of a page's reply, checked (D-181): an array, of at most
+/// `most` items. A broken or hostile server's other shape, or a page larger
+/// than asked, which the tab would hold whole, fails in words.
+fn page_items<'a>(
+    verb: &str,
+    reply: &'a RespValue,
+    most: usize,
+) -> kerno_core::Result<&'a [RespValue]> {
+    let wrong = |why: String| Error::Protocol(format!("{verb} answered {why}"));
+    let items = reply
+        .items()
+        .ok_or_else(|| wrong(format!("{} where a server answers a list", reply.shape())))?;
+    if items.len() > most {
+        return Err(wrong(format!(
+            "{} where Kerno asked for at most {most}: Kerno holds no page that large",
+            reply.shape()
+        )));
+    }
+    Ok(items)
+}
+
+/// A cursor page's reply (`HSCAN`, `SSCAN`), checked: its next cursor, a
+/// number, and its items, at most `most`.
+fn cursor_page<'a>(
+    verb: &str,
+    reply: &'a RespValue,
+    most: usize,
+) -> kerno_core::Result<(u64, &'a [RespValue])> {
+    let Some([next, items]) = reply.items() else {
+        return Err(Error::Protocol(format!(
+            "{verb} answered {} where a server answers a cursor and a list",
+            reply.shape()
+        )));
+    };
+    let next = next
+        .text()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            Error::Protocol(format!(
+                "{verb} answered a cursor that is not a number ({})",
+                next.shape()
+            ))
+        })?;
+    Ok((next, page_items(verb, items, most)?))
 }
 
 /// A score as the server writes it: `inf`, `-inf`, or the number.
@@ -856,7 +910,9 @@ async fn bridge_read(
             if kind == "none" {
                 return Ok(None);
             }
-            let kind = KeyKind::from_type(kind);
+            // The server's words, bounded: a hostile type or encoding can be
+            // megabytes (D-181).
+            let kind = KeyKind::from_type(&RespValue::error_text(kind));
             let length = match &kind {
                 KeyKind::String => Some(&b"STRLEN"[..]),
                 KeyKind::Hash => Some(&b"HLEN"[..]),
@@ -875,7 +931,10 @@ async fn bridge_read(
             Header {
                 kind,
                 ttl_ms: facts.get(1).and_then(int).filter(|ms| *ms >= 0),
-                encoding: facts.get(2).and_then(|v| v.text()).map(str::to_string),
+                encoding: facts
+                    .get(2)
+                    .and_then(|v| v.text())
+                    .map(RespValue::error_text),
                 memory: facts.get(3).and_then(int),
                 length,
                 read: Instant::now(),
@@ -904,11 +963,19 @@ async fn bridge_read(
                     Vec::new()
                 } else {
                     let (from, to) = (start.to_string(), end.to_string());
-                    bulk(
-                        &reader
-                            .run(db, args(&[b"GETRANGE", n, from.as_bytes(), to.as_bytes()]))
-                            .await?,
-                    )
+                    match reader
+                        .run(db, args(&[b"GETRANGE", n, from.as_bytes(), to.as_bytes()]))
+                        .await?
+                    {
+                        RespValue::Bulk(bytes) if bytes.len() as u64 <= STRING_PAGE => bytes,
+                        other => {
+                            return Err(Error::Protocol(format!(
+                                "GETRANGE answered {} where Kerno asked for at most {} bytes",
+                                other.shape(),
+                                thousands(STRING_PAGE)
+                            )));
+                        }
+                    }
                 };
                 place.start = start;
                 Body::String {
@@ -925,7 +992,8 @@ async fn bridge_read(
                 let items = reader
                     .run(db, args(&[b"LRANGE", n, from.as_bytes(), to.as_bytes()]))
                     .await?;
-                Body::Items(items.items().unwrap_or_default().iter().map(bulk).collect())
+                let shown = page_items("LRANGE", &items, PAGE as usize)?;
+                Body::Items(shown.iter().map(bulk).collect())
             } else {
                 let items = reader
                     .run(
@@ -933,6 +1001,8 @@ async fn bridge_read(
                         args(&[b"ZRANGE", n, from.as_bytes(), to.as_bytes(), b"WITHSCORES"]),
                     )
                     .await?;
+                // Pairs in RESP3, flat in RESP2.
+                page_items("ZRANGE", &items, 2 * PAGE as usize)?;
                 Body::Pairs(scored(&items))
             }
         }
@@ -957,19 +1027,25 @@ async fn bridge_read(
             let reply = reader
                 .run(db, args(&[verb, n, at.as_bytes(), b"COUNT", b"1000"]))
                 .await?;
-            let (next, items) = match reply.items() {
-                Some([next, items]) => (
-                    next.text().and_then(|t| t.parse().ok()).unwrap_or(0),
-                    items.clone(),
-                ),
-                _ => (0, RespValue::Nil),
+            // A small hash or set (a listpack) comes whole whatever COUNT
+            // says: up to ten pages of it are held, a field and its value two
+            // items.
+            let (verb, most) = match header.kind == KeyKind::Hash {
+                true => ("HSCAN", 20 * PAGE as usize),
+                false => ("SSCAN", 10 * PAGE as usize),
             };
+            let (next, items) = cursor_page(verb, &reply, most)?;
             place.start = cursor;
             place.next = next;
             if header.kind == KeyKind::Hash {
-                Body::Pairs(pairs(&items))
+                Body::Pairs(
+                    (items.chunks(2))
+                        .filter(|pair| pair.len() == 2)
+                        .map(|pair| (bulk(&pair[0]), bulk(&pair[1])))
+                        .collect(),
+                )
             } else {
-                Body::Items(items.items().unwrap_or_default().iter().map(bulk).collect())
+                Body::Items(items.iter().map(bulk).collect())
             }
         }
         KeyKind::Stream => {
@@ -1010,6 +1086,21 @@ async fn bridge_read(
                     ],
                 )
                 .await?;
+            match replies.first() {
+                // In a pipeline, an error is a reply: a key whose type
+                // changed is said as any read's.
+                Some(RespValue::Error { code, message }) => {
+                    return Err(Error::Db(Box::new(kerno_core::error::DbError {
+                        message: RespValue::error_text(message),
+                        code: code.clone(),
+                        ..Default::default()
+                    })));
+                }
+                Some(page) => {
+                    page_items("XREVRANGE", page, PAGE as usize)?;
+                }
+                None => {}
+            }
             Body::Entries {
                 entries: replies.first().map(entries).unwrap_or_default(),
                 groups: replies.get(1).map(groups).unwrap_or_default(),
@@ -1055,6 +1146,21 @@ async fn other_read(
         )));
     }
     let reply = reader.run(db, command).await?;
+    // What `MEMORY USAGE` said is the server's word: the document itself is
+    // checked too (D-181), and a time series' page as any page.
+    match (word, &reply) {
+        ("ReJSON-RL", RespValue::Bulk(bytes)) if bytes.len() as i64 > DOCUMENT_LIMIT => {
+            return Ok(Err(format!(
+                "A JSON document of {}: not read whole, which this preview never does above {}.",
+                byte_size(bytes.len() as u64),
+                byte_size(DOCUMENT_LIMIT as u64)
+            )));
+        }
+        ("TSDB-TYPE", _) => {
+            page_items("TS.RANGE", &reply, PAGE as usize)?;
+        }
+        _ => {}
+    }
     Ok(Ok(match word {
         "ReJSON-RL" => {
             let text = text_of(&bulk(&reply));

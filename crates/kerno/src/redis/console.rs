@@ -71,6 +71,13 @@ pub const CHILDREN_SHOWN: usize = 100;
 /// Bytes of a string shown on its row; the rest is said, never laid out.
 pub const BYTES_SHOWN: usize = 512;
 
+/// The most items (every element, entry and member, at every depth) a
+/// console keeps of one reply (D-181).
+pub const KEPT_ITEMS: usize = 100_000;
+
+/// The most bytes of strings a console keeps of one reply (D-181).
+pub const KEPT_BYTES: usize = 8 << 20;
+
 /// How a reply's node is copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyAs {
@@ -117,6 +124,9 @@ pub struct Block {
     pub elapsed: Option<Duration>,
     /// What a Stop pressed during it did ([`Block::stop_text`]).
     pub stop: Option<kerno_core::keyvalue::StopOutcome>,
+    /// Its reply was larger than a console keeps: what was kept, and what
+    /// to do ([`kept`]).
+    pub cut: Option<String>,
     /// The nodes opened or closed against their default.
     toggled: HashSet<Vec<usize>>,
     /// The children shown of each container, past the first ones.
@@ -143,6 +153,7 @@ impl Block {
             started: Instant::now(),
             elapsed: None,
             stop: None,
+            cut: None,
             toggled: HashSet::new(),
             shown: HashMap::new(),
         }
@@ -220,6 +231,10 @@ pub struct ConsoleTab {
     multi: Option<Vec<Queued>>,
     /// Lines after a failed one run on.
     pub continue_on_error: bool,
+    /// [`ConsoleTab::next_line`] is taking a line; `take_again`: the line
+    /// asked for the next one.
+    taking: bool,
+    take_again: bool,
     docs: Option<Arc<CommandDocs>>,
     reading_docs: Option<Task<()>>,
     scroll: ScrollHandle,
@@ -286,6 +301,8 @@ impl ConsoleTab {
             run: None,
             multi: None,
             continue_on_error: false,
+            taking: false,
+            take_again: false,
             docs: None,
             reading_docs: None,
             scroll: ScrollHandle::new(),
@@ -606,9 +623,30 @@ impl ConsoleTab {
         }
     }
 
-    /// Takes the next line of the run: read, checked by the door, asked
-    /// about when it must be, then sent.
+    /// Takes the next line of the run, and the ones after it that need no
+    /// answer (a line queued in `MULTI`, refused, empty), in a loop: each
+    /// asking for the next while one is taken only marks it (D-181: 10,000
+    /// lines queued in a `MULTI` called themselves 10,000 deep and overflowed
+    /// the stack).
     fn next_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.taking {
+            self.take_again = true;
+            return;
+        }
+        self.taking = true;
+        loop {
+            self.take_again = false;
+            self.take_line(window, cx);
+            if !self.take_again {
+                break;
+            }
+        }
+        self.taking = false;
+    }
+
+    /// One line of the run: read, checked by the door, asked about when it
+    /// must be, then sent.
+    fn take_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -1032,10 +1070,13 @@ impl ConsoleTab {
         };
         let task = match open {
             Some(door) => {
+                // What is kept of the reply is chosen off the UI thread.
                 let work = match outgoing {
-                    Outgoing::Read(args) => bridge::spawn(cx, door.run(args)),
-                    Outgoing::Write(yes) => bridge::spawn(cx, door.write(yes)),
-                    Outgoing::Transaction(yes) => bridge::spawn(cx, door.transaction(yes)),
+                    Outgoing::Read(args) => bridge::spawn(cx, kept_reply(door.run(args))),
+                    Outgoing::Write(yes) => bridge::spawn(cx, kept_reply(door.write(yes))),
+                    Outgoing::Transaction(yes) => {
+                        bridge::spawn(cx, kept_reply(door.transaction(yes)))
+                    }
                 };
                 cx.spawn_in(window, async move |this, cx| {
                     let reply = work.await;
@@ -1087,7 +1128,7 @@ impl ConsoleTab {
     fn finish(
         &mut self,
         index: usize,
-        reply: kerno_core::Result<RespValue>,
+        reply: kerno_core::Result<(RespValue, Option<String>)>,
         elapsed: Duration,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1101,7 +1142,10 @@ impl ConsoleTab {
         };
         block.elapsed = Some(elapsed);
         let (outcome, status, error) = match reply {
-            Ok(value) => (Outcome::Reply(value), HistoryStatus::Ok, None),
+            Ok((value, cut)) => {
+                block.cut = cut;
+                (Outcome::Reply(value), HistoryStatus::Ok, None)
+            }
             Err(Error::Cancelled) => {
                 let said = "Stopped: nothing came back.".to_string();
                 (
@@ -1611,18 +1655,34 @@ enum Child<'a> {
     Line(&'a str),
 }
 
-/// The children of `value`, each with its prefix.
-fn children(value: &RespValue) -> Vec<(String, Child<'_>)> {
+/// How many children `value` has.
+fn child_count(value: &RespValue) -> usize {
+    match value {
+        RespValue::Array(items) | RespValue::Set(items) | RespValue::Push { data: items, .. } => {
+            items.len()
+        }
+        RespValue::Map(pairs) => pairs.len(),
+        RespValue::Attribute { attributes, .. } => 1 + attributes.len(),
+        RespValue::Verbatim { text, .. } if text.contains('\n') => text.lines().count(),
+        _ => 0,
+    }
+}
+
+/// The first `limit` children of `value`, each with its prefix: a frame
+/// lays out the ones shown, never all of a large reply's (D-181).
+fn children(value: &RespValue, limit: usize) -> Vec<(String, Child<'_>)> {
     match value {
         RespValue::Array(items) | RespValue::Set(items) | RespValue::Push { data: items, .. } => {
             items
                 .iter()
+                .take(limit)
                 .enumerate()
                 .map(|(at, item)| (format!("{}) ", at + 1), Child::Value(item)))
                 .collect()
         }
         RespValue::Map(pairs) => pairs
             .iter()
+            .take(limit)
             .map(|(key, value)| (format!("{} → ", short(key)), Child::Value(value)))
             .collect(),
         RespValue::Attribute { data, attributes } => {
@@ -1632,10 +1692,12 @@ fn children(value: &RespValue) -> Vec<(String, Child<'_>)> {
                     (format!("attribute {} → ", short(key)), Child::Value(value))
                 }),
             );
+            all.truncate(limit);
             all
         }
         RespValue::Verbatim { text, .. } if text.contains('\n') => text
             .lines()
+            .take(limit)
             .enumerate()
             .map(|(at, line)| (format!("{:>4}  ", at + 1), Child::Line(line)))
             .collect(),
@@ -1648,7 +1710,7 @@ fn node_at<'a>(value: &'a RespValue, path: &[usize]) -> Option<&'a RespValue> {
     let Some((&first, rest)) = path.split_first() else {
         return Some(value);
     };
-    match children(value).into_iter().nth(first)?.1 {
+    match children(value, first + 1).into_iter().nth(first)?.1 {
         Child::Value(child) => node_at(child, rest),
         Child::Line(_) => None,
     }
@@ -1659,6 +1721,157 @@ fn plural(count: usize, one: &str, many: &str) -> String {
         1 => format!("1 {one}"),
         count => format!("{} {many}", thousands(count as u64)),
     }
+}
+
+/// The reply `work` brings, as a block keeps it ([`kept`]).
+async fn kept_reply(
+    work: impl Future<Output = kerno_core::Result<RespValue>>,
+) -> kerno_core::Result<(RespValue, Option<String>)> {
+    work.await.map(kept)
+}
+
+/// What a block keeps of `value` (D-181): all of it, or, when it holds more
+/// than [`KEPT_ITEMS`] items or [`KEPT_BYTES`] bytes of strings, its first
+/// ones up to both bounds, with what was left out said and what to do.
+/// The reply came whole from the server (the client reads it whole): the
+/// bound is on what the console holds after, every block of its history.
+pub fn kept(value: RespValue) -> (RespValue, Option<String>) {
+    let (items, bytes) = size(&value);
+    if items <= KEPT_ITEMS && bytes <= KEPT_BYTES {
+        return (value, None);
+    }
+    let mut left = (KEPT_ITEMS, KEPT_BYTES);
+    let value = cut(value, &mut left);
+    let said = format!(
+        "This reply holds {} and {} of strings: the console keeps its first {} and {} of it, \
+         shown and copied. To read the rest, narrow the command: a range (LRANGE key 0 999, \
+         GETRANGE), a COUNT, or a MATCH.",
+        plural(items, "item", "items"),
+        kerno_core::format::byte_size(bytes as u64),
+        plural(KEPT_ITEMS - left.0, "item", "items"),
+        kerno_core::format::byte_size((KEPT_BYTES - left.1) as u64),
+    );
+    (value, Some(said))
+}
+
+/// The items below `value` (each element, entry, member, attribute, at
+/// every depth) and the bytes of its texts (strings, statuses, errors, big
+/// numbers, a push's kind). Every kind of reply is named, none by a
+/// catch-all: a kind added later must say its size here (D-181).
+fn size(value: &RespValue) -> (usize, usize) {
+    let mut total = (0, 0);
+    let add = |total: &mut (usize, usize), child: &RespValue, counted: usize| {
+        let (items, bytes) = size(child);
+        total.0 += counted + items;
+        total.1 += bytes;
+    };
+    let pairs = |total: &mut (usize, usize), pairs: &[(RespValue, RespValue)]| {
+        for (key, value) in pairs {
+            add(total, key, 1);
+            add(total, value, 0);
+        }
+    };
+    match value {
+        RespValue::Array(items) | RespValue::Set(items) => {
+            items.iter().for_each(|item| add(&mut total, item, 1))
+        }
+        RespValue::Push { kind, data } => {
+            total.1 += kind.len();
+            data.iter().for_each(|item| add(&mut total, item, 1))
+        }
+        RespValue::Map(entries) => pairs(&mut total, entries),
+        RespValue::Attribute { data, attributes } => {
+            pairs(&mut total, attributes);
+            add(&mut total, data, 0);
+        }
+        RespValue::Bulk(bytes) => total.1 = bytes.len(),
+        RespValue::Simple(text) | RespValue::BigNumber(text) => total.1 = text.len(),
+        RespValue::Verbatim { format, text } => total.1 = format.len() + text.len(),
+        RespValue::Error { code, message } => {
+            total.1 = code.as_ref().map_or(0, String::len) + message.len()
+        }
+        RespValue::Nil
+        | RespValue::Int(_)
+        | RespValue::Okay
+        | RespValue::Double(_)
+        | RespValue::Boolean(_) => {}
+    }
+    total
+}
+
+/// `value` with what is past `left` (items, bytes) left out: every kind
+/// named, as in [`size`].
+fn cut(value: RespValue, left: &mut (usize, usize)) -> RespValue {
+    let keep = |items: Vec<RespValue>, left: &mut (usize, usize)| {
+        let mut kept = Vec::new();
+        for item in items {
+            if left.0 == 0 {
+                break;
+            }
+            left.0 -= 1;
+            kept.push(cut(item, left));
+        }
+        kept
+    };
+    let keep_pairs = |pairs: Vec<(RespValue, RespValue)>, left: &mut (usize, usize)| {
+        let mut kept = Vec::new();
+        for (key, value) in pairs {
+            if left.0 == 0 {
+                break;
+            }
+            left.0 -= 1;
+            let key = cut(key, left);
+            kept.push((key, cut(value, left)));
+        }
+        kept
+    };
+    match value {
+        RespValue::Array(items) => RespValue::Array(keep(items, left)),
+        RespValue::Set(items) => RespValue::Set(keep(items, left)),
+        RespValue::Push { kind, data } => RespValue::Push {
+            kind: cut_text(kind, left),
+            data: keep(data, left),
+        },
+        RespValue::Map(pairs) => RespValue::Map(keep_pairs(pairs, left)),
+        RespValue::Attribute { data, attributes } => {
+            let attributes = keep_pairs(attributes, left);
+            RespValue::Attribute {
+                data: Box::new(cut(*data, left)),
+                attributes,
+            }
+        }
+        RespValue::Bulk(mut bytes) => {
+            bytes.truncate(left.1);
+            left.1 -= bytes.len();
+            RespValue::Bulk(bytes)
+        }
+        RespValue::Verbatim { format, text } => RespValue::Verbatim {
+            format: cut_text(format, left),
+            text: cut_text(text, left),
+        },
+        RespValue::Simple(text) => RespValue::Simple(cut_text(text, left)),
+        RespValue::BigNumber(digits) => RespValue::BigNumber(cut_text(digits, left)),
+        RespValue::Error { code, message } => RespValue::Error {
+            code: code.map(|code| cut_text(code, left)),
+            message: cut_text(message, left),
+        },
+        RespValue::Nil => RespValue::Nil,
+        RespValue::Int(number) => RespValue::Int(number),
+        RespValue::Okay => RespValue::Okay,
+        RespValue::Double(number) => RespValue::Double(number),
+        RespValue::Boolean(yes) => RespValue::Boolean(yes),
+    }
+}
+
+/// `text` cut at the bytes `left` allows, on a character's boundary.
+fn cut_text(mut text: String, left: &mut (usize, usize)) -> String {
+    let mut end = text.len().min(left.1);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    left.1 -= end;
+    text
 }
 
 /// Bytes as the key browser shows them, cut at [`BYTES_SHOWN`] with what is
@@ -1762,8 +1975,8 @@ fn walk(
     out: &mut Vec<NodeRow>,
 ) {
     let depth = path.len();
-    let kids = children(value);
-    let open = (!kids.is_empty()).then(|| (depth < 2) != toggled.contains(&path));
+    let total = child_count(value);
+    let open = (total > 0).then(|| (depth < 2) != toggled.contains(&path));
     out.push(NodeRow {
         depth,
         path: path.clone(),
@@ -1776,8 +1989,7 @@ fn walk(
         return;
     }
     let limit = shown.get(&path).copied().unwrap_or(CHILDREN_SHOWN);
-    let total = kids.len();
-    for (at, (prefix, child)) in kids.into_iter().enumerate().take(limit) {
+    for (at, (prefix, child)) in children(value, limit).into_iter().enumerate() {
         let mut child_path = path.clone();
         child_path.push(at);
         match child {
@@ -1821,14 +2033,14 @@ fn text_into(value: &RespValue, indent: usize, out: &mut String) {
             out.push_str(text);
             out.push('\n');
         }
-        _ if children(value).is_empty() => {
+        _ if child_count(value) == 0 => {
             out.push_str(&summary(value));
             out.push('\n');
         }
         _ => {
             out.push_str(&summary(value));
             out.push('\n');
-            for (prefix, child) in children(value) {
+            for (prefix, child) in children(value, usize::MAX) {
                 out.push_str(&pad);
                 out.push_str("  ");
                 out.push_str(&prefix);
@@ -2004,7 +2216,7 @@ impl ConsoleTab {
         let facts = {
             let mut facts = Vec::new();
             if let Outcome::Reply(value) = &block.outcome {
-                let count = children(value).len();
+                let count = child_count(value);
                 if count > 0 {
                     facts.push(plural(count, "item", "items"));
                 }
@@ -2099,6 +2311,9 @@ impl ConsoleTab {
                     ),
             )
             .child(body)
+            .children(
+                (block.cut.clone()).map(|cut| said(("console-cut", index), cut, theme.warning)),
+            )
             .children(
                 block
                     .stop_text()
@@ -2376,6 +2591,34 @@ mod tests {
 
     fn bulk(text: &str) -> RespValue {
         RespValue::Bulk(text.as_bytes().to_vec())
+    }
+
+    /// D-181, the coordinator's review: an attribute nested in a map, its
+    /// reply a huge array and its own attributes huge, is cut as any other
+    /// kind; what is kept stays within both bounds. Seen failing with the
+    /// attribute passed whole (`other => other`).
+    #[test]
+    fn an_attribute_nested_in_a_map_is_cut() {
+        let many = || (0..KEPT_ITEMS).map(|_| bulk("v")).collect::<Vec<_>>();
+        let pairs = (0..KEPT_ITEMS).map(|_| (bulk("k"), bulk("v"))).collect();
+        let reply = RespValue::Map(vec![(
+            bulk("outer"),
+            RespValue::Attribute {
+                data: Box::new(RespValue::Array(many())),
+                attributes: pairs,
+            },
+        )]);
+        let (kept, said) = kept(reply);
+        assert!(said.is_some());
+        let (items, bytes) = size(&kept);
+        assert!(items <= KEPT_ITEMS, "{items} items kept");
+        assert!(bytes <= KEPT_BYTES, "{bytes} bytes kept");
+        let big = RespValue::Attribute {
+            data: Box::new(RespValue::Bulk(vec![b'x'; KEPT_BYTES * 2])),
+            attributes: Vec::new(),
+        };
+        let (kept, _) = super::kept(RespValue::Map(vec![(bulk("outer"), big)]));
+        assert!(size(&kept).1 <= KEPT_BYTES);
     }
 
     /// Every RESP3 kind has its type and count; a map's key is its prefix;
