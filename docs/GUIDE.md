@@ -596,7 +596,9 @@ by prefix: `cache:session:9f2c` is under `cache:` then `session:` (the separator
 "Redis keys are grouped on"; empty, no groups). Each key shows its type and the time left before it expires.
 
 Keys are read with `SCAN`, 1,000 found at a time (never `KEYS`, which holds the server): **Load more** under a
-database reads on until 1,000 more keys are found or the scan ends. A scan may give a key twice and keys added
+database reads on until 1,000 more keys are found or the scan ends, at most 256 pages at a time (a filter that
+matches few keys of a large database reads many empty pages: the line then says Kerno paused, and Load more reads
+on). A scan may give a key twice and keys added
 meanwhile may or may not show, so the counts say what was **seen so far** ("12,000 keys seen so far", "Scan
 complete: 100,029 keys seen"); a group's count is what was seen below it; the database's own count is the
 server's. While a scan reads, its line says how many keys it found and offers **Stop** (after the page in
@@ -686,8 +688,10 @@ the command at the cursor and its arguments, from the server's own documentation
 Each reply shows under its line as a tree, newest at the bottom, with its type and count: maps with their keys,
 arrays and sets numbered, `(integer)`, `(double) inf`, `(nil)`, `(true)`, `(big number)`, an error inside a reply
 in red, a text with several lines (`INFO`) one line a row. The first 100 children of a node show, then **Show
-100 more**; a long string shows its first 512 bytes and says how many are not shown (the reply itself is
-received whole). Click a node to fold it; right-click a line of a reply to copy it as text, as JSON, or as
+100 more**; a long string shows its first 512 bytes and says how many are not shown. A reply is received whole,
+then the console keeps at most 100,000 items and 8 MB of strings of it: past that, its block says what was kept
+(shown and copied) and to narrow the command (a range, a `COUNT`, a `MATCH`); a server's error text is kept to
+its first 2,048 bytes. Click a node to fold it; right-click a line of a reply to copy it as text, as JSON, or as
 `redis-cli` arguments that read back as the same bytes. Each line says how long it took; **Clear** empties the
 results. A server error shows its message and, when Kerno knows it, what it means.
 
