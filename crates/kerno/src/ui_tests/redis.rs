@@ -5606,7 +5606,8 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
         .filter(|command| !left_out(command.id))
         .flat_map(|command| command.keys.iter().copied())
         .collect();
-    let surfaces: [&dyn Fn(&Fixture, &mut TestAppContext); 2] = [&focus_console, &focus_key];
+    type Focus<'a> = &'a dyn Fn(&Fixture, &mut TestAppContext);
+    let surfaces: [Focus; 2] = [&focus_console, &focus_key];
     for focus in surfaces {
         for command in &palette {
             focus(&app, cx);
