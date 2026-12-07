@@ -95,17 +95,7 @@ pub fn open(
     let environments = state.settings.environments.clone();
     let source = path.clone();
     let reading = bridge::spawn_blocking(cx, move || {
-        let size = std::fs::metadata(&source)
-            .map_err(|error| format!("It cannot be read: {error}."))?
-            .len();
-        if size > dbeaver::MAX_FILE {
-            return Err(format!(
-                "It is larger than {} MB: it is not a DBeaver export Kerno reads.",
-                dbeaver::MAX_FILE / 1024 / 1024
-            ));
-        }
-        let bytes =
-            std::fs::read(&source).map_err(|error| format!("It cannot be read: {error}."))?;
+        let bytes = dbeaver::read_file(&source)?;
         let export = dbeaver::read(&bytes, false, &environments, &theme::TAG_COLORS)?;
         let queries = storage
             .saved_queries()

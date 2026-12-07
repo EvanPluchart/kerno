@@ -40,6 +40,32 @@ pub const MAX_ENTRIES: usize = 20_000;
 /// The largest script imported as a saved query; a larger one is skipped.
 pub const MAX_SCRIPT: u64 = 1024 * 1024;
 
+/// The bytes of the file at `path`, opened once: refused unless that handle
+/// is a file (a device says length 0: `/dev/zero` passed the size check made
+/// on the path and is read without end), and never more than [`MAX_FILE`]
+/// read, whatever its size said (D-182); or why not, in words.
+pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let cannot = |error: std::io::Error| format!("It cannot be read: {error}.");
+    // Asked of the path first: opening a pipe would wait for a writer.
+    let named = std::fs::metadata(path).map_err(cannot)?;
+    let file = std::fs::File::open(path).map_err(cannot)?;
+    if !named.is_file() || !file.metadata().map_err(cannot)?.is_file() {
+        return Err("It is not a file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(format!(
+            "It is larger than {} MB: it is not a DBeaver export Kerno reads.",
+            MAX_FILE / 1024 / 1024
+        ));
+    }
+    Ok(bytes)
+}
+
 /// What DBeaver's file holds, mapped.
 #[derive(Debug, Default)]
 pub struct Export {
@@ -1215,6 +1241,32 @@ mod tests {
 
     fn envs() -> Vec<EnvironmentDef> {
         builtin_environments()
+    }
+
+    /// D-182: the file picked is read once, bounded, and only if it is a
+    /// file. Mutations: the handle's kind not checked (`/dev/null` read as
+    /// an empty export), the read not bounded (a sparse file past the limit
+    /// read whole).
+    #[test]
+    fn the_file_picked_is_read_once_bounded_and_only_if_it_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("data-sources.json");
+        std::fs::write(&small, "{}").unwrap();
+        assert_eq!(read_file(&small).unwrap(), b"{}");
+        let big = dir.path().join("big.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        // Matched, not unwrapped: a failure would print the 64 MiB read.
+        assert!(matches!(read_file(&big), Err(why) if why.contains("larger than")));
+        assert!(read_file(dir.path()).unwrap_err().contains("not a file"));
+        #[cfg(unix)]
+        assert!(
+            read_file(std::path::Path::new("/dev/null"))
+                .unwrap_err()
+                .contains("not a file")
+        );
     }
 
     fn find<'a>(export: &'a Export, name: &str) -> &'a Connection {
