@@ -613,8 +613,10 @@ fn check_server_path(path: &str) -> Result<()> {
     let path = path.trim();
     // A share (`\\host\share`, `//host/share`) is another computer: the
     // service account would write the database there and send that host its
-    // login.
-    if path.starts_with("\\\\") || path.starts_with("//") || path.starts_with("\\/") {
+    // login. Windows reads `/` as `\`: any two separators at the start are
+    // a share (`/\host\share` was let through: D-182).
+    let separator = |at: usize| matches!(path.as_bytes().get(at), Some(b'/' | b'\\'));
+    if separator(0) && separator(1) {
         return Err(Error::Unsupported(format!(
             "“{path}” is a network share: the server would write or read the backup on \
              another computer, with its own account. Give a path on the server's own disk"
@@ -1677,6 +1679,12 @@ mod tests {
             "/x\n.bak",
             "\\\\files\\share\\shop.bak",
             "//files/share/shop.bak",
+            // Windows reads either separator: these are shares too (D-182).
+            "/\\files\\share\\shop.bak",
+            "\\/files/share/shop.bak",
+            " \\\\?\\UNC\\files\\share\\shop.bak",
+            "\\\\[::1]\\share\\shop.bak",
+            "\\\\.\\pipe\\x",
         ] {
             backup.path = path.into();
             assert!(server_backup_sql(&backup).is_err(), "{path:?}");
