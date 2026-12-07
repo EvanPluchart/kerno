@@ -1480,10 +1480,7 @@ async fn every_text_the_app_runs_runs() {
     // words for one who may not.
     let victim = open().await;
     let victim_sid = sid(&victim).await;
-    let id = seen(&format!(
-        "SELECT sid || ',' || serial# FROM v$session WHERE sid = {victim_sid}"
-    ))
-    .unwrap();
+    let id = identity(&victim_sid);
     let refused = session.terminate_session(&id).await.unwrap_err();
     assert!(refused.to_string().contains("ALTER SYSTEM"), "{refused}");
     let killer = open_as("kerno_test_killer").await;
@@ -1504,7 +1501,7 @@ async fn every_text_the_app_runs_runs() {
     until(
         "the victim gone",
         std::time::Duration::from_secs(20),
-        || activity(&victim_sid) == "GONE" || activity(&victim_sid).starts_with("KILLED"),
+        || gone(&id),
     )
     .await;
     killer.close().await;

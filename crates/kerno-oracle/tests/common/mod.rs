@@ -161,6 +161,26 @@ pub fn seen(sql: &str) -> Option<String> {
         .unwrap()
 }
 
+/// The session `sid` as the server names it, `sid,serial#`: the server gives
+/// a freed SID to the next session, so a session is known by both.
+pub fn identity(sid: &str) -> String {
+    seen(&format!(
+        "SELECT sid || ',' || serial# FROM v$session WHERE sid = {sid}"
+    ))
+    .unwrap_or_else(|| panic!("no session {sid}"))
+}
+
+/// Whether the session `identity` (`sid,serial#`) is no longer on the
+/// server (or is being killed): another session that took its SID since
+/// does not count.
+pub fn gone(identity: &str) -> bool {
+    let (sid, serial) = identity.split_once(',').expect("sid,serial#");
+    seen(&format!(
+        "SELECT MAX(status) FROM v$session WHERE sid = {sid} AND serial# = {serial}"
+    ))
+    .is_none_or(|status| status == "KILLED")
+}
+
 /// Waits until `check` holds, at most `limit`.
 pub async fn until(what: &str, limit: std::time::Duration, mut check: impl FnMut() -> bool) {
     let start = std::time::Instant::now();

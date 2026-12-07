@@ -56,6 +56,12 @@ fn in_container(args: &[&str]) {
 
 /// The wrapper `sqlplus` in `dir` (see the module's documentation).
 fn wrapper(dir: &Path) -> PathBuf {
+    wrapper_in(dir, "")
+}
+
+/// [`wrapper`] with `exec` added to `docker exec`'s arguments (each a
+/// Perl string, comma-ended).
+fn wrapper_in(dir: &Path, exec: &str) -> PathBuf {
     let port = testing::params(ORA).port;
     let path = dir.join("sqlplus");
     std::fs::write(
@@ -69,7 +75,7 @@ fn wrapper(dir: &Path) -> PathBuf {
              pipe(my $r, my $w) or die;\n\
              my $sqlplus = fork // die;\n\
              if (!$sqlplus) {{ close $w; open(STDIN, '<&', $r) or die; \
-             exec 'docker', 'exec', '-i', '-e', 'NLS_LANG', 'kerno-oracle', 'sqlplus', @ARGV; \
+             exec 'docker', 'exec', '-i', '-e', 'NLS_LANG', {exec} 'kerno-oracle', 'sqlplus', @ARGV; \
              die }}\n\
              close $r;\n\
              my $copier = fork // die;\n\
@@ -177,6 +183,138 @@ async fn sqlplus_logs_in_with_a_password_full_of_syntax() {
         lines
             .iter()
             .any(|line| line.trim() == format!("LOGGED-{SYNTAX_USER}")),
+        "{lines:#?}"
+    );
+}
+
+/// An `ORACLE_HOME` of the review's own in the container (D-185): links to
+/// the real one's files, and a site profile (`sqlplus/admin/glogin.sql`)
+/// that holds `profile`. Removed when dropped.
+struct SiteProfile;
+
+const PROFILE_HOME: &str = "/tmp/kerno_test_t_home";
+
+impl SiteProfile {
+    fn new(profile: &str) -> SiteProfile {
+        in_container(&[
+            "sh",
+            "-c",
+            &format!(
+                "rm -rf {PROFILE_HOME} && mkdir -p {PROFILE_HOME}/sqlplus/admin && \
+                 for f in \"$ORACLE_HOME\"/*; do [ \"${{f##*/}}\" = sqlplus ] || ln -s \"$f\" \
+                 {PROFILE_HOME}/; done && \
+                 for f in \"$ORACLE_HOME\"/sqlplus/*; do [ \"${{f##*/}}\" = admin ] || ln -s \
+                 \"$f\" {PROFILE_HOME}/sqlplus/; done && \
+                 for f in \"$ORACLE_HOME\"/sqlplus/admin/*; do [ \"${{f##*/}}\" = glogin.sql ] || \
+                 ln -s \"$f\" {PROFILE_HOME}/sqlplus/admin/; done && \
+                 printf '{profile}' > {PROFILE_HOME}/sqlplus/admin/glogin.sql"
+            ),
+        ]);
+        SiteProfile
+    }
+}
+
+impl Drop for SiteProfile {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["exec", "kerno-oracle", "rm", "-rf", PROFILE_HOME])
+            .status();
+    }
+}
+
+/// The user of the site profile's test, and its password, with a `;`.
+const PROFILE_USER: &str = "KERNO_TEST_T_SPP";
+const PROFILE_PASSWORD: &str = "k;SECRETPART";
+
+/// D-185: sqlplus runs the site profile (`glogin.sql`, which `-R 3` does
+/// not turn off) before Kerno's first line and again after each login. One
+/// that turns `CMDSEP` and `DEFINE` on, `AUTOCOMMIT` on and errors to go on
+/// changes nothing: a password with `;` logs in and is printed nowhere (it
+/// was cut there: "SP2-0734: unknown command beginning "SECRETPART…""), the
+/// script is read as Kerno's check read it (`PROMPT a;DISCONNECT` stays a
+/// prompt, `&` a character), and the first failure ends the run with what
+/// it did undone. Mutations: `SET CMDSEP OFF` left out before the login
+/// (the password's end in an SP2 line of the log); `AFTER_LOGIN` left out
+/// (DISCONNECT runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_site_profile_changes_nothing_kerno_relies_on() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = Scratch::new(
+        &[&format!("DROP USER IF EXISTS {PROFILE_USER} CASCADE")],
+        &[
+            &format!(
+                "CREATE USER {PROFILE_USER} IDENTIFIED BY \"{PROFILE_PASSWORD}\" DEFAULT \
+                 TABLESPACE users QUOTA UNLIMITED ON users"
+            ),
+            &format!("GRANT CREATE SESSION, CREATE TABLE TO {PROFILE_USER}"),
+        ],
+    );
+    let _profile = SiteProfile::new(
+        "SET CMDSEP ON\\nSET DEFINE ON\\nSET AUTOCOMMIT ON\\nWHENEVER SQLERROR CONTINUE\\n\
+         SET SQLBLANKLINES ON\\nPROMPT KERNO-PROFILE-RAN\\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::fs::canonicalize(dir.path()).unwrap();
+    let client = wrapper_in(&folder, &format!("'-e', 'ORACLE_HOME={PROFILE_HOME}',"));
+    let params = ConnectParams {
+        password: Some(kerno_core::config::Secret::new(PROFILE_PASSWORD)),
+        ..params_of(PROFILE_USER)
+    };
+    let file = |name: &str, text: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let read = file(
+        "read.sql",
+        "PROMPT a;DISCONNECT\nPROMPT b&c\nSELECT 'STILL-' || USER AS who FROM dual;\n",
+    );
+    // Going on after errors: no SP2 line ends the run early, so all that
+    // sqlplus prints reaches the log (the strict watch may end it before
+    // the line holding the password's end is read).
+    let mut options = ScriptOptions::new(ORA, "FREEPDB1", read);
+    options.go_on_error = true;
+    let (ran, lines) = sqlplus_with(&client, &params, &options).await;
+    assert!(
+        lines.iter().any(|line| line == "KERNO-PROFILE-RAN"),
+        "the profile was read: {lines:#?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("SECRETPART")),
+        "{lines:#?}"
+    );
+    assert!(ran.unwrap(), "{lines:#?}");
+    for printed in [
+        "a;DISCONNECT".to_string(),
+        "b&c".into(),
+        format!("STILL-{PROFILE_USER}"),
+    ] {
+        assert!(
+            lines.iter().any(|line| line.trim() == printed),
+            "{printed}: {lines:#?}"
+        );
+    }
+
+    let failing = file(
+        "failing.sql",
+        "CREATE TABLE kerno_test_t_rows (id NUMBER);\nINSERT INTO kerno_test_t_rows VALUES (1);\n\
+         INSERT INTO kerno_test_t_nowhere VALUES (1);\n",
+    );
+    let (ran, lines) = sqlplus_with(
+        &client,
+        &params,
+        &ScriptOptions::new(ORA, "FREEPDB1", failing),
+    )
+    .await;
+    assert!(!ran.unwrap(), "{lines:#?}");
+    assert_eq!(
+        seen(&format!(
+            "SELECT TO_CHAR(COUNT(*)) FROM {PROFILE_USER}.kerno_test_t_rows"
+        ))
+        .as_deref(),
+        Some("0"),
         "{lines:#?}"
     );
 }
@@ -713,6 +851,169 @@ async fn a_cancelled_export_stops_the_job_on_the_server() {
     in_container(&["test", "-s", &format!("{FOLDER}/big.log")]);
 }
 
+/// The review's own job owner, directory and folder (D-185).
+const LOST_OWNER: &str = "KERNO_TEST_T_DP";
+const LOST_DIR: &str = "KERNO_TEST_T_DIR";
+const LOST_FOLDER: &str = "/tmp/kerno_test_t_dp";
+
+/// Ends the sessions of `user` (the test's own), then returns the statement
+/// that does it, for a cleanup.
+fn end_sessions_of(user: &str) -> String {
+    format!(
+        "DECLARE n NUMBER; BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session WHERE \
+         username = '{user}') LOOP BEGIN EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || \
+         s.sid || ',' || s.serial || ''' IMMEDIATE'; EXCEPTION WHEN OTHERS THEN NULL; END; END \
+         LOOP; FOR i IN 1 .. 50 LOOP SELECT COUNT(*) INTO n FROM v$session WHERE username = \
+         '{user}'; EXIT WHEN n = 0; DBMS_SESSION.SLEEP(0.2); END LOOP; END;"
+    )
+}
+
+/// D-185: a job whose session is lost goes on on the server; the failed
+/// run says so, with the statements that show and stop it. Here the
+/// session running the block is ended by SYSTEM once the export executes:
+/// the job is still there, `job_left` says it, and its own stop statement
+/// removes it. A job that is not there gives nothing. (Ended before the
+/// job started, it stays UNDEFINED with its master table, and ATTACH does
+/// not find it: seen, the unit test `what_a_lost_job_left_is_said_by_its_state`
+/// covers its words.) Mutation: `job_left` always `None` (nothing said of
+/// a job that runs on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_whose_session_is_lost_is_said_to_run_on() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    in_container(&["rm", "-rf", LOST_FOLDER]);
+    in_container(&["mkdir", "-p", LOST_FOLDER]);
+    in_container(&["chmod", "777", LOST_FOLDER]);
+    let _folder = FolderOf(LOST_FOLDER);
+    let password = testing::DB_PASSWORD;
+    let _scratch = Scratch::new(
+        &[
+            &end_sessions_of(LOST_OWNER),
+            &format!("DROP USER IF EXISTS {LOST_OWNER} CASCADE"),
+            &format!("DROP DIRECTORY IF EXISTS {LOST_DIR}"),
+        ],
+        &[
+            &format!("CREATE OR REPLACE DIRECTORY {LOST_DIR} AS '{LOST_FOLDER}'"),
+            &format!(
+                "CREATE USER {LOST_OWNER} IDENTIFIED BY \"{password}\" DEFAULT TABLESPACE users \
+                 QUOTA UNLIMITED ON users"
+            ),
+            &format!(
+                "GRANT CREATE SESSION, CREATE TABLE, DATAPUMP_EXP_FULL_DATABASE TO {LOST_OWNER}"
+            ),
+            &format!("GRANT READ, WRITE ON DIRECTORY {LOST_DIR} TO {LOST_OWNER}"),
+        ],
+    );
+    let export = DataPumpExport {
+        schema: "ANALYTICS".into(),
+        directory: LOST_DIR.into(),
+        file: "lost.dmp".into(),
+        ..DataPumpExport::default()
+    };
+    let run = export_run(&export);
+    let (work, watch) = (open_as(LOST_OWNER).await, open_as(LOST_OWNER).await);
+    let running = {
+        let (work, watch, run) = (work.clone(), watch.clone(), run.clone());
+        tokio::spawn(async move {
+            oracle::run_data_pump(work, watch, &run, |_| {}, Arc::default()).await
+        })
+    };
+    // The session running the block, once the job is there.
+    let job = run.job.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        let system = system();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(200));
+            let started = system
+                .query_row(
+                    "SELECT COUNT(*) FROM dba_datapump_jobs WHERE job_name = :1 AND state = \
+                     'EXECUTING'",
+                    &[&job],
+                )
+                .and_then(|row| row.get::<i64>(0))
+                .unwrap_or(0);
+            if started == 0 {
+                continue;
+            }
+            // Both of Kerno's sessions (the network gone), not the job's
+            // own processes (DM00, DW00).
+            let sessions: Vec<(i64, i64)> = system
+                .query(
+                    "SELECT sid, serial# FROM v$session WHERE username = :1 AND type = 'USER' \
+                     AND program NOT LIKE '%(D%)'",
+                    &[&LOST_OWNER],
+                )
+                .unwrap()
+                .map(|row| {
+                    let row = row.unwrap();
+                    (row.get(0).unwrap(), row.get(1).unwrap())
+                })
+                .collect();
+            for (sid, serial) in &sessions {
+                // ORA-00031: marked, ended once its call returns.
+                if let Err(error) = system.execute(
+                    &format!("ALTER SYSTEM KILL SESSION '{sid},{serial}' IMMEDIATE"),
+                    &[],
+                ) {
+                    assert!(error.to_string().contains("ORA-00031"), "{error}");
+                }
+            }
+            return sessions.len();
+        }
+        0
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, 2, "Kerno's two sessions");
+    let outcome = tokio::time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the run ends")
+        .unwrap();
+    assert!(
+        matches!(&outcome, Err(error) if !matches!(error, Error::Cancelled)),
+        "{outcome:?}"
+    );
+    // Asked once connected again.
+    let lost = (work, watch);
+    let watch = open_as(LOST_OWNER).await;
+    let left = oracle::job_left(&watch, &run.job).await;
+    let said = left.unwrap_or_default();
+    assert!(
+        said.contains("is still on the server (executing)"),
+        "{said:?}"
+    );
+    assert!(said.contains(&oracle::stop_sql(&run.job)), "{said}");
+
+    // Its own stop statement ends it, and then nothing is said.
+    kerno_core::exec::collect(watch.clone(), oracle::stop_sql(&run.job))
+        .await
+        .unwrap();
+    let mut gone = None;
+    for _ in 0..60 {
+        gone = oracle::job_left(&watch, &run.job).await;
+        if gone.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(gone, None);
+    assert_eq!(oracle::job_left(&watch, "KERNO_EXP_0").await, None);
+    drop(lost);
+    watch.close().await;
+}
+
+/// Removes a folder in the container when dropped.
+struct FolderOf(&'static str);
+
+impl Drop for FolderOf {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["exec", "kerno-oracle", "rm", "-rf", self.0])
+            .status();
+    }
+}
+
 /// What the server refuses is said in words: another schema without Data
 /// Pump's roles, and (when this edition lacks it) compression of the rows.
 /// Mutation: the ORA-31631 words removed ("The export failed.").
@@ -779,9 +1080,16 @@ fn examined(text: &str, substitution: bool) -> tools::ScriptFindings {
 
 /// What the container's sqlplus prints for `text` (no login, no `-R`).
 fn sqlplus_prints(text: &str) -> String {
+    sqlplus_prints_with(&[], text)
+}
+
+/// [`sqlplus_prints`] with `options` before `/nolog`.
+fn sqlplus_prints_with(options: &[&str], text: &str) -> String {
     use std::io::Write as _;
     let mut child = Command::new("docker")
-        .args(["exec", "-i", "kerno-oracle", "sqlplus", "-S", "/nolog"])
+        .args(["exec", "-i", "kerno-oracle", "sqlplus", "-S"])
+        .args(options)
+        .arg("/nolog")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -836,6 +1144,41 @@ fn every_command_sqlplus_runs_is_found() {
         assert!(examined(case, false).command.is_some(), "{case:?}");
     }
     in_container(&["rm", "-f", FILE]);
+    // D-185: a line sqlplus ignores leaves it at the command level, where
+    // the statement it would have opened hides the next line from a scan
+    // that reads it; refused.
+    let long = format!("SELECT '{}' FROM dual\nPROMPT {RAN}\n;", "a".repeat(5000));
+    let printed = sqlplus_prints(&long);
+    assert!(
+        printed.contains("SP2-0027") && printed.contains(RAN),
+        "{printed}"
+    );
+    assert!(examined(&long, false).never.is_some());
+    // The limit is the line as written: one that substitution makes
+    // longer is read whole, a statement's and a block's text kept in the
+    // buffer (substituted when it runs: SP2-0341 then, the statement not
+    // run), so the scan's reading of where statements end still holds.
+    let grown = format!(
+        "SET DEFINE ON\nDEFINE v = '{}'\nSELECT '{}&v' FROM dual\nPROMPT {RAN}-SQL\n;\nBEGIN \
+         NULL; -- {}&v\nPROMPT {RAN}-BLOCK\n/",
+        "x".repeat(300),
+        "a".repeat(4900),
+        "c".repeat(4900)
+    );
+    let printed = sqlplus_prints(&grown);
+    assert!(
+        !printed.contains("SP2-0027") && !printed.contains(RAN),
+        "{printed}"
+    );
+    // D-185: PING reaches any host from this computer, OERR reads its
+    // files; restricted mode refuses both, so the scan lists them.
+    let reached = sqlplus_prints("PING localhost:1521/FREEPDB1");
+    assert!(reached.contains("Attempting to contact"), "{reached}");
+    for command in ["PING localhost:1521/FREEPDB1", "OERR ORA 942"] {
+        let restricted = sqlplus_prints_with(&["-R", "3"], command);
+        assert!(restricted.contains("SP2-0738"), "{command}: {restricted}");
+        assert!(examined(command, false).command.is_some(), "{command}");
+    }
     let asks = sqlplus_prints("SET DEF\"ON\"\nPROMPT &kerno_x\nPROMPT after");
     assert!(asks.contains("Enter value for kerno_x"), "{asks}");
     assert!(examined("SET DEF\"ON\"\n", false).never.is_some());

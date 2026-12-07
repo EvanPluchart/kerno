@@ -117,6 +117,7 @@ async fn stop_over_tcps_is_cancel_sql_or_the_words_to_disconnect() {
         activity(&sid).starts_with("ACTIVE")
     })
     .await;
+    let identity = identity(&sid);
     let refused = kerno.cancel().await.expect_err("no way to stop it");
     assert!(
         refused.to_string().contains("it goes over TCPS")
@@ -135,7 +136,7 @@ async fn stop_over_tcps_is_cancel_sql_or_the_words_to_disconnect() {
     );
     drop(execution);
     until("the session gone", Duration::from_secs(40), || {
-        activity(&sid) == "GONE"
+        gone(&identity)
     })
     .await;
 

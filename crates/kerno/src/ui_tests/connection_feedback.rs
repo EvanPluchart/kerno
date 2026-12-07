@@ -278,7 +278,9 @@ async fn each_secret_is_read_once_per_run(cx: &mut TestAppContext) {
     .unwrap();
 
     let reads = counting.reads.lock().unwrap().clone();
-    assert_eq!(reads.len(), 3, "{reads:?}");
+    // Every kind a connection can have: the password, the two of SSH, and an
+    // Oracle wallet's (D-178).
+    assert_eq!(reads.len(), 4, "{reads:?}");
     assert!(reads.values().all(|count| *count == 1), "{reads:?}");
 }
 

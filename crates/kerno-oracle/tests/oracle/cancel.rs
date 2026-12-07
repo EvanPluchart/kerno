@@ -883,6 +883,7 @@ async fn a_stop_never_throws_away_an_open_transaction() {
         RowLimit::All,
     );
     running(&before).await;
+    let old = identity(&before);
     session.cancel().await.unwrap();
     tokio::time::sleep(kerno_oracle::WAIT_GRACE + Duration::from_millis(500)).await;
     assert!(activity(&before).starts_with("ACTIVE"), "still waiting");
@@ -897,15 +898,11 @@ async fn a_stop_never_throws_away_an_open_transaction() {
     assert!(result.is_err(), "{result:?}");
     // The old server session sleeps on, then rolls back and goes: the test
     // ends it now, as the server does at the end of its wait.
-    if let Some(serial) = seen(&format!(
-        "SELECT TO_CHAR(serial#) FROM v$session WHERE sid = {before}"
-    )) {
-        as_system(&format!(
-            "ALTER SYSTEM KILL SESSION '{before},{serial}' IMMEDIATE"
-        ));
+    if !gone(&old) {
+        as_system(&format!("ALTER SYSTEM KILL SESSION '{old}' IMMEDIATE"));
     }
     until("the old session gone", Duration::from_secs(20), || {
-        activity(&before) == "GONE"
+        gone(&old)
     })
     .await;
     assert_eq!(count().as_deref(), Some("0"), "rolled back");
