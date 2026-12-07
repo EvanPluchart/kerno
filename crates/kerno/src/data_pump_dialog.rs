@@ -1006,55 +1006,65 @@ impl Render for DataPumpDialog {
             .test_support()
             .gap_3()
             .pt_1()
+            // What may grow scrolls; the progress and the buttons stay in
+            // sight (a finished job's log pushed them out of a laptop's
+            // window).
             .child(
-                div()
-                    .id("data-pump-where")
-                    .test_support()
-                    .p_2()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.warning)
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(SharedString::from(self.where_text())),
-            )
-            .children(options)
-            .child(
-                div()
-                    .id("data-pump-statement")
-                    .test_support()
-                    .max_h(px(160.))
+                v_flex()
+                    .id("data-pump-body")
+                    .gap_3()
+                    .max_h(px(480.))
                     .overflow_y_scrollbar()
-                    .p_2()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .map(|this| match &statement {
-                        Ok(sql) => this.child(SharedString::from(sql.clone())),
-                        Err(reason) => this
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(reason.clone())),
+                    .child(
+                        div()
+                            .id("data-pump-where")
+                            .test_support()
+                            .p_2()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.warning)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(SharedString::from(self.where_text())),
+                    )
+                    .children(options)
+                    .child(
+                        div()
+                            .id("data-pump-statement")
+                            .test_support()
+                            .max_h(px(160.))
+                            .overflow_y_scrollbar()
+                            .p_2()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted)
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .map(|this| match &statement {
+                                Ok(sql) => this.child(SharedString::from(sql.clone())),
+                                Err(reason) => this
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(reason.clone())),
+                            }),
+                    )
+                    .when(!log.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("data-pump-log")
+                                .test_support()
+                                .max_h(px(140.))
+                                .overflow_y_scrollbar()
+                                .p_2()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .children(log.into_iter().map(SharedString::from)),
+                        )
                     }),
             )
-            .when(!log.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("data-pump-log")
-                        .test_support()
-                        .max_h(px(140.))
-                        .overflow_y_scrollbar()
-                        .p_2()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.border)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .children(log.into_iter().map(SharedString::from)),
-                )
-            })
             .children(progress.map(|(failed, text)| {
                 div()
                     .id("data-pump-progress")

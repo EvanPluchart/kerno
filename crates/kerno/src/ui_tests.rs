@@ -90,6 +90,7 @@ mod mysql_folder;
 mod open_url;
 mod openssh;
 mod oracle;
+mod oracle_tools;
 // A fake `aws` script (`kerno_core::testing::fake_aws`): Unix only (K64).
 #[cfg(unix)]
 mod password_sources;

@@ -115,7 +115,7 @@ pub(super) fn scratch_user(name: &str, grants: &[&str]) -> SystemScratch {
 }
 
 /// The test connection as `user`.
-fn as_user(user: &str, password: &str) -> (ConnectionConfig, Secrets) {
+pub(super) fn as_user(user: &str, password: &str) -> (ConnectionConfig, Secrets) {
     (
         ConnectionConfig {
             user: user.into(),
@@ -129,7 +129,11 @@ fn as_user(user: &str, password: &str) -> (ConnectionConfig, Secrets) {
 }
 
 /// Opens the app on the test server with `config` and `secrets`, connected.
-fn connected_with(cx: &mut TestAppContext, config: ConnectionConfig, secrets: Secrets) -> Fixture {
+pub(super) fn connected_with(
+    cx: &mut TestAppContext,
+    config: ConnectionConfig,
+    secrets: Secrets,
+) -> Fixture {
     let storage = memory_storage();
     let id = storage.save_connection(None, &config).unwrap();
     let app = open(cx, storage);
@@ -1074,11 +1078,16 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     let row = app.tree_row(cx, &people);
     let navigator = cx.update(|cx| app.workspace.read(cx).navigator(cx));
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
-    // Tables are copied since D-174; the clients come with O5's tools.
+    // Tables are copied since D-174, exported on the server and analyzed
+    // (DBMS_STATS) since D-177.
     assert_eq!(
         tools,
-        ["Copy tables to another connection…"],
-        "no client tools yet (O5)"
+        [
+            "Export on the server (Data Pump)…, Copy tables to another connection…",
+            "Analyze…",
+            "Open dashboard, Session manager, Lock manager",
+            "Create new task…, Tasks",
+        ]
     );
     // The compares work here since D-174.
     for (action, path) in [
@@ -1093,10 +1102,16 @@ fn the_other_surfaces_work_or_say_why(cx: &mut TestAppContext) {
     }
     let row = app.tree_row(cx, &[db, "KERNO_TEST"]);
     let tools = cx.update(|cx| navigator.read(cx).tool_menu_at(row, cx));
+    // A schema's tools since D-177: sqlplus, Data Pump, DBMS_STATS.
     assert_eq!(
         tools,
-        ["Copy tables to another connection…, Compare schemas…"],
-        "no client tools yet (O5)"
+        [
+            "Execute script…, Export on the server (Data Pump)…, Import on the server (Data \
+             Pump)…, Copy tables to another connection…, Compare schemas…",
+            "Analyze…",
+            "Open dashboard, Session manager, Lock manager",
+            "Create new task…, Tasks",
+        ]
     );
 }
 
