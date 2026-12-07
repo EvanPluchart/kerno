@@ -860,10 +860,15 @@ fn statement(run: &Run, conn: &Connection, sql: &str, sink: &mut ExecSink) -> Re
     if let Some(kind) = plan::Kind::of(sql) {
         return plan_statement(run, conn, sql, kind, sink);
     }
+    // Not kept in oracledb's statement cache: a query whose LOB failed to
+    // read (a file the server cannot open, `TO_CLOB(BFILENAME(…))`) went
+    // back to it broken, and the same text failed next with ORA-01002
+    // "fetch out of sequence" (D-177).
     let mut prepared = conn
         .statement(sql)
         .and_then(|builder| {
             builder
+                .exclude_from_cache()
                 .prefetch_rows(FIRST_FETCH)
                 .fetch_array_size(FETCH)
                 .fetch_lobs()

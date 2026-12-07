@@ -782,6 +782,34 @@ async fn another_schema_cannot_stand_in_for_oracles_packages() {
     session.close().await;
 }
 
+/// A query that fails while its rows are fetched fails the same way when
+/// it runs again on the session, and the session goes on (D-177: Data
+/// Pump's log, read every second, failed with ORA-01002 "fetch out of
+/// sequence" once a read had failed). Mutation: the query's statement kept
+/// in the driver's cache (ORA-01002 the second time).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_failed_while_fetching_runs_again() {
+    if !ready() {
+        return;
+    }
+    let session = open().await;
+    // Past the first fetch's rows: the error comes with a later fetch.
+    let sql = "SELECT CASE WHEN level = 300 THEN 1 / (level - 300) ELSE level END FROM dual \
+               CONNECT BY level <= 400";
+    for _ in 0..2 {
+        let error = failure(&session, sql).await;
+        assert_eq!(code(&error).as_deref(), Some("ORA-01476"), "{error}");
+    }
+    // A file the server cannot read, as a CLOB.
+    let lob = "SELECT TO_CLOB(BFILENAME('KERNO_NO_DIR', 'x.log')) FROM dual";
+    let first = code(&failure(&session, lob).await);
+    for _ in 0..2 {
+        let error = failure(&session, lob).await;
+        assert_eq!(code(&error), first, "{error}");
+    }
+    assert_eq!(one(&session, "SELECT 'still here' FROM dual").await.as_deref(), Some("still here"));
+}
+
 /// `DBMS_OUTPUT` comes back as notices, in order; a PL/SQL `CREATE` with
 /// errors says each with its line; a server error points at its character.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
