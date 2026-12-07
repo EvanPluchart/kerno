@@ -9040,3 +9040,71 @@ after was proved without a server or is said "not run".
 confirmation-heavy modules (257 of 258 then: the one `backup_simple` failure fixed and re-run). **Not run:** the
 `kerno-core` and `kerno-redis` suites twice, the whole app binary, `tests/cli.rs`, `tests/mcp.rs`: the servers
 they need are behind the hung Docker daemon.
+
+## D-185 — Review of D-177: Oracle's client tools attacked (2026-12-07)
+
+An adversarial review of sqlplus's Execute script, Data Pump on the server, tasks and the DBeaver import, each
+attack tried against `kerno-oracle` (SQL\*Plus 23.26.4 in the container) or in a unit test, worst first. What
+broke is fixed with a test seen failing first (the mutation named in each test's comment); what is a product
+choice is left open below.
+
+1. **The site profile undid Kerno's settings.** `$ORACLE_HOME/sqlplus/admin/glogin.sql` runs before Kerno's
+   first line and again after each login, and `-R 3` does not turn it off. A profile with `SET CMDSEP ON` cut
+   the CONNECT line at a `;` of the password and printed the rest in an SP2-0734 line, into the run's log;
+   after the login it turned `DEFINE`, `CMDSEP`, `AUTOCOMMIT` and `WHENEVER … CONTINUE` back on, so
+   `PROMPT a;DISCONNECT` ran DISCONNECT where the scan saw a prompt. Now `SET DEFINE OFF` and `SET CMDSEP OFF`
+   come before CONNECT and every setting the scan relies on is set again after it (`BEFORE_LOGIN`,
+   `AFTER_LOGIN`, with a unit test that each setting the scan refuses is in the second). Server test with a
+   profile of its own (a scratch `ORACLE_HOME` of symlinks in the container).
+2. **A line sqlplus ignores desynced the scan.** A line longer than 4998 bytes is ignored whole (SP2-0027):
+   a statement it opened never opens and the next line runs as a command where the scan read statement text.
+   Refused in every mode (2498 bytes before 12.2 or when the version was not read). Measured on 23.26.4: the
+   limit counts bytes (AL32UTF8), a trailing `\r` is not counted (Kerno counts it: one byte too strict), and
+   it is checked on the line as written: a line pushed past it by `&` substitution is kept whole and fails
+   when it runs (SP2-0341, the statement not run), the next line staying in the statement as the scan reads
+   it; DEFINE took a 1,000-byte value, so 240 is not this version's limit. Proved on 23.26.4 only: an older
+   client (19c, 21c Instant Client) may measure the line after substitution, which was not run here.
+3. **PING and OERR were read as harmless.** PING reaches any host and port from this computer; restricted mode
+   refuses both (SP2-0738): client commands now, asked like HOST.
+4. **A Data Pump job was left running unsaid.** Escape, the backdrop or the close button closed the dialog while
+   its job ran on the server; now `may_close` refuses with a notification while it runs, and a dialog dropped
+   anyway (its window closed) stops the job. A run that failed otherwise (its session lost) asks the server
+   (`job_left`, at most 15 s) and says what is left: a job still executing with the statement that stops it,
+   one its session left before it started (UNDEFINED, which `ATTACH` answers ORA-31626) with the `DROP TABLE`
+   of its master table. The dialog and `kerno task run` both say it. Server test: SYSTEM ends Kerno's two
+   sessions once the export executes.
+5. **The DBeaver import opened folders of another computer.** `@dbeaver-tns-path@` was read (`tnsnames.ora`)
+   and stated (`ewallet.pem`, `cwallet.sso`) while the preview was drawn, before `local_path` judged it, and
+   `oracle.net.wallet_location` was kept as the wallet option unjudged; on Windows a `\\host\share` folder
+   logs in there. Both now pass `local_path` first, a refused one said as a note; sqlplus's TCPS wallet folder
+   too, before its `cwallet.sso` is looked for (that test runs on Windows only).
+6. **A custom URL's password was shown.** The import's note echoed DBeaver's URL whole, and a thin URL may hold
+   `user/password@` (which the parser refuses): only what follows the last `@` is said.
+
+**Held:** the password is in no argument, environment, process list or shown command, and ECHO ON does not
+echo CONNECT; `ORACLE_PATH`, `SQLPATH`, `TWO_TASK`, `LOCAL`, `ORACLE_SID` and `NLS_LANG` are stripped, and
+`login.sql` is not read from the working folder; SET abbreviations match sqlplus's; `@` and HOST inside a
+statement do not run; CREATE TYPE and `BEGIN;` open PL/SQL mode; FEEDBACK OFF hides no compilation warning;
+Data Pump's job, directory and file names take safe characters only; a read-only connection opens neither Data
+Pump dialog, the CLI refuses an export on one and needs `--write` for an import; Analyze is a write; SQLcl is
+never run.
+
+**Open (product choices, not taken):**
+- *The log file.* Every run writes `<file stem>.log` with `reusefile`: an import of `x.dmp` overwrites the log
+  of the export that made it. Options: (a) keep it (DBeaver's and `impdp`'s default); (b) `<stem>-import.log`
+  for imports; (c) a timestamp in every log's name. Recommended: (b), one line, both logs kept.
+- *The log read back.* The whole log is read with `TO_CLOB` every second, unbounded; a long import's log grows
+  to megabytes. Options: read from the last offset (`DBMS_LOB.SUBSTR` past what was read), or cap the
+  shown log at its last 1 MiB. Recommended: the offset.
+- *The end mark.* Read in the code, not tried on the server: a script that prints `KERNO-END-OF-SCRIPT`
+  itself (`PROMPT KERNO-END-OF-SCRIPT`) releases `EXIT SUCCESS COMMIT` before Kerno's own mark is seen, so
+  that run loses the gate's check that sqlplus reached the script's end at the command level. sqlplus reads
+  its input in order and `EXITCOMMIT` is off, so no harm was shown; the check is simply not made. Recommended:
+  a random mark per run (one line).
+- *Triggers on a remapped import.* The CLI's announce line does not say that triggers fire when
+  `skip_triggers` is off; the dialog's confirmation does.
+
+**For D-182's areas (named, not changed):** `tnsnames::read_file` has no bound on a special file
+(`/dev/zero`) given as the top file.
+
+Commits: 943b7c52 (1, 2, 3), 103ff2ef (2's substitution measure), efd82411 (4), 9e49b84f (5), 2606eac3 (6).

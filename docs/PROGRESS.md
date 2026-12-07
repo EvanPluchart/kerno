@@ -2876,3 +2876,15 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   attacks and the full suites were not run (D-180 lists them).
 - Checks: fmt, clippy `-D warnings` (workspace), `cargo deny`; the server-free unit tests (core 20, driver 9 + 2,
   app 35).
+
+## 2026-12-07 — Review of Oracle's client tools (D-185)
+
+- sqlplus: a site `glogin.sql` no longer undoes Kerno's settings (CMDSEP, DEFINE, AUTOCOMMIT, WHENEVER) before
+  or after the login; it had put the password's end into the run's log and let `PROMPT a;DISCONNECT` run
+  DISCONNECT. Lines sqlplus ignores (over 4998 bytes) are refused; PING and OERR are client commands.
+- Data Pump: the dialog does not close while its job runs; a failed run says whether its job is still on the
+  server and how to stop it or drop what it left (dialog and `kerno task run`).
+- DBeaver import: no folder named by the file is opened or stated before `local_path` takes it (TNS folder,
+  wallet location; sqlplus's TCPS wallet too); a custom URL is said without its password.
+- Open, in D-185: the import overwriting the export's log, the unbounded log read-back, the end mark, the CLI's
+  trigger warning.
