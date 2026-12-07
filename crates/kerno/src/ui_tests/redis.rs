@@ -4678,3 +4678,193 @@ fn production_s_second_yes_takes_a_second_gesture(cx: &mut TestAppContext) {
         assert_eq!(written_with(server, b"armed").len(), 1, "{name}");
     }
 }
+
+// What D-180 merged unproved, proved on both servers (D-181) -----------------------------
+
+/// Whether `server` was sent, past a yes given as to a read, a command
+/// whose arguments hold `needle`.
+fn confirmed_with(server: &str, needle: &[u8]) -> bool {
+    use crate::redis::record::{self, Sent};
+    record::all().iter().any(|sent| {
+        matches!(sent, Sent::Confirmed(to, args)
+            if to == server && args.iter().any(|arg| arg.windows(needle.len()).any(|w| w == needle)))
+    })
+}
+
+/// Clicks the confirmation's yes until it closes, as a person would; never
+/// more than `most` times, and never seeing a write armed.
+fn yes_unarmed(app: &Fixture, cx: &mut TestAppContext, most: usize, what: &str) -> usize {
+    let mut clicks = 0;
+    while app.has(cx, "sql-confirm") {
+        assert!(!app.has(cx, "sql-cooling"), "{what}: asked as a write");
+        assert!(clicks < most, "{what}: asked more than {most} times");
+        app.click(cx, "sql-confirm");
+        clicks += 1;
+    }
+    clicks
+}
+
+/// D-180's items 2, 3 and 6, through the app on both servers, read-write
+/// (D-181: written on 2026-12-01 and never run against a server). Item 2: a
+/// dangerous command that changes nothing (`CONFIG GET`, `ACL LIST`) asks as
+/// an administration command, never as a write: one ask (two on production,
+/// the environment's run ask and its own, never the armed second yes), the
+/// yes recorded as a read's; its reply reaches no history entry and not the
+/// tab's stored text. Item 3: `EVAL_RO` asks on read-write with the
+/// busy-loop reason, a no sends nothing, a yes runs it. Item 6: each command
+/// that makes the server write a file or load code asks with its sentence;
+/// all declined (the servers' configuration never changes), none sent. Seen
+/// failing under three mutations, one at a time: `changes_nothing`'s arm of
+/// the gate taken out (`CONFIG GET` asked as a write: armed on production);
+/// the `_RO` scripts' ask taken out on read-write (`EVAL_RO` ran unasked);
+/// `server_side_effect` answering `None` (no sentence painted).
+#[gpui_kit::test]
+fn reads_scripts_and_server_side_effects_ask_as_what_they_are(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for target in testing::redis_targets() {
+        let name = target.name;
+        let server = server_of(&target);
+        for production in [false, true] {
+            let config = ConnectionConfig {
+                environment: match production {
+                    true => kerno_core::environment::PRODUCTION.into(),
+                    false => kerno_core::environment::LOCAL.into(),
+                },
+                ..writable(redis_config(&target, "kerno"))
+            };
+            let app = connected_redis(cx, config, testing::DB_PASSWORD);
+            let tab = open_console(&app, cx, REDIS_SCRATCH_DB);
+            // Item 2: a read asked as a read. The policy's value is no part
+            // of the line: found in the history, it could only be the reply.
+            for line in ["CONFIG GET maxmemory-policy", "ACL LIST"] {
+                start_lines(&app, cx, &tab, &[line]);
+                assert!(app.has(cx, "sql-confirm"), "{name}: {line} asks");
+                // Asked as what it is, never as a write (whose ask ends
+                // "Redis has no undo: once sent, it is done.").
+                if production {
+                    app.click(cx, "sql-confirm");
+                }
+                assert!(
+                    paints(
+                        &app,
+                        cx,
+                        "changes nothing, but it is an administration command"
+                    ),
+                    "{name}: {line}"
+                );
+                assert!(!paints(&app, cx, "once sent, it is done"), "{name}: {line}");
+                assert_eq!(yes_unarmed(&app, cx, 1, line), 1, "{name}: {line}");
+                wait_run(&app, cx, &tab, line);
+                assert!(
+                    matches!(outcomes(cx, &tab).last().unwrap().1, Outcome::Reply(_)),
+                    "{name}: {line}: {:?}",
+                    outcomes(cx, &tab).last()
+                );
+            }
+            assert!(
+                confirmed_with(server, b"maxmemory-policy"),
+                "{name}: recorded as a read's yes"
+            );
+            assert!(
+                written_with(server, b"maxmemory-policy").is_empty(),
+                "{name}: never as a write"
+            );
+            let reply = match &outcomes(cx, &tab)[0].1 {
+                Outcome::Reply(reply) => crate::redis::console::as_text(reply),
+                other => panic!("{name}: {other:?}"),
+            };
+            assert!(reply.contains("noeviction"), "{name}: {reply}");
+            let (storage, id) = (app.storage.clone(), id_of(&app, cx));
+            app.wait_until(cx, "the history", |_, _| {
+                (storage.history(Some(&id), "", 50).unwrap().iter())
+                    .any(|entry| entry.sql == "ACL LIST")
+            });
+            for entry in storage.history(Some(&id), "", 50).unwrap() {
+                let text = format!("{} {}", entry.sql, entry.error.unwrap_or_default());
+                assert!(!text.contains("noeviction"), "{name}: {text}");
+                assert!(!text.contains("kerno_readonly on"), "{name}: {text}");
+            }
+            let kept = cx.update(|cx| tab.read(cx).stored_text(cx));
+            assert!(!kept.contains("noeviction"), "{name}: {kept}");
+
+            // Item 3: EVAL_RO asks on read-write; no, then yes.
+            // Its own word per pass: the recorder keeps every pass's sends.
+            let word = format!("kerno_test_ro_{production}");
+            let script = &format!("EVAL_RO \"return '{word}'\" 0");
+            start_lines(&app, cx, &tab, &[script]);
+            if production {
+                app.click(cx, "sql-confirm");
+            }
+            assert!(
+                paints(&app, cx, "runs a script: the server refuses its writes"),
+                "{name}: asked, with the busy-loop reason"
+            );
+            assert!(
+                !paints(&app, cx, "once sent, it is done"),
+                "{name}: no write"
+            );
+            app.click(cx, "sql-cancel");
+            wait_run(&app, cx, &tab, name);
+            assert_eq!(outcomes(cx, &tab).last().unwrap().1, Outcome::Declined);
+            assert!(!sent_with(server, word.as_bytes()), "{name}: declined");
+            start_lines(&app, cx, &tab, &[script]);
+            assert_eq!(
+                yes_unarmed(&app, cx, 2, script),
+                1 + usize::from(production),
+                "{name}"
+            );
+            wait_run(&app, cx, &tab, name);
+            assert_eq!(
+                outcomes(cx, &tab).last().unwrap().1,
+                Outcome::Reply(RespValue::Bulk(word.into_bytes())),
+                "{name}"
+            );
+
+            // Item 6: what makes the server write a file or load code.
+            for (line, sentence) in [
+                ("CONFIG SET dir /kerno_test_nowhere", "writes its files"),
+                ("SAVE", "write a file"),
+                ("BGSAVE", "write a file"),
+                ("BGREWRITEAOF", "write a file"),
+                ("DEBUG SLEEP 0", "DEBUG can make"),
+                ("MODULE LOAD /kerno_test_nowhere.so", "as code"),
+                ("REPLICAOF 127.0.0.1 1", "another server's data"),
+            ] {
+                start_lines(&app, cx, &tab, &[line]);
+                // Production's run ask first, then the write's own.
+                if production {
+                    app.click(cx, "sql-confirm");
+                }
+                assert!(app.has(cx, "sql-confirm"), "{name}: {line} asks");
+                assert!(paints(&app, cx, sentence), "{name}: {line}");
+                app.click(cx, "sql-cancel");
+                wait_run(&app, cx, &tab, line);
+                assert_eq!(
+                    outcomes(cx, &tab).last().unwrap().1,
+                    Outcome::Declined,
+                    "{name}: {line}"
+                );
+            }
+            let sent = |word: &[u8]| {
+                use crate::redis::record::{self, Sent};
+                record::all().iter().any(|sent| match sent {
+                    Sent::Command(to, args)
+                    | Sent::Confirmed(to, args)
+                    | Sent::Written(to, args) => to == server && args[0].eq_ignore_ascii_case(word),
+                    _ => false,
+                })
+            };
+            for word in [
+                &b"SAVE"[..],
+                b"BGSAVE",
+                b"BGREWRITEAOF",
+                b"DEBUG",
+                b"MODULE",
+                b"REPLICAOF",
+            ] {
+                assert!(!sent(word), "{name}: {}", String::from_utf8_lossy(word));
+            }
+            assert!(!sent_with(server, b"kerno_test_nowhere"), "{name}");
+        }
+    }
+}
