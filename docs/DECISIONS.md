@@ -9163,3 +9163,79 @@ takes a Redis command); a key name of 10 MiB in the tree (held, drawn whole: rar
 `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean; `cargo deny check`: bans,
 licences and sources ok, advisories fail on `serde_json` < 1.0.157 (RUSTSEC-2026-0649, -0650, published that
 day; the lockfile is unchanged since D-180: fixed on main by `cargo update -p serde_json`, 1.0.157, which the merge brings).
+
+## D-183 — The Preview tags of SQL Server, Oracle, and Redis and Valkey: removal written and held; docs and stated limits (M13 wave 5; 2026-12-08)
+
+M13's "From preview to complete" (the owner, 2026-12-01) removes an engine's **Preview** tag on a rule, not on a
+feeling. Wave 5 writes the removal, the docs (S6, O6, R6), the limits said in the app and the captures, in commits
+that merge apart. **The tags are not removed on main by this decision**: three conditions are left, and none holds
+for any of the three engines on 2026-12-08.
+
+1. **The reviews' verdicts.** D-182 (SQL Server's and Oracle's copies, compares and tools): SQL Server keeps its
+   tag until what D-182 could not try has run (the Go `sqlcmd`, which CI's Ubuntu runner has, and a Windows
+   server). D-185 (Oracle's tools) has not given its verdict. D-181: Redis and Valkey are fit once a person has
+   tried them by hand.
+2. **The whole check green on GitHub's three systems**, on the commit that is released.
+3. **A pass by hand in the real app** on each engine. None has been made (the previews had none either).
+
+An engine whose three conditions hold loses its tag; the others keep it. The owner decides (`TODO(owner pass)` in
+`docs/release-notes/v2026.12.1.md`).
+
+**The removal, in commits of their own.** `feat(connections): … lose the Preview tag` removes
+`engine_logo::is_preview` and the dialog's `preview_tag` (all three at once: no engine is left with the tag, so the
+code goes rather than an empty list); the three dialog tests no longer look for it; the new
+`ui_tests::connection_feedback::no_engine_is_offered_as_a_preview` sees every card of `Engine::ALL` drawn and none
+with D-158's `engine-preview-<engine>` element, seen failing with the tag drawn again on Oracle's card. Its limit: a
+plain "Preview" string drawn without that id and without `test_text` is not recorded by the kit's test support;
+only the capture would show it. `docs: … once the Preview tags are gone` goes with it: the guide's headings and
+the READMEs without "(preview)" (the old `#…-preview` anchors kept for the 2026.11.7 notes' links), the
+`m14-engines` captures and their FEATURES row. To hold the tags, leave out those two commits; to remove one
+engine's tag only, `is_preview` comes back with that engine's arms left out. Windows stays a preview (its README
+lines, the install tables, the release workflow): untouched.
+
+**Every stated limit said where a user looks.** Already in the app and kept as it was: Windows authentication and
+Kerberos (`SQL_LOGIN_ONLY` under the password menu, and its disabled item), the server's `PRINT` messages
+(`Dialect::unshown_messages`, said in the messages of a run that holds one), Redis Cluster and Sentinel (refused at
+connect in words, `error::explain`), a cancelled SQL Server restore that leaves a database "restoring" (the restore
+dialog), Redis on the command line and `kerno mcp` (refused in words), a copy with SQLite (refused in words,
+`transfer.rs`), `bcp` (Settings ▸ Local clients lists it as found). Added:
+
+- No vendor logo: the engine card's cylinder says why on hover and to a screen reader (`engine_logo::no_logo`, the
+  glyph's tooltip and description). Test `an_engine_without_its_logo_says_why_on_its_card`, seen failing with
+  `no_logo` answering `None` for Oracle.
+- BACPAC (D-176): SQL Server's backup dialog says it is not offered and why (`server_backup_dialog::NO_BACPAC`),
+  asserted in `sql_server_backs_up_and_restores_on_its_own_disk` (needs `kerno-mssql`), seen failing with the
+  sentence not drawn.
+- Wording that still said "preview" of an engine: a large JSON value's sentence in the Redis key tab, the Redis
+  driver's crate doc ("not offered to users yet"); the engine picker's no-match sentence now names Oracle; the
+  About window names every engine.
+- The engine picker: Redis's card (with its subtitle) was taller than SQL Server's and Oracle's beside it, seen in
+  the capture: the rows stretch their cards to one height.
+
+**Docs that hold whether the tag stays or goes.** GUIDE: SQL Server's "Not there yet" completed (Kerberos,
+`RAISERROR` below 11, `bcp`, the maintenance entries); the three intros list what each does and point at the end
+of their part for what it does not; Redis's says it edits and has the administration. Oracle's "Not there yet" and
+tools part are D-177's. READMEs (en, fr, es, ko): Redis no longer "keys browsed and read only"; "Version
+2026.11.7" kept. ROADMAP: the three under "Built for 2026.12.1" with the three conditions, what is left of each
+under item 4. ARCHITECTURE: eight crates, the key-value trait beside the driver trait, the Redis `Reader` that sends
+a write only with the user's `Yes`. THIRD_PARTY_NOTICES: the DBeaver classes the SQL Server and Oracle drivers were
+checked against (each file already named them; Oracle's tools of D-177 are not listed here). FEATURES: a row per
+driver (K88 S0–S3, K89 O0–O3, K90 R0–R1) and this decision's. The 2026.12.1 notes, a draft: the tag, D-185, the
+pass by hand and the CI as `TODO` lines.
+
+**Captures.** `docs/screenshots/final/m14-engines-light.png` and `-dark.png`: the engine picker without the tags,
+drawn headless with Metal by a temporary harness (`gpui::HeadlessAppContext`, `gpui_apple`'s text system and
+headless renderer, a dev-dependency never committed). The older `m13-mssql-picker`, `m13-oracle-picker` and
+`m13-redis-dialog` captures show the tag; they stay as the record of D-158, D-163 and D-164.
+
+**Not done here.** The three conditions above; `tools::NO_SQL_SERVER_TOOLS` and `NO_ORACLE_TOOLS`, whose words
+("does not run … yet") are stale but sit in D-177's files; the doc places listed in PROGRESS that wait for D-185.
+
+**Checks run** (2026-12-08, on this branch, base f608537): `cargo fmt --check` clean; `cargo clippy --workspace
+--all-targets -D warnings` clean; `cargo deny check` ok. The app's tests by filter: `connections::`,
+`ui_tests::connection_feedback`, `engine_logo`, `brand::`, `server_backup_dialog` 41/42; `ui_tests::mssql` (with
+`mssql_tools`) 26/26 on `kerno-mssql`; `redis` 90/90 on both Redis servers; `tests/cli.rs` 33/33, `tests/mcp.rs`
+19/19. The one failure, `each_secret_is_read_once_per_run`, is not this decision's: it counts 3 secrets and a
+connection has 4 since D-178 added `wallet-password` (main's test at f4b92656 still expects 3; not run there). Not run, at the
+coordinator's word: `ui_tests::oracle*` and the Oracle driver suite (another agent held the shared Data Pump
+names). The three new tests' mutations were each seen failing.
