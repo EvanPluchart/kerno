@@ -138,9 +138,13 @@ fn read_file(
         return Err(format!("{shown} includes itself (an IFILE loop)"));
     }
     visited.push(canonical);
-    let size = std::fs::metadata(file)
-        .map_err(|error| format!("{shown}: {error}"))?
-        .len();
+    // A device or a pipe has no size: its size check passed `/dev/zero`, which is
+    // read without end (D-182).
+    let metadata = std::fs::metadata(file).map_err(|error| format!("{shown}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let size = metadata.len();
     if size > MAX_FILE {
         return Err(format!(
             "{shown} is {} KiB: a tnsnames.ora larger than {} KiB is not read",
@@ -155,6 +159,16 @@ fn read_file(
         let place = format!("{shown} line {}", entry.line);
         if entry.names.len() == 1 && entry.names[0].eq_ignore_ascii_case("IFILE") {
             let included = entry.value.trim().trim_matches(['"', '\'']);
+            // A share is another computer, which Windows would log in to
+            // (D-182).
+            let separator = |c: Option<char>| matches!(c, Some('/' | '\\'));
+            let mut start = included.chars();
+            if separator(start.next()) && separator(start.next()) {
+                return Err(format!(
+                    "{place}: “{included}” is on a network share: Kerno reads Oracle Net's \
+                     files from this computer only"
+                ));
+            }
             let path = Path::new(included);
             let path = if path.is_absolute() {
                 path.to_path_buf()
@@ -444,6 +458,23 @@ mod tests {
         assert_eq!(read(&full).unwrap().len(), n);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(read(&dir.path().join("missing.ora")).is_err());
+
+        // D-182: a device has no size (its size check passed `/dev/zero`,
+        // which is read without end; `/dev/null` stands for it here), and a share is another
+        // computer.
+        #[cfg(unix)]
+        {
+            let device = write(dir.path(), "device.ora", "IFILE = /dev/null\n");
+            assert!(read(&device).unwrap_err().contains("not a file"));
+        }
+        let share = write(dir.path(), "share.ora", "IFILE = //files/share/t.ora\n");
+        assert!(read(&share).unwrap_err().contains("network share"));
+        let share = write(
+            dir.path(),
+            "share2.ora",
+            "IFILE = \"\\\\files\\share\\t.ora\"\n",
+        );
+        assert!(read(&share).unwrap_err().contains("network share"));
     }
 
     /// `TNS_ADMIN` first, then `ORACLE_HOME`'s `network/admin`, then
