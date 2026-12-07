@@ -639,8 +639,19 @@ pub(super) fn interval_for_postgres(text: &str, digits: usize) -> Option<String>
 /// Oracle rounds digits past the column's scale, and a `NUMBER` without one
 /// past 38 significant digits, without a word (both verified on 23ai).
 pub(super) fn number_change(text: &str, target: &OracleType) -> Option<String> {
+    // An exponent hides the digits (`1e-05` passed a scale of 2: D-182).
+    let plain;
+    let text = if text.contains(['e', 'E']) {
+        let Some(expanded) = super::without_exponent(text) else {
+            return Some("is not a number Kerno can check against the column".into());
+        };
+        plain = expanded;
+        &plain
+    } else {
+        text
+    };
     let text = text.trim().trim_start_matches(['-', '+']);
-    if text.contains(['e', 'E']) || !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -774,6 +785,11 @@ mod tests {
         assert_eq!(at(&format!("1{}", "0".repeat(125)), "NUMBER"), None);
         assert_eq!(at(&format!("0.{}1", "0".repeat(129)), "FLOAT(126)"), None);
         assert_eq!(at("3.4028235e38", "NUMBER"), None);
+        // An exponent no longer hides digits past the scale (D-182).
+        assert!(at("1e-05", "NUMBER(10,2)").is_some());
+        assert!(at("1.5E0", "NUMBER(10)").is_some());
+        assert_eq!(at("1.25e1", "NUMBER(10,1)"), None);
+        assert!(at("1e99999", "NUMBER").is_some());
     }
 
     /// Each row of the mapping, from Oracle.

@@ -368,7 +368,15 @@ fn command_of(line: &str) -> Option<(Command, String)> {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
     let after = rest[name.len()..].chars().next();
-    let ends = after.is_none_or(|c| c.is_whitespace() || c == '(');
+    // sqlcmd 18.7 reads a colon command glued to what follows: `:r/x.sql`,
+    // `:r"x.sql"`, `:r$(F)`, `:out/x`, `:Error"x"` all ran (D-182). Only a
+    // letter or a digit makes another word of it (`:rx`, `:r1` reach the
+    // server); anything else after a colon command is read as one.
+    let ends = if colon {
+        after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    } else {
+        after.is_none_or(|c| c.is_whitespace() || c == '(')
+    };
     if name.is_empty() || !ends {
         return None;
     }
@@ -605,18 +613,24 @@ fn check_server_path(path: &str) -> Result<()> {
     let path = path.trim();
     // A share (`\\host\share`, `//host/share`) is another computer: the
     // service account would write the database there and send that host its
-    // login.
-    if path.starts_with("\\\\") || path.starts_with("//") || path.starts_with("\\/") {
+    // login. Windows reads `/` as `\`: any two separators at the start are
+    // a share (`/\host\share` was let through: D-182).
+    let separator = |at: usize| matches!(path.as_bytes().get(at), Some(b'/' | b'\\'));
+    if separator(0) && separator(1) {
         return Err(Error::Unsupported(format!(
             "“{path}” is a network share: the server would write or read the backup on \
              another computer, with its own account. Give a path on the server's own disk"
         )));
     }
-    let absolute = path.starts_with('/')
-        || path
-            .as_bytes()
-            .get(1..3)
-            .is_some_and(|rest| rest == b":\\" || rest == b":/");
+    // An allow-list, `local_path`'s rule for Windows' paths (D-182): a
+    // drive's absolute path (no device such as `NUL`, no second `:`), or a
+    // path rooted at `/` (Linux; on Windows the service's drive), judged as
+    // that drive's; nothing of Windows' namespaces (`\??\`, `/??/`, `\\?\UNC`).
+    let absolute = if path.starts_with('/') {
+        !path.contains(['?', '*']) && crate::local_path::is_local_file(&format!("C:{path}"))
+    } else {
+        !path.starts_with('~') && crate::local_path::is_local_file(path)
+    };
     if path.is_empty() {
         return Err(Error::Config(
             "give the file's path on the server, as the server names it".into(),
@@ -1552,6 +1566,16 @@ mod tests {
             (":perftrace stdout\n", ":perftrace"),
             (":listvar\n", ":listvar"),
             (":serverlist\n", ":serverlist"),
+            // Glued to their argument: each ran in sqlcmd 18.7 (D-182).
+            (":r/tmp/x.sql\n", ":r"),
+            (":R\"/tmp/x.sql\"\n", ":R"),
+            (":setvar F /x.sql\n:r$(F)\n", ":r"),
+            (":r-x\n", ":r"),
+            (":out/tmp/x\n", ":out"),
+            (":OUT\"/tmp/x\"\n", ":OUT"),
+            (":out'/tmp/x'\n", ":out"),
+            (":Error\"/tmp/e\"\n", ":Error"),
+            (":perftrace/tmp/p\n", ":perftrace"),
         ] {
             let found = scanned(text, true).command.unwrap();
             assert_eq!(found.command, command, "{text}");
@@ -1572,6 +1596,7 @@ mod tests {
         for (text, line) in [
             ("SELECT 1\n:on error ignore\n", 2),
             (":CONNECT other -U sa\n", 1),
+            (":connect\"other\"\n", 1),
         ] {
             let found = scanned(text, false);
             assert_eq!(found.never.unwrap().line, line, "{text}");
@@ -1658,6 +1683,21 @@ mod tests {
             "/x\n.bak",
             "\\\\files\\share\\shop.bak",
             "//files/share/shop.bak",
+            // Windows reads either separator: these are shares too (D-182).
+            "/\\files\\share\\shop.bak",
+            "\\/files/share/shop.bak",
+            " \\\\?\\UNC\\files\\share\\shop.bak",
+            "\\\\[::1]\\share\\shop.bak",
+            "\\\\.\\pipe\\x",
+            // Not a file of the server's own disk, by local_path's
+            // allow-list (D-182): a device, a stream, Windows' namespaces.
+            "C:\\Backup\\NUL",
+            "D:\\Backup\\com1.bak",
+            "D:\\Backup\\shop.bak:hidden",
+            "C:shop.bak",
+            "\\??\\UNC\\files\\share\\shop.bak",
+            "/??/UNC/files/share/shop.bak",
+            "~/shop.bak",
         ] {
             backup.path = path.into();
             assert!(server_backup_sql(&backup).is_err(), "{path:?}");

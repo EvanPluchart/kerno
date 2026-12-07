@@ -266,7 +266,10 @@ with characters outside the BMP) is refused by SQL Server itself, which stops th
 
 **Comparing SQL Server databases.** Names compare without case, as the default collation holds them (a
 case-sensitive database is not read as such yet). The schema compare's script ends each statement with `GO`, as
-a view, a routine or a trigger must start its batch. The data compare reads keys of text in the byte order of
+a view, a routine or a trigger must start its batch; a module whose own text holds a `GO` line in its code (or,
+on Oracle, a lone `/` line; Oracle keeps a module that does not compile) is said in the script, not written, as
+the script would end it there and run the rest on its own. A column whose type changes gets a line saying the
+server converts its values. The data compare reads keys of text in the byte order of
 their UTF-8 text (style 121 for dates and times), money exactly and times to their 7th digit; a `rowversion` and
 a `sql_variant` column are left out and said (each database numbers its own row versions; a `sql_variant` keeps
 the type of each value). Its script writes an identity key under `IDENTITY_INSERT`. On a connection that asks
@@ -290,7 +293,8 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   taken too, and other code pages (UTF-16, UTF-7, the Asian double-byte pages) are refused, because in them a
   command could be spelt with bytes Kerno's check does not see; the Go `sqlcmd` reads UTF-8 only. Before the run
   Kerno reads the file: a line that reads or writes a file of this computer, starts a program or lists servers or
-  variables (`:r`, `:out`, `:error`, `:perftrace`, `:serverlist`, `:listvar`, `!!`, `ED`) needs "Run it anyway",
+  variables (`:r`, `:out`, `:error`, `:perftrace`, `:serverlist`, `:listvar`, `!!`, `ED`; also glued to what
+  follows, `:r"file"`, `:out/file`, as `sqlcmd` reads them) needs "Run it anyway",
   as psql's and mysql's client commands do; `:exit` or `quit` before the end of the file, `:on error ignore`
   (the run would go on past a failure and look done) and `:connect` (another server, with this login) are
   refused whatever is ticked; so are a file with a NUL byte (UTF-16 without its mark) and, for the Go `sqlcmd`,
@@ -304,8 +308,9 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
 - **The server's own backup and restore.** SQL Server has no dump tool: its backup is the server's own
   (`BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`), and **the file is written and read on the
   server's disk, by the account the SQL Server service runs as**, not on this computer: the dialog says so first,
-  and takes a path as the server names it (it starts in the server's default backup folder); a network share
-  (`\\host\share`, `//host/share`) is refused, as it is another computer. Backup options:
+  and takes a path as the server names it (it starts in the server's default backup folder): a drive's full path
+  or one starting with `/`; a network share in any spelling (`\\host\share`, `//host/share`, `\\?\UNC\…`), a
+  device (`NUL`) or a drive-relative `C:file` is refused, as another computer or not a file. Backup options:
   **Copy only** (on: the server's own backup plan is left as it was), compression, checksum, and **Replace the
   backups the file already holds** (off: the new one is added after them). A backup copy only and added runs as
   any backup does; without copy only, or replacing the file's backups, it is a write: asked twice on production,

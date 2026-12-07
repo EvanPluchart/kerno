@@ -709,6 +709,20 @@ fn table_ddl(dialect: &dyn Dialect, table: &TableRef, structure: &TableStructure
 }
 
 /// The reason an error gives, for a comment of the script.
+/// D-182: why a definition is not written when a batch line of the target's
+/// rules (`GO`, Oracle's `/`) falls inside its code: the script's reader
+/// would end it there and run what follows as statements of their own.
+fn batch_line_inside(ddl: &str, dialect: &dyn Dialect) -> Option<Error> {
+    let rules = dialect.lex_rules();
+    crate::sql::split::breaks_inside(ddl, rules).then(|| {
+        Error::Unsupported(format!(
+            "a {} line inside its text would end it there in the script, and what follows \
+             would run as statements of their own. Copy it by hand.",
+            if rules.go_batches { "GO" } else { "/" }
+        ))
+    })
+}
+
 fn reason(error: &Error) -> String {
     match error {
         Error::Unsupported(text) => text.clone(),
@@ -1056,6 +1070,29 @@ fn table_diff(
     }
 
     let line = |phase, kind, text: String| Line { phase, kind, text };
+    // A changed type converts every value the column holds, and a narrower
+    // one loses digits without a word: SQL Server rounded a decimal's scale,
+    // a time's fraction and a float made real (seen on `kerno-mssql`, D-182).
+    for change in &rest {
+        if let TableChange::AlterColumn { name, from, to } = change
+            && !table_draft::ColumnDraft::from(from)
+                .data_type
+                .trim()
+                .eq_ignore_ascii_case(to.data_type.trim())
+            && !refused.iter().any(|(refused, _)| refused == change)
+        {
+            lines.push(line(
+                Phase::AlterTables,
+                LineKind::Note,
+                format!(
+                    "Column {name} changes type ({} → {}): the server converts the values it \
+                     holds, and a narrower type can round or cut them without a word. Check \
+                     them before running this.",
+                    from.data_type, to.data_type
+                ),
+            ));
+        }
+    }
     lines.extend(
         statements
             .into_iter()
@@ -1354,7 +1391,19 @@ pub fn compare(
             }
             (None, Definition::Ddl(ddl)) => {
                 differences.push(format!("the {} is missing in the target", kind.label()));
-                lines.push(line(create, LineKind::Run, ddl.clone()));
+                lines.push(match batch_line_inside(ddl, target_dialect) {
+                    Some(error) => line(
+                        create,
+                        LineKind::Note,
+                        format!(
+                            "Not written ({} {}): {}",
+                            kind.label(),
+                            shown_name(&shaped.object),
+                            reason(&error)
+                        ),
+                    ),
+                    None => line(create, LineKind::Run, ddl.clone()),
+                });
             }
             (Some(theirs), Definition::Table(structure)) => {
                 if let (ObjectRef::Relation(table, _), Definition::Table(existing)) =
@@ -1378,12 +1427,15 @@ pub fn compare(
                 };
                 if comparable(family, kind, existing) != comparable(family, kind, ddl) {
                     differences.push("the definitions differ".into());
-                    let replaced = match kind {
+                    let replaced = match (batch_line_inside(ddl, target_dialect), kind) {
+                        (Some(error), _) => Err(error),
                         // T-SQL: a trigger starts its batch.
-                        Kind::Trigger => target_dialect.drop_sql(&theirs.object).map(|drop| {
-                            format!("{}{}\n\n{}", terminated(&drop), batch_end, ddl.trim())
-                        }),
-                        Kind::Sequence | Kind::Type => Err(Error::Unsupported(format!(
+                        (None, Kind::Trigger) => {
+                            target_dialect.drop_sql(&theirs.object).map(|drop| {
+                                format!("{}{}\n\n{}", terminated(&drop), batch_end, ddl.trim())
+                            })
+                        }
+                        (None, Kind::Sequence | Kind::Type) => Err(Error::Unsupported(format!(
                             "Kerno does not change a {} in place. Change it by hand; the \
                              source's definition follows.\n{}",
                             kind.label(),
@@ -1545,9 +1597,12 @@ mod tests {
     struct Pg;
     /// MySQL-like: columns move (`MODIFY … AFTER`), names fold.
     struct My;
+    /// SQL Server-like and Oracle-like: their batch lines (`GO`, `/`).
+    struct Ms;
+    struct Ora;
 
     macro_rules! dialect {
-        ($name:ident, $engine:expr, $quote:literal, $schemas:literal) => {
+        ($name:ident, $engine:expr, $quote:literal, $schemas:literal, $rules:expr) => {
             impl Dialect for $name {
                 fn engine(&self) -> Engine {
                     $engine
@@ -1556,7 +1611,7 @@ mod tests {
                     $schemas
                 }
                 fn lex_rules(&self) -> LexRules {
-                    LexRules::POSTGRES
+                    $rules
                 }
                 fn quote_ident(&self, ident: &str) -> String {
                     format!("{}{ident}{}", $quote, $quote)
@@ -1611,8 +1666,10 @@ mod tests {
             }
         };
     }
-    dialect!(Pg, Engine::Postgres, "\"", true);
-    dialect!(My, Engine::MySql, "`", false);
+    dialect!(Pg, Engine::Postgres, "\"", true, LexRules::POSTGRES);
+    dialect!(My, Engine::MySql, "`", false, LexRules::POSTGRES);
+    dialect!(Ms, Engine::SqlServer, "\"", true, LexRules::MSSQL);
+    dialect!(Ora, Engine::Oracle, "\"", true, LexRules::ORACLE);
 
     fn column(name: &str, data_type: &str, nullable: bool) -> ColumnInfo {
         ColumnInfo {
@@ -1840,6 +1897,13 @@ mod tests {
                 "ALTER TABLE \"b\".\"orders\" ALTER COLUMN \"price\" TYPE numeric(12,2);"
             )
         );
+        // D-182: a changed type is said before its statement (a narrower
+        // one rounds or cuts in silence); the other changes say nothing.
+        let said = "-- Column price changes type (numeric(10,2) → numeric(12,2)): the server \
+                    converts the values";
+        let at = script.find(said).unwrap_or_else(|| panic!("{script}"));
+        assert!(at < script.find("TYPE numeric(12,2)").unwrap(), "{script}");
+        assert_eq!(script.matches("changes type").count(), 1, "{script}");
     }
 
     #[test]
@@ -2153,6 +2217,41 @@ mod tests {
             !script.lines().any(|line| line.starts_with("CREATE")),
             "{script}"
         );
+    }
+
+    /// D-182: a definition whose text holds a batch line inside its code is
+    /// said, not written: the query tab would run what follows on its own (a
+    /// source's `SELECT 1\nGO\nDROP TABLE victim`, one batch on its server,
+    /// reached the target as two). Mutation: `batch_line_inside` answering
+    /// `None`.
+    #[test]
+    fn a_batch_line_inside_a_definition_is_not_written() {
+        let go = "CREATE VIEW \"a\".\"v\" AS SELECT 1\nGO\nDROP TABLE victim";
+        let slash = "CREATE VIEW \"a\".\"v\" AS SELECT 10\n/\nDELETE x FROM dual;";
+        // Oracle keeps a view or a routine that does not compile, its text
+        // as written (seen on 23ai).
+        let grant = "CREATE VIEW \"a\".\"v\" AS SELECT 1 x FROM dual\n/\nGRANT DBA TO victim;";
+        let user = grant.replace("GRANT DBA TO victim", "CREATE USER victim IDENTIFIED BY x");
+        for (dialect, text, said) in [
+            (&Ms as &dyn Dialect, go, "a GO line inside its text"),
+            (&Ora, slash, "a / line inside its text"),
+            (&Ora, grant, "a / line inside its text"),
+            (&Ora, &user, "a / line inside its text"),
+        ] {
+            let theirs = view("b", "v", "CREATE VIEW \"b\".\"v\" AS SELECT 2;");
+            // Missing in the target, then different there.
+            for target in [vec![], vec![theirs]] {
+                let source = side("a", vec![view("a", "v", text)]);
+                let items = compare(&source, &side("b", target), dialect, dialect);
+                let script = all(&items, false);
+                assert!(
+                    !script.contains("victim") && !script.contains("DELETE"),
+                    "{script}"
+                );
+                assert!(script.contains(said), "{script}");
+                assert_ne!(item(&items, "v").state, State::Same);
+            }
+        }
     }
 
     #[test]

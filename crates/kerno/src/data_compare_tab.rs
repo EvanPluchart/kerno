@@ -1372,10 +1372,21 @@ impl DataCompareTab {
             State::Ready => {}
         }
         if !self.differs() {
+            // Only what was compared is said the same: a column left out (a
+            // row version, a sql_variant, one not ticked) may differ (D-182).
+            let request = &self.spec.request;
+            let mut compared = request.key.clone();
+            compared.extend(
+                (request.columns.iter())
+                    .filter(|column| !request.key.contains(column))
+                    .cloned(),
+            );
             return Self::notice(
                 "data-compare-identical",
                 format!(
-                    "The two tables hold the same rows: {} rows compared.",
+                    "The two tables hold the same rows in the columns compared ({}): {} rows \
+                     compared.",
+                    compared.join(", "),
                     number(self.counts.same as f64)
                 ),
                 cx,

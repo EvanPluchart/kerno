@@ -663,8 +663,14 @@ fn tables_with_the_same_rows_say_so(cx: &mut TestAppContext) {
     let app = connected(cx, Engine::Postgres);
     let spec = app.data_spec(cx, c, d);
     let tab = app.data_compare_tab(cx, spec);
+    // D-182: what was compared is named; a column left out is not said the
+    // same. Mutation: the old words ("hold the same rows: 2 rows").
+    let said = "The two tables hold the same rows in the columns compared (id, name, price, \
+                total): 2 rows compared.";
     assert!(
-        drawn(&app, cx).contains(&"The two tables hold the same rows: 2 rows compared.".into())
+        drawn(&app, cx).contains(&said.into()),
+        "{:?}",
+        drawn(&app, cx)
     );
     let titles = app.titles(cx).len();
     app.click(cx, "data-compare-open-script");

@@ -138,23 +138,18 @@ fn read_file(
         return Err(format!("{shown} includes itself (an IFILE loop)"));
     }
     visited.push(canonical);
-    let size = std::fs::metadata(file)
-        .map_err(|error| format!("{shown}: {error}"))?
-        .len();
-    if size > MAX_FILE {
-        return Err(format!(
-            "{shown} is {} KiB: a tnsnames.ora larger than {} KiB is not read",
-            size / 1024,
-            MAX_FILE / 1024
-        ));
-    }
-    let bytes = std::fs::read(file).map_err(|error| format!("{shown}: {error}"))?;
+    let bytes = read_bounded(file).map_err(|error| format!("{shown}{error}"))?;
     let text = String::from_utf8_lossy(&bytes);
     let dir = file.parent().unwrap_or(Path::new("."));
     for entry in entries(&text).map_err(|error| format!("{shown}: {error}"))? {
         let place = format!("{shown} line {}", entry.line);
         if entry.names.len() == 1 && entry.names[0].eq_ignore_ascii_case("IFILE") {
             let included = entry.value.trim().trim_matches(['"', '\'']);
+            if cfg!(windows)
+                && let Some(why) = include_refusal(included, &dir.to_string_lossy())
+            {
+                return Err(format!("{place}: {why}"));
+            }
             let path = Path::new(included);
             let path = if path.is_absolute() {
                 path.to_path_buf()
@@ -178,6 +173,62 @@ fn read_file(
     }
     visited.pop();
     Ok(())
+}
+
+/// The file at `path`, opened once: refused unless that handle is a file (a
+/// device or a pipe has no size: `/dev/zero` passed a size check made on the
+/// path and is read without end), and never more than [`MAX_FILE`] bytes
+/// read, whatever its size said (D-182). The error follows the file's name.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    // Asked of the path first: opening a pipe would wait for a writer.
+    // ponytail: a pipe put in the file's place between this and the open
+    // still blocks the open; `O_NONBLOCK` would need a new dependency.
+    let named = std::fs::metadata(path).map_err(|error| format!(": {error}"))?;
+    let file = std::fs::File::open(path).map_err(|error| format!(": {error}"))?;
+    let opened = file.metadata().map_err(|error| format!(": {error}"))?;
+    if !named.is_file() || !opened.is_file() {
+        return Err(" is not a file".into());
+    }
+    read_limited(file)
+}
+
+/// At most [`MAX_FILE`] bytes of `reader`, or why not.
+fn read_limited(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader.take(MAX_FILE + 1), &mut bytes)
+        .map_err(|error| format!(": {error}"))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(format!(
+            " is larger than {} KiB: a tnsnames.ora that large is not read",
+            MAX_FILE / 1024
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Why the file `IFILE = written` names, in a file of the folder `dir`, is
+/// not read, the way Windows reads paths (D-182): one that names another
+/// computer or a device (`\\host\share`, `\\?\UNC\…`, `\\.\pipe\…`, `\??\…`,
+/// a drive-relative `C:x`, `NUL`) is opened over the network or as the
+/// device. The rule is [`crate::local_path::is_local_file`]'s allow-list: on
+/// the path as written when it is not relative, else on where it leads from
+/// a folder of this computer (an include beside a file the user's own setup
+/// put on a share stays on that share). Pure: tested on every system.
+fn include_refusal(written: &str, dir: &str) -> Option<String> {
+    use crate::local_path::{LOCAL_FILE, is_local_file};
+    let relative = !written.starts_with(['/', '\\']) && written.as_bytes().get(1) != Some(&b':');
+    let joined = format!("{}\\{written}", dir.trim_end_matches(['/', '\\']));
+    let local = if relative {
+        !is_local_file(dir) || is_local_file(&joined)
+    } else {
+        is_local_file(written)
+    };
+    (!local).then(|| {
+        format!(
+            "IFILE “{written}” is not a file of this computer, and Kerno opens no file of \
+             another computer (Windows would log in there with your account): use {LOCAL_FILE}"
+        )
+    })
 }
 
 /// One `names = value` of the file.
@@ -444,6 +495,56 @@ mod tests {
         assert_eq!(read(&full).unwrap().len(), n);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(read(&dir.path().join("missing.ora")).is_err());
+
+        // D-182: a device has no size (a size check made on the path passed
+        // `/dev/zero`, which is read without end), and what is read is
+        // bounded whatever the size said.
+        #[cfg(unix)]
+        for device in ["/dev/null", "/dev/zero"] {
+            let ora = write(dir.path(), "device.ora", &format!("IFILE = {device}\n"));
+            assert!(
+                read(&ora).unwrap_err().contains("is not a file"),
+                "{device}"
+            );
+        }
+        let longer = std::io::Read::take(std::io::repeat(b'#'), MAX_FILE + 10);
+        assert!(read_limited(longer).unwrap_err().contains("not read"));
+        assert_eq!(read_limited(&b"# ok"[..]).unwrap(), b"# ok");
+    }
+
+    /// D-182: an `IFILE` is judged the way Windows reads paths, by
+    /// `local_path`'s allow-list (Windows only, where a share is logged in
+    /// to; the rule runs on every system).
+    #[test]
+    fn an_include_on_another_computer_is_refused_the_windows_way() {
+        let admin = r"C:\oracle\network\admin";
+        for local in [
+            "b.ora",
+            r"..\common\b.ora",
+            r"D:\oracle\tnsnames.ora",
+            "c:/oracle/b.ora",
+        ] {
+            assert_eq!(include_refusal(local, admin), None, "{local}");
+        }
+        for other in [
+            r"\\files\share\t.ora",
+            "//files/share/t.ora",
+            r"/\files\share\t.ora",
+            r"\\?\UNC\files\share\t.ora",
+            r"\\.\pipe\x",
+            r"\??\UNC\files\share\t.ora",
+            r"\oracle\t.ora",
+            "C:t.ora",
+            "NUL",
+            r"sub\com1.ora",
+            "t.ora:stream",
+        ] {
+            let why = include_refusal(other, admin).unwrap_or_else(|| panic!("{other}"));
+            assert!(why.contains("not a file of this computer"), "{why}");
+        }
+        // Beside a file the user's own setup keeps on a share: that share.
+        assert_eq!(include_refusal("b.ora", r"\\files\oracle\admin"), None);
+        assert!(include_refusal(r"\\other\x\t.ora", r"\\files\oracle\admin").is_some());
     }
 
     /// `TNS_ADMIN` first, then `ORACLE_HOME`'s `network/admin`, then

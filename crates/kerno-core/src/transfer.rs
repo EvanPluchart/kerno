@@ -2151,6 +2151,48 @@ fn cut_fraction(text: &str, digits: usize) -> String {
     format!("{}{}", &text[..keep], &text[dot + 1 + run..])
 }
 
+/// `text`, a number in exponent form, written out without it, the point
+/// moved in the text so no digit changes (`-1.5e-3` is `-0.0015`, `2E2` is
+/// `200`); `None` when it is not such a number, or its exponent is past 400
+/// (no float has one).
+fn without_exponent(text: &str) -> Option<String> {
+    let (mantissa, exponent) = text.trim().split_once(['e', 'E'])?;
+    let exponent: i64 = exponent.parse().ok().filter(|e: &i64| e.abs() <= 400)?;
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Where the point falls in `digits`.
+    let point = whole.len() as i64 + exponent;
+    let (whole, fraction) = if point <= 0 {
+        (
+            "0".to_string(),
+            format!("{}{digits}", "0".repeat(point.unsigned_abs() as usize)),
+        )
+    } else if point as usize >= digits.len() {
+        let zeros = "0".repeat(point as usize - digits.len());
+        (format!("{digits}{zeros}"), String::new())
+    } else {
+        let (whole, fraction) = digits.split_at(point as usize);
+        (whole.to_string(), fraction.to_string())
+    };
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        whole => whole,
+    };
+    let fraction = fraction.trim_end_matches('0');
+    Some(if fraction.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    })
+}
+
 /// What a copy into the existing column `target` does to the values of
 /// `source`, when SQL Server is on a side: a fraction of a second cut, or
 /// SQL Server's `datetime` and `smalldatetime` rounding.
@@ -2225,6 +2267,9 @@ fn fitted(
 ) -> Result<String, String> {
     let refuse = |why: String| Err(format!("column `{}`: {why}", target.name));
     let oracle = from == Engine::Oracle || to == Engine::Oracle;
+    // The checks of D-182 hold where `fitted` runs: SQL Server or Oracle on
+    // a side.
+    let sides = oracle || from == Engine::SqlServer || to == Engine::SqlServer;
     let temporal = |kind: TypeKind| {
         matches!(
             kind,
@@ -2262,6 +2307,21 @@ fn fitted(
             to.label()
         ));
     }
+    // A float's text into an exact column: its exponent written out, so the
+    // checks below see every digit (`1e-05` passed a scale of 2, and SQL
+    // Server stored 0.00: D-182) and the target reads it as an exact number.
+    let text = if target.kind.is_numeric()
+        && target.kind != TypeKind::Float
+        && !special
+        && text.contains(['e', 'E'])
+    {
+        match without_exponent(&text) {
+            Some(plain) => plain,
+            None => return refuse(format!("the value {text} is not a number Kerno can check")),
+        }
+    } else {
+        text
+    };
     if from == Engine::Oracle && to == Engine::Postgres && target.kind == TypeKind::Interval {
         return match oracle::interval_for_postgres(&text, fraction_digits(to, &target.data_type)) {
             Some(duration) => Ok(duration),
@@ -2274,7 +2334,9 @@ fn fitted(
         }
         return Ok(text);
     }
-    if oracle && target.kind == TypeKind::Integer {
+    // Every target drops a fraction going into a whole number: SQL Server
+    // cuts 1.5 to 1, PostgreSQL rounds it to 2, without a word (D-182).
+    if sides && target.kind == TypeKind::Integer {
         let fraction = text.trim().split_once('.').map_or("", |(_, f)| f);
         if fraction.chars().any(|digit| digit != '0') {
             return refuse(format!(
@@ -2341,11 +2403,15 @@ fn fitted(
                 }
             ))
         }
-        // PostgreSQL and MySQL round digits past a scale too: from Oracle,
-        // whose NUMBER may hold more, they are refused.
-        TypeKind::Decimal if to == Engine::SqlServer || from == Engine::Oracle => {
+        // PostgreSQL and MySQL round digits past a scale too: refused from
+        // Oracle, whose NUMBER may hold more, and from SQL Server into an
+        // existing column of a smaller scale (D-182).
+        TypeKind::Decimal if sides => {
             let (name, args, _) = split_type(&target.data_type);
             let scale = match (name.as_str(), args.as_slice()) {
+                // ponytail: PostgreSQL's money keeps its locale's digits,
+                // taken as 2 (lc_monetary of most locales).
+                ("money", _) if to == Engine::Postgres => 2,
                 ("money" | "smallmoney", _) => 4,
                 (_, [_, scale]) => *scale as usize,
                 (_, [_]) => 0,
@@ -3504,6 +3570,49 @@ mod tests {
             ),
             Ok("😀".into())
         );
+    }
+
+    /// D-182: a number appended into an existing exact column of SQL
+    /// Server, or out of it, is never cut or rounded by the target: SQL
+    /// Server stored 1.5 as 1 and 1e-05 as 0.00 (seen on `kerno-mssql`).
+    #[test]
+    fn a_number_the_target_would_cut_is_refused_both_ways() {
+        use Engine::{MySql, Postgres, SqlServer};
+        let float = column("f", "double precision", TypeKind::Float);
+        let fit = |from: Engine, to: Engine, data_type: &str, kind: TypeKind, text: &str| {
+            fitted(text.into(), &float, &column("c", data_type, kind), from, to)
+        };
+        let int = TypeKind::Integer;
+        assert!(fit(Postgres, SqlServer, "int", int, "1.5").is_err());
+        assert!(fit(SqlServer, Postgres, "integer", int, "-2.7").is_err());
+        assert_eq!(
+            fit(Postgres, SqlServer, "int", int, "2.000"),
+            Ok("2.000".into())
+        );
+        assert_eq!(
+            fit(Postgres, SqlServer, "int", int, "1e+20"),
+            Ok("100000000000000000000".into())
+        );
+        let dec = TypeKind::Decimal;
+        assert!(fit(Postgres, SqlServer, "decimal(10, 2)", dec, "1e-05").is_err());
+        assert!(fit(Postgres, SqlServer, "int", int, "1.5E0").is_err());
+        assert!(fit(SqlServer, Postgres, "numeric(10,2)", dec, "1.234").is_err());
+        assert!(fit(SqlServer, MySql, "decimal(10,2)", dec, "1.234").is_err());
+        assert_eq!(
+            fit(SqlServer, Postgres, "numeric", dec, "1.234"),
+            Ok("1.234".into())
+        );
+        assert!(fit(SqlServer, Postgres, "money", dec, "1.234").is_err());
+        // Written out, so SQL Server reads an exact number, not a float.
+        assert_eq!(
+            fit(Postgres, SqlServer, "decimal(10, 6)", dec, "-1.5e-3"),
+            Ok("-0.0015".into())
+        );
+        assert!(fit(Postgres, SqlServer, "decimal(10, 2)", dec, "1e99999").is_err());
+        assert_eq!(without_exponent("2E2"), Some("200".into()));
+        assert_eq!(without_exponent("+0.5e1"), Some("5".into()));
+        assert_eq!(without_exponent("12.5"), None);
+        assert_eq!(without_exponent("e5"), None);
     }
 
     /// Into a table that was there, what changes is read from its columns.

@@ -2894,3 +2894,20 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Checks: the app's Redis tests 90/90, core 934, the driver's 9 + 17 + 3 + 1; fmt and clippy `-D warnings`
   (workspace) clean; `cargo deny`: advisories fail on `serde_json` < 1.0.157 (published that day, lockfile
   unchanged), the rest ok.
+
+## 2026-12-07 — Review of K88 S5 and K89 O5: SQL Server's and Oracle's copies, compares and tools (D-182)
+
+- Broke and fixed, each with a test seen failing under its mutation: the schema-compare script ran a statement
+  the source chose on the target (a module holding a `GO` line or, on Oracle, a lone `/` line in its code; a
+  first fix's word list was found by the coordinator and proved through the app); a copy appended into an existing exact
+  column cut or rounded numbers in silence (SQL Server stored 1.5 as 1 and `1e-05` as 0.00; an exponent hid
+  digits from Oracle's scale check); sqlcmd ran `:r"file"`, `:out/file`, `:r$(F)` and the other colon commands
+  glued to their argument, which the scan let through without "Run it anyway"; a server backup path in another
+  spelling of a share or a device (`/\host\share`, `C:\Backup\NUL`, `\??\UNC\…`); `tnsnames.ora` and the DBeaver
+  import read a device without bound, and an `IFILE` could name a share; the schema-compare script changed a
+  column's type without saying the server may round its values; the data compare said "the same rows" without
+  naming the columns it compared.
+- Held: refusals before anything is written, `IDENTITY_INSERT` turned off, read-only and production gates of the
+  copy and the server's backup and restore, the password only in `SQLCMDPASSWORD`.
+- Open for the owner (D-182): the copy-only server backup without `--write`, `REPLACE` on a new database, the
+  source's read lock while a batch is written.
