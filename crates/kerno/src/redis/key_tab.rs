@@ -43,6 +43,10 @@ pub const STRING_PAGE: u64 = 64 * 1024;
 /// The largest module document (a JSON key) read whole, by `MEMORY USAGE`.
 const DOCUMENT_LIMIT: i64 = 1024 * 1024;
 
+/// The most fields of a module's summary read (`BF.INFO` answers five): a
+/// reply with more is refused in words, never held (D-184).
+const INFO_FIELDS: usize = 64;
+
 /// What the tab says once the key is gone.
 pub const GONE: &str = "This key no longer exists: it expired or was deleted after the tree read \
                         it. Refresh the tree to see the keys as they are now.";
@@ -1159,6 +1163,19 @@ async fn other_read(
         ("TSDB-TYPE", _) => {
             page_items("TS.RANGE", &reply, PAGE as usize)?;
         }
+        ("MBbloom--", reply) => {
+            let fields = match reply {
+                RespValue::Map(pairs) => pairs.len(),
+                other => other.items().map_or(0, |items| items.len() / 2),
+            };
+            if fields > INFO_FIELDS {
+                return Err(Error::Protocol(format!(
+                    "BF.INFO answered {} where a server answers a few fields: Kerno holds no \
+                     reply that large",
+                    reply.shape()
+                )));
+            }
+        }
         _ => {}
     }
     Ok(Ok(match word {
@@ -1174,13 +1191,17 @@ async fn other_read(
                 let [at, value] = sample.items()? else {
                     return None;
                 };
-                Some(format!("{}\t{}", text_of(&bulk(at)), text_of(&bulk(value))))
+                Some(format!(
+                    "{}\t{}",
+                    super::label(&bulk(at)),
+                    super::label(&bulk(value))
+                ))
             })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => pairs(&reply)
             .iter()
-            .map(|(field, value)| format!("{}: {}", text_of(field), text_of(value)))
+            .map(|(field, value)| format!("{}: {}", super::label(field), super::label(value)))
             .collect::<Vec<_>>()
             .join("\n"),
     }))

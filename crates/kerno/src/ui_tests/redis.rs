@@ -5772,3 +5772,81 @@ fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
     app.click(cx, "sql-cancel");
     assert!(fake.sent("UNLINK").is_empty() && fake.sent("DEL").is_empty());
 }
+
+/// Redis 8.12.0's own `COMMAND` reply: a fake that classifies the module
+/// commands (`BF.INFO`) as that server does.
+const REDIS8_TABLE: &[u8] =
+    include_bytes!("../../../../tests/fixtures/redis/command.redis-8.12.0.resp3");
+
+/// D-181's "not done": a Bloom filter's `BF.INFO` of a hostile size. A map
+/// of 100,000 fields is refused in words, never held; five fields, one of
+/// them 10 MiB, are drawn each cut with the bytes left out said. Seen
+/// failing with the field count's check out (the 100,000 fields held and
+/// shown) and with the fields drawn whole (`text_of`).
+#[gpui_kit::test]
+fn a_module_read_of_a_hostile_size_is_refused_or_cut(cx: &mut TestAppContext) {
+    let count: i64 = std::str::from_utf8(
+        &REDIS8_TABLE[1..REDIS8_TABLE.iter().position(|b| *b == b'\r').unwrap()],
+    )
+    .unwrap()
+    .parse()
+    .unwrap();
+    let map = |pairs: Vec<(Vec<u8>, Vec<u8>)>| {
+        let mut out = format!("%{}\r\n", pairs.len()).into_bytes();
+        for (field, value) in pairs {
+            out.extend(resp_bulk(&field));
+            out.extend(resp_bulk(&value));
+        }
+        out
+    };
+    let fake = Fake::start(move |command| {
+        let word = |at: usize| {
+            (command.get(at))
+                .map(|word| String::from_utf8_lossy(word).to_ascii_uppercase())
+                .unwrap_or_default()
+        };
+        Some(match (word(0).as_str(), word(1).as_str()) {
+            ("COMMAND", "") => REDIS8_TABLE.to_vec(),
+            ("COMMAND", "COUNT") => resp_int(count),
+            ("TYPE", _) => b"+MBbloom--\r\n".to_vec(),
+            ("PTTL", _) => resp_int(-1),
+            ("OBJECT", _) | ("MEMORY", _) => b"_\r\n".to_vec(),
+            ("BF.INFO", "KERNO_TEST:BLOOM:WIDE") => map((0..100_000)
+                .map(|at| (format!("field {at}").into_bytes(), b"1".to_vec()))
+                .collect()),
+            ("BF.INFO", _) => map(vec![
+                (b"Capacity".to_vec(), b"100".to_vec()),
+                (b"Size".to_vec(), vec![b'9'; 10 << 20]),
+                (b"Number of filters".to_vec(), b"1".to_vec()),
+                (b"Number of items inserted".to_vec(), b"0".to_vec()),
+                (b"Expansion rate".to_vec(), b"2".to_vec()),
+            ]),
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let (_, state) = open_key_as_is(&app, cx, b"kerno_test:bloom:wide");
+    match state {
+        State::Failed(why) => {
+            assert!(why.contains("BF.INFO") && why.contains("100,000"), "{why}");
+            assert!(why.len() < 600, "{}", why.len());
+        }
+        other => panic!("{other:?}"),
+    }
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:bloom");
+    assert_eq!(state, State::Ready);
+    match body(cx, &tab) {
+        Body::Other(Ok(text)) => {
+            assert!(
+                text.contains("Capacity: 100"),
+                "{}",
+                &text[..200.min(text.len())]
+            );
+            assert!(text.contains("bytes not shown"), "{}", text.len());
+            assert!(text.len() < 8192, "{}", text.len());
+        }
+        other => panic!("{:?}", std::mem::discriminant(&other)),
+    }
+    assert!(longest_painted(&app, cx) < 8192);
+    assert_eq!(fake.sent("BF.INFO").len(), 2);
+}
