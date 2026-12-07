@@ -140,10 +140,21 @@ impl Fixture {
         self.click(cx, "data-pump-start");
         self.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
         self.click(cx, "sql-confirm");
-        self.wait_until(cx, "the job to finish", |_, cx| {
-            cx.update(|cx| dialog.read(cx).finished()).is_some()
-        });
-        cx.update(|cx| dialog.read(cx).finished()).unwrap()
+        // A Data Pump job takes longer than `wait_until`'s 30 s on a busy
+        // server (seen: the same test passed alone, timed out beside others).
+        let deadline = std::time::Instant::now() + Duration::from_secs(240);
+        loop {
+            cx.run_until_parked();
+            if let Some(finished) = cx.update(|cx| dialog.read(cx).finished()) {
+                return finished;
+            }
+            let log = cx.update(|cx| dialog.read(cx).log_lines());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job did not finish in 4 minutes; its log: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn fill_pump(&self, cx: &mut TestAppContext, dialog: &Entity<DataPumpDialog>, file: &str) {
