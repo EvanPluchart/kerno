@@ -747,6 +747,11 @@ impl Job<'_> {
                 run.cancel.clone(),
             ))
             .await;
+        // A failed run's job may still be on the server (D-185).
+        let left = match &outcome {
+            Ok(_) | Err(Error::Cancelled) => None,
+            Err(_) => tools::oracle::job_left(&watch, &pump.job).await,
+        };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), watch.close()).await;
         let log = log.lock().map(|log| log.clone()).unwrap_or_default();
         let (status, said) = match outcome {
@@ -759,6 +764,10 @@ impl Job<'_> {
                 HistoryStatus::Error,
                 tools::oracle::pump_failure_words(&tools::oracle::pump_error_text(&error), export),
             ),
+        };
+        let said = match left {
+            Some(left) => format!("{left}\n\n{said}"),
+            None => said,
         };
         Ok(Ended { status, said, log })
     }

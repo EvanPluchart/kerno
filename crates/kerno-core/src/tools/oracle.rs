@@ -1873,6 +1873,68 @@ pub fn stop_sql(job: &str) -> String {
     )
 }
 
+/// After a run that failed (not one Kerno stopped): whether its job is
+/// still on the server, read on `watch`, in words ([`left_words`]); `None`
+/// when it is gone. A Data Pump job goes on without the session that
+/// started it: one whose session was lost (the network, the server ending
+/// it) runs on, writing its file (the review of D-177, D-185). A job
+/// refused before its start was removed by its own block: nothing is said.
+pub async fn job_left(watch: &Arc<dyn Session>, job: &str) -> Option<String> {
+    let check = format!(
+        "SELECT state FROM SYS.USER_DATAPUMP_JOBS WHERE job_name = {}",
+        literal(job)
+    );
+    // A session that no longer answers is not waited on.
+    let asked = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::exec::collect(watch.clone(), check),
+    )
+    .await;
+    match asked {
+        Ok(Ok(read)) => read
+            .results
+            .iter()
+            .flat_map(|result| result.rows())
+            .next()
+            .map(|row| left_words(job, &row.into_iter().next().flatten().unwrap_or_default())),
+        Ok(Err(_)) | Err(_) => Some(format!(
+            "Kerno could not ask the server whether the job {job} is still there: a Data Pump \
+             job goes on without the session that started it. Once connected again, see it with \
+             “SELECT job_name, state FROM USER_DATAPUMP_JOBS”; one that runs is stopped with \
+             “{}”, one that does not (UNDEFINED, NOT RUNNING) is a table left in your schema: \
+             “DROP TABLE {job} PURGE”.",
+            stop_sql(job)
+        )),
+    }
+}
+
+/// [`job_left`]'s words for job `job` in `state` (`USER_DATAPUMP_JOBS`).
+/// A job its session left before it started is `UNDEFINED`, with no
+/// session and only its master table (seen against the server: `ATTACH`
+/// answers ORA-31626, "job does not exist"): that table is dropped. One
+/// that runs is stopped, its table going with it.
+pub fn left_words(job: &str, state: &str) -> String {
+    let state = state.trim().to_ascii_uppercase();
+    if matches!(state.as_str(), "UNDEFINED" | "NOT RUNNING" | "") {
+        format!(
+            "The job {job} never ran to its end and its master table, {job}, is left in your \
+             schema ({}). Drop it with “DROP TABLE {job} PURGE”.",
+            if state.is_empty() {
+                "no state".to_string()
+            } else {
+                state.to_lowercase()
+            }
+        )
+    } else {
+        format!(
+            "The job {job} is still on the server ({}): a Data Pump job goes on without the \
+             session that started it, writing its file. See it with “SELECT job_name, state \
+             FROM USER_DATAPUMP_JOBS”, and stop it (its master table goes with it) with “{}”.",
+            state.to_lowercase(),
+            stop_sql(job)
+        )
+    }
+}
 /// What a cancelled job left, in words.
 pub fn stopped_words(export: bool, directory: &str, file: &str) -> String {
     if export {
@@ -3010,6 +3072,25 @@ mod tests {
         assert_eq!(longest_line(Some(&version((12, 2, 0)))), 4998);
         assert_eq!(longest_line(Some(&version((12, 1, 0)))), 2498);
         assert_eq!(longest_line(None), 2498);
+    }
+
+    /// D-185: a job left running is stopped by its own statement; one left
+    /// before it started (UNDEFINED, which ATTACH does not find) is its
+    /// master table, dropped. Mutation: one sentence for every state (the
+    /// ATTACH that fails on UNDEFINED).
+    #[test]
+    fn what_a_lost_job_left_is_said_by_its_state() {
+        let running = left_words("KERNO_EXP_1", "EXECUTING");
+        assert!(
+            running.contains("still on the server (executing)"),
+            "{running}"
+        );
+        assert!(running.contains(&stop_sql("KERNO_EXP_1")), "{running}");
+        for state in ["UNDEFINED", "NOT RUNNING", ""] {
+            let left = left_words("KERNO_EXP_1", state);
+            assert!(left.contains("DROP TABLE KERNO_EXP_1 PURGE"), "{left}");
+            assert!(!left.contains("ATTACH"), "{left}");
+        }
     }
 
     fn export() -> DataPumpExport {

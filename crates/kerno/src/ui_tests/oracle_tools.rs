@@ -140,9 +140,19 @@ impl Fixture {
         self.click(cx, "data-pump-start");
         self.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
         self.click(cx, "sql-confirm");
+        // D-185: not closed while its job runs on the server (Escape, the
+        // backdrop and the close button all ask `may_close`).
+        let closes = |app: &Self, cx: &mut TestAppContext| {
+            let dialog = dialog.clone();
+            app.step(cx, move |window, cx| {
+                dialog.update(cx, |dialog, cx| dialog.may_close(window, cx))
+            })
+        };
+        assert!(!closes(self, cx), "closed while the job runs");
         self.wait_until(cx, "the job to finish", |_, cx| {
             cx.update(|cx| dialog.read(cx).finished()).is_some()
         });
+        assert!(closes(self, cx));
         cx.update(|cx| dialog.read(cx).finished()).unwrap()
     }
 
@@ -161,7 +171,8 @@ impl Fixture {
 /// "replace" puts the rows back. Mutations: the "own disk" sentence left
 /// out, the directories never read, the confirmation skipped (no
 /// `sql-preview`), the import's `TABLE_EXISTS_ACTION` left out of the block
-/// (the import skips the table: 0 rows).
+/// (the import skips the table: 0 rows), `may_close` always true (D-185:
+/// the dialog closed while its job runs on).
 #[gpui_kit::test]
 fn data_pump_exports_and_imports_from_the_dialog(cx: &mut TestAppContext) {
     if !testing::available(ORA) || !container_exec() {

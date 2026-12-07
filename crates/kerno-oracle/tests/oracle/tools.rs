@@ -851,6 +851,169 @@ async fn a_cancelled_export_stops_the_job_on_the_server() {
     in_container(&["test", "-s", &format!("{FOLDER}/big.log")]);
 }
 
+/// The review's own job owner, directory and folder (D-185).
+const LOST_OWNER: &str = "KERNO_TEST_T_DP";
+const LOST_DIR: &str = "KERNO_TEST_T_DIR";
+const LOST_FOLDER: &str = "/tmp/kerno_test_t_dp";
+
+/// Ends the sessions of `user` (the test's own), then returns the statement
+/// that does it, for a cleanup.
+fn end_sessions_of(user: &str) -> String {
+    format!(
+        "DECLARE n NUMBER; BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session WHERE \
+         username = '{user}') LOOP BEGIN EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || \
+         s.sid || ',' || s.serial || ''' IMMEDIATE'; EXCEPTION WHEN OTHERS THEN NULL; END; END \
+         LOOP; FOR i IN 1 .. 50 LOOP SELECT COUNT(*) INTO n FROM v$session WHERE username = \
+         '{user}'; EXIT WHEN n = 0; DBMS_SESSION.SLEEP(0.2); END LOOP; END;"
+    )
+}
+
+/// D-185: a job whose session is lost goes on on the server; the failed
+/// run says so, with the statements that show and stop it. Here the
+/// session running the block is ended by SYSTEM once the export executes:
+/// the job is still there, `job_left` says it, and its own stop statement
+/// removes it. A job that is not there gives nothing. (Ended before the
+/// job started, it stays UNDEFINED with its master table, and ATTACH does
+/// not find it: seen, the unit test `what_a_lost_job_left_is_said_by_its_state`
+/// covers its words.) Mutation: `job_left` always `None` (nothing said of
+/// a job that runs on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_whose_session_is_lost_is_said_to_run_on() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    in_container(&["rm", "-rf", LOST_FOLDER]);
+    in_container(&["mkdir", "-p", LOST_FOLDER]);
+    in_container(&["chmod", "777", LOST_FOLDER]);
+    let _folder = FolderOf(LOST_FOLDER);
+    let password = testing::DB_PASSWORD;
+    let _scratch = Scratch::new(
+        &[
+            &end_sessions_of(LOST_OWNER),
+            &format!("DROP USER IF EXISTS {LOST_OWNER} CASCADE"),
+            &format!("DROP DIRECTORY IF EXISTS {LOST_DIR}"),
+        ],
+        &[
+            &format!("CREATE OR REPLACE DIRECTORY {LOST_DIR} AS '{LOST_FOLDER}'"),
+            &format!(
+                "CREATE USER {LOST_OWNER} IDENTIFIED BY \"{password}\" DEFAULT TABLESPACE users \
+                 QUOTA UNLIMITED ON users"
+            ),
+            &format!(
+                "GRANT CREATE SESSION, CREATE TABLE, DATAPUMP_EXP_FULL_DATABASE TO {LOST_OWNER}"
+            ),
+            &format!("GRANT READ, WRITE ON DIRECTORY {LOST_DIR} TO {LOST_OWNER}"),
+        ],
+    );
+    let export = DataPumpExport {
+        schema: "ANALYTICS".into(),
+        directory: LOST_DIR.into(),
+        file: "lost.dmp".into(),
+        ..DataPumpExport::default()
+    };
+    let run = export_run(&export);
+    let (work, watch) = (open_as(LOST_OWNER).await, open_as(LOST_OWNER).await);
+    let running = {
+        let (work, watch, run) = (work.clone(), watch.clone(), run.clone());
+        tokio::spawn(async move {
+            oracle::run_data_pump(work, watch, &run, |_| {}, Arc::default()).await
+        })
+    };
+    // The session running the block, once the job is there.
+    let job = run.job.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        let system = system();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(200));
+            let started = system
+                .query_row(
+                    "SELECT COUNT(*) FROM dba_datapump_jobs WHERE job_name = :1 AND state = \
+                     'EXECUTING'",
+                    &[&job],
+                )
+                .and_then(|row| row.get::<i64>(0))
+                .unwrap_or(0);
+            if started == 0 {
+                continue;
+            }
+            // Both of Kerno's sessions (the network gone), not the job's
+            // own processes (DM00, DW00).
+            let sessions: Vec<(i64, i64)> = system
+                .query(
+                    "SELECT sid, serial# FROM v$session WHERE username = :1 AND type = 'USER' \
+                     AND program NOT LIKE '%(D%)'",
+                    &[&LOST_OWNER],
+                )
+                .unwrap()
+                .map(|row| {
+                    let row = row.unwrap();
+                    (row.get(0).unwrap(), row.get(1).unwrap())
+                })
+                .collect();
+            for (sid, serial) in &sessions {
+                // ORA-00031: marked, ended once its call returns.
+                if let Err(error) = system.execute(
+                    &format!("ALTER SYSTEM KILL SESSION '{sid},{serial}' IMMEDIATE"),
+                    &[],
+                ) {
+                    assert!(error.to_string().contains("ORA-00031"), "{error}");
+                }
+            }
+            return sessions.len();
+        }
+        0
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, 2, "Kerno's two sessions");
+    let outcome = tokio::time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the run ends")
+        .unwrap();
+    assert!(
+        matches!(&outcome, Err(error) if !matches!(error, Error::Cancelled)),
+        "{outcome:?}"
+    );
+    // Asked once connected again.
+    let lost = (work, watch);
+    let watch = open_as(LOST_OWNER).await;
+    let left = oracle::job_left(&watch, &run.job).await;
+    let said = left.unwrap_or_default();
+    assert!(
+        said.contains("is still on the server (executing)"),
+        "{said:?}"
+    );
+    assert!(said.contains(&oracle::stop_sql(&run.job)), "{said}");
+
+    // Its own stop statement ends it, and then nothing is said.
+    kerno_core::exec::collect(watch.clone(), oracle::stop_sql(&run.job))
+        .await
+        .unwrap();
+    let mut gone = None;
+    for _ in 0..60 {
+        gone = oracle::job_left(&watch, &run.job).await;
+        if gone.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(gone, None);
+    assert_eq!(oracle::job_left(&watch, "KERNO_EXP_0").await, None);
+    drop(lost);
+    watch.close().await;
+}
+
+/// Removes a folder in the container when dropped.
+struct FolderOf(&'static str);
+
+impl Drop for FolderOf {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["exec", "kerno-oracle", "rm", "-rf", self.0])
+            .status();
+    }
+}
+
 /// What the server refuses is said in words: another schema without Data
 /// Pump's roles, and (when this edition lacks it) compression of the rows.
 /// Mutation: the ORA-31631 words removed ("The export failed.").

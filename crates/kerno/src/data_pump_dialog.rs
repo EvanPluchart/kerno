@@ -169,10 +169,14 @@ pub fn open(
     let shown = view.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         let view = shown.clone();
+        let asked = shown.clone();
         dialog
             .title(SharedString::from(title.clone()))
             .w(px(760.))
             .on_ok(|_, _, _| false)
+            // Escape, the backdrop and the close button: not while the job
+            // runs on the server (D-185).
+            .on_cancel(move |_, window, cx| asked.update(cx, |this, cx| this.may_close(window, cx)))
             .content(move |content, _, _| content.child(view.clone()))
     });
     Some(view)
@@ -472,15 +476,21 @@ impl DataPumpDialog {
                                 cancel,
                             )
                             .await;
+                            // A failed run's job may still be on the server.
+                            let left = match &done {
+                                Ok(_) | Err(Error::Cancelled) => None,
+                                Err(_) => oracle::job_left(&watch, &run.job).await,
+                            };
                             work.close().await;
                             watch.close().await;
-                            done
+                            (done, left)
                         })
                     });
                     running.await
                 }
-                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Err(error), _) | (_, Err(error)) => (Err(error), None),
             };
+            let (outcome, left) = outcome;
             let _ = this.update(cx, |this, cx| {
                 let (status, text) = match outcome {
                     Ok(outcome) => oracle::pump_ended(&outcome, export, &done),
@@ -492,6 +502,10 @@ impl DataPumpDialog {
                         HistoryStatus::Error,
                         oracle::pump_failure_words(&oracle::pump_error_text(&error), export),
                     ),
+                };
+                let text = match left {
+                    Some(left) => format!("{left}\n\n{text}"),
+                    None => text,
                 };
                 this.step = Step::Finished {
                     success: status == HistoryStatus::Ok,
@@ -630,6 +644,23 @@ impl DataPumpDialog {
             }
         })
         .detach();
+    }
+
+    /// Whether the dialog may close: not while the job runs, which would go
+    /// on on the server with nobody to see it end or stop it (the review of
+    /// D-177, D-185); said in words.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.step, Step::Running) {
+            return true;
+        }
+        window.push_notification(
+            gpui_kit::component::notification::Notification::warning(SharedString::from(
+                "The Data Pump job is still running on the server: stop it with “Stop the job”, \
+                 or wait for its end, before closing.",
+            )),
+            cx,
+        );
+        false
     }
 
     /// Cancel while it runs.
@@ -1126,5 +1157,13 @@ impl Render for DataPumpDialog {
                             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                     ),
             )
+    }
+}
+
+impl Drop for DataPumpDialog {
+    /// A dialog that goes while its job runs (its window closed) stops the
+    /// job on the server: the run's watch session sends `STOP_JOB` (D-185).
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
