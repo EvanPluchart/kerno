@@ -622,11 +622,15 @@ fn check_server_path(path: &str) -> Result<()> {
              another computer, with its own account. Give a path on the server's own disk"
         )));
     }
-    let absolute = path.starts_with('/')
-        || path
-            .as_bytes()
-            .get(1..3)
-            .is_some_and(|rest| rest == b":\\" || rest == b":/");
+    // An allow-list, `local_path`'s rule for Windows' paths (D-182): a
+    // drive's absolute path (no device such as `NUL`, no second `:`), or a
+    // path rooted at `/` (Linux; on Windows the service's drive), judged as
+    // that drive's; nothing of Windows' namespaces (`\??\`, `/??/`, `\\?\UNC`).
+    let absolute = if path.starts_with('/') {
+        !path.contains(['?', '*']) && crate::local_path::is_local_file(&format!("C:{path}"))
+    } else {
+        !path.starts_with('~') && crate::local_path::is_local_file(path)
+    };
     if path.is_empty() {
         return Err(Error::Config(
             "give the file's path on the server, as the server names it".into(),
@@ -1685,6 +1689,15 @@ mod tests {
             " \\\\?\\UNC\\files\\share\\shop.bak",
             "\\\\[::1]\\share\\shop.bak",
             "\\\\.\\pipe\\x",
+            // Not a file of the server's own disk, by local_path's
+            // allow-list (D-182): a device, a stream, Windows' namespaces.
+            "C:\\Backup\\NUL",
+            "D:\\Backup\\com1.bak",
+            "D:\\Backup\\shop.bak:hidden",
+            "C:shop.bak",
+            "\\??\\UNC\\files\\share\\shop.bak",
+            "/??/UNC/files/share/shop.bak",
+            "~/shop.bak",
         ] {
             backup.path = path.into();
             assert!(server_backup_sql(&backup).is_err(), "{path:?}");
