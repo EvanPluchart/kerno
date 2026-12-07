@@ -2920,7 +2920,7 @@ mod tests {
     fn the_guide_s_task_files_import_today_and_now() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guide = std::fs::read_to_string(root.join("docs/GUIDE.md")).unwrap();
-        for name in ["postgres.json", "mysql.json", "mssql.json"] {
+        for name in ["postgres.json", "mysql.json", "mssql.json", "oracle.json"] {
             let text =
                 std::fs::read_to_string(root.join("tests/fixtures/tasks").join(name)).unwrap();
             let marker = format!("<!-- tests/fixtures/tasks/{name} -->\n```json\n");
@@ -2992,15 +2992,31 @@ mod tests {
             ),
             "{error}"
         );
-        // Oracle has no client tools yet (SQL Server's are D-176's).
-        let error = import_connections_file(&file("oracle", script))
+        // Oracle's tasks are D-177's, SQL Server's D-176's; sqlplus's
+        // options only on Oracle.
+        assert!(import_connections_file(&file("oracle", script)).is_ok());
+        assert!(import_connections_file(&file("sqlserver", script)).is_ok());
+        let substitution = r#"{"kind": "execute_script", "settings": {"database": "app",
+            "input": "/srv/seed.sql", "substitution": true}}"#;
+        assert!(import_connections_file(&file("oracle", substitution)).is_ok());
+        let error = import_connections_file(&file("postgres", substitution))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("no task runs on a Oracle connection"),
+            error.contains("remove \"substitution\": it is an Oracle option"),
             "{error}"
         );
-        assert!(import_connections_file(&file("sqlserver", script)).is_ok());
+        let export = r#"{"kind": "data_pump_export", "settings": {"schema": "SHOP",
+            "directory": "DATA_PUMP_DIR", "file": "shop.dmp"}}"#;
+        let pumped = import_connections_file(&file("oracle", export)).unwrap();
+        let crate::tools::TaskSettings::DataPumpExport(options) = &pumped.tasks[0].settings else {
+            panic!()
+        };
+        assert_eq!(options.version, "COMPATIBLE");
+        assert!(import_connections_file(&file("mysql", export)).is_err());
+        let no_file = r#"{"kind": "data_pump_export", "settings": {"schema": "SHOP",
+            "directory": "DATA_PUMP_DIR"}}"#;
+        assert!(import_connections_file(&file("oracle", no_file)).is_err());
 
         // The connection of the file, or the saved one, decides.
         let mut mysql = ConnectionConfig::new(Engine::MySql);

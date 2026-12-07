@@ -4,136 +4,26 @@
 
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
-use std::time::Duration;
 
-use kerno_core::config::{ConnectParams, TlsMode};
+use kerno_core::config::ConnectParams;
 use kerno_core::{DbError, Error, Result};
 use oracledb::{Config, Connection, ErrorKind};
 
 use crate::relay::Relay;
 
-/// Default time allowed for the connection to be established.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// The option that names a wallet folder (D-178).
-pub const WALLET_OPTION: &str = "wallet";
+pub use kerno_core::tools::oracle::WALLET_OPTION;
 
-/// The connection's own options: `connect_timeout` (seconds), `sid` (a
-/// SID to connect to instead of the database field's service name), `role`
-/// (`sysdba` or `sysoper`: an administrative connection, D-163) and `wallet`
-/// (a wallet folder, D-178).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Options {
-    pub timeout: Duration,
-    pub sid: Option<String>,
-    pub auth_mode: Option<u8>,
-    pub wallet: Option<std::path::PathBuf>,
-}
+/// The connection's own options and the descriptor are the core's, shared
+/// with `sqlplus` (D-177): both reach the same single address.
+pub(crate) use kerno_core::tools::oracle::{OracleOptions as Options, descriptor, options, tcps};
 
-pub(crate) fn options(params: &ConnectParams) -> Result<Options> {
-    let mut options = Options {
-        timeout: DEFAULT_CONNECT_TIMEOUT,
-        sid: None,
-        auth_mode: None,
-        wallet: None,
-    };
-    for (key, value) in &params.options {
-        match key.as_str() {
-            "connect_timeout" => {
-                let seconds: u64 = value.parse().map_err(|_| {
-                    Error::Config(format!(
-                        "connect_timeout must be a number of seconds, not \"{value}\""
-                    ))
-                })?;
-                options.timeout = Duration::from_secs(seconds.max(1));
-            }
-            "sid" => options.sid = Some(value.trim().to_string()).filter(|sid| !sid.is_empty()),
-            "role" => {
-                options.auth_mode = match value.trim().to_ascii_lowercase().as_str() {
-                    "" => None,
-                    "sysdba" => Some(oracledb::AUTH_MODE_SYSDBA),
-                    "sysoper" => Some(oracledb::AUTH_MODE_SYSOPER),
-                    _ => {
-                        return Err(Error::Config(format!(
-                            "the role \"{value}\" is not one Kerno connects with (SYSDBA or SYSOPER)"
-                        )));
-                    }
-                }
-            }
-            WALLET_OPTION => {
-                options.wallet =
-                    Some(value.trim())
-                        .filter(|folder| !folder.is_empty())
-                        .map(|folder| {
-                            kerno_core::home::expand(folder, kerno_core::home::dir().as_deref())
-                        });
-            }
-            _ => {
-                return Err(Error::Config(format!(
-                    "\"{key}\" is not an option of Oracle connections (only connect_timeout, sid, \
-                     role and wallet)"
-                )));
-            }
-        }
-    }
-    Ok(options)
-}
-
-/// A host, service or SID written into the descriptor as it is: one that
-/// would change the descriptor (brackets, `=`, quotes, spaces) is refused.
-fn plain<'a>(what: &str, value: &'a str) -> Result<&'a str> {
-    let bad = |c: char| {
-        matches!(c, '(' | ')' | '=' | '"' | '\'' | '\\') || c.is_whitespace() || c.is_control()
-    };
-    if value.is_empty() || value.contains(bad) {
-        return Err(Error::Config(format!(
-            "the {what} \"{value}\" holds a character Oracle's connect descriptor cannot take"
-        )));
-    }
-    Ok(value)
-}
-
-/// TCPS for `require`, `verify-ca` and `verify-full`; plain TCP for
-/// `disable` and `prefer`, since TCPS listens on a port of its own and
-/// cannot be tried on the same one. oracledb always checks the server's
-/// certificate (against its wallet or the web's authorities) and its host
-/// name: every TCPS level is `verify-full` here (D-155).
-pub(crate) fn tcps(params: &ConnectParams) -> bool {
-    matches!(
-        params.tls.mode,
-        TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull
-    )
-}
-
-/// The connect descriptor for `host:port`, as Kerno writes it: a service
-/// name or a SID, `RETRY_DELAY=0` (else every failed connect waits one more
-/// second, `connect_options.rs` 855), and the timeouts.
-pub(crate) fn descriptor(params: &ConnectParams, host: &str, port: u16) -> Result<String> {
-    let options = options(params)?;
-    let host = plain("host", host)?;
-    let target = match (
-        &options.sid,
-        params
-            .database
-            .as_deref()
-            .filter(|db| !db.trim().is_empty()),
-    ) {
-        (Some(sid), _) => format!("(SID={})", plain("SID", sid)?),
-        (None, Some(service)) => {
-            format!("(SERVICE_NAME={})", plain("service name", service.trim())?)
-        }
-        (None, None) => {
-            return Err(Error::Config(
-                "an Oracle connection needs a service name (the database field) or a SID".into(),
-            ));
-        }
-    };
-    let protocol = if tcps(params) { "TCPS" } else { "TCP" };
-    let seconds = options.timeout.as_secs();
-    Ok(format!(
-        "(DESCRIPTION=(RETRY_DELAY=0)(CONNECT_TIMEOUT={seconds})(TRANSPORT_CONNECT_TIMEOUT={seconds})\
-         (ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={port}))(CONNECT_DATA={target}))"
-    ))
+/// The driver's authentication mode for the connection's role.
+fn auth_mode(options: &Options) -> Option<u8> {
+    options.role.map(|role| match role {
+        kerno_core::tools::oracle::OracleRole::SysDba => oracledb::AUTH_MODE_SYSDBA,
+        kerno_core::tools::oracle::OracleRole::SysOper => oracledb::AUTH_MODE_SYSOPER,
+    })
 }
 
 /// What a connection was opened with: the driver's connection and, on
@@ -266,7 +156,7 @@ fn open_direct_with(
     if let Some(new_password) = new_password {
         config = config.set_new_password(new_password);
     }
-    if let Some(mode) = options.auth_mode {
+    if let Some(mode) = auth_mode(&options) {
         config = config.set_auth_mode(mode);
     }
     // The wallet folder lives while the driver connects: it reads it then.
@@ -576,6 +466,7 @@ pub(crate) fn char_position(sql: &str, offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerno_core::config::TlsMode;
     use kerno_core::{Engine, Secret};
 
     fn params() -> ConnectParams {

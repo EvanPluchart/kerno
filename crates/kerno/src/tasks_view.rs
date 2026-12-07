@@ -105,14 +105,19 @@ pub fn mode_of(settings: &TaskSettings) -> Option<Mode> {
         TaskSettings::GlobalBackup(_) => Some(Mode::GlobalBackup),
         TaskSettings::Restore(_) => Some(Mode::Restore),
         TaskSettings::ExecuteScript(_) => Some(Mode::ExecuteScript),
-        TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => None,
+        TaskSettings::ServerBackup(_)
+        | TaskSettings::ServerRestore(_)
+        | TaskSettings::DataPumpExport(_)
+        | TaskSettings::DataPumpImport(_) => None,
     }
 }
 
 /// The tools a task can be made of on `engine`, with their names.
 pub fn task_tools(engine: Engine) -> Vec<(Mode, &'static str)> {
-    // SQL Server's task is its script, run by sqlcmd (D-176).
-    if engine == Engine::SqlServer {
+    // SQL Server's task is its script, run by sqlcmd (D-176); Oracle's, by
+    // sqlplus (D-177). Their server's own tasks are saved from their own
+    // dialogs.
+    if matches!(engine, Engine::SqlServer | Engine::Oracle) {
         return vec![(Mode::ExecuteScript, "Execute script")];
     }
     let mut tools = vec![(Mode::Backup, "Backup")];
@@ -382,6 +387,35 @@ impl TasksView {
             schema: None,
         };
         let Some(mode) = mode_of(&task.settings) else {
+            let view = cx.entity().downgrade();
+            // Oracle's Data Pump: its dialog, as SQL Server's below (D-177).
+            let pump = match task.settings {
+                TaskSettings::DataPumpExport(_) => Some(crate::data_pump_dialog::PumpMode::Export),
+                TaskSettings::DataPumpImport(_) => Some(crate::data_pump_dialog::PumpMode::Import),
+                _ => None,
+            };
+            if let Some(pump) = pump {
+                if let Some(dialog) = crate::data_pump_dialog::open(
+                    self.connections.clone(),
+                    target,
+                    pump,
+                    Vec::new(),
+                    window,
+                    cx,
+                ) {
+                    dialog.update(cx, |dialog, cx| {
+                        dialog.apply_task(
+                            task,
+                            move |cx| {
+                                let _ = view.update(cx, |this, cx| this.reload(cx));
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                }
+                return;
+            }
             // The server's own backup or restore: its dialog on the task's
             // settings, run with its button after its confirmation.
             let mode = match task.settings {

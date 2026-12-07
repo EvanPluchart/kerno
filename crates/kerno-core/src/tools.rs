@@ -105,6 +105,7 @@ use crate::ssh::Tunnel;
 mod archive;
 pub mod mssql;
 pub mod mysql_folder;
+pub mod oracle;
 mod roles;
 mod stops;
 mod task_file;
@@ -140,6 +141,16 @@ pub enum Tool {
     Bcp,
     /// `sqlpackage`, SQL Server's BACPAC tool.
     SqlPackage,
+    /// Oracle's `sqlplus` (Instant Client or a full client): Execute script
+    /// (D-177).
+    Sqlplus,
+    /// Oracle's SQLcl (`sql`): found and shown, not run (D-177).
+    Sqlcl,
+    /// Data Pump's export client: found and shown; Kerno runs Data Pump on
+    /// the server through `DBMS_DATAPUMP` instead (D-177).
+    Expdp,
+    /// Data Pump's import client: found and shown, as `expdp`.
+    Impdp,
 }
 
 impl Tool {
@@ -155,6 +166,10 @@ impl Tool {
             Self::Sqlcmd => &["sqlcmd"],
             Self::Bcp => &["bcp"],
             Self::SqlPackage => &["sqlpackage"],
+            Self::Sqlplus => &["sqlplus"],
+            Self::Sqlcl => &["sql"],
+            Self::Expdp => &["expdp"],
+            Self::Impdp => &["impdp"],
         }
     }
 
@@ -169,6 +184,7 @@ impl Tool {
             Self::PgDump | Self::PgDumpall | Self::PgRestore | Self::Psql => ClientFamily::Postgres,
             Self::MysqlDump | Self::Mysql => ClientFamily::MySql,
             Self::Sqlcmd | Self::Bcp | Self::SqlPackage => ClientFamily::SqlServer,
+            Self::Sqlplus | Self::Sqlcl | Self::Expdp | Self::Impdp => ClientFamily::Oracle,
         }
     }
 }
@@ -185,22 +201,33 @@ pub enum ClientFamily {
     /// `sqlcmd`, `sqlpackage`, `bcp`: each usually in a folder of its own,
     /// so one install of this family holds one or two of them (D-176).
     SqlServer,
+    /// `sqlplus`, SQLcl's `sql`, `expdp`, `impdp`: Instant Client's
+    /// packages, SQLcl and a full client each in a folder of their own
+    /// (D-177).
+    Oracle,
 }
 
 impl ClientFamily {
     /// Every family, in the order the settings list them.
-    pub const ALL: [ClientFamily; 3] = [Self::Postgres, Self::MySql, Self::SqlServer];
+    pub const ALL: [ClientFamily; 4] = [Self::Postgres, Self::MySql, Self::SqlServer, Self::Oracle];
 
     /// The family whose tools reach `engine`; `None` for SQLite, whose
-    /// files Kerno opens itself, Redis, and Oracle until Kerno runs its
-    /// tools (`sqlplus`, SQLcl, Data Pump: K89's part O5).
+    /// files Kerno opens itself, and Redis.
     pub fn of(engine: Engine) -> Option<Self> {
         match engine {
             Engine::Postgres => Some(Self::Postgres),
             Engine::MySql | Engine::MariaDb => Some(Self::MySql),
             Engine::SqlServer => Some(Self::SqlServer),
-            Engine::Sqlite | Engine::Oracle | Engine::Redis => None,
+            Engine::Oracle => Some(Self::Oracle),
+            Engine::Sqlite | Engine::Redis => None,
         }
+    }
+
+    /// Whether each tool of the family may be in a folder of its own (SQL
+    /// Server's, Oracle's): an install is then a folder holding one or more,
+    /// and only one holding the tool asked for is a choice.
+    pub fn tools_apart(self) -> bool {
+        matches!(self, Self::SqlServer | Self::Oracle)
     }
 
     /// [`ClientFamily::of`], with the refusal in words for an engine
@@ -216,6 +243,7 @@ impl ClientFamily {
             Self::Postgres => &[Tool::PgDump, Tool::Psql, Tool::PgRestore, Tool::PgDumpall],
             Self::MySql => &[Tool::MysqlDump, Tool::Mysql],
             Self::SqlServer => &[Tool::Sqlcmd, Tool::SqlPackage, Tool::Bcp],
+            Self::Oracle => &[Tool::Sqlplus, Tool::Sqlcl, Tool::Expdp, Tool::Impdp],
         }
     }
 
@@ -224,6 +252,7 @@ impl ClientFamily {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL and MariaDB",
             Self::SqlServer => "SQL Server",
+            Self::Oracle => "Oracle",
         }
     }
 
@@ -251,6 +280,11 @@ impl ClientFamily {
                 "with “brew install sqlcmd” (the Go sqlcmd) or Microsoft's mssql-tools18 \
                  (the ODBC sqlcmd and bcp), and sqlpackage from Microsoft's download page"
             }
+            Self::Oracle => {
+                "with Oracle Instant Client's Basic and SQL*Plus packages (unpacked in \
+                 /opt/oracle, or the instantclient Homebrew tap), or SQLcl (“brew install --cask \
+                 sqlcl”), from Oracle's download pages"
+            }
         }
     }
 }
@@ -272,6 +306,9 @@ pub enum ClientSource {
     ProgramFiles,
     /// A folder of `$PATH` or of [`FALLBACK_DIRS`].
     Path,
+    /// Oracle's folders: Instant Client in `/opt/oracle`, its Linux package
+    /// in `/usr/lib/oracle`, SQLcl's Homebrew cask (D-177).
+    Oracle,
 }
 
 impl ClientSource {
@@ -284,6 +321,7 @@ impl ClientSource {
             Self::Linux => "system package",
             Self::ProgramFiles => "Program Files",
             Self::Path => "PATH",
+            Self::Oracle => "Oracle folder",
         }
     }
 }
@@ -312,7 +350,7 @@ impl ClientInstall {
 
     /// `PostgreSQL 18.6 · Homebrew` or `MariaDB 11.8.3 · PATH`.
     pub fn label(&self) -> String {
-        if self.family == ClientFamily::SqlServer {
+        if self.family.tools_apart() {
             // `sqlcmd (ODBC) 18.7.0001.1`, then the other tools of the folder.
             let first = self.version.as_ref().map_or_else(
                 || {
@@ -339,6 +377,7 @@ impl ClientInstall {
             (_, ClientFamily::Postgres) => "PostgreSQL",
             (_, ClientFamily::MySql) => "MySQL",
             (_, ClientFamily::SqlServer) => "SQL Server",
+            (_, ClientFamily::Oracle) => "Oracle",
         };
         let version = self.version.as_ref().map_or("version unknown".into(), |v| {
             let (major, minor, patch) = v.number;
@@ -370,6 +409,11 @@ pub struct ClientRoots {
     pub program_files: Vec<PathBuf>,
     /// Folders looked at after `$PATH` ([`FALLBACK_DIRS`]).
     pub fallbacks: Vec<PathBuf>,
+    /// Folders whose subfolders hold Oracle's tools, directly or in `bin`,
+    /// `sqlcl/bin` or `client64/bin`: `/opt/oracle` (`instantclient_23_9`,
+    /// `sqlcl`), `/usr/lib/oracle` (`23/client64/bin`), Homebrew's
+    /// `Caskroom/sqlcl` (`24.3.2/sqlcl/bin`).
+    pub oracle: Vec<PathBuf>,
     /// Folders the user added or chose, looked at first.
     pub added: Vec<PathBuf>,
 }
@@ -386,7 +430,22 @@ impl ClientRoots {
             edb: paths(&["/Library/PostgreSQL"]),
             linux: paths(&["/usr/lib/postgresql"]),
             program_files: Vec::new(),
-            fallbacks: paths(FALLBACK_DIRS),
+            // A full Oracle client's tools, or Instant Client's folder.
+            fallbacks: paths(FALLBACK_DIRS)
+                .into_iter()
+                .chain(
+                    std::env::var_os("ORACLE_HOME")
+                        .map(PathBuf::from)
+                        .into_iter()
+                        .flat_map(|home| [home.join("bin"), home]),
+                )
+                .collect(),
+            oracle: paths(&[
+                "/opt/oracle",
+                "/usr/lib/oracle",
+                "/opt/homebrew/Caskroom/sqlcl",
+                "/usr/local/Caskroom/sqlcl",
+            ]),
             added,
         }
     }
@@ -414,7 +473,7 @@ impl ClientRoots {
 }
 
 /// The Homebrew formulas that hold client tools, by name or prefix.
-const HOMEBREW_FORMULAS: [&str; 8] = [
+const HOMEBREW_FORMULAS: [&str; 10] = [
     "libpq",
     "postgresql",
     "mysql-client",
@@ -423,6 +482,9 @@ const HOMEBREW_FORMULAS: [&str; 8] = [
     "sqlcmd",
     "mssql-tools18",
     "mssql-tools",
+    // Oracle's Instant Client tap: SQL*Plus, and Tools (expdp, impdp).
+    "instantclient-sqlplus",
+    "instantclient-tools",
 ];
 
 /// Every client installed (DBeaver's `findLocalClients` of
@@ -472,6 +534,23 @@ pub fn detect_clients(roots: &ClientRoots) -> Vec<ClientInstall> {
                 source,
             );
         }
+    }
+    for root in &roots.oracle {
+        push_all(
+            subdirs(root)
+                .into_iter()
+                .flat_map(|dir| {
+                    [
+                        dir.join("bin"),
+                        dir.join("sqlcl").join("bin"),
+                        dir.join("client64").join("bin"),
+                        dir,
+                    ]
+                })
+                .filter(|dir| dir.is_dir())
+                .collect(),
+            ClientSource::Oracle,
+        );
     }
     for root in &roots.program_files {
         let mariadb = subdirs(root).into_iter().filter(|dir| {
@@ -554,12 +633,28 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The binary of `tool` in `dir`, by the first of its names present.
+/// The binary of `tool` in `dir`, by the first of its names present. SQLcl's
+/// `sql` counts only in SQLcl's own layout (`bin/sql` beside a `lib` of
+/// `.jar` files): any program may be called `sql`, and none is run to ask.
 fn tool_in(dir: &Path, tool: Tool) -> Option<PathBuf> {
+    if tool == Tool::Sqlcl && !sqlcl_layout(dir) {
+        return None;
+    }
     tool.names()
         .iter()
         .map(|name| binary(dir, name))
         .find(|path| is_executable(path))
+}
+
+/// Whether `dir` is SQLcl's `bin`: a `lib` beside it holds `.jar` files.
+fn sqlcl_layout(dir: &Path) -> bool {
+    dir.parent().is_some_and(|parent| {
+        std::fs::read_dir(parent.join("lib")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "jar"))
+        })
+    })
 }
 
 /// The file of the program `name` in `dir`: `pg_dump`, `pg_dump.exe` on Windows.
@@ -706,8 +801,7 @@ pub fn client_for<'a>(
     // mssql-tools18, sqlpackage elsewhere): an install without the tool
     // asked for is no choice.
     let has_tool = move |install: &ClientInstall| {
-        family != ClientFamily::SqlServer
-            || wanted.tool.is_none_or(|tool| install.path(tool).is_some())
+        !family.tools_apart() || wanted.tool.is_none_or(|tool| install.path(tool).is_some())
     };
     let in_family = || {
         detected
@@ -853,8 +947,18 @@ pub fn compatibility(
             }
         }
         Engine::SqlServer => Compatibility::Ok,
+        // Oracle's clients log in to servers of their own release and of the
+        // releases before; one older than 19 is not supported with 23ai
+        // (Oracle's client and server interoperability support): a warning.
+        Engine::Oracle if client_major < 19 && client_major < server_major => {
+            Compatibility::OtherVersion {
+                client_major,
+                server_major,
+            }
+        }
+        Engine::Oracle => Compatibility::Ok,
         // No client tools: no version to compare.
-        Engine::Sqlite | Engine::Oracle | Engine::Redis => Compatibility::Unknown,
+        Engine::Sqlite | Engine::Redis => Compatibility::Unknown,
     }
 }
 
@@ -1034,27 +1138,39 @@ pub struct ToolVersion {
 /// (blocking: call it off the UI thread). `None` when it does not run or
 /// prints no version.
 pub fn version(path: &Path) -> Option<ToolVersion> {
-    let tool = mssql_tool(path);
+    let tool = own_version_tool(path);
     let mut command = std::process::Command::new(path);
     command
-        .args(tool.map_or(&["--version"][..], mssql::version_args))
+        .args(tool.map_or(&["--version"][..], |tool| match tool.family() {
+            ClientFamily::Oracle => oracle::version_args(tool),
+            _ => mssql::version_args(tool),
+        }))
         .stdin(Stdio::null());
     no_console(&mut command);
     let output = command.output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     match tool {
+        Some(tool) if tool.family() == ClientFamily::Oracle => oracle::parse_version(tool, &text),
         Some(tool) => mssql::parse_version(tool, &text),
         None => parse_version(&text),
     }
 }
 
-/// SQL Server's tool at `path`, by its file name: each prints its version
-/// its own way.
-fn mssql_tool(path: &Path) -> Option<Tool> {
+/// SQL Server's or Oracle's tool at `path`, by its file name: each prints
+/// its version its own way.
+fn own_version_tool(path: &Path) -> Option<Tool> {
     let name = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
-    [Tool::Sqlcmd, Tool::Bcp, Tool::SqlPackage]
-        .into_iter()
-        .find(|tool| tool.name() == name)
+    [
+        Tool::Sqlcmd,
+        Tool::Bcp,
+        Tool::SqlPackage,
+        Tool::Sqlplus,
+        Tool::Sqlcl,
+        Tool::Expdp,
+        Tool::Impdp,
+    ]
+    .into_iter()
+    .find(|tool| tool.name() == name)
 }
 
 /// Reads `psql (PostgreSQL) 18.6`, `mysql  Ver 8.0.36 for Linux …`,
@@ -1139,8 +1255,10 @@ pub struct TunnelHop {
     pub host: String,
     /// The database port.
     pub port: u16,
-    /// Index in [`ToolCommand::args`] of the argument that names the port.
-    pub port_arg: usize,
+    /// Index in [`ToolCommand::args`] of the argument that names the port;
+    /// `None` when the port is on the standard input instead, at
+    /// [`oracle::TUNNEL_PORT_MARK`] (sqlplus's `CONNECT`).
+    pub port_arg: Option<usize>,
     /// That argument before the port: `--port=`, or sqlcmd's
     /// `tcp:127.0.0.1,`.
     pub prefix: &'static str,
@@ -1176,6 +1294,10 @@ pub struct ToolCommand {
     /// on Windows [`run`] refuses one that is not a file of this computer
     /// before anything opens it (K69, D-138).
     pub files: Vec<PathBuf>,
+    /// Reads each line the tool prints: one it returns words for ends the
+    /// run there, the tool killed, with those words as the error (sqlplus's
+    /// questions and the lines it could not run, D-177).
+    pub watch: Option<fn(&str) -> Option<String>>,
 }
 
 /// A part of what [`run`] feeds a tool.
@@ -1191,6 +1313,18 @@ pub enum StdinPart {
     },
     /// A text of Kerno's own, never counted.
     Text(String),
+    /// A text of Kerno's own holding a secret (sqlplus's `CONNECT`): fed as
+    /// a text, never shown, never in a `Debug` output (D-177).
+    Secret(Secret),
+    /// Kerno's last words (sqlplus's `EXIT`): a tool that ended well on its
+    /// own before reading them (the script's own `EXIT` at its end) ended
+    /// well; the parts before them are what it must have read.
+    Closing(String),
+    /// Writes nothing: the parts after it wait until the tool printed this
+    /// line, with no line before it that stopped the run (the command's
+    /// watch). Not required, as [`StdinPart::Closing`] (sqlplus's commit
+    /// sent once it read the whole script, D-177).
+    AwaitLine(String),
 }
 
 /// A script to check before it runs, see [`check_script`].
@@ -1210,6 +1344,9 @@ pub struct ScriptCheck {
     /// Refuse a command that stops the client before the end of the script
     /// (K85, [`Stop`]).
     pub stops: bool,
+    /// sqlplus with substitution on: every `&name` needs a `DEFINE` before
+    /// it (D-177).
+    pub substitution: bool,
 }
 
 impl ToolCommand {
@@ -1226,17 +1363,34 @@ impl ToolCommand {
             .iter()
             .enumerate()
             .map(|(index, arg)| match &self.tunnel {
-                Some(hop) if hop.port_arg == index => format!("{}<SSH tunnel>", hop.prefix),
+                Some(hop) if hop.port_arg == Some(index) => {
+                    format!("{}<SSH tunnel>", hop.prefix)
+                }
                 _ => quote(arg),
             });
         let stdin = self
             .stdin
             .iter()
             .map(|path| format!("< {}", quote(&path.to_string_lossy())));
+        // Parts fed on the standard input (sqlplus's login, D-177): the
+        // file named, Kerno's own lines never written out here.
+        let fed = (!self.stdin_parts.is_empty()).then(|| {
+            match self.stdin_parts.iter().find_map(|part| match part {
+                StdinPart::File { path, .. } => Some(path),
+                _ => None,
+            }) {
+                Some(path) => format!(
+                    "< {} (after Kerno's own lines)",
+                    quote(&path.to_string_lossy())
+                ),
+                None => "< (Kerno's own lines)".into(),
+            }
+        });
         env.chain(password)
             .chain([quote(&self.program.to_string_lossy())])
             .chain(args)
             .chain(stdin)
+            .chain(fed)
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -1277,6 +1431,7 @@ pub fn restore_tool(engine: Engine, format: BackupFormat) -> Option<Tool> {
 pub fn script_tool(engine: Engine) -> Option<Tool> {
     match engine {
         Engine::SqlServer => Some(Tool::Sqlcmd),
+        Engine::Oracle => Some(Tool::Sqlplus),
         _ => restore_tool(engine, BackupFormat::Sql),
     }
 }
@@ -1755,6 +1910,18 @@ pub struct ScriptOptions {
     /// (65001). A file with a UTF-8 byte-order mark is read as UTF-8 anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_page: Option<u32>,
+    /// Oracle: the script's character set (`NLS_LANG`); `None` is
+    /// [`oracle::DEFAULT_CHARSET`], UTF-8 (D-177).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// Oracle: `SET DEFINE ON`, `&name` replaced by a value the script
+    /// `DEFINE`s (off: `&` is a character like another).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub substitution: bool,
+    /// Oracle: a failed statement does not end the run (`WHENEVER SQLERROR
+    /// CONTINUE`); the run still fails when sqlplus asks for a value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub go_on_error: bool,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -1779,6 +1946,9 @@ impl ScriptOptions {
             no_beep: matches!(engine, Engine::MySql | Engine::MariaDb),
             disable_foreign_keys: false,
             code_page: None,
+            charset: None,
+            substitution: false,
+            go_on_error: false,
             extra_args: String::new(),
             auth_user: None,
             allow_client_commands: false,
@@ -1947,6 +2117,18 @@ pub fn extra_args(text: &str, family: ClientFamily) -> Result<Vec<String>> {
         mssql::check_extra(&words)?;
         return Ok(words);
     }
+    // sqlplus takes no option Kerno would let through: the login, the file
+    // and the protections are the run's own (D-177).
+    if family == ClientFamily::Oracle {
+        return match words.first() {
+            None => Ok(words),
+            Some(word) => Err(Error::Config(format!(
+                "“{word}” is not allowed here: sqlplus takes no extra arguments in Kerno; the \
+                 login, the script and the protections Kerno sets (restricted mode, WHENEVER \
+                 SQLERROR) are the run's own"
+            ))),
+        };
+    }
     for word in &words {
         if let Some(reason) = refused_arg(word, family) {
             return Err(Error::Config(format!(
@@ -2100,7 +2282,9 @@ fn refused_arg(word: &str, family: ClientFamily) -> Option<&'static str> {
         }
     }
     let (refused, families, short) = match family {
-        ClientFamily::Postgres | ClientFamily::SqlServer => {
+        // SQL Server's and Oracle's words never reach here: `extra_args`
+        // reads them by their own allow-lists first.
+        ClientFamily::Postgres | ClientFamily::SqlServer | ClientFamily::Oracle => {
             (PG_REFUSED_OPTIONS, PG_REFUSED_FAMILIES, PG_REFUSED_LETTERS)
         }
         ClientFamily::MySql => (
@@ -2663,6 +2847,51 @@ fn script_command_for(
             params.engine,
         )));
     }
+    for (set, field) in [
+        (options.charset.is_some(), "charset"),
+        (options.substitution, "substitution"),
+        (options.go_on_error, "go_on_error"),
+    ] {
+        if set && family != ClientFamily::Oracle {
+            return Err(Error::Unsupported(task_file::other_engine(
+                field,
+                ClientFamily::Oracle,
+                params.engine,
+            )));
+        }
+    }
+    if family == ClientFamily::Oracle {
+        if options.disable_foreign_keys {
+            return Err(Error::Unsupported(task_file::other_engine(
+                "disable_foreign_keys",
+                ClientFamily::MySql,
+                params.engine,
+            )));
+        }
+        // `extra` is empty: `extra_args` refuses any for sqlplus.
+        let params = with_user(params, &options.auth_user);
+        let mut command = oracle::sqlplus_command(
+            tool_path,
+            &params,
+            &options.input,
+            &oracle::SqlplusScript {
+                charset: options.charset.as_deref(),
+                substitution: options.substitution,
+                go_on: options.go_on_error,
+                client_commands: options.allow_client_commands,
+                skip: oracle::byte_order_mark(&options.input),
+            },
+        )?;
+        command.script_check = Some(ScriptCheck {
+            tool: Tool::Sqlplus,
+            path: options.input.clone(),
+            version: options.tool_version.clone(),
+            client_commands: !options.allow_client_commands,
+            stops: true,
+            substitution: options.substitution,
+        });
+        return Ok(command);
+    }
     if family == ClientFamily::SqlServer {
         if options.disable_foreign_keys {
             return Err(Error::Unsupported(task_file::other_engine(
@@ -2688,6 +2917,7 @@ fn script_command_for(
             version: options.tool_version.clone(),
             client_commands: !options.allow_client_commands,
             stops: true,
+            substitution: false,
         });
         command.args.extend(extra);
         return Ok(command);
@@ -2768,6 +2998,7 @@ fn sql_script_command(
             version: script.tool_version.cloned(),
             client_commands: !script.allow_client_commands,
             stops: true,
+            substitution: false,
         })
     };
     let args = &mut command.args;
@@ -2927,11 +3158,12 @@ fn connection_command(tool_path: &Path, params: &ConnectParams) -> Result<ToolCo
             tunnel,
             host: params.host.clone(),
             port: params.port,
-            port_arg,
+            port_arg: Some(port_arg),
             prefix: "--port=",
         }),
         script_check: None,
         files: Vec::new(),
+        watch: None,
     })
 }
 
@@ -3030,9 +3262,23 @@ fn is_database_variable(name: &OsStr) -> bool {
         name.make_ascii_uppercase();
     }
     // sqlcmd reads SQLCMDPASSWORD, SQLCMDSERVER, OSQLPASSWORD… (K88 S5b).
+    // sqlplus: the database a CONNECT without `@` reaches (TWO_TASK, LOCAL,
+    // ORACLE_SID), where login.sql is looked for (SQLPATH, ORACLE_PATH), and
+    // NLS_LANG, which Kerno sets itself (D-177). ORACLE_HOME and TNS_ADMIN
+    // stay: the client needs them to run, and Kerno's descriptor names the
+    // server whole.
     ["PG", "MYSQL", "MARIADB", "SQLCMD", "OSQL"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+        || [
+            "TWO_TASK",
+            "LOCAL",
+            "ORACLE_SID",
+            "SQLPATH",
+            "ORACLE_PATH",
+            "NLS_LANG",
+        ]
+        .contains(&name.as_str())
 }
 
 /// A program Windows ships, at `relative` under `C:\Windows\System32` (`curl.exe`, `whoami.exe`,
@@ -3097,9 +3343,20 @@ pub async fn run(
             .map_err(|error| Error::io("checking the script", std::io::Error::other(error)))??;
     }
     let mut args = command.args;
+    let mut stdin_parts = command.stdin_parts;
     if let Some(hop) = &command.tunnel {
         let local = hop.tunnel.forward_once(&hop.host, hop.port).await?;
-        args[hop.port_arg] = format!("{}{}", hop.prefix, local.port());
+        match hop.port_arg {
+            Some(at) => args[at] = format!("{}{}", hop.prefix, local.port()),
+            None => {
+                let port = local.port().to_string();
+                for part in &mut stdin_parts {
+                    if let StdinPart::Secret(text) = part {
+                        *text = Secret::new(text.expose().replace(oracle::TUNNEL_PORT_MARK, &port));
+                    }
+                }
+            }
+        }
     }
     let mut child = tokio::process::Command::new(&command.program);
     child.args(&args).kill_on_drop(true);
@@ -3125,7 +3382,14 @@ pub async fn run(
             counted: true,
         });
     }
-    input.extend(command.stdin_parts.iter().cloned());
+    // The parts a tool that ended well must have read: all but Kerno's
+    // closing words.
+    let required = stdin_parts
+        .iter()
+        .rposition(|part| !matches!(part, StdinPart::Closing(_) | StdinPart::AwaitLine(_)))
+        .map_or(0, |at| at + 1)
+        + usize::from(command.stdin.is_some());
+    input.extend(stdin_parts);
     for part in &input {
         if let StdinPart::File { path, .. } = part {
             tokio::fs::metadata(path)
@@ -3152,16 +3416,48 @@ pub async fn run(
         .iter()
         .map(|part| match part {
             StdinPart::File { path, .. } => Some(path.clone()),
-            StdinPart::Text(_) => None,
+            StdinPart::Text(_)
+            | StdinPart::Secret(_)
+            | StdinPart::Closing(_)
+            | StdinPart::AwaitLine(_) => None,
         })
         .collect();
+    let awaited = input.iter().find_map(|part| match part {
+        StdinPart::AwaitLine(line) => Some(line.clone()),
+        _ => None,
+    });
+    let gate = Arc::new(tokio::sync::Notify::new());
     let fed = Arc::new(AtomicUsize::new(0));
     let feeding = (!input.is_empty())
         .then_some(input)
         .zip(child.stdin.take())
-        .map(|(input, pipe)| tokio::spawn(feed(input, pipe, command.sent.clone(), fed.clone())));
+        .map(|(input, pipe)| {
+            tokio::spawn(feed(
+                input,
+                pipe,
+                command.sent.clone(),
+                fed.clone(),
+                gate.clone(),
+            ))
+        });
     let mut feeding = Feeding(feeding);
 
+    // A line the command's watch stops on ends the run (D-177).
+    let stop: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let watch = command.watch;
+    let watched = |line: String| {
+        let mut stop = stop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(words) = watch.and_then(|watch| watch(&line)) {
+            stop.get_or_insert(words);
+        }
+        // The awaited line opens the rest of the input, unless a line
+        // before it stopped the run.
+        if stop.is_none() && awaited.as_deref() == Some(line.trim_end()) {
+            gate.notify_one();
+        }
+        drop(stop);
+        on_line(line);
+    };
     let mut stdout = child.stdout.take().map(BufReader::new);
     let mut stderr = child.stderr.take().map(BufReader::new);
     let (mut out_line, mut err_line) = (Vec::new(), Vec::new());
@@ -3188,10 +3484,18 @@ pub async fn run(
                 }
             }
             read = read_line(&mut stdout, &mut out_line) => {
-                if !emit(read, &mut out_line, &on_line) { stdout = None; }
+                if !emit(read, &mut out_line, &watched) { stdout = None; }
+                if let Some(words) = said_stop(&stop) {
+                    let _ = child.kill().await;
+                    return Err(Error::Config(words));
+                }
             }
             read = read_line(&mut stderr, &mut err_line) => {
-                if !emit(read, &mut err_line, &on_line) { stderr = None; }
+                if !emit(read, &mut err_line, &watched) { stderr = None; }
+                if let Some(words) = said_stop(&stop) {
+                    let _ = child.kill().await;
+                    return Err(Error::Config(words));
+                }
             }
             // Both pipes are read to their end first, so a chatty child
             // never blocks on a full pipe.
@@ -3202,6 +3506,9 @@ pub async fn run(
                 // that had all it needed (K79). A grandchild holding the
                 // input open is not waited for longer than this.
                 if let Some(mut task) = feeding.0.take() {
+                    // A feed waiting for a line the tool never printed
+                    // writes on into the closed pipe, and ends.
+                    gate.notify_one();
                     let ended = tokio::time::timeout(FEED_AFTER_EXIT, &mut task).await;
                     task.abort();
                     // A feed that failed as the child ended: its error wins.
@@ -3214,7 +3521,7 @@ pub async fn run(
                 // on its own (`quit`, `\q`), and the rest never ran. One that
                 // stopped on an error says so by its status (K79).
                 let fed = fed.load(Ordering::Acquire);
-                if status.success() && fed < parts.len() {
+                if status.success() && fed < required {
                     return Err(Error::Config(stopped_reading(&command.program, &parts, fed)));
                 }
                 return Ok(status);
@@ -3228,6 +3535,13 @@ pub async fn run(
             }
         }
     }
+}
+
+/// The words a command's watch stopped on, if any.
+fn said_stop(stop: &std::sync::Mutex<Option<String>>) -> Option<String> {
+    stop.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
 }
 
 /// How long [`run`] waits for the feed once the child ended (see there).
@@ -3273,8 +3587,9 @@ async fn feed(
     mut pipe: tokio::process::ChildStdin,
     sent: Arc<AtomicU64>,
     fed: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
 ) -> std::result::Result<(), (Error, tokio::process::ChildStdin)> {
-    match feed_parts(input, &mut pipe, sent, fed).await {
+    match feed_parts(input, &mut pipe, sent, fed, gate).await {
         Ok(()) => Ok(()),
         Err(error) => Err((error, pipe)),
     }
@@ -3286,13 +3601,31 @@ async fn feed_parts(
     pipe: &mut tokio::process::ChildStdin,
     sent: Arc<AtomicU64>,
     fed: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     use tokio::io::AsyncSeekExt as _;
     let mut chunk = vec![0; 256 * 1024];
     for part in input {
         let (path, range, counted) = match part {
-            StdinPart::Text(text) => {
+            StdinPart::AwaitLine(_) => {
+                // What was written must reach the tool before it can print
+                // the line.
+                if pipe.flush().await.is_err() {
+                    return Ok(());
+                }
+                gate.notified().await;
+                fed.fetch_add(1, Ordering::Release);
+                continue;
+            }
+            StdinPart::Text(text) | StdinPart::Closing(text) => {
                 if pipe.write_all(text.as_bytes()).await.is_err() {
+                    return Ok(());
+                }
+                fed.fetch_add(1, Ordering::Release);
+                continue;
+            }
+            StdinPart::Secret(text) => {
+                if pipe.write_all(text.expose().as_bytes()).await.is_err() {
                     return Ok(());
                 }
                 fed.fetch_add(1, Ordering::Release);
@@ -3391,11 +3724,15 @@ pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
     let client = match check.tool {
         Tool::Psql => "psql",
         Tool::Sqlcmd => "sqlcmd",
+        Tool::Sqlplus => "sqlplus",
         _ => "mysql",
     };
     let found = examine_script(check, cancel)?;
     if let Some(never) = &found.never {
-        return Err(Error::Config(mssql::never_text(path, never)));
+        return Err(Error::Config(match check.tool {
+            Tool::Sqlplus => oracle::never_text(path, never),
+            _ => mssql::never_text(path, never),
+        }));
     }
     if let Some(found) = found.command {
         return Err(Error::Config(format!(
@@ -3446,11 +3783,23 @@ pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<Script
     let path = &check.path;
     // sqlcmd's file is always read: what it never lets through is refused
     // with or without the opt-in.
-    if !check.client_commands && !check.stops && check.tool != Tool::Sqlcmd {
+    if !check.client_commands && !check.stops && !matches!(check.tool, Tool::Sqlcmd | Tool::Sqlplus)
+    {
         return Ok(ScriptFindings::default());
     }
     let file = std::fs::File::open(path)
         .map_err(|error| Error::io(format!("could not open {}", path.display()), error))?;
+    // sqlplus's file too is always read (D-177).
+    if check.tool == Tool::Sqlplus {
+        return oracle::scan(
+            std::io::BufReader::with_capacity(SCAN_CHUNK, file),
+            path,
+            check.client_commands,
+            check.stops,
+            check.substitution,
+            cancel,
+        );
+    }
     if check.tool == Tool::Sqlcmd {
         return mssql::scan(
             std::io::BufReader::with_capacity(SCAN_CHUNK, file),
@@ -3898,6 +4247,10 @@ pub enum TaskSettings {
     ServerBackup(mssql::ServerBackupOptions),
     /// SQL Server's own `RESTORE DATABASE`, from the server's disk.
     ServerRestore(mssql::ServerRestoreOptions),
+    /// Oracle's Data Pump export, by the server to its directory (D-177).
+    DataPumpExport(oracle::DataPumpExport),
+    /// Oracle's Data Pump import, from the server's directory.
+    DataPumpImport(oracle::DataPumpImport),
 }
 
 impl TaskSettings {
@@ -3910,6 +4263,8 @@ impl TaskSettings {
             Self::ExecuteScript(_) => "execute_script",
             Self::ServerBackup(_) => "server_backup",
             Self::ServerRestore(_) => "server_restore",
+            Self::DataPumpExport(_) => "data_pump_export",
+            Self::DataPumpImport(_) => "data_pump_import",
         }
     }
 
@@ -3922,10 +4277,14 @@ impl TaskSettings {
             Self::ExecuteScript(_) => "Execute script",
             Self::ServerBackup(_) => "Backup on the server",
             Self::ServerRestore(_) => "Restore on the server",
+            Self::DataPumpExport(_) => "Export on the server (Data Pump)",
+            Self::DataPumpImport(_) => "Import on the server (Data Pump)",
         }
     }
 
-    /// The database the task works on; `None` for a whole server.
+    /// The database the task works on; `None` for a whole server, and for
+    /// Data Pump: the connection's own database (an Oracle service), the
+    /// schema named in the settings.
     pub fn database(&self) -> Option<&str> {
         match self {
             Self::Backup(options) => Some(&options.database),
@@ -3933,7 +4292,7 @@ impl TaskSettings {
             Self::ExecuteScript(options) => Some(&options.database),
             Self::ServerBackup(options) => Some(&options.database),
             Self::ServerRestore(options) => Some(&options.database),
-            Self::GlobalBackup(_) => None,
+            Self::GlobalBackup(_) | Self::DataPumpExport(_) | Self::DataPumpImport(_) => None,
         }
     }
 
@@ -3945,7 +4304,10 @@ impl TaskSettings {
             Self::GlobalBackup(options) => options.auth_user.as_deref(),
             Self::Restore(options) => options.auth_user.as_deref(),
             Self::ExecuteScript(options) => options.auth_user.as_deref(),
-            Self::ServerBackup(_) | Self::ServerRestore(_) => None,
+            Self::ServerBackup(_)
+            | Self::ServerRestore(_)
+            | Self::DataPumpExport(_)
+            | Self::DataPumpImport(_) => None,
         }
     }
 
@@ -3957,6 +4319,12 @@ impl TaskSettings {
             // nothing destroyed. Else it resets the differential base, or
             // replaces the file's backups (D-176).
             Self::ServerBackup(options) => !options.copy_only || options.replace_sets,
+            // An import writes into its schema. An export writes a file on
+            // the server and its job's master table in the user's schema,
+            // never the rows it reads: a write only when it replaces a file
+            // of that name (and never run on a read-only connection).
+            Self::DataPumpImport(_) => true,
+            Self::DataPumpExport(options) => options.reuse_file,
             Self::Backup(_) | Self::GlobalBackup(_) => false,
         }
     }
@@ -3971,7 +4339,10 @@ impl TaskSettings {
             Self::Restore(options) => ("backup file", options.input.as_path()),
             Self::ExecuteScript(options) => ("script", options.input.as_path()),
             // The server's files are on its disk, not this computer's.
-            Self::ServerBackup(_) | Self::ServerRestore(_) => return Vec::new(),
+            Self::ServerBackup(_)
+            | Self::ServerRestore(_)
+            | Self::DataPumpExport(_)
+            | Self::DataPumpImport(_) => return Vec::new(),
         };
         [file]
             .into_iter()
@@ -4003,6 +4374,35 @@ impl TaskSettings {
                     }
                 ));
             }
+            Self::DataPumpExport(options) => {
+                return Some(format!(
+                    "Exports the schema “{}”{} to {} in the directory {} on the server, written \
+                     by the server's own account{}.",
+                    options.schema,
+                    match options.tables.len() {
+                        0 => String::new(),
+                        count => format!(" ({count} of its tables)"),
+                    },
+                    options.file,
+                    options.directory,
+                    if options.reuse_file {
+                        ", replacing a file of that name"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            Self::DataPumpImport(options) => {
+                return Some(format!(
+                    "Imports the schema “{}” from {} in the directory {} on the server into \
+                     “{}”; a table that exists: {}.",
+                    options.schema,
+                    options.file,
+                    options.directory,
+                    options.target(),
+                    options.table_exists.label().to_lowercase()
+                ));
+            }
             _ => {}
         }
         let (_, path) = *self.files().first()?;
@@ -4013,7 +4413,10 @@ impl TaskSettings {
             }
             Self::Restore(_) => format!("Restores {} into “{database}”", path.display()),
             Self::ExecuteScript(_) => format!("Runs {} in “{database}”", path.display()),
-            Self::ServerBackup(_) | Self::ServerRestore(_) => return None,
+            Self::ServerBackup(_)
+            | Self::ServerRestore(_)
+            | Self::DataPumpExport(_)
+            | Self::DataPumpImport(_) => return None,
         };
         for (what, path) in self.files() {
             if let Some(refused) = crate::local_path::note(path, what) {
@@ -4039,6 +4442,12 @@ impl TaskSettings {
             }
             Self::ServerRestore(options) => {
                 return mssql::server_restore_sql(options, 1).map(drop);
+            }
+            Self::DataPumpExport(options) => {
+                return oracle::export_block(options, "KERNO_EXP_CHECK").map(drop);
+            }
+            Self::DataPumpImport(options) => {
+                return oracle::import_block(options, "KERNO_IMP_CHECK").map(drop);
             }
         };
         extra_args(extra, ClientFamily::required(engine)?).map(drop)
@@ -4066,6 +4475,7 @@ mod tests {
             tunnel: None,
             script_check: None,
             files: vec![r"\\k69-nowhere\share\shop.sql".into()],
+            watch: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime
@@ -4254,6 +4664,7 @@ mod tests {
                 version: None,
                 client_commands: true,
                 stops: true,
+                substitution: false,
             })
         );
         assert_no_secret(&command);
@@ -4349,6 +4760,7 @@ mod tests {
                 version: None,
                 client_commands: true,
                 stops: true,
+                substitution: false,
             })
         );
         assert_no_secret(&command);
@@ -4535,6 +4947,7 @@ mod tests {
                 version: parse_version("mysql  Ver 8.0.36 for Linux"),
                 client_commands: true,
                 stops: true,
+                substitution: false,
             })
         );
 
@@ -4557,6 +4970,7 @@ mod tests {
                     version: parse_version(version),
                     client_commands: false,
                     stops: true,
+                    substitution: false,
                 }),
                 "{version}"
             );
@@ -4611,6 +5025,7 @@ mod tests {
             version: version.map(|text| parse_version(text).unwrap()),
             client_commands: true,
             stops: false,
+            substitution: false,
         };
         match check_script(&check, &AtomicBool::new(false)) {
             Ok(()) => None,
@@ -4907,6 +5322,7 @@ mod tests {
             version: None,
             client_commands: true,
             stops: false,
+            substitution: false,
         });
         let error = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
             .await
@@ -4925,6 +5341,7 @@ mod tests {
             version: None,
             client_commands: true,
             stops: false,
+            substitution: false,
         };
         assert_eq!(
             find_client_command(&check, &AtomicBool::new(false)).unwrap(),
@@ -4943,6 +5360,7 @@ mod tests {
             version: None,
             client_commands: true,
             stops: false,
+            substitution: false,
         });
         let status = run(command, |_| {}, Arc::new(AtomicBool::new(false)))
             .await
@@ -4959,6 +5377,7 @@ mod tests {
             version: None,
             client_commands: true,
             stops: false,
+            substitution: false,
         };
         let error = check_script(
             &check(&dir.path().join("absent.sql")),
@@ -4985,6 +5404,7 @@ mod tests {
             version: None,
             client_commands,
             stops: true,
+            substitution: false,
         };
         std::fs::write(&script, "SELECT 1;\n\\q\nSELECT 2;\nSELECT 3;\n").unwrap();
         for client_commands in [true, false] {
@@ -5022,6 +5442,7 @@ mod tests {
             path: dir.path().join("absent.sql"),
             client_commands: false,
             stops: false,
+            substitution: false,
             ..check(true)
         };
         assert_eq!(
@@ -6242,6 +6663,7 @@ mod tests {
             linux: vec![root.join("usr/lib/postgresql")],
             program_files: Vec::new(),
             fallbacks: vec![pg18.clone()],
+            oracle: Vec::new(),
             added: vec![added.clone()],
         };
         let found = detect_clients(&roots);
@@ -6808,6 +7230,7 @@ mod tests {
             tunnel: None,
             script_check: None,
             files: Vec::new(),
+            watch: None,
         }
     }
 
@@ -7075,6 +7498,58 @@ mod tests {
             .await
             .unwrap();
         assert!(status.success());
+    }
+
+    /// D-177: the parts after an awaited line are written once the child
+    /// printed it, never when a line before it stopped the run (sqlplus's
+    /// commit after a unit with compilation errors). Mutations: the gate
+    /// opened whatever stopped the run ("after" printed), never opened
+    /// (the run hangs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_closing_words_wait_for_the_line_and_for_no_stop() {
+        let echo = || {
+            let mut command = shell("while read line; do echo \"$line\"; done");
+            command.stdin_parts = vec![
+                StdinPart::Text("first\n".into()),
+                StdinPart::Closing("MARK\n".into()),
+                StdinPart::AwaitLine("MARK".into()),
+                StdinPart::Closing("after\n".into()),
+            ];
+            command
+        };
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(
+                echo(),
+                move |line| sink.lock().unwrap().push(line),
+                Arc::new(AtomicBool::new(false)),
+            ),
+        )
+        .await
+        .expect("the gate opens")
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(*lines.lock().unwrap(), ["first", "MARK", "after"]);
+
+        let mut stopped = echo();
+        stopped.watch = Some(|line| (line == "first").then(|| "stopped".to_string()));
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let error = run(
+            stopped,
+            move |line| sink.lock().unwrap().push(line),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Error::Config("stopped".into()).to_string()
+        );
+        assert!(!lines.lock().unwrap().iter().any(|line| line == "after"));
     }
 
     /// K79, what the Linux runner saw once: the child ended well while its

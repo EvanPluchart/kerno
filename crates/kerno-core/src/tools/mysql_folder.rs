@@ -1904,6 +1904,7 @@ impl FolderRestore {
             .script_check
             .map(|check| ScriptCheck {
                 stops: false,
+                substitution: false,
                 ..check
             })
             .filter(|check| check.client_commands);
@@ -4272,6 +4273,7 @@ mod tests {
             tunnel: None,
             script_check: None,
             files: Vec::new(),
+            watch: None,
         };
         let groups = vec![VecDeque::from([Stage::Side(vec![Job {
             file: "rest.sql".into(),
@@ -4649,6 +4651,7 @@ mod tests {
             tunnel: None,
             script_check: None,
             files: Vec::new(),
+            watch: None,
         };
         let job = |file: &str| Job {
             file: file.into(),
@@ -4792,6 +4795,7 @@ mod tests {
             tunnel: None,
             script_check: None,
             files: Vec::new(),
+            watch: None,
         };
         let job = |file: &str| Job {
             file: file.into(),

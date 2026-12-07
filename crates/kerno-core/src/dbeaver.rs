@@ -10,7 +10,10 @@
 //! the script bindings from `BaseProjectImpl.loadMetadata`, an SSH tunnel's
 //! jump servers from `net/ssh/SSHUtils.loadHostConfigurations` (K58), the
 //! databases a PostgreSQL connection shows from `ext/postgresql/PostgreConstants`
-//! and `model/PostgreDataSource.prepareReadDatabaseListStatement` (K62).
+//! and `model/PostgreDataSource.prepareReadDatabaseListStatement` (K62), an
+//! Oracle connection's kind, SID and role from `ext/oracle/model/OracleConstants`,
+//! `OracleDataSourceProvider.getConnectionURL` and
+//! `model/auth/OracleAuthModelDatabaseNative` (D-177).
 //! Lenient: unknown fields are ignored, missing ones defaulted.
 //!
 //! The archive is untrusted: its entries are read in memory, never written
@@ -25,7 +28,7 @@ use serde_json::{Map, Value};
 
 use crate::config::{
     ConnectionConfig, DatabasesShown, Engine, Secret, Secrets, SshAuth, SshClient, SshConfig,
-    TlsMode, folder_path,
+    TlsMode, folder_path, parse_oracle_connect_string,
 };
 use crate::environment::{self, EnvironmentDef, EnvironmentRules, Tint};
 
@@ -473,9 +476,11 @@ fn engine(provider: &str, driver: &str) -> Result<Engine, String> {
         // DBeaver's SQL Server provider (Microsoft's JDBC driver, jTDS) and
         // its older generic one (K88 S5b, `ext.mssql/plugin.xml`).
         ("sqlserver" | "mssql", _) => Ok(Engine::SqlServer),
+        // Thin and OCI drivers alike: the settings are the provider's.
+        ("oracle", _) => Ok(Engine::Oracle),
         ("postgresql" | "mysql", driver) => Err(format!(
             "The driver “{driver}” is not one Kerno knows: Kerno speaks to PostgreSQL, MySQL, \
-             MariaDB, SQLite and SQL Server."
+             MariaDB, SQLite, SQL Server and Oracle."
         )),
         (provider, _) => Err(format!(
             "{}: not an engine Kerno has.",
@@ -783,6 +788,9 @@ fn map_connection(
     if engine == Engine::SqlServer {
         map_sql_server(cfg, mssql_ssl, &mut config, not_mapped);
     }
+    if engine == Engine::Oracle {
+        map_oracle(cfg, &mut config, not_mapped);
+    }
     if let Some(hops) = jumps {
         apply_jumps(&mut config, hops, not_mapped);
     }
@@ -881,6 +889,171 @@ fn map_sql_server(
             "it logs in with {way} in DBeaver, which Kerno cannot: Kerno logs in with a SQL \
              Server login, or an Entra ID token from a command (the General tab); enter one"
         ));
+    }
+}
+
+/// An Oracle connection as DBeaver keeps it (D-177): its kind
+/// (`@dbeaver-connection-type@`: BASIC, TNS or CUSTOM), a SID
+/// (`@dbeaver-sid-service@`), a role (`oracle.logon-as`, an auth property or
+/// a provider one) and the folder of a TNS alias's `tnsnames.ora`
+/// (`@dbeaver-tns-path@`). Kerno connects by host, port and service or SID:
+/// an alias is read from that file when it can be, a custom URL through the
+/// connection dialog's parser; what cannot be mapped is said.
+fn map_oracle(
+    cfg: &Map<String, Value>,
+    config: &mut ConnectionConfig,
+    not_mapped: &mut Vec<String>,
+) {
+    let empty = Map::new();
+    let provider = cfg
+        .get("provider-properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let auth = cfg
+        .get("auth-properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    // Fills the fields from a descriptor or JDBC URL; why not, in words.
+    let fill = |config: &mut ConnectionConfig, text: &str| -> Result<(), String> {
+        match parse_oracle_connect_string(text) {
+            Some(Ok(parsed)) => {
+                if let Some(host) = parsed.host {
+                    config.host = host;
+                }
+                if let Some(port) = parsed.port {
+                    config.port = port;
+                }
+                config.database = parsed.database;
+                if let Some(mode) = parsed.tls_mode {
+                    config.tls.mode = mode;
+                }
+                config.options.extend(parsed.options);
+                Ok(())
+            }
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err("it is neither a JDBC URL nor a connect descriptor".into()),
+        }
+    };
+    let kind = text(provider, "@dbeaver-connection-type@").unwrap_or_else(|| "BASIC".into());
+    match kind.as_str() {
+        "TNS" => {
+            let alias = config.database.clone().unwrap_or_default();
+            let folder = text(provider, "@dbeaver-tns-path@").map(PathBuf::from);
+            let read = match &folder {
+                None => Err(
+                    "DBeaver found it through its Oracle client, which the file does not \
+                             name"
+                        .to_string(),
+                ),
+                Some(folder) => {
+                    let file = folder.join("tnsnames.ora");
+                    crate::tnsnames::read(&file).and_then(|aliases| {
+                        let found = aliases
+                            .into_iter()
+                            .find(|entry| entry.name.eq_ignore_ascii_case(&alias))
+                            .ok_or_else(|| format!("{} has no alias “{alias}”", file.display()))?;
+                        let target = found.target?;
+                        fill(config, &target)?;
+                        Ok(file)
+                    })
+                }
+            };
+            match read {
+                Ok(file) => not_mapped.push(format!(
+                    "TNS alias “{alias}” read from {}: Kerno keeps the host, port and service it \
+                     names, not the alias; if the file changes, edit the connection",
+                    file.display()
+                )),
+                Err(why) => not_mapped.push(format!(
+                    "TNS alias “{alias}” could not be read ({why}): kept as the service name, \
+                     with the host and port DBeaver saved; check them, or pick the alias in the \
+                     connection dialog, which reads tnsnames.ora"
+                )),
+            }
+            // A cloud wallet sits beside its tnsnames.ora.
+            if let Some(folder) = folder.filter(|folder| {
+                folder.join("ewallet.pem").is_file() || folder.join("cwallet.sso").is_file()
+            }) {
+                config.options.insert(
+                    crate::tools::oracle::WALLET_OPTION.into(),
+                    folder.display().to_string(),
+                );
+                not_mapped.push(format!(
+                    "wallet folder {} taken from the TNS alias's: Kerno's driver reads \
+                     ewallet.pem there, sqlplus cwallet.sso",
+                    folder.display()
+                ));
+            }
+        }
+        "CUSTOM" => {
+            let url = text(cfg, "url").unwrap_or_default();
+            if let Err(why) = fill(config, &url) {
+                not_mapped.push(format!(
+                    "custom URL “{url}” not read ({why}): Kerno connects by host, port and service \
+                     or SID; enter them"
+                ));
+            }
+        }
+        _ => {
+            if text(provider, "@dbeaver-sid-service@").as_deref() == Some("SID")
+                && let Some(sid) = config.database.take()
+            {
+                config.options.insert("sid".into(), sid);
+            }
+        }
+    }
+    let role = text(auth, "oracle.logon-as")
+        .or_else(|| text(provider, "oracle.logon-as"))
+        .filter(|role| !role.eq_ignore_ascii_case("normal"));
+    if let Some(role) = role {
+        let upper = role.to_ascii_uppercase();
+        if matches!(upper.as_str(), "SYSDBA" | "SYSOPER") {
+            config.options.insert("role".into(), upper.clone());
+            not_mapped.push(format!(
+                "It connects AS {upper}: every right on this database; its writes are asked twice."
+            ));
+        } else {
+            not_mapped.push(format!(
+                "role {role} left out: Kerno connects AS SYSDBA or SYSOPER only, or with none"
+            ));
+        }
+    }
+    if text(cfg, "auth-model").as_deref() == Some("oracle_os") {
+        not_mapped.push(
+            "it logs in with OS authentication in DBeaver, which Kerno cannot: Kerno logs in with \
+             a user and password; enter them"
+                .into(),
+        );
+    }
+    let driver = cfg
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    if let Some(location) = text(driver, "oracle.net.wallet_location") {
+        // `(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=…)))` or a folder.
+        let upper = location.to_ascii_uppercase();
+        let folder = match upper.find("DIRECTORY=") {
+            Some(at) => location[at + "DIRECTORY=".len()..]
+                .split(')')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            None => location.clone(),
+        };
+        if folder.is_empty() || folder.starts_with('(') {
+            not_mapped.push(format!(
+                "wallet “{location}” not read: choose the wallet's folder on the TLS tab"
+            ));
+        } else {
+            config
+                .options
+                .insert(crate::tools::oracle::WALLET_OPTION.into(), folder.clone());
+            not_mapped.push(format!(
+                "wallet folder {folder} taken: Kerno's driver reads ewallet.pem there, sqlplus \
+                 cwallet.sso"
+            ));
+        }
     }
 }
 
@@ -1146,7 +1319,7 @@ pub fn archive(project: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// The `data-sources.json`, `credentials-config.json` and scripts of a
 /// project with two folders (one nested), PostgreSQL, MySQL, MariaDB,
-/// SQLite and an Oracle connection, an SSH tunnel and connection types;
+/// SQLite and a Db2 connection, an SSH tunnel and connection types;
 /// for tests. The credentials hold `pg-secret` and `ssh-secret`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn sample_project() -> Vec<u8> {
@@ -1196,7 +1369,7 @@ pub fn sample_project() -> Vec<u8> {
                 "configuration": {"database": "/data/notes.db", "url": "jdbc:sqlite:/data/notes.db"}
             },
             "oracle-1": {
-                "provider": "oracle", "driver": "oracle_thin", "name": "ERP",
+                "provider": "db2", "driver": "db2_iseries", "name": "ERP",
                 "configuration": {"host": "erp.example.com", "port": "1521", "database": "ORCL"}
             }
         }
@@ -1343,10 +1516,10 @@ mod tests {
         assert_eq!(notes.file, Some(PathBuf::from("/data/notes.db")));
 
         let erp = find(&export, "ERP");
-        assert_eq!(erp.engine, "Oracle");
+        assert_eq!(erp.engine, "Db2");
         assert_eq!(
             erp.config.as_ref().unwrap_err(),
-            "Oracle: not an engine Kerno has."
+            "Db2: not an engine Kerno has."
         );
 
         let mut scripts: Vec<_> = export
@@ -1417,6 +1590,179 @@ mod tests {
         assert_eq!(shop.secrets.ssh_password, None);
         // Debug never shows them.
         assert!(!format!("{export:?}").contains("pg-secret"));
+    }
+
+    /// D-177: Oracle connections are imported, DBeaver's kinds mapped onto
+    /// host, port and service or SID: a basic one as it is (a SID moved to
+    /// Kerno's option), a TNS alias read from the `tnsnames.ora` DBeaver
+    /// names (its cloud wallet beside it taken), else kept as the service
+    /// with a note, a custom URL through the dialog's parser; a role said in
+    /// D-168's words, OS authentication and other roles said. Mutations:
+    /// the provider left out of `engine` (every one refused), the SID left
+    /// in the service field, the alias never read.
+    #[test]
+    fn oracle_connections_are_imported() {
+        let tns = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tns.path().join("tnsnames.ora"),
+            "erp_high = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=adb.example.com)(PORT=1522))\
+             (CONNECT_DATA=(SERVICE_NAME=erp_high.adb.example.com)))\n",
+        )
+        .unwrap();
+        std::fs::write(tns.path().join("ewallet.pem"), "").unwrap();
+        let folder = tns.path().display().to_string();
+        let sources = serde_json::json!({
+            "connections": {
+                "ora-1": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Basic",
+                    "configuration": {"host": "db.example.com", "port": "1521",
+                        "database": "FREEPDB1", "auth-model": "oracle_native",
+                        "auth-properties": {"oracle.logon-as": "SYSDBA"}}
+                },
+                "ora-2": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Sid",
+                    "configuration": {"host": "old.example.com", "port": "1521",
+                        "database": "FREE", "user": "scott",
+                        "provider-properties": {"@dbeaver-sid-service@": "SID",
+                            "oracle.logon-as": "Normal"}}
+                },
+                "ora-3": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Cloud",
+                    "configuration": {"database": "ERP_HIGH", "user": "admin",
+                        "provider-properties": {"@dbeaver-connection-type@": "TNS",
+                            "@dbeaver-tns-path@": folder}}
+                },
+                "ora-4": {
+                    "provider": "oracle", "driver": "oracle_oci", "name": "Alias",
+                    "configuration": {"host": "localhost", "port": "1521", "database": "SALES",
+                        "user": "me", "provider-properties": {"@dbeaver-connection-type@": "TNS"}}
+                },
+                "ora-5": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Custom",
+                    "configuration": {"user": "me", "url": "jdbc:oracle:thin:@//h.example.com:1522/SVC",
+                        "provider-properties": {"@dbeaver-connection-type@": "CUSTOM"}}
+                },
+                "ora-6": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Os",
+                    "configuration": {"host": "h", "database": "S", "user": "me",
+                        "auth-model": "oracle_os",
+                        "provider-properties": {"oracle.logon-as": "SYSBACKUP"}}
+                },
+                "ora-7": {
+                    "provider": "oracle", "driver": "oracle_thin", "name": "Wallet",
+                    "configuration": {"host": "h", "database": "S", "user": "me",
+                        "properties": {"oracle.net.wallet_location":
+                            "(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=/keys/w)))"}}
+                }
+            }
+        });
+        let credentials = serde_json::json!({
+            "ora-1": {"#connection": {"user": "sys", "password": "ora-secret"}}
+        });
+        let credentials = encrypt(credentials.to_string().as_bytes(), [3; 16]);
+        let bytes = archive(
+            "General",
+            &[
+                (".dbeaver/data-sources.json", sources.to_string().as_bytes()),
+                (".dbeaver/credentials-config.json", &credentials),
+            ],
+        );
+        let export = read(&bytes, true, &envs(), &PALETTE).unwrap();
+        let config = |name: &str| find(&export, name).config.clone().unwrap();
+        let notes = |name: &str| find(&export, name).not_mapped.clone();
+
+        let basic = config("Basic");
+        assert_eq!(find(&export, "Basic").engine, "Oracle");
+        assert_eq!(
+            (
+                basic.host.as_str(),
+                basic.port,
+                basic.user.as_str(),
+                basic.database.as_deref(),
+                basic.role().as_deref()
+            ),
+            (
+                "db.example.com",
+                1521,
+                "sys",
+                Some("FREEPDB1"),
+                Some("SYSDBA")
+            )
+        );
+        assert_eq!(
+            notes("Basic"),
+            ["It connects AS SYSDBA: every right on this database; its writes are asked twice."]
+        );
+        assert_eq!(
+            find(&export, "Basic")
+                .secrets
+                .password
+                .as_ref()
+                .map(Secret::expose),
+            Some("ora-secret")
+        );
+
+        let sid = config("Sid");
+        assert_eq!(
+            (
+                sid.database.as_deref(),
+                sid.options.get("sid").map(String::as_str),
+                sid.role()
+            ),
+            (None, Some("FREE"), None)
+        );
+        assert!(notes("Sid").is_empty(), "{:?}", notes("Sid"));
+
+        let cloud = config("Cloud");
+        assert_eq!(
+            (
+                cloud.host.as_str(),
+                cloud.port,
+                cloud.database.as_deref(),
+                cloud.tls.mode
+            ),
+            (
+                "adb.example.com",
+                1522,
+                Some("erp_high.adb.example.com"),
+                TlsMode::VerifyFull
+            )
+        );
+        assert_eq!(cloud.options.get("wallet"), Some(&folder));
+        let said = notes("Cloud");
+        assert!(
+            said[0].starts_with("TNS alias “ERP_HIGH” read from "),
+            "{said:?}"
+        );
+        assert!(said[1].starts_with("wallet folder "), "{said:?}");
+
+        let alias = config("Alias");
+        assert_eq!(alias.database.as_deref(), Some("SALES"));
+        assert!(
+            notes("Alias")[0].starts_with("TNS alias “SALES” could not be read"),
+            "{:?}",
+            notes("Alias")
+        );
+
+        let custom = config("Custom");
+        assert_eq!(
+            (
+                custom.host.as_str(),
+                custom.port,
+                custom.database.as_deref()
+            ),
+            ("h.example.com", 1522, Some("SVC"))
+        );
+
+        let os = notes("Os");
+        assert!(os[0].starts_with("role SYSBACKUP left out"), "{os:?}");
+        assert!(os[1].contains("OS authentication"), "{os:?}");
+        assert_eq!(config("Os").role(), None);
+
+        assert_eq!(
+            config("Wallet").options.get("wallet").map(String::as_str),
+            Some("/keys/w")
+        );
     }
 
     /// K88 S5b: SQL Server connections are imported, DBeaver's settings for

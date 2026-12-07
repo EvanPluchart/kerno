@@ -217,6 +217,8 @@ fn tool_entry(object: bool, entry: &ToolEntry) -> Palette {
         ToolEntry::ExecuteScript => Command("execute_script"),
         ToolEntry::ServerBackup => Command("backup_database"),
         ToolEntry::ServerRestore => Command("restore_database"),
+        ToolEntry::DataPumpExport => Command("backup_database"),
+        ToolEntry::DataPumpImport => Command("restore_database"),
         ToolEntry::Maintain(_) => Command("maintenance_tools"),
         ToolEntry::ForeignDataWrappers => Command("foreign_data_wrappers"),
         ToolEntry::Dashboard | ToolEntry::SessionManager => Command("open_admin"),
@@ -773,6 +775,8 @@ fn every_entry_of_the_schema_tree_is_in_the_palette() {
             ToolEntry::CopyTables,
             ToolEntry::Extensions,
             ToolEntry::CompareSchemas,
+            ToolEntry::DataPumpExport,
+            ToolEntry::DataPumpImport,
         ]
         .map(|entry| (entry.label(), tool_entry(true, &entry))),
     );

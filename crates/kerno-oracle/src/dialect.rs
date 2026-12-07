@@ -957,6 +957,39 @@ impl Dialect for OracleDialect {
         ))
     }
 
+    /// Analyze is Oracle's statistics gathering (`DBMS_STATS`, DBeaver's
+    /// "Gather statistics", D-177): of a table, or of every table of a
+    /// schema. Called as SQL (`CALL`), where `SYS.` is read as the schema
+    /// whatever the current schema holds (D-161).
+    fn maintenance_sql(
+        &self,
+        tool: &kerno_core::maintenance::Maintenance,
+        target: &ObjectRef,
+    ) -> Result<kerno_core::maintenance::MaintenanceSql> {
+        use kerno_core::maintenance::{Maintenance, MaintenanceSql};
+        let sql = match (tool, target) {
+            (Maintenance::Analyze, ObjectRef::Relation(table, RelationKind::Table)) => format!(
+                "CALL SYS.DBMS_STATS.GATHER_TABLE_STATS({}, {})",
+                self.quote_string(&table.schema),
+                self.quote_string(&table.name)
+            ),
+            (Maintenance::Analyze, ObjectRef::Schema(schema)) => format!(
+                "CALL SYS.DBMS_STATS.GATHER_SCHEMA_STATS({})",
+                self.quote_string(schema)
+            ),
+            _ => {
+                return Err(Error::Unsupported(
+                    "this tool on Oracle (Analyze gathers statistics)".into(),
+                ));
+            }
+        };
+        Ok(MaintenanceSql {
+            sql,
+            returns_rows: false,
+            autocommit: true,
+        })
+    }
+
     /// A schema is a user: one that nobody logs in as (`NO AUTHENTICATION`,
     /// 18c and later) holds objects, as the fixture's `SHOP`. A user who
     /// logs in is [`create_user_sql`]'s, with its password.

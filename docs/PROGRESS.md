@@ -2911,3 +2911,28 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   copy and the server's backup and restore, the password only in `SQLCMDPASSWORD`.
 - Open for the owner (D-182): the copy-only server backup without `--write`, `REPLACE` on a new database, the
   source's read lock while a batch is written.
+
+## 2026-12-07 — K89 O5b: Oracle's client tools (D-177)
+
+- Local clients: `sqlplus`, SQLcl, `expdp` and `impdp` found with their versions (Instant Client folders, the Linux
+  package, SQLcl's cask, PATH); only `sqlplus` runs.
+- Execute script through `sqlplus -S -R 3 /nolog`, the login and the password on its input only; `SET DEFINE OFF`,
+  `WHENEVER SQLERROR EXIT FAILURE ROLLBACK`, `SET EXITCOMMIT OFF`, and Kerno's closing commit only once sqlplus printed
+  the script's end line; `SP2-` lines, compilation warnings and questions end the run; `NLS_LANG` for the charset;
+  TCPS through an auto-login wallet.
+- The scan by an allow-list, each form checked against the server's SQL*Plus 23.26.4: glued commands, continued
+  lines, `SET` words glued to quotes, what follows a comment's end (the review of 3fac8fb); no value Kerno writes in
+  the login line changes how it is read (the reviewer's note on e5aedb3).
+- Data Pump export and import on the server (`DBMS_DATAPUMP`): the dialog says where the file goes, lists the
+  directories, shows and confirms the block, reads progress and log on a side session; Cancel stops the job; import
+  with remap, `TABLE_EXISTS_ACTION` confirmed when destructive, triggers left out on request, users and grants never
+  imported. A round trip of SHOP proved, with Oracle's own limits written in the GUIDE.
+- Tasks and `kerno task run` for the three; Analyze as `DBMS_STATS`; DBeaver's Oracle connections imported.
+- Found on the way: the Oracle driver's statement cache gave back a closed cursor after a failed fetch (ORA-01002):
+  fixed; Data Pump's error repeated its first line: fixed.
+- Captures `docs/screenshots/final/m14-oracle-tools-pump-*`, and D-178's three missing ones
+  (`m14-oracle-connect-{user-form,user-confirm,expired}-*`), headless, light and dark, looked at.
+- Checks: fmt, clippy on the workspace; the Oracle driver's suite twice (36 unit, 1 lifetime, 60 server tests);
+  the core's unit tests (955); the app's Oracle, connections, DBeaver import, tools, tasks, menus and backup tests
+  (142); `tests/cli.rs` 33, `tests/mcp.rs` 19. Skipped, not on this computer: SQLcl, `expdp`, `impdp`, a local
+  `sqlplus` (the container's ran through a wrapper), the SSH server. Windows not compiled here.

@@ -487,6 +487,11 @@ pub fn open(
                          Right-click the database and choose Tools ▸ Back up on the server… or \
                          Restore on the server…"
                         .into())
+                } else if config.engine == Engine::Oracle && mode != Mode::ExecuteScript {
+                    Err("Oracle's export and import run on the server (Data Pump). Right-click \
+                         a schema and choose Tools ▸ Export on the server… or Import on the \
+                         server…"
+                        .into())
                 } else if mode == Mode::GlobalBackup && config.engine != Engine::Postgres {
                     Err("The global backup is PostgreSQL's pg_dumpall.".into())
                 } else if let Some(problem) = route_problem(config) {
@@ -622,13 +627,14 @@ impl BackupDialog {
         let pattern = input(pattern_default, "${database}-${timestamp}");
         let extra = input(String::new(), "--name=value …");
         let compression = input(String::new(), "default");
-        // SQL Server's script: the field is sqlcmd's code page (K88 S5b).
+        // SQL Server's script: the field is sqlcmd's code page (K88 S5b);
+        // Oracle's, the script's character set (D-177).
         let encoding = input(
             String::new(),
-            if config.engine == Engine::SqlServer {
-                "65001 (UTF-8)"
-            } else {
-                "the server's"
+            match config.engine {
+                Engine::SqlServer => "65001 (UTF-8)",
+                Engine::Oracle => "AL32UTF8 (UTF-8)",
+                _ => "the server's",
             },
         );
         let jobs = input(String::new(), "1");
@@ -1249,8 +1255,11 @@ impl BackupDialog {
             TaskSettings::GlobalBackup(o) => (o.extra_args.clone(), o.auth_user.clone()),
             TaskSettings::Restore(o) => (o.extra_args.clone(), o.auth_user.clone()),
             TaskSettings::ExecuteScript(o) => (o.extra_args.clone(), o.auth_user.clone()),
-            // The server's own: its dialog, never this wizard (D-176).
-            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => return,
+            // The server's own: its dialog, never this wizard (D-176, D-177).
+            TaskSettings::ServerBackup(_)
+            | TaskSettings::ServerRestore(_)
+            | TaskSettings::DataPumpExport(_)
+            | TaskSettings::DataPumpImport(_) => return,
         };
         set(&self.extra, extra, window, cx);
         set(
@@ -1313,13 +1322,19 @@ impl BackupDialog {
                 self.load_input(input, window, cx);
             }
             TaskSettings::ExecuteScript(options) => {
-                let page = options.code_page.map(|n| n.to_string()).unwrap_or_default();
+                let page = match &options.charset {
+                    Some(charset) => charset.clone(),
+                    None => options.code_page.map(|n| n.to_string()).unwrap_or_default(),
+                };
                 set(&self.encoding, page, window, cx);
                 let input = options.input.clone();
                 self.script = options;
                 self.load_input(input, window, cx);
             }
-            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => {}
+            TaskSettings::ServerBackup(_)
+            | TaskSettings::ServerRestore(_)
+            | TaskSettings::DataPumpExport(_)
+            | TaskSettings::DataPumpImport(_) => {}
         }
         cx.notify();
     }
@@ -1358,6 +1373,7 @@ impl BackupDialog {
                 options.database = self.database.clone();
                 options.input = file()?;
                 options.code_page = self.code_page(cx)?;
+                options.charset = self.charset(cx);
                 options.extra_args = self.extra_value(cx);
                 options.auth_user = self.auth_user_value(cx);
                 TaskSettings::ExecuteScript(options)
@@ -1563,7 +1579,9 @@ impl BackupDialog {
             (ClientFamily::Postgres, false) => {
                 (selection.schemas.iter().cloned().collect(), Vec::new())
             }
-            (ClientFamily::MySql | ClientFamily::SqlServer, false) => (Vec::new(), Vec::new()),
+            (ClientFamily::MySql | ClientFamily::SqlServer | ClientFamily::Oracle, false) => {
+                (Vec::new(), Vec::new())
+            }
         })
     }
 
@@ -1694,6 +1712,15 @@ impl BackupDialog {
             return Ok(None);
         }
         Self::number(&self.encoding, "Code page", 1..65536, cx)
+    }
+
+    /// Oracle's script: its character set (`NLS_LANG`), from the encoding
+    /// field; `None` (UTF-8) when empty or on another engine. The core
+    /// refuses a set it does not read scripts in.
+    fn charset(&self, cx: &App) -> Option<String> {
+        (self.engine == Engine::Oracle)
+            .then(|| Self::text(&self.encoding, cx).to_ascii_uppercase())
+            .filter(|charset| !charset.is_empty())
     }
 
     fn auth_user_value(&self, cx: &App) -> Option<String> {
@@ -1979,6 +2006,7 @@ impl BackupDialog {
                 options.database = self.database.clone();
                 options.input = input.path.clone();
                 options.code_page = self.code_page(cx)?;
+                options.charset = self.charset(cx);
                 options.extra_args = self.extra_value(cx);
                 options.auth_user = self.auth_user_value(cx);
                 options.allow_client_commands = self.allow_commands;
@@ -3775,6 +3803,35 @@ fn examine(job: Job) -> Examined {
                 .is_some_and(|first| DumpHead::read(&file.join(first)).utf8mb4);
             input.naming = [true, false].map(|fold| mysql_folder::naming(&file, &manifest, fold));
             input.manifest = Some(Arc::new(manifest));
+        } else if job.engine == Engine::Oracle {
+            // sqlplus's commands, read once (D-177): what it never lets
+            // through blocks the run with its words. Substitution is checked
+            // again at Start, with the switch as it is then.
+            let check = tools::ScriptCheck {
+                tool: Tool::Sqlplus,
+                path: file.clone(),
+                version: install.version.clone(),
+                client_commands: true,
+                stops: true,
+                substitution: false,
+            };
+            let found = match tools::examine_script(&check, &AtomicBool::new(false)) {
+                Ok(found) => match &found.never {
+                    Some(never) => Err(tools::oracle::never_text(&file, never)),
+                    None => Ok(found),
+                },
+                Err(error) => Err(error_text(&error)),
+            };
+            match found {
+                Ok(found) => (input.refusal, input.stop) = (found.command, found.stop),
+                Err(problem) => {
+                    return Examined {
+                        tool: state,
+                        detected,
+                        input: Some(Err(problem)),
+                    };
+                }
+            }
         } else if job.engine == Engine::SqlServer {
             // sqlcmd's own commands, read once (K88 S5b): what it never lets
             // through blocks the run with its words.
@@ -4188,6 +4245,11 @@ fn restore_explanation(about: &Explained) -> String {
             " sqlcmd runs it batch by batch and stops at the first failed statement: what ran \
              before it, or before a cancel, is kept."
         }
+        ClientFamily::Oracle => {
+            " sqlplus runs it statement by statement and stops at the first failed one (unless \
+             it goes on after errors), undoing what was not committed; what was committed \
+             before, or before a cancel, is kept. A run that ends well commits."
+        }
     });
     text
 }
@@ -4198,6 +4260,7 @@ fn refusal_text(found: &Finding, family: ClientFamily, database: &str) -> String
         ClientFamily::Postgres => "psql",
         ClientFamily::MySql => "mysql",
         ClientFamily::SqlServer => "sqlcmd",
+        ClientFamily::Oracle => "sqlplus",
     };
     let mut text = format!(
         "Line {} of this file holds {}, a {client} client command: the client tool would run \
@@ -5609,9 +5672,9 @@ impl BackupDialog {
                 }
                 options
             }
-            // No restore wizard opens on SQL Server: its restore is the
-            // server's own (D-176).
-            ClientFamily::SqlServer => Vec::new(),
+            // No restore wizard opens on SQL Server or Oracle: their
+            // restore is the server's own (D-176, D-177).
+            ClientFamily::SqlServer | ClientFamily::Oracle => Vec::new(),
         };
         rows.push(Self::group("Settings", options));
         rows.push(self.render_advanced(cx));
@@ -5631,6 +5694,61 @@ impl BackupDialog {
                     Self::small_input("script-code-page", &self.encoding, 120.),
                     cx,
                 )],
+            ));
+        } else if self.engine == Engine::Oracle {
+            let s = &self.script;
+            rows.push(Self::group(
+                "Settings",
+                vec![
+                    Self::field(
+                        "Character set",
+                        Self::small_input("script-charset", &self.encoding, 160.),
+                        cx,
+                    ),
+                    Self::muted(
+                        "The script file's character set, as Oracle names it (NLS_LANG). UTF-8 \
+                         is AL32UTF8; a one-byte set such as WE8MSWIN1252 is taken too.",
+                        cx,
+                    ),
+                    Self::check(
+                        "script-substitution",
+                        "Substitution: replace &name by the value the script DEFINEs",
+                        s.substitution,
+                        |t, on| t.script.substitution = on,
+                        cx,
+                    ),
+                    Self::muted(
+                        if s.substitution {
+                            "On: each &name needs a DEFINE before it in the script. sqlplus would \
+                             otherwise ask for a value and read the script's next line as the \
+                             answer: Kerno refuses such a script, and ends a run where sqlplus \
+                             asks."
+                        } else {
+                            "Off (SET DEFINE OFF): “&” is a character like another, in text and \
+                             in code."
+                        },
+                        cx,
+                    ),
+                    Self::check(
+                        "script-go-on",
+                        "Go on after an error",
+                        s.go_on_error,
+                        |t, on| t.script.go_on_error = on,
+                        cx,
+                    ),
+                    Self::muted(
+                        if s.go_on_error {
+                            "A failed statement is reported and the run goes on with the next \
+                             one (WHENEVER SQLERROR CONTINUE). The run still ends where sqlplus \
+                             asks for a value."
+                        } else {
+                            "The first failed statement ends the run and undoes what was not \
+                             committed (WHENEVER SQLERROR EXIT FAILURE ROLLBACK), as does a line \
+                             sqlplus cannot run or a unit created with compilation errors."
+                        },
+                        cx,
+                    ),
+                ],
             ));
         } else if self.engine != Engine::Postgres {
             let s = &self.script;
