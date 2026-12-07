@@ -24,15 +24,15 @@ pub enum Engine {
     MariaDb,
     /// SQLite: a database in one file, opened by Kerno itself (no server).
     Sqlite,
-    /// Microsoft SQL Server (K88, D-154, D-158; out of preview in D-183).
+    /// Microsoft SQL Server (K88, D-154, D-158; its Preview tag, D-183).
     #[serde(rename = "sqlserver")]
     SqlServer,
-    /// Oracle Database, 12c and later (K89, D-155, D-163; out of preview in
+    /// Oracle Database, 12c and later (K89, D-155, D-163; its Preview tag,
     /// D-183).
     Oracle,
     /// Redis, and Valkey (its fork, the same protocol): a key-value server,
     /// not SQL ([`Engine::is_sql`]): keys browsed, read and edited, a
-    /// console, the administration (K90, D-162 to D-181; out of preview in
+    /// console, the administration (K90, D-162 to D-181; its Preview tag,
     /// D-183).
     Redis,
 }
