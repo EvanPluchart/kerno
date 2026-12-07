@@ -9163,3 +9163,89 @@ takes a Redis command); a key name of 10 MiB in the tree (held, drawn whole: rar
 `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean; `cargo deny check`: bans,
 licences and sources ok, advisories fail on `serde_json` < 1.0.157 (RUSTSEC-2026-0649, -0650, published that
 day; the lockfile is unchanged since D-180: fixed on main by `cargo update -p serde_json`, 1.0.157, which the merge brings).
+
+## D-182 — Review of K88 S5 and K89 O5: SQL Server's and Oracle's copies, compares and tools attacked (2026-12-07)
+
+An adversarial review of D-172, D-174, D-176 and D-178 at f608537, against `kerno-mssql` (ODBC sqlcmd 18.7 in the
+container), `kerno-oracle`, `kerno-postgres`, `kerno-mysql` and `kerno-mariadb`. D-177 (Oracle's `sqlplus` and Data
+Pump) was not in the base: its attacks are left to its own review. Every fix has its test, seen failing under the
+named mutation (a temporary switch in the code, taken out before each commit).
+
+**Broke, fixed.**
+
+- **A schema-compare script ran a statement the source chose on the target** (`sql::split::breaks_inside`,
+  `compare::batch_line_inside`). SQL Server keeps `CREATE PROCEDURE p AS SELECT 1\nGO\nSELECT 2` as one procedure
+  (`GO` is an alias there; seen on `kerno-mssql` with `sp_executesql`), and Oracle keeps a module that does not
+  compile, its text as written (seen on 23ai: `BEGIN NULL; END;\n/\nCREATE TABLE …` stored INVALID, and `GET_DDL`
+  gives it back so). The query tab splits at those lines, so the script ran the module's first half, then the
+  tail as a statement of its own, on the target. A definition with such a line inside its code is now a note in
+  the script, not written: any `GO` line with code after it; a `/` line except where `GET_DDL` joins the parts of
+  one object (before the body of the same type or package, once; before the trigger's last `ALTER TRIGGER <same
+  name> ENABLE|DISABLE;`, nothing after). A first fix (e5aedb3) let `CREATE`, `ALTER` and `GRANT` pass after a `/`
+  line; the coordinator's review found it, and through the app on `kerno-oracle` that rule created
+  `<target>.MARK` (`ui_tests::compare::an_oracle_module_with_a_slash_line_in_its_code_is_not_written`, which also
+  applies a real package, type and trigger). In a string or a comment the lines end nothing (the lexer's tokens,
+  q-quotes included): tested. Killed by the check answering `None` and by e5aedb3's word list.
+- **A copy cut numbers in silence** (`transfer::fitted`, `transfer/oracle.rs::number_change`). Appended into an
+  existing column, SQL Server stored a float's 1.5 as 1 in an `int` and PostgreSQL's `1e-05` as 0.00 in a
+  `decimal(10,2)` (seen on `kerno-mssql`: `INSERT … VALUES (1.5, 1e-05)`); PostgreSQL stores 1.5 and 2.5 as 2 in an
+  `integer` and `1e-05` as 0.00 (seen on `kerno-postgres`), and an exponent hid digits from Oracle's scale check. A float's exponent is now written out as text
+  (no digit changes) before the checks, and the whole-number and scale checks run with SQL Server or Oracle on
+  either side. Tests: `transfer::tests::a_number_the_target_would_cut_is_refused_both_ways` and
+  `oracle::tests::a_number_oracle_would_round_is_found` (killed by the whole-number check gated on Oracle again,
+  and by the exponent left as it was); `ui_tests::transfer::a_float_sql_server_would_cut_is_refused_in_an_append`
+  (both tables refused, nothing written; under the gate mutation "2 written").
+- **sqlcmd ran client commands the scan let through** (`tools/mssql.rs::command_of`). 18.7 reads a colon command
+  glued to its argument: `:r/x.sql`, `:r"x.sql"`, `:R"…"`, `:r-x`, `:r$(F)`, `:out/x`, `:OUT"x"`, `:out'x'`,
+  `:Error"x"`, `:perftrace/x` all ran (files read and written by the run); the scan wanted a space after the name.
+  After a colon, only a letter or a digit continues a name now (`:rx`, `:r1`, `:r_x`, `:r.x` reach the server as
+  T-SQL: refusing them costs nothing). Killed by the old rule. Held: `$(CMD)` at the start of a line is never a
+  command (sqlcmd reads commands before it substitutes); abbreviations (`:o`, `:err`, `:conn`, `:q`) are not
+  commands; `:on error ignore` in any spelling is refused.
+- **A server backup path named another computer** (`tools/mssql.rs::check_server_path`; found by reading Windows'
+  path rules, the test server runs Linux: nothing ran on Windows). `/\host\share\x.bak` passed
+  (Windows reads `/` as `\`); then, after the coordinator's review, the check was found to be a list of spellings:
+  `C:\Backup\NUL`, `D:\Backup\x.bak:hidden`, `C:x`, `\??\UNC\…` and `/??/UNC/…` passed. A drive's path now goes
+  through `local_path::is_local_file`'s allow-list, a path rooted at `/` is judged as that drive's (`?`, `*`
+  refused). Killed by the old checks.
+- **`tnsnames.ora`** (`tnsnames::read_file`). An `IFILE` naming a device passed the size check (a device says
+  length 0: `/dev/zero` would be read without end, a pipe would block); the first fix checked the kind on the path
+  and read the path again. The file is now opened once, its handle must be a file, and no more than 1 MiB is read
+  whatever its size said (the devices seen on macOS). An `IFILE` is judged on Windows (by reading its rules) by `local_path::is_local_file` (`include_refusal`, pure,
+  tested on every system): on the path as written, and on where a relative one leads from the including file's
+  folder (one beside a file the user keeps on a share stays on that share). Killed by the handle's check removed,
+  the read's bound removed, and the refusal always `None`.
+- **The DBeaver import's file** (`dbeaver::read_file`, the same pattern): opened once, a file, at most 64 MiB.
+- **A schema-compare script changed a type without a word** (`compare::table_diff`). SQL Server's `ALTER COLUMN`
+  rounded a decimal's scale, a `datetime2`'s fraction and a float made `real` (seen); the script now says before
+  each type change that the server converts the values and a narrower type can round or cut them. Killed by the
+  note removed.
+- **The data compare said "the same rows"** (`data_compare_tab.rs`) when a column was left out (a row version, a
+  `sql_variant`, an Oracle object, one not ticked), which may differ. The notice now names the columns compared:
+  "The two tables hold the same rows in the columns compared (id, name, …)". Killed by the old words
+  (`ui_tests::data_compare::tables_with_the_same_rows_say_so`).
+
+**Held** (tried, no change): a copy's refusal before anything is written, and a refused batch leaving the earlier
+ones (the existing tests); `IDENTITY_INSERT` turned off after a failure and a cancel; a read-only target refused
+before any statement; the server backup and restore refused on read-only, a restore always a write, `--write` and
+the environment's refusal in `kerno task run`; the password of sqlcmd only in `SQLCMDPASSWORD`, shown `•••`; a
+data-compare key only one the target holds unique; Oracle's `NUMBER` read as plain digits (no exponent), so its
+values meet the scale checks.
+
+**Open, for the owner** (described, not decided).
+
+- The copy-only server backup without `--write` (D-176): it reads every used page of the database (I/O on the
+  server for its length), writes a file on the server's disk the size of the data (less with compression), and
+  each run adds a set to the file (`NOINIT`): a scheduled task fills the disk. By Microsoft's documentation it
+  takes no lock that blocks writers (not measured). Options: keep; ask `--write` on production; refuse `NOINIT` growth past a size.
+- A restore with "Replace" ticked into a database that does not exist writes `REPLACE`, which also lifts SQL
+  Server's check against overwriting files that are not the database's (a detached database's files at the same
+  path). Options: write `REPLACE` only when the database exists (recommended); keep.
+- A SQL Server source is read at the default isolation: while the copy writes a batch, the server stays blocked
+  sending the next rows and keeps the lock of the row or page it stopped at; a writer of that page waits for the
+  next batch. Not measured.
+- A schema-compare script's narrowed type is said, not asked as destructive: the query tab asks as for any write.
+- Other source text pasted into a compare script as written (Oracle's `CHECK` conditions and column defaults keep
+  their line breaks) can hold a `/` line too, but only as a division in an expression that must be valid: what
+  follows starts with an operand and holds no `;`, so it runs as one statement that fails. Not changed; the
+  "Show DDL" and source-editor paths run text the user sees, on the server it came from.
