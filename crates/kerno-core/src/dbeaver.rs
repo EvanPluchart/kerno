@@ -974,9 +974,15 @@ fn map_oracle(
         "CUSTOM" => {
             let url = text(cfg, "url").unwrap_or_default();
             if let Err(why) = fill(config, &url) {
+                // A thin URL may hold `user/password@`: only what follows
+                // the last `@` is said (D-185).
+                let shown = match url.rfind('@') {
+                    Some(at) => format!("…{}", &url[at..]),
+                    None => url.clone(),
+                };
                 not_mapped.push(format!(
-                    "custom URL “{url}” not read ({why}): Kerno connects by host, port and service \
-                     or SID; enter them"
+                    "custom URL “{shown}” not read ({why}): Kerno connects by host, port and \
+                     service or SID; enter them"
                 ));
             }
         }
@@ -1601,6 +1607,31 @@ mod tests {
                     .iter()
                     .any(|note| note.contains(&format!("the {what} “"))
                         && note.contains("not a file of this computer")),
+                "{notes:#?}"
+            );
+        }
+    }
+
+    /// D-185: a custom URL that holds a password (`user/password@`, which
+    /// the parser refuses) is said without it, whatever the driver's name.
+    /// Mutation: the URL said whole.
+    #[test]
+    fn a_custom_url_is_said_without_its_password() {
+        for url in [
+            "jdbc:oracle:thin:scott/s3cr@t@//h.example.com:1521/SVC",
+            "jdbc:oracle:oci:scott/s3cr@t@h.example.com:1521:SID",
+        ] {
+            let cfg = serde_json::json!({"url": url,
+                "provider-properties": {"@dbeaver-connection-type@": "CUSTOM"}});
+            let mut config = ConnectionConfig::new(Engine::Oracle);
+            let mut notes = Vec::new();
+            map_oracle(cfg.as_object().unwrap(), &mut config, &mut notes, false);
+            assert!(
+                notes.iter().any(|note| note.starts_with("custom URL “…@")),
+                "{notes:#?}"
+            );
+            assert!(
+                !notes.iter().any(|note| note.contains("s3cr")),
                 "{notes:#?}"
             );
         }
