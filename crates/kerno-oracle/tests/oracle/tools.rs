@@ -840,3 +840,72 @@ fn every_command_sqlplus_runs_is_found() {
     assert!(asks.contains("Enter value for kerno_x"), "{asks}");
     assert!(examined("SET DEF\"ON\"\n", false).never.is_some());
 }
+
+/// Tools ▸ Analyze on Oracle gathers statistics (`DBMS_STATS`): on a
+/// table the user may analyze, the table's row count is in the catalog
+/// after; on another user's table without `ANALYZE ANY`, the server's
+/// refusal comes back as the error the user is shown. Mutation: the
+/// schema and the table given in the other order (the server finds no
+/// such table).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analyze_gathers_statistics_or_says_why_not() {
+    use kerno_core::maintenance::Maintenance;
+    use kerno_core::schema::{ObjectRef, RelationKind, TableRef};
+    if !ready() {
+        return;
+    }
+    let _scratch = Scratch::new(
+        &["DROP TABLE kerno_test.kerno_test_stats PURGE"],
+        &[
+            "CREATE TABLE kerno_test.kerno_test_stats AS SELECT LEVEL AS id FROM dual CONNECT BY \
+           LEVEL <= 10",
+        ],
+    );
+    let table = |schema: &str, name: &str| {
+        ObjectRef::Relation(
+            TableRef {
+                schema: schema.into(),
+                name: name.into(),
+            },
+            RelationKind::Table,
+        )
+    };
+    let system = open_as("system").await;
+    let statement = system
+        .dialect()
+        .maintenance_sql(
+            &Maintenance::Analyze,
+            &table("KERNO_TEST", "KERNO_TEST_STATS"),
+        )
+        .unwrap();
+    assert_eq!(
+        statement.sql,
+        "CALL SYS.DBMS_STATS.GATHER_TABLE_STATS('KERNO_TEST', 'KERNO_TEST_STATS')"
+    );
+    kerno_core::exec::collect(system.clone(), statement.sql)
+        .await
+        .unwrap();
+    system.close().await;
+    assert_eq!(
+        seen(
+            "SELECT TO_CHAR(num_rows) FROM dba_tables WHERE owner = 'KERNO_TEST' AND table_name \
+             = 'KERNO_TEST_STATS'"
+        )
+        .as_deref(),
+        Some("10")
+    );
+
+    // The fixture's user on SHOP's table: refused by the server, said.
+    let session = open().await;
+    let statement = session
+        .dialect()
+        .maintenance_sql(&Maintenance::Analyze, &table("SHOP", "ORDERS"))
+        .unwrap();
+    let error = kerno_core::exec::collect(session.clone(), statement.sql)
+        .await
+        .unwrap_err()
+        .to_string();
+    session.close().await;
+    assert!(error.contains("ORA-20000"), "{error}");
+    assert!(error.contains("insufficient privileges"), "{error}");
+}
