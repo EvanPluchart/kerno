@@ -991,6 +991,22 @@ fn every_command_sqlplus_runs_is_found() {
         "{printed}"
     );
     assert!(examined(&long, false).never.is_some());
+    // The limit is the line as written: one that substitution makes
+    // longer is read whole, a statement's and a block's text kept in the
+    // buffer (substituted when it runs: SP2-0341 then, the statement not
+    // run), so the scan's reading of where statements end still holds.
+    let grown = format!(
+        "SET DEFINE ON\nDEFINE v = '{}'\nSELECT '{}&v' FROM dual\nPROMPT {RAN}-SQL\n;\nBEGIN \
+         NULL; -- {}&v\nPROMPT {RAN}-BLOCK\n/",
+        "x".repeat(300),
+        "a".repeat(4900),
+        "c".repeat(4900)
+    );
+    let printed = sqlplus_prints(&grown);
+    assert!(
+        !printed.contains("SP2-0027") && !printed.contains(RAN),
+        "{printed}"
+    );
     // D-185: PING reaches any host from this computer, OERR reads its
     // files; restricted mode refuses both, so the scan lists them.
     let reached = sqlplus_prints("PING localhost:1521/FREEPDB1");
