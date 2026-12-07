@@ -2235,6 +2235,99 @@ mod tests {
         );
     }
 
+    /// Every value Kerno writes on sqlplus's input before the script (user,
+    /// password, host, service, SID, wallet folder) with each character that
+    /// could change how sqlplus reads the line (the review of e5aedb3): a
+    /// line break or carriage return, a lone `/`, `;`, a `-` ending the
+    /// line, `&`, a double or single quote, a space. Each is refused in
+    /// words, or lands inside the CONNECT line's double quotes, which stays
+    /// one line with its quotes paired and ending on `")` (no `-` or `/`
+    /// last). `&` and `;` are inert there: `SET DEFINE OFF` comes first
+    /// and sqlplus has no command separator by default (a password holding
+    /// both logs in, `sqlplus_logs_in_with_a_password_full_of_syntax`).
+    /// Mutations: `plain` without its whitespace check (the host's line
+    /// break splits the line), `connect_password` without its control
+    /// check.
+    #[test]
+    fn no_value_in_the_login_line_changes_how_sqlplus_reads_it() {
+        let hostile = [
+            "\n", "\r", "/", "\n/\n", ";", "-", "a-\n", "&x", "\"", "'", " ",
+        ];
+        let wallet_root = tempfile::tempdir().unwrap();
+        let check = |field: &str, value: &str, params: ConnectParams| {
+            let command = match sqlplus(&params, &script()) {
+                Err(error) => {
+                    let words = error.to_string();
+                    assert!(
+                        [
+                            "holds a character",
+                            "control character",
+                            "double quote",
+                            "holds “"
+                        ]
+                        .iter()
+                        .any(|part| words.contains(part)),
+                        "{field} {value:?}: {words}"
+                    );
+                    return;
+                }
+                Ok(command) => command,
+            };
+            let Some(StdinPart::Secret(line)) = command
+                .stdin_parts
+                .iter()
+                .find(|part| matches!(part, StdinPart::Secret(_)))
+            else {
+                panic!("no login line")
+            };
+            let line = line.expose().strip_suffix('\n').unwrap();
+            assert!(
+                !line.contains(['\n', '\r'])
+                    && line.starts_with("CONNECT ")
+                    && line.ends_with(")\"")
+                    && line.matches('"').count() % 2 == 0,
+                "{field} {value:?}: {line:?}"
+            );
+            // The quotes pair as sqlplus reads them: user (if quoted),
+            // password, descriptor.
+            let quotes = if params.user.starts_with('"') { 6 } else { 4 };
+            assert_eq!(
+                line.matches('"').count(),
+                quotes,
+                "{field} {value:?}: {line:?}"
+            );
+        };
+        for value in hostile {
+            let mut p = params();
+            p.user = format!("kerno{value}");
+            check("user", value, p);
+            let mut p = params();
+            p.user = format!("\"Mixed{value}Case\"");
+            check("quoted user", value, p);
+            let mut p = params();
+            p.password = Some(Secret::new(format!("pw{value}")));
+            check("password", value, p);
+            let mut p = params();
+            p.host = format!("db{value}");
+            check("host", value, p);
+            let mut p = params();
+            p.database = Some(format!("FREEPDB1{value}"));
+            check("service", value, p);
+            let mut p = params();
+            p.options.insert("sid".into(), format!("FREE{value}"));
+            check("sid", value, p);
+            let folder = wallet_root.path().join(format!("w{value}x"));
+            if std::fs::create_dir_all(&folder).is_ok() {
+                std::fs::write(folder.join("cwallet.sso"), b"").unwrap();
+                let mut p = params();
+                p.tls.mode = TlsMode::VerifyFull;
+                p.options
+                    .insert(WALLET_OPTION.into(), folder.display().to_string());
+                check("wallet", value, p);
+            }
+        }
+    }
+
     /// What sqlplus cannot be given is refused before it starts, in words.
     #[test]
     fn what_sqlplus_cannot_take_is_refused() {

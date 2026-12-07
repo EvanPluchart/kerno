@@ -102,8 +102,16 @@ async fn sqlplus(
     user: &str,
     options: &ScriptOptions,
 ) -> (Result<bool, Error>, Vec<String>) {
-    let params = params_of(user);
-    let command = tools::script_command(sqlplus, &params, options).unwrap();
+    sqlplus_with(sqlplus, &params_of(user), options).await
+}
+
+/// [`sqlplus`] with `params` as they are.
+async fn sqlplus_with(
+    sqlplus: &Path,
+    params: &ConnectParams,
+    options: &ScriptOptions,
+) -> (Result<bool, Error>, Vec<String>) {
+    let command = tools::script_command(sqlplus, params, options).unwrap();
     let shown = command.display();
     assert!(
         !shown.contains(testing::DB_PASSWORD)
@@ -130,6 +138,48 @@ async fn sqlplus(
 }
 
 const SCRIPT_USER: &str = "KERNO_TEST_SP";
+
+/// A user whose password holds what sqlplus reads as syntax elsewhere.
+const SYNTAX_USER: &str = "KERNO_TEST_SPX";
+const SYNTAX_PASSWORD: &str = "k;e&y-/@x 'q' -";
+
+/// The password goes inside the CONNECT line's double quotes, after
+/// `SET DEFINE OFF`: `;`, `&`, `-` (last too), `/`, `@`, spaces and single
+/// quotes are characters there, and the login works (the review of
+/// e5aedb3; the unit test `no_value_in_the_login_line_changes_how_sqlplus_reads_it`
+/// covers the other fields). Mutation: `SET DEFINE OFF` after the CONNECT
+/// line (sqlplus asks for `y`, the watch stops the run).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlplus_logs_in_with_a_password_full_of_syntax() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = Scratch::new(
+        &[&format!("DROP USER IF EXISTS {SYNTAX_USER} CASCADE")],
+        &[
+            &format!("CREATE USER {SYNTAX_USER} IDENTIFIED BY \"{SYNTAX_PASSWORD}\""),
+            &format!("GRANT CREATE SESSION TO {SYNTAX_USER}"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::fs::canonicalize(dir.path()).unwrap();
+    let client = wrapper(&folder);
+    let path = folder.join("who.sql");
+    std::fs::write(&path, "SELECT 'LOGGED-' || USER AS who FROM dual;\n").unwrap();
+    let params = ConnectParams {
+        password: Some(kerno_core::config::Secret::new(SYNTAX_PASSWORD)),
+        ..params_of(SYNTAX_USER)
+    };
+    let (ran, lines) =
+        sqlplus_with(&client, &params, &ScriptOptions::new(ORA, "FREEPDB1", path)).await;
+    assert!(ran.unwrap(), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.trim() == format!("LOGGED-{SYNTAX_USER}")),
+        "{lines:#?}"
+    );
+}
 
 /// Execute script through sqlplus: the login on its input, `&` a plain
 /// character, the script's UTF-8, the first failure ending the run with
