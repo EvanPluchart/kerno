@@ -770,6 +770,12 @@ fn every_command_sqlplus_runs_is_found() {
         format!("@\"{FILE}\""),
         format!("@@{FILE}"),
         format!("STA{FILE}"),
+        // What follows a comment's end, and a comment a continued line
+        // only seems to open (the review of 3fac8fb).
+        format!("/* a\n*/ HOST echo {RAN}"),
+        format!("/*x*/HOST echo {RAN}"),
+        format!("PROMPT a -\n/* x\nHOST echo {RAN}\n*/"),
+        format!("select 1\n/* x;\nHOST echo {RAN}\n*/\nfrom dual;"),
     ];
     for case in &cases {
         let printed = sqlplus_prints(case);

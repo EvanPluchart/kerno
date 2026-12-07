@@ -800,7 +800,8 @@ enum Mode {
     /// Inside a PL/SQL block or unit: it ends at a lone `/` or `.`.
     PlSql(u64),
     /// Inside a `/* … */` comment begun at the command level: it ends at
-    /// the line holding `*/` (checked: a `HOST` line inside never runs).
+    /// its `*/` (checked: a `HOST` line inside never runs), and what follows
+    /// that on the line is read at the command level.
     Comment,
 }
 
@@ -1029,10 +1030,57 @@ pub(super) fn scan(
                 }
             }
         }
+        // Comments at the command level (checked on SQL*Plus 23.26.4): any
+        // `/*` first opens one (`/*x`, `/*+` too), and what follows its `*/`
+        // on the line is read as a line of its own (`*/ HOST …` runs). Not
+        // on a line continued by `-` (it is the command's rest), nor on one
+        // a substitution may have left inside a statement, where a `;` in a
+        // comment still ends it: both are read as they are, a refusal at
+        // worst.
+        let at_command = mode == Mode::Command;
+        let mut after: Option<&str> = None;
+        let mut in_comment = mode == Mode::Comment;
+        if (at_command && !continued && !forced) || in_comment {
+            let mut probe = whole;
+            loop {
+                if in_comment {
+                    let Some(at) = probe.find("*/") else { break };
+                    probe = lax_trim(&probe[at + 2..]);
+                    in_comment = false;
+                    after = Some(probe);
+                } else if let Some(open) = probe.strip_prefix("/*") {
+                    let Some(at) = open.find("*/") else {
+                        in_comment = true;
+                        after = None;
+                        break;
+                    };
+                    probe = lax_trim(&open[at + 2..]);
+                    after = Some(probe);
+                } else {
+                    break;
+                }
+            }
+        }
+        // What the line holds at the command level: all of it, or what
+        // follows the comment's end.
+        let whole = match (in_comment, after) {
+            (true, _) => "",
+            (false, Some(rest)) => rest,
+            (false, None) => whole,
+        };
+        if after.is_some() || in_comment {
+            mode = Mode::Command;
+        }
         // Every piece of a line cut by a lone carriage return is read as a
         // line of its own for what it might start; the line as a whole
-        // decides where statements end.
-        for piece in text.split('\r') {
+        // decides where statements end. A line begun at the command level
+        // is read whole even when a comment opens on it (a refusal at
+        // worst), and the rest after a comment's end as a line.
+        let sources = [(text.as_ref(), at_command), (after.unwrap_or(""), true)];
+        for (piece, command_level) in sources
+            .iter()
+            .flat_map(|(source, level)| source.split('\r').map(move |piece| (piece, *level)))
+        {
             let piece = lax_trim(piece);
             // `#` runs a SQL*Plus command from inside a statement too.
             if let Some(rest) = piece.strip_prefix('#') {
@@ -1041,7 +1089,7 @@ pub(super) fn scan(
                 }
                 continue;
             }
-            if mode != Mode::Command {
+            if !command_level || piece.is_empty() {
                 continue;
             }
             let classified = classify(piece);
@@ -1129,11 +1177,9 @@ pub(super) fn scan(
         // that would end it anyway.
         forced = forced && !(whole.is_empty() || whole.ends_with(';') || ends_block);
         mode = match mode {
+            _ if in_comment => Mode::Comment,
             _ if was_continued && mode == Mode::Command => Mode::Command,
             Mode::Command if whole.is_empty() || whole.starts_with('#') => Mode::Command,
-            Mode::Command if whole.starts_with("/*") && !whole[2..].contains("*/") => Mode::Comment,
-            Mode::Comment if whole.contains("*/") => Mode::Command,
-            Mode::Comment => Mode::Comment,
             Mode::Command if classify(whole).is_some() || ends_block => Mode::Command,
             Mode::Command if plsql_start(&words) => Mode::PlSql(number),
             Mode::Command
@@ -2619,6 +2665,50 @@ mod tests {
         }
         // A HOST line inside a comment never runs (checked): not reported.
         assert_eq!(client("/* a\nHOST echo x\n*/\n"), None);
+    }
+
+    /// Comments and joined lines as SQL*Plus 23.26.4 reads them (the review
+    /// of 3fac8fb, each case run in `kerno-oracle`): what follows `*/` on a
+    /// line is a line of its own (`*/ HOST …` and `/* x */ HOST …` run);
+    /// `/*x` and `/*+ hint` open a comment as `/* ` does; a line continued
+    /// by `-` is never a comment's start (`PROMPT a -` then `/* x`: the next
+    /// line runs). Inside a statement or a block a `;` or `/` in a comment
+    /// still ends it, and a `;` in a string too: the scan ends it there as
+    /// well. Mutations: the text after `*/` not read (the first list passes
+    /// unseen), a continued line opening a comment.
+    #[test]
+    fn what_follows_a_comment_is_read_as_sqlplus_reads_it() {
+        for text in [
+            "/* a\n*/ HOST echo x\n",
+            "/* a\n*/HOST echo x\n",
+            "/* x */ HOST echo x\n",
+            "/*x*/HOST echo x\n",
+            "/* a\n*/ /* b */ HOST echo x\n",
+            "PROMPT a -\n/* x\nHOST echo x\n*/\n",
+            // Ended inside its comment or string, then HOST at command level.
+            "select 1\n/* x;\nHOST echo x\n*/\nfrom dual;\n",
+            "begin\n/*\n/\nHOST echo x\n*/\nnull;\nend;\n/\n",
+            "select 'a;\nHOST echo x\n' from dual;\n",
+            "PROMPT /* a\nHOST echo x\n",
+            "-- note -\nHOST echo x\n",
+            // sqlplus takes this line into the remark; read as a command,
+            // a refusal at worst.
+            "REMARK note -\nHOST echo x\n",
+        ] {
+            assert!(client(text).is_some(), "{text:?}");
+        }
+        for text in [
+            "/*x\nHOST echo x\n*/\n",
+            "/*+ hint\nHOST echo x\n*/\n",
+            "/* a\n*/ /* b\nHOST echo x\n*/\n",
+            "/* a\n*/ select 1\nfrom dual;\n",
+            "/* a */ select 1 from dual;\n",
+        ] {
+            assert_eq!(client(text), None, "{text:?}");
+            assert_eq!(never(text, false), None, "{text:?}");
+        }
+        // After `*/`, the allow-list as on any line.
+        assert!(never("/* a\n*/ FOO bar\n", false).is_some());
     }
 
     /// With substitution on, every `&name` needs a DEFINE before it, and a
