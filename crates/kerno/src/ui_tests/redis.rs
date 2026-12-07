@@ -5448,7 +5448,12 @@ fn a_wrapped_reply_and_a_long_error_are_bounded(cx: &mut TestAppContext) {
 /// console, not sent; `EXEC` asks once with all of them (the confirmation
 /// says how many lines lie below), and the yes sends them in one
 /// transaction, each once. On a fake server, read-write; the time each step
-/// takes is printed. Held: nothing to fix.
+/// takes is printed. D-184: a frame draws at most
+/// [`crate::redis::console::BLOCKS_SHOWN`] lines' blocks, the earlier ones
+/// said and offered: the bound is a count of blocks painted (a time bound
+/// would flake under the load of the shared machine); a frame took 350 ms
+/// with the 10,002 blocks drawn (debug). Seen failing with every block drawn
+/// (10,000 painted).
 #[gpui_kit::test]
 fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext) {
     let fake = Fake::start(|command| {
@@ -5467,12 +5472,36 @@ fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext)
     start_lines(&app, cx, &tab, &refs);
     app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
     println!("queued and asked in {:?}", started.elapsed());
+    let queued_painted = |app: &Fixture, cx: &mut TestAppContext| {
+        let started = std::time::Instant::now();
+        let count = app.step(cx, |window, _| {
+            (gpui_kit::base::test_support::texts(window).into_iter())
+                .filter(|text| text.text().starts_with("Queued: sent with EXEC"))
+                .count()
+        });
+        println!("a frame in {:?}", started.elapsed());
+        count
+    };
+    let drawn = queued_painted(&app, cx);
+    assert!(
+        (1..=crate::redis::console::BLOCKS_SHOWN).contains(&drawn),
+        "{drawn}"
+    );
+    assert!(app.has(cx, "console-earlier"));
     assert!(fake.sent("SET").is_empty(), "nothing sent before the yes");
     assert!(paints(&app, cx, "more lines below"));
     let started = std::time::Instant::now();
     app.click(cx, "sql-confirm");
     wait_run(&app, cx, &tab, "the transaction");
     println!("sent and answered in {:?}", started.elapsed());
+    let drawn = queued_painted(&app, cx);
+    assert!(drawn < crate::redis::console::BLOCKS_SHOWN, "{drawn}");
+    // Show earlier lines (its button, at the top of the results): as many
+    // again.
+    app.step(cx, |_, cx| tab.update(cx, |tab, cx| tab.show_earlier(cx)));
+    let drawn = queued_painted(&app, cx);
+    assert!(drawn <= 2 * crate::redis::console::BLOCKS_SHOWN, "{drawn}");
+    assert!(drawn > crate::redis::console::BLOCKS_SHOWN, "{drawn}");
     assert_eq!(fake.sent("SET").len(), 10_000);
     assert_eq!(fake.sent("MULTI").len(), 1);
     assert_eq!(fake.sent("EXEC").len(), 1);
@@ -5649,5 +5678,237 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
             matches!(outcome, Outcome::Refused(_)),
             "{line}: {outcome:?}"
         );
+    }
+}
+
+// What D-181 left (D-184) ------------------------------------------------------------------
+
+/// The length of the longest text the window's last frame painted.
+fn longest_painted(app: &Fixture, cx: &mut TestAppContext) -> usize {
+    app.step(cx, |window, _| {
+        (gpui_kit::base::test_support::texts(window).into_iter())
+            .map(|text| text.text().len())
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// D-181's "not done": a key name of 10 MiB, a server's to choose, is drawn
+/// cut with the bytes left out said, in the tree, the key tab's title and
+/// the delete confirmation (its explanation and its command), and no text
+/// painted is longer than a few kilobytes; "Copy name" copies it whole, and
+/// a declined delete sends nothing; the console's completion offers it cut
+/// and inserts it whole, and a console line naming it is sent whole and
+/// drawn cut. Seen failing with `label` returning the whole name (the
+/// tree's label 10 MiB long), with the confirmation's lines drawn whole, and
+/// with the console's line drawn whole.
+#[gpui_kit::test]
+fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
+    const LONG: usize = 10 * 1024 * 1024;
+    let name = [&b"kerno_test:"[..], &vec![b'x'; LONG]].concat();
+    let scanned = name.clone();
+    let fake = Fake::start(move |command| {
+        let verb = String::from_utf8_lossy(&command[0]).to_ascii_uppercase();
+        Some(match verb.as_str() {
+            "SCAN" => scan_reply(b"0", [scanned.clone()]),
+            "TYPE" => b"+string\r\n".to_vec(),
+            "PTTL" => resp_int(-1),
+            "OBJECT" | "MEMORY" => b"_\r\n".to_vec(),
+            "STRLEN" => resp_int(4),
+            "GETRANGE" | "GET" => resp_bulk(b"read"),
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, writable(fake.config(false)), "any");
+    scan_end(&app, cx, "the scan");
+    app.toggle(cx, &["db0", "kerno_test:"]);
+    let said = |left: usize| {
+        format!(
+            "… ({} bytes not shown)",
+            crate::redis::tree::thousands(left as u64)
+        )
+    };
+    // The row shows the name after its group's prefix.
+    let row_said = said(LONG - crate::redis::NAME_SHOWN);
+    let label = (labels(&app, cx).into_iter())
+        .find(|label| label.starts_with("xxx"))
+        .expect("the key's row");
+    assert!(
+        label.ends_with(&row_said),
+        "{}",
+        &label[label.len().saturating_sub(80)..]
+    );
+    assert!(label.len() < 2048, "{}", label.len());
+    // The row is drawn, by that label.
+    let path = ["db0", "kerno_test:", label.as_str()];
+    app.tree_row(cx, &path);
+    assert!(paints(&app, cx, &row_said));
+    assert!(longest_painted(&app, cx) < 8192);
+    // A key's action, as its menu entry or its key runs it.
+    let on_key = |app: &Fixture, cx: &mut TestAppContext, action| {
+        app.click_row(cx, &path, false);
+        let navigator = navigator_of(app, cx);
+        app.step(cx, |window, cx| {
+            navigator.update(cx, |navigator, cx| {
+                navigator.perform_on_selected(action, window, cx)
+            })
+        });
+    };
+    // Copied whole.
+    on_key(&app, cx, crate::navigator::actions::Action::CopyName);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.map(|text| text.len()), Some(name.len()));
+    // The tab's title.
+    let tab = open_key(&app, cx, 0, &name);
+    let title = cx.update(|cx| tab.read(cx).title().to_string());
+    let title_said = said(name.len() - crate::redis::NAME_SHOWN);
+    assert!(
+        title.len() < 2048 && title.ends_with(&title_said),
+        "{}",
+        title.len()
+    );
+    assert!(longest_painted(&app, cx) < 8192);
+    // The delete's confirmation, declined.
+    on_key(&app, cx, crate::navigator::actions::Action::Drop);
+    app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, "bytes not shown"));
+    assert!(longest_painted(&app, cx) < 8192);
+    app.click(cx, "sql-cancel");
+    assert!(fake.sent("UNLINK").is_empty() && fake.sent("DEL").is_empty());
+    // The console: its completion offers the name cut and inserts it whole;
+    // a line naming it is drawn cut above its reply.
+    let tab = open_console(&app, cx, 0);
+    let offered = cx.update(|cx| tab.read(cx).completions_for("GET kerno_test:", cx).1);
+    let (shown, _, insert) = offered.first().expect("the key offered");
+    assert!(
+        shown.len() < 2048 && shown.contains("bytes not shown"),
+        "{}",
+        shown.len()
+    );
+    assert_eq!(cli_split(&format!("GET {insert}")).unwrap()[1], name);
+    let line = format!("GET {}", String::from_utf8(name.clone()).unwrap());
+    run_lines(&app, cx, &tab, &[line.as_str()]);
+    assert_eq!(
+        fake.sent("GET").last().map(|get| get[1].len()),
+        Some(name.len())
+    );
+    assert!(paints(&app, cx, "bytes not shown"));
+    assert!(longest_painted(&app, cx) < 8192);
+}
+
+/// Redis 8.12.0's own `COMMAND` reply: a fake that classifies the module
+/// commands (`BF.INFO`) as that server does.
+const REDIS8_TABLE: &[u8] =
+    include_bytes!("../../../../tests/fixtures/redis/command.redis-8.12.0.resp3");
+
+/// D-181's "not done": a Bloom filter's `BF.INFO` of a hostile size. A map
+/// of 100,000 fields is refused in words, never held; five fields, one of
+/// them 10 MiB, are drawn each cut with the bytes left out said. Seen
+/// failing with the field count's check out (the 100,000 fields held and
+/// shown) and with the fields drawn whole (`text_of`).
+#[gpui_kit::test]
+fn a_module_read_of_a_hostile_size_is_refused_or_cut(cx: &mut TestAppContext) {
+    let count: i64 = std::str::from_utf8(
+        &REDIS8_TABLE[1..REDIS8_TABLE.iter().position(|b| *b == b'\r').unwrap()],
+    )
+    .unwrap()
+    .parse()
+    .unwrap();
+    let map = |pairs: Vec<(Vec<u8>, Vec<u8>)>| {
+        let mut out = format!("%{}\r\n", pairs.len()).into_bytes();
+        for (field, value) in pairs {
+            out.extend(resp_bulk(&field));
+            out.extend(resp_bulk(&value));
+        }
+        out
+    };
+    let fake = Fake::start(move |command| {
+        let word = |at: usize| {
+            (command.get(at))
+                .map(|word| String::from_utf8_lossy(word).to_ascii_uppercase())
+                .unwrap_or_default()
+        };
+        Some(match (word(0).as_str(), word(1).as_str()) {
+            ("COMMAND", "") => REDIS8_TABLE.to_vec(),
+            ("COMMAND", "COUNT") => resp_int(count),
+            ("TYPE", _) => b"+MBbloom--\r\n".to_vec(),
+            ("PTTL", _) => resp_int(-1),
+            ("OBJECT", _) | ("MEMORY", _) => b"_\r\n".to_vec(),
+            ("BF.INFO", "KERNO_TEST:BLOOM:WIDE") => map((0..100_000)
+                .map(|at| (format!("field {at}").into_bytes(), b"1".to_vec()))
+                .collect()),
+            ("BF.INFO", _) => map(vec![
+                (b"Capacity".to_vec(), b"100".to_vec()),
+                (b"Size".to_vec(), vec![b'9'; 10 << 20]),
+                (b"Number of filters".to_vec(), b"1".to_vec()),
+                (b"Number of items inserted".to_vec(), b"0".to_vec()),
+                (b"Expansion rate".to_vec(), b"2".to_vec()),
+            ]),
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let (_, state) = open_key_as_is(&app, cx, b"kerno_test:bloom:wide");
+    match state {
+        State::Failed(why) => {
+            assert!(why.contains("BF.INFO") && why.contains("100,000"), "{why}");
+            assert!(why.len() < 600, "{}", why.len());
+        }
+        other => panic!("{other:?}"),
+    }
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:bloom");
+    assert_eq!(state, State::Ready);
+    match body(cx, &tab) {
+        Body::Other(Ok(text)) => {
+            assert!(
+                text.contains("Capacity: 100"),
+                "{}",
+                &text[..200.min(text.len())]
+            );
+            assert!(text.contains("bytes not shown"), "{}", text.len());
+            assert!(text.len() < 8192, "{}", text.len());
+        }
+        other => panic!("{:?}", std::mem::discriminant(&other)),
+    }
+    assert!(longest_painted(&app, cx) < 8192);
+    assert_eq!(fake.sent("BF.INFO").len(), 2);
+}
+
+/// D-181's "by reading only": Kerno quits with a write's confirmation open
+/// (a console line; on production with its second click armed), through
+/// the app-wide Quit a dialog's keyboard reaches; the fake server received
+/// no write, before and after the quit's effects ran.
+#[gpui_kit::test]
+fn quitting_with_a_confirmation_open_sends_nothing(cx: &mut TestAppContext) {
+    let fake = Fake::start(|_| None);
+    let writes = || {
+        (fake.received.lock().unwrap().iter())
+            .filter(|command| kerno_core::keyvalue::is_known_writer(command))
+            .map(|command| kerno_core::keyvalue::cli_line(command))
+            .collect::<Vec<_>>()
+    };
+    for environment in ["local", "production"] {
+        let mut config = writable(fake.config(false));
+        config.environment = environment.into();
+        let app = connected_redis(cx, config, "any");
+        let (window, workspace) = (app.window.into(), app.workspace.downgrade());
+        cx.update(|cx| crate::workspace::handle_quit(window, workspace, cx));
+        let tab = open_console(&app, cx, 0);
+        start_lines(&app, cx, &tab, &["SET kerno_test:quit v"]);
+        app.wait_until(cx, "the console's ask", |app, cx| {
+            app.has(cx, "sql-confirm")
+        });
+        if environment == "production" {
+            // Armed: the next click would send it.
+            app.click(cx, "sql-confirm");
+            assert!(app.has(cx, "sql-confirm"), "{environment}");
+        }
+        app.dispatch(cx, actions::Quit);
+        app.wait_until(cx, "the quit", |app, cx| {
+            cx.update(|cx| app.workspace.read(cx).quit_requested())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(writes().is_empty(), "{environment}: {:?}", writes());
     }
 }

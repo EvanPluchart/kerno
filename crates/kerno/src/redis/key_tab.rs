@@ -25,7 +25,7 @@ use gpui_kit::{
     Styled as _, Task, TestSupportExt as _, WeakEntity, Window, div, px, uniform_list,
 };
 use kerno_core::format::{byte_size, pretty_json, unix_time_hint};
-use kerno_core::keyvalue::{KeyKind, KeyName, RespValue, cli_line};
+use kerno_core::keyvalue::{KeyKind, RespValue, cli_line};
 use kerno_core::{Column, Error, TxState, TypeKind, describe};
 
 use super::edit::{self, After, EditForm, Field, Plan, Where};
@@ -42,6 +42,10 @@ pub const STRING_PAGE: u64 = 64 * 1024;
 
 /// The largest module document (a JSON key) read whole, by `MEMORY USAGE`.
 const DOCUMENT_LIMIT: i64 = 1024 * 1024;
+
+/// The most fields of a module's summary read (`BF.INFO` answers five): a
+/// reply with more is refused in words, never held (D-184).
+const INFO_FIELDS: usize = 64;
 
 /// What the tab says once the key is gone.
 pub const GONE: &str = "This key no longer exists: it expired or was deleted after the tree read \
@@ -210,7 +214,7 @@ impl KeyTab {
     }
 
     pub fn title(&self) -> SharedString {
-        SharedString::from(KeyName(self.name.clone()).display())
+        SharedString::from(super::label(&self.name))
     }
 
     fn connection_name(&self, cx: &App) -> String {
@@ -405,7 +409,7 @@ impl KeyTab {
     /// The value as the value viewer takes it: a text, or bytes.
     fn column(&self) -> Column {
         Column {
-            name: KeyName(self.name.clone()).display(),
+            name: super::label(&self.name),
             type_name: "string".into(),
             kind: TypeKind::Text,
             origin: None,
@@ -864,7 +868,7 @@ fn groups(value: &RespValue) -> Vec<Group> {
         .map(|group| Group {
             name: group
                 .field("name")
-                .map(|v| KeyName(bulk(v)).display())
+                .map(|v| super::label(&bulk(v)))
                 .unwrap_or_default(),
             consumers: group.field("consumers").and_then(int).unwrap_or(0),
             pending: group.field("pending").and_then(int).unwrap_or(0),
@@ -1159,6 +1163,19 @@ async fn other_read(
         ("TSDB-TYPE", _) => {
             page_items("TS.RANGE", &reply, PAGE as usize)?;
         }
+        ("MBbloom--", reply) => {
+            let fields = match reply {
+                RespValue::Map(pairs) => pairs.len(),
+                other => other.items().map_or(0, |items| items.len() / 2),
+            };
+            if fields > INFO_FIELDS {
+                return Err(Error::Protocol(format!(
+                    "BF.INFO answered {} where a server answers a few fields: Kerno holds no \
+                     reply that large",
+                    reply.shape()
+                )));
+            }
+        }
         _ => {}
     }
     Ok(Ok(match word {
@@ -1174,13 +1191,17 @@ async fn other_read(
                 let [at, value] = sample.items()? else {
                     return None;
                 };
-                Some(format!("{}\t{}", text_of(&bulk(at)), text_of(&bulk(value))))
+                Some(format!(
+                    "{}\t{}",
+                    super::label(&bulk(at)),
+                    super::label(&bulk(value))
+                ))
             })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => pairs(&reply)
             .iter()
-            .map(|(field, value)| format!("{}: {}", text_of(field), text_of(value)))
+            .map(|(field, value)| format!("{}: {}", super::label(field), super::label(value)))
             .collect::<Vec<_>>()
             .join("\n"),
     }))
@@ -1803,15 +1824,7 @@ fn row_menu(
 /// a value that hides or reorders text, or looks like another, is escaped
 /// (a line feed reads `\n`, on its one line).
 fn cell(bytes: &[u8]) -> SharedString {
-    let mut end = bytes.len().min(400);
-    // A character cut in two is left out whole, as the console's `cut_bytes`.
-    if let Err(error) = std::str::from_utf8(&bytes[..end])
-        && error.error_len().is_none()
-        && end < bytes.len()
-    {
-        end = error.valid_up_to();
-    }
-    SharedString::from(KeyName(bytes[..end].to_vec()).display())
+    SharedString::from(super::head(bytes, 400).0)
 }
 
 impl Render for KeyTab {

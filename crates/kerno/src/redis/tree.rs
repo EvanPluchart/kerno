@@ -548,7 +548,7 @@ impl RedisTree {
             }
             rows.push(Item {
                 id,
-                label: KeyName(segment.clone()).display(),
+                label: super::label(segment),
                 expanded: open,
                 children,
             });
@@ -623,10 +623,9 @@ fn segments<'a>(name: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
 /// it is not printable UTF-8; the whole name when nothing is left.
 fn key_label(name: &[u8], prefix: &[u8]) -> String {
     let rest = name.strip_prefix(prefix).unwrap_or(name);
-    if rest.is_empty() {
-        KeyName(name.to_vec()).display()
-    } else {
-        KeyName(rest.to_vec()).display()
+    match rest.is_empty() {
+        true => super::label(name),
+        false => super::label(rest),
     }
 }
 

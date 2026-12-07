@@ -2936,3 +2936,17 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   the core's unit tests (955); the app's Oracle, connections, DBeaver import, tools, tasks, menus and backup tests
   (142); `tests/cli.rs` 33, `tests/mcp.rs` 19. Skipped, not on this computer: SQLcl, `expdp`, `impdp`, a local
   `sqlplus` (the container's ran through a wrapper), the SSH server. Windows not compiled here.
+
+## 2026-12-07 — K90: what D-181 left (D-184)
+
+- 10,000 lines queued in a console's `MULTI`: the queueing loop is linear (117 ms, debug); each frame laid out
+  every line's block (350 ms a frame). The console draws its newest 200 blocks and offers the earlier ones; a
+  frame takes 22 ms, queued and asked 1.4 s instead of 2.2 s (the rest not measured part by part).
+- A key name of 10 MiB is drawn cut past 1,024 bytes with the bytes left out said (tree, tab title, dialogs,
+  notifications, the console's completion), a console line and a confirmation's line past 4,096; sent and copied
+  whole.
+- `BF.INFO` of more than 64 fields refused in words; module fields and time-series samples drawn cut.
+- Drag and drop: no drop target sends a command. Quitting with a confirmation open (local, production armed)
+  sends nothing, now tested. The guide says the client library reads a reply whole (no size limit or streaming
+  read in `redis` 1.8.3).
+- Fake servers only; each fix seen failing under its mutation.

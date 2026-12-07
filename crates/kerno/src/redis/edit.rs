@@ -23,7 +23,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
     Window, div, px,
 };
-use kerno_core::keyvalue::{KeyKind, KeyName, RespValue};
+use kerno_core::keyvalue::{KeyKind, RespValue};
 use kerno_core::{Result, describe};
 
 use super::{Check, Expect, Guard, Guarded, Question, Reader, shown_line};
@@ -783,9 +783,10 @@ fn word(word: &str) -> Vec<u8> {
     word.as_bytes().to_vec()
 }
 
-/// A name as the dialogs say it.
+/// A name as the dialogs and notifications say it: cut past
+/// [`super::NAME_SHOWN`] bytes, the rest said (D-184).
 pub fn shown(name: &[u8]) -> String {
-    KeyName(name.to_vec()).display()
+    super::label(name)
 }
 
 /// A value as a dialog quotes it: cut to 80 characters.

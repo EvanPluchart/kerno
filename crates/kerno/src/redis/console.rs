@@ -71,6 +71,12 @@ pub const CHILDREN_SHOWN: usize = 100;
 /// Bytes of a string shown on its row; the rest is said, never laid out.
 pub const BYTES_SHOWN: usize = 512;
 
+/// The lines' blocks a frame draws, the newest; the button above them draws
+/// as many again (D-184: 10,000 lines queued in a `MULTI` made 10,000
+/// blocks, and every frame laid them all out, 350 ms each in a debug
+/// build).
+pub const BLOCKS_SHOWN: usize = 200;
+
 /// The most items (every element, entry and member, at every depth) a
 /// console keeps of one reply (D-181).
 pub const KEPT_ITEMS: usize = 100_000;
@@ -225,6 +231,9 @@ pub struct ConsoleTab {
     /// The console's connection, and the reader it was opened through.
     door: Option<(Reader, ConsoleDoor)>,
     pub blocks: Vec<Block>,
+    /// How many of the newest blocks are drawn ([`BLOCKS_SHOWN`] more each
+    /// time the button above them is clicked).
+    drawn: usize,
     run: Option<Run>,
     /// The open transaction: what `MULTI` queued, kept here and sent with
     /// `EXEC` once the user said yes to it all.
@@ -298,6 +307,7 @@ impl ConsoleTab {
             words,
             door: None,
             blocks: Vec::new(),
+            drawn: BLOCKS_SHOWN,
             run: None,
             multi: None,
             continue_on_error: false,
@@ -503,11 +513,18 @@ impl ConsoleTab {
     }
 
     /// Empties the results.
+    /// Draws [`BLOCKS_SHOWN`] more of the earlier lines' blocks.
+    pub fn show_earlier(&mut self, cx: &mut Context<Self>) {
+        self.drawn += BLOCKS_SHOWN;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if self.running() {
             return;
         }
         self.blocks.clear();
+        self.drawn = BLOCKS_SHOWN;
         cx.notify();
     }
 
@@ -718,14 +735,11 @@ impl ConsoleTab {
                     let _ = this.update_in(cx, |this, window, cx| match taken {
                         Ok(RespValue::Int(found)) => {
                             let said = match found {
-                                0 => format!(
-                                    "No key is named {} yet.",
-                                    KeyName(args[2].clone()).display()
-                                ),
+                                0 => format!("No key is named {} yet.", super::label(&args[2])),
                                 _ => format!(
                                     "A key named {} exists: RENAME replaces it, and its value is \
                                      lost.",
-                                    KeyName(args[2].clone()).display()
+                                    super::label(&args[2])
                                 ),
                             };
                             let line = Asked {
@@ -1413,7 +1427,13 @@ impl ConsoleTab {
         names.truncate(100);
         names
             .into_iter()
-            .map(|name| (name.clone(), "key".to_string(), name))
+            .map(|name| {
+                (
+                    super::cut_text(&name, super::NAME_SHOWN),
+                    "key".to_string(),
+                    name,
+                )
+            })
             .collect()
     }
 
@@ -1877,16 +1897,8 @@ fn cut_text(mut text: String, left: &mut (usize, usize)) -> String {
 /// Bytes as the key browser shows them, cut at [`BYTES_SHOWN`] with what is
 /// left said: a 512 MB string is never laid out.
 pub fn cut_bytes(bytes: &[u8]) -> String {
-    let mut end = bytes.len().min(BYTES_SHOWN);
-    // A UTF-8 character cut in two is left out whole.
-    if let Err(error) = std::str::from_utf8(&bytes[..end])
-        && error.error_len().is_none()
-        && end < bytes.len()
-    {
-        end = error.valid_up_to();
-    }
-    let shown = KeyName(bytes[..end].to_vec()).display();
-    match bytes.len() - end {
+    let (shown, left) = super::head(bytes, BYTES_SHOWN);
+    match left {
         0 => format!("\"{shown}\""),
         left => format!(
             "\"{shown}\" … ({} not shown: copy it to get it whole)",
@@ -2212,6 +2224,8 @@ impl ConsoleTab {
     fn render_block(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = cx.theme().clone();
         let block = &self.blocks[index];
+        // A line of a hostile length is drawn cut, the rest said (D-184).
+        let line = super::cut_text(&block.line, super::LINE_SHOWN);
         let mono = theme.mono_font_family.clone();
         let facts = {
             let mut facts = Vec::new();
@@ -2299,8 +2313,8 @@ impl ConsoleTab {
                             .truncate()
                             .font_family(mono.clone())
                             .text_sm()
-                            .child(SharedString::from(format!("> {}", block.line)))
-                            .test_text(block.line.clone()),
+                            .child(SharedString::from(format!("> {line}")))
+                            .test_text(line),
                     )
                     .child(
                         div()
@@ -2532,15 +2546,25 @@ impl Render for ConsoleTab {
                      bottom; right-click a line of a reply to copy it.",
                 )
                 .into_any_element(),
-            false => v_flex()
-                .children({
-                    let mut blocks = Vec::new();
-                    for index in 0..self.blocks.len() {
-                        blocks.push(self.render_block(index, cx));
-                    }
-                    blocks
-                })
-                .into_any_element(),
+            false => {
+                let first = self.blocks.len().saturating_sub(self.drawn);
+                let earlier = (first > 0).then(|| {
+                    let label = format!(
+                        "{} not drawn: show {} more",
+                        plural(first, "earlier line is", "earlier lines are"),
+                        thousands(first.min(BLOCKS_SHOWN) as u64)
+                    );
+                    Button::new("console-earlier")
+                        .ghost()
+                        .xsmall()
+                        .label(SharedString::from(label))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_earlier(cx)))
+                });
+                v_flex()
+                    .children(earlier)
+                    .children((first..self.blocks.len()).map(|index| self.render_block(index, cx)))
+                    .into_any_element()
+            }
         };
         v_flex()
             .id("redis-console")

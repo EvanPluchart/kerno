@@ -31,6 +31,60 @@ use kerno_core::{Error, Result, Session};
 /// key's values holds.
 pub const PAGE: u32 = 1000;
 
+/// Bytes of a key name drawn (D-184): a longer name, a server's to choose,
+/// is cut where it is drawn (the tree, a tab's title, a dialog, a
+/// notification), the bytes left out said. What is sent and what is copied
+/// stay the whole name.
+pub const NAME_SHOWN: usize = 1024;
+
+/// Bytes of a line drawn whole: a console line, a command in a
+/// confirmation (D-184).
+pub const LINE_SHOWN: usize = 4096;
+
+/// The first `most` bytes of `bytes`, a UTF-8 character cut in two left
+/// out whole, drawn as a key name is ([`KeyName::display`]); and how many
+/// bytes were left out.
+///
+/// [`KeyName::display`]: kerno_core::keyvalue::KeyName::display
+pub fn head(bytes: &[u8], most: usize) -> (String, usize) {
+    let mut end = bytes.len().min(most);
+    if let Err(error) = std::str::from_utf8(&bytes[..end])
+        && error.error_len().is_none()
+        && end < bytes.len()
+    {
+        end = error.valid_up_to();
+    }
+    let shown = kerno_core::keyvalue::KeyName(bytes[..end].to_vec()).display();
+    (shown, bytes.len() - end)
+}
+
+/// What is said after a cut text: `… (1,234 bytes not shown)`.
+fn not_shown(left: usize) -> String {
+    match left {
+        1 => "… (1 byte not shown)".to_string(),
+        left => format!("… ({} bytes not shown)", tree::thousands(left as u64)),
+    }
+}
+
+/// A key name as it is drawn: whole up to [`NAME_SHOWN`] bytes, else cut
+/// with the bytes left out said (D-184).
+pub fn label(name: &[u8]) -> String {
+    match head(name, NAME_SHOWN) {
+        (shown, 0) => shown,
+        (shown, left) => shown + &not_shown(left),
+    }
+}
+
+/// A text drawn at most `most` bytes, cut at a character, the bytes left
+/// out said (D-184).
+pub fn cut_text(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(most);
+    text[..end].to_string() + &not_shown(text.len() - end)
+}
+
 /// What a refusal on a read-only connection adds.
 pub const READ_ONLY: &str = "This connection is read-only: Kerno sends it nothing that writes. To \
                              write, turn Read-only off in the connection's settings.";
@@ -177,10 +231,15 @@ mod yes {
         if hidden {
             explanation.push_str(&format!(" {PASSWORD_HIDDEN}"));
         }
+        // Checked whole above; drawn with a line of a hostile length cut,
+        // the bytes left out said (D-184).
+        let drawn: Vec<String> = (lines.iter())
+            .map(|line| super::cut_text(line, super::LINE_SHOWN))
+            .collect();
         let confirmation = Confirmation {
             title,
             explanation,
-            statement: Statement::Fixed(lines.join("\n")),
+            statement: Statement::Fixed(drawn.join("\n")),
             action,
             destructive,
             connection,

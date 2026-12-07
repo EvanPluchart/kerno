@@ -616,7 +616,8 @@ impl Navigator {
                         .min_w_0()
                         .truncate()
                         .when(muted, |this| this.text_color(theme.muted_foreground))
-                        .child(label.clone()),
+                        .child(label.clone())
+                        .test_text(label.clone()),
                 )
                 .when(badge, |this| {
                     this.child(
