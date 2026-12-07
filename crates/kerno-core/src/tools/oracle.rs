@@ -1967,8 +1967,14 @@ pub async fn run_data_pump(
 /// ORA-31641 "unable to create dump file").
 pub fn pump_error_text(error: &Error) -> String {
     match error.db() {
+        // The detail often repeats the message on its first line.
         Some(db) => match &db.detail {
-            Some(detail) => format!("{}\n{detail}", db.message),
+            Some(detail) => match detail.strip_prefix(db.message.as_str()) {
+                Some(rest) if rest.is_empty() || rest.starts_with('\n') => {
+                    format!("{}{rest}", db.message)
+                }
+                _ => format!("{}\n{detail}", db.message),
+            },
             None => db.message.clone(),
         },
         None => error.to_string(),
@@ -2999,6 +3005,25 @@ mod tests {
         assert!(
             file.starts_with("The server could not write the file"),
             "{file}"
+        );
+        // The detail's first line, the message again, is said once (seen
+        // in the dialog's capture). Mutation: the detail joined whole.
+        let error = |detail: &str| {
+            crate::Error::from(crate::error::DbError {
+                message: "ORA-39001: invalid argument value".into(),
+                detail: Some(detail.into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            pump_error_text(&error(
+                "ORA-39001: invalid argument value\nORA-31641: unable to create dump file"
+            )),
+            "ORA-39001: invalid argument value\nORA-31641: unable to create dump file"
+        );
+        assert_eq!(
+            pump_error_text(&error("ORA-31641: unable to create dump file")),
+            "ORA-39001: invalid argument value\nORA-31641: unable to create dump file"
         );
         let schema = pump_failure_words("ORA-31631: privileges are required", false);
         assert!(schema.contains("DATAPUMP_IMP_FULL_DATABASE"), "{schema}");
