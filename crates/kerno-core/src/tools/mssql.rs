@@ -234,11 +234,12 @@ pub(super) fn sqlcmd_command(
             tunnel,
             host: params.host.clone(),
             port: params.port,
-            port_arg,
+            port_arg: Some(port_arg),
             prefix: "tcp:127.0.0.1,",
         }),
         script_check: None,
         files: Vec::new(),
+        watch: None,
     })
 }
 
@@ -1190,6 +1191,7 @@ pub fn bacpac_command(
         tunnel: None,
         script_check: None,
         files: vec![options.file.clone()],
+        watch: None,
     })
 }
 
@@ -1611,6 +1613,7 @@ mod tests {
                     version: None,
                     client_commands,
                     stops: true,
+                    substitution: false,
                 },
                 &AtomicBool::new(false),
             )

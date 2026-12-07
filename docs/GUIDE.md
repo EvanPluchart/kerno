@@ -2033,6 +2033,79 @@ name), and a script run by `sqlcmd` in UTF-8.
 }
 ```
 
+**Oracle**: a Data Pump export of the schema `SHOP`, written by the server into its directory object
+`DATA_PUMP_DIR` (a file there of that name replaced), its import into the schema `SHOP_COPY` (which must exist;
+a table there already is left as it is), and a script run by `sqlplus` in UTF-8, substitution off.
+
+<!-- tests/fixtures/tasks/oracle.json -->
+```json
+{
+  "kerno_connections": 2,
+  "connections": [
+    {
+      "id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40004",
+      "name": "Local Oracle",
+      "engine": "oracle",
+      "host": "localhost",
+      "port": 1521,
+      "user": "app",
+      "database": "FREEPDB1"
+    }
+  ],
+  "tasks": [
+    {
+      "name": "Export SHOP on the server",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40004",
+      "engine": "oracle",
+      "settings": {
+        "kind": "data_pump_export",
+        "settings": {
+          "schema": "SHOP",
+          "directory": "DATA_PUMP_DIR",
+          "file": "shop.dmp",
+          "content": "all",
+          "compression": "metadata_only",
+          "version": "COMPATIBLE",
+          "reuse_file": true
+        }
+      }
+    },
+    {
+      "name": "Import SHOP into SHOP_COPY",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40004",
+      "engine": "oracle",
+      "settings": {
+        "kind": "data_pump_import",
+        "settings": {
+          "schema": "SHOP",
+          "target_schema": "SHOP_COPY",
+          "directory": "DATA_PUMP_DIR",
+          "file": "shop.dmp",
+          "content": "all",
+          "table_exists": "skip"
+        }
+      }
+    },
+    {
+      "name": "Seed SHOP",
+      "connection_id": "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40004",
+      "engine": "oracle",
+      "settings": {
+        "kind": "execute_script",
+        "settings": {
+          "database": "FREEPDB1",
+          "input": "/srv/shop/seed.sql",
+          "charset": "AL32UTF8",
+          "substitution": false,
+          "go_on_error": false,
+          "no_beep": false
+        }
+      }
+    }
+  ]
+}
+```
+
 The fields of each kind, their value when left out, and the engine they belong to ("both" for every engine):
 
 | Kind | Field | Left out | Engine |

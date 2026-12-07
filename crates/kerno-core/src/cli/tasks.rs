@@ -400,6 +400,17 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
             task.name, options.path, target.saved.config.name
         )));
     }
+    // So does a Data Pump export, and its job's master table in the user's
+    // schema (D-177).
+    if let TaskSettings::DataPumpExport(options) = &settings
+        && target.saved.config.read_only
+    {
+        return Err(Failure::Failed(format!(
+            "The task “{}” has the server write {} in its directory {} and a job table in the \
+             user's schema, and “{}” is a read-only connection.",
+            task.name, options.file, options.directory, target.saved.config.name
+        )));
+    }
     let secrets = kerno.secrets(&mut target, password(args.password_stdin)?)?;
     let job = Job {
         kerno,
@@ -465,13 +476,18 @@ const LOG_LINES: usize = 5000;
 impl Job<'_> {
     async fn run(self, interrupt: Interrupt) -> Result<Ended, Failure> {
         let config = &self.target.saved.config;
+        // Oracle's database is the connection's service (or its SID
+        // option): none named, the connection's own.
         let database = self
             .settings
             .database()
             .map(str::to_string)
             .or_else(|| config.database.clone())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "postgres".into());
+            .unwrap_or_else(|| match config.engine {
+                Engine::Oracle => String::new(),
+                _ => "postgres".into(),
+            });
         // The MySQL folder backup reads the catalog and may lock on this
         // session; it never writes.
         let folder_backup = matches!(&self.settings, TaskSettings::Backup(options)
@@ -486,17 +502,25 @@ impl Job<'_> {
         } else {
             database
         };
+        // Data Pump runs on a session of its own: its job's master table is
+        // made in the user's schema (D-177).
+        let data_pump = matches!(
+            self.settings,
+            TaskSettings::DataPumpExport(_) | TaskSettings::DataPumpImport(_)
+        );
         let opening = self.kerno.connect(
             self.drivers,
             &self.target,
             self.secrets.clone(),
-            folder_backup || server_side,
-            Some(&database),
+            folder_backup || server_side || data_pump,
+            Some(database.as_str()).filter(|name| !name.is_empty()),
         );
         let open = bounded(opening, interrupt.clone(), None).await?;
         let session = open.session.clone();
         let outcome = if server_side {
             self.run_on_server(&open, interrupt).await
+        } else if data_pump {
+            self.run_data_pump(&open, &database, interrupt).await
         } else {
             self.run_on(&session, &database, interrupt).await
         };
@@ -629,6 +653,116 @@ impl Job<'_> {
         })
     }
 
+    /// Oracle's Data Pump: the PL/SQL block, printed, then run on a session
+    /// of the run's own while another reads the job's log back from the
+    /// server's directory; Ctrl-C stops the job (D-177).
+    async fn run_data_pump(
+        &self,
+        open: &Open,
+        database: &str,
+        interrupt: Interrupt,
+    ) -> Result<Ended, Failure> {
+        let failed = |error: Error| Failure::Failed(error.to_string());
+        let name = &self.target.saved.config.name;
+        let (export, block, directory, file, done) = match &self.settings {
+            TaskSettings::DataPumpExport(options) => {
+                let job = tools::oracle::job_name(true);
+                say(&format!(
+                    "exports the schema “{}” of “{name}”: the server writes {} and its log in \
+                     its directory {}, with its own account, on its own disk",
+                    options.schema, options.file, options.directory
+                ));
+                (
+                    true,
+                    (
+                        job.clone(),
+                        tools::oracle::export_block(options, &job).map_err(failed)?,
+                    ),
+                    options.directory.clone(),
+                    options.file.clone(),
+                    format!(
+                        "Exported {} to {} in the directory {} on the server.",
+                        options.schema, options.file, options.directory
+                    ),
+                )
+            }
+            TaskSettings::DataPumpImport(options) => {
+                let job = tools::oracle::job_name(false);
+                say(&format!(
+                    "imports the schema “{}” from {} in the server's directory {} into “{}” of \
+                     “{name}”; a table that exists: {}",
+                    options.schema,
+                    options.file,
+                    options.directory,
+                    options.target(),
+                    options.table_exists.label().to_lowercase()
+                ));
+                (
+                    false,
+                    (
+                        job.clone(),
+                        tools::oracle::import_block(options, &job).map_err(failed)?,
+                    ),
+                    options.directory.clone(),
+                    options.file.clone(),
+                    format!(
+                        "Imported {} from {} into {}.",
+                        options.schema,
+                        options.file,
+                        options.target()
+                    ),
+                )
+            }
+            _ => return Err(Failure::Failed("not a Data Pump task".into())),
+        };
+        let (job, block) = block;
+        let run = Run {
+            secrets: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            interrupt,
+            dry_run: self.dry_run,
+        };
+        if run.shown(&block)? {
+            return Ok(run.dry());
+        }
+        let watch = open
+            .connector
+            .session(Some(database).filter(|name| !name.is_empty()))
+            .await
+            .map_err(failed)?;
+        let log = run.log();
+        let on_line = run.on_line(&log);
+        let pump = tools::oracle::PumpRun {
+            block,
+            job,
+            directory: directory.clone(),
+            file: file.clone(),
+        };
+        let outcome = run
+            .watch(tools::oracle::run_data_pump(
+                open.session.clone(),
+                watch.clone(),
+                &pump,
+                move |line| on_line(line),
+                run.cancel.clone(),
+            ))
+            .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), watch.close()).await;
+        let log = log.lock().map(|log| log.clone()).unwrap_or_default();
+        let (status, said) = match outcome {
+            Ok(outcome) => tools::oracle::pump_ended(&outcome, export, &done),
+            Err(Error::Cancelled) => (
+                HistoryStatus::Cancelled,
+                tools::oracle::stopped_words(export, &directory, &file),
+            ),
+            Err(error) => (
+                HistoryStatus::Error,
+                tools::oracle::pump_failure_words(&error.to_string(), export),
+            ),
+        };
+        Ok(Ended { status, said, log })
+    }
+
     async fn run_on(
         &self,
         session: &Arc<dyn Session>,
@@ -706,7 +840,10 @@ impl Job<'_> {
             TaskSettings::GlobalBackup(_) => Some(Tool::PgDumpall),
             TaskSettings::Restore(_) => tools::restore_tool(engine, format),
             TaskSettings::ExecuteScript(_) => tools::script_tool(engine),
-            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => None,
+            TaskSettings::ServerBackup(_)
+            | TaskSettings::ServerRestore(_)
+            | TaskSettings::DataPumpExport(_)
+            | TaskSettings::DataPumpImport(_) => None,
         }
         .ok_or_else(|| Failure::Failed(format!("{}.", tools::NO_CLIENT_TOOLS)))?;
 
@@ -1059,8 +1196,12 @@ impl Job<'_> {
                     })
                     .await)
             }
-            // Run by `run_on_server`, before any tool is looked for.
-            TaskSettings::ServerBackup(_) | TaskSettings::ServerRestore(_) => Err(Failure::Failed(
+            // Run by `run_on_server` and `run_data_pump`, before any tool is
+            // looked for.
+            TaskSettings::ServerBackup(_)
+            | TaskSettings::ServerRestore(_)
+            | TaskSettings::DataPumpExport(_)
+            | TaskSettings::DataPumpImport(_) => Err(Failure::Failed(
                 "the server's own tasks need no client tool".into(),
             )),
         }

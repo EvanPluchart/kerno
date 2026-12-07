@@ -4590,6 +4590,21 @@ impl Workspace {
                     cx,
                 );
             }
+            ToolEntry::DataPumpExport | ToolEntry::DataPumpImport => {
+                let mode = if entry == ToolEntry::DataPumpExport {
+                    crate::data_pump_dialog::PumpMode::Export
+                } else {
+                    crate::data_pump_dialog::PumpMode::Import
+                };
+                crate::data_pump_dialog::open(
+                    self.connections.clone(),
+                    target,
+                    mode,
+                    tables,
+                    window,
+                    cx,
+                );
+            }
             ToolEntry::Backup
             | ToolEntry::GlobalBackup
             | ToolEntry::Restore

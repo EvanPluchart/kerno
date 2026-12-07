@@ -449,6 +449,7 @@ async fn genuine_round_trip(session: Arc<dyn Session>, dir: PathBuf) {
         version: tools::version(&psql),
         client_commands: true,
         stops: true,
+        substitution: false,
     };
     tools::check_script(&check, &AtomicBool::new(false))
         .expect("the fixture dump holds no client command");

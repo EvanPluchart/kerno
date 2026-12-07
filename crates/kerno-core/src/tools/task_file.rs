@@ -64,13 +64,16 @@ const RESTORE_FIELDS: [&str; 14] = [
     "extra_args",
     "auth_user",
 ];
-const SCRIPT_FIELDS: [&str; 8] = [
+const SCRIPT_FIELDS: [&str; 11] = [
     "database",
     "input",
     "log_level",
     "no_beep",
     "disable_foreign_keys",
     "code_page",
+    "charset",
+    "substitution",
+    "go_on_error",
     "extra_args",
     "auth_user",
 ];
@@ -84,6 +87,26 @@ const SERVER_BACKUP_FIELDS: [&str; 6] = [
     "replace_sets",
 ];
 const SERVER_RESTORE_FIELDS: [&str; 5] = ["database", "path", "set", "replace", "checksum"];
+/// Oracle's Data Pump, on the server (D-177).
+const DATA_PUMP_EXPORT_FIELDS: [&str; 8] = [
+    "schema",
+    "tables",
+    "directory",
+    "file",
+    "content",
+    "compression",
+    "version",
+    "reuse_file",
+];
+const DATA_PUMP_IMPORT_FIELDS: [&str; 7] = [
+    "schema",
+    "target_schema",
+    "tables",
+    "directory",
+    "file",
+    "content",
+    "table_exists",
+];
 /// `pg_dump`'s options in a backup's `engine` block.
 const PG_DUMP_FIELDS: [&str; 9] = [
     "compression",
@@ -130,10 +153,22 @@ const MYSQL_ONLY: [(&str, &str); 2] = [
 ];
 /// sqlcmd's code page (K88 S5b).
 const MSSQL_ONLY: [(&str, &str); 1] = [("execute_script", "code_page")];
+/// sqlplus's options (D-177).
+const ORACLE_ONLY: [(&str, &str); 3] = [
+    ("execute_script", "charset"),
+    ("execute_script", "substitution"),
+    ("execute_script", "go_on_error"),
+];
 
 /// What SQL Server's tasks are, for a kind it has none of.
 const MSSQL_KINDS: &str = "SQL Server's tasks are execute_script (sqlcmd), server_backup and \
      server_restore (the server's own, on its disk)";
+/// What Oracle's tasks are.
+const ORACLE_KINDS: &str = "Oracle's tasks are execute_script (sqlplus), data_pump_export and \
+     data_pump_import (Data Pump, on the server)";
+/// Every kind, as a file names it.
+const KINDS: &str = "backup, global_backup, restore, execute_script, server_backup, \
+     server_restore, data_pump_export or data_pump_import";
 
 /// The family whose tools a field belongs to, as words.
 fn owner(family: ClientFamily) -> &'static str {
@@ -141,6 +176,7 @@ fn owner(family: ClientFamily) -> &'static str {
         ClientFamily::Postgres => "a PostgreSQL option",
         ClientFamily::MySql => "a MySQL and MariaDB option",
         ClientFamily::SqlServer => "a SQL Server option",
+        ClientFamily::Oracle => "an Oracle option",
     }
 }
 
@@ -178,10 +214,10 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             engine.label()
         )
     })?;
-    let kind = task.get("kind").and_then(Value::as_str).ok_or(
-        "the task needs \"kind\": backup, global_backup, restore, execute_script, \
-             server_backup or server_restore",
-    )?;
+    let kind = task
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the task needs \"kind\": {KINDS}"))?;
     let given = match task.get("settings") {
         Some(Value::Object(given)) => given,
         _ => return Err("the task needs \"settings\", an object".into()),
@@ -191,6 +227,12 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             return Err(format!(
                 "\"kind\": \"{kind}\" runs pg_dump or mysqldump, and this task runs on SQL \
                  Server: {MSSQL_KINDS}"
+            ));
+        }
+        "backup" | "global_backup" | "restore" if family == ClientFamily::Oracle => {
+            return Err(format!(
+                "\"kind\": \"{kind}\" runs pg_dump or mysqldump, and this task runs on Oracle: \
+                 {ORACLE_KINDS}"
             ));
         }
         "backup" => (&BACKUP_FIELDS, to_value(BackupOptions::new(engine, ""))?),
@@ -232,10 +274,23 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             &SERVER_RESTORE_FIELDS,
             to_value(super::mssql::ServerRestoreOptions::default())?,
         ),
+        "data_pump_export" | "data_pump_import" if family != ClientFamily::Oracle => {
+            return Err(format!(
+                "\"kind\": \"{kind}\" is Oracle's Data Pump, and this task runs on {}",
+                engine.label()
+            ));
+        }
+        "data_pump_export" => (
+            &DATA_PUMP_EXPORT_FIELDS,
+            to_value(super::oracle::DataPumpExport::default())?,
+        ),
+        "data_pump_import" => (
+            &DATA_PUMP_IMPORT_FIELDS,
+            to_value(super::oracle::DataPumpImport::default())?,
+        ),
         other => {
             return Err(format!(
-                "\"kind\": \"{other}\" is not a task Kerno knows: backup, global_backup, \
-                 restore, execute_script, server_backup or server_restore"
+                "\"kind\": \"{other}\" is not a task Kerno knows: {KINDS}"
             ));
         }
     };
@@ -252,6 +307,8 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
             ClientFamily::MySql
         } else if MSSQL_ONLY.contains(&(kind, field.as_str())) {
             ClientFamily::SqlServer
+        } else if ORACLE_ONLY.contains(&(kind, field.as_str())) {
+            ClientFamily::Oracle
         } else {
             continue;
         };
@@ -263,7 +320,7 @@ pub fn settings_from_file(task: &Value, engine: Engine) -> Result<TaskSettings, 
         return Err("Kerno could not read its own defaults".into());
     };
     // The fields a task must name: never filled in.
-    for required in ["database", "input", "path"] {
+    for required in ["database", "input", "path", "schema", "directory", "file"] {
         merged.remove(required);
     }
     for (field, value) in given {
@@ -309,6 +366,9 @@ fn engine_block(
         ),
         ClientFamily::SqlServer => {
             return Err(format!("SQL Server has no dump tool: {MSSQL_KINDS}"));
+        }
+        ClientFamily::Oracle => {
+            return Err(format!("Oracle has no dump tool here: {ORACLE_KINDS}"));
         }
     };
     if let Some(named) = given.get("engine")
@@ -419,6 +479,14 @@ impl TaskSettings {
                     self.label().to_lowercase()
                 ))
             }
+            Self::Backup(_) | Self::GlobalBackup(_) | Self::Restore(_)
+                if family == ClientFamily::Oracle =>
+            {
+                Err(format!(
+                    "a {} runs pg_dump or mysqldump, and this task runs on Oracle: {ORACLE_KINDS}",
+                    self.label().to_lowercase()
+                ))
+            }
             Self::Backup(options) => {
                 format_of(options.format)?;
                 refuse(
@@ -444,10 +512,12 @@ impl TaskSettings {
             }
             Self::GlobalBackup(_) => match family {
                 ClientFamily::Postgres => Ok(()),
-                ClientFamily::MySql | ClientFamily::SqlServer => Err(format!(
-                    "a global backup is PostgreSQL's pg_dumpall, and this task runs on {}",
-                    engine.label()
-                )),
+                ClientFamily::MySql | ClientFamily::SqlServer | ClientFamily::Oracle => {
+                    Err(format!(
+                        "a global backup is PostgreSQL's pg_dumpall, and this task runs on {}",
+                        engine.label()
+                    ))
+                }
             },
             Self::Restore(options) => {
                 format_of(options.format)?;
@@ -476,12 +546,23 @@ impl TaskSettings {
                     engine.label()
                 )),
             },
+            Self::DataPumpExport(_) | Self::DataPumpImport(_) => match family {
+                ClientFamily::Oracle => Ok(()),
+                _ => Err(format!(
+                    "a {} is Oracle's Data Pump, and this task runs on {}",
+                    self.label().to_lowercase(),
+                    engine.label()
+                )),
+            },
             Self::ExecuteScript(options) => {
                 refuse(
                     options.code_page.is_some(),
                     "code_page",
                     ClientFamily::SqlServer,
                 )?;
+                refuse(options.charset.is_some(), "charset", ClientFamily::Oracle)?;
+                refuse(options.substitution, "substitution", ClientFamily::Oracle)?;
+                refuse(options.go_on_error, "go_on_error", ClientFamily::Oracle)?;
                 refuse(
                     options.disable_foreign_keys,
                     "disable_foreign_keys",
@@ -633,8 +714,15 @@ mod tests {
             )
             .contains("database")
         );
-        // No client tools: no task.
-        for engine in [Engine::Sqlite, Engine::Oracle, Engine::Redis] {
+        // No client tools: no task. Oracle has its own (D-177).
+        assert!(
+            refused(
+                json!({"kind": "backup", "settings": {"database": "a"}}),
+                Engine::Oracle
+            )
+            .contains("Oracle's tasks are execute_script (sqlplus)")
+        );
+        for engine in [Engine::Sqlite, Engine::Redis] {
             let why = refused(
                 json!({"kind": "backup", "settings": {"database": "a"}}),
                 engine,

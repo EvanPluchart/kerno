@@ -466,6 +466,10 @@ pub enum ToolEntry {
     ServerBackup,
     /// SQL Server's own `RESTORE DATABASE`, from the server's disk.
     ServerRestore,
+    /// Oracle's Data Pump export, written by the server (D-177).
+    DataPumpExport,
+    /// Oracle's Data Pump import, read by the server.
+    DataPumpImport,
     /// A maintenance tool at its default options.
     Maintain(Maintenance),
     /// PostgreSQL's foreign servers, user mappings and imported schemas.
@@ -497,6 +501,8 @@ impl ToolEntry {
             Self::ExecuteScript => "Execute script…".into(),
             Self::ServerBackup => "Back up on the server…".into(),
             Self::ServerRestore => "Restore on the server…".into(),
+            Self::DataPumpExport => "Export on the server (Data Pump)…".into(),
+            Self::DataPumpImport => "Import on the server (Data Pump)…".into(),
             Self::Maintain(Maintenance::RefreshMaterializedView(_)) => {
                 "Refresh materialized view…".into()
             }
@@ -518,7 +524,13 @@ impl ToolEntry {
     pub fn writes(&self) -> bool {
         matches!(
             self,
-            Self::Restore | Self::ExecuteScript | Self::ServerRestore | Self::Maintain(_)
+            Self::Restore
+                | Self::ExecuteScript
+                | Self::ServerRestore
+                | Self::Maintain(_)
+                // An export writes a file and a job table on the server.
+                | Self::DataPumpExport
+                | Self::DataPumpImport
         )
     }
 }
@@ -544,13 +556,7 @@ pub fn tool_entries(
 ) -> ToolGroups {
     use ToolEntry::*;
     let family = kerno_core::tools::ClientFamily::of(engine);
-    // SQL Server and Oracle have no client tools in Kerno yet (S5, O5), but
-    // their tables are copied and their schemas compared (D-172, D-174).
-    let copied = matches!(
-        engine,
-        kerno_core::Engine::SqlServer | kerno_core::Engine::Oracle
-    );
-    if family.is_none() && !copied {
+    if family.is_none() {
         return Vec::new();
     }
     // Every tool reads or writes inside the database: none on one this
@@ -562,6 +568,9 @@ pub fn tool_entries(
     // SQL Server has no dump tool: its backup and restore are the server's
     // own, its script runs in sqlcmd (D-176).
     let mssql = family == Some(kerno_core::tools::ClientFamily::SqlServer);
+    // Oracle's: its script runs in sqlplus, its export and import are Data
+    // Pump's, on the server (D-177).
+    let oracle = family == Some(kerno_core::tools::ClientFamily::Oracle);
     let object = match node.map(|node| &node.kind) {
         None => None,
         Some(NodeKind::Object(
@@ -582,13 +591,23 @@ pub fn tool_entries(
         Some(ObjectRef::Trigger { .. }) => false,
         _ => true,
     };
+    let schema = matches!(object, Some(ObjectRef::Schema(_)));
     let client_tools = [
-        (Backup, backup && !mssql),
+        (Backup, backup && !mssql && !oracle),
         (GlobalBackup, has_schemas),
-        (Restore, whole && !mssql),
+        (Restore, whole && !mssql && !oracle),
         (ExecuteScript, whole),
         (ServerBackup, mssql && database),
         (ServerRestore, mssql && (database || object.is_none())),
+        // A schema, or tables of it; an import into a schema.
+        (
+            DataPumpExport,
+            oracle && backup && !database && object.is_some(),
+        ),
+        (
+            DataPumpImport,
+            oracle && (schema || database || object.is_none()),
+        ),
         // It reads here and writes on the other connection: on an object
         // of the tree only, never greyed by this one being read-only.
         (CopyTables, backup && object.is_some()),
@@ -603,20 +622,12 @@ pub fn tool_entries(
             .into_iter()
             .filter(|(entry, applies)| {
                 *applies
-                    && (family.is_some()
-                        || *entry == CopyTables
-                        || (*entry == CompareSchemas
-                            && kerno_core::compare::Family::of(engine).is_some()))
+                    && (*entry != CompareSchemas
+                        || kerno_core::compare::Family::of(engine).is_some())
             })
             .map(|(entry, _)| (entry, None))
             .collect(),
     ];
-    if family.is_none() {
-        // ponytail: SQL Server's and Oracle's other tools (sqlcmd, BACPAC,
-        // Data Pump, their dashboards here) come with S5's and O5's clients.
-        groups.retain(|group: &Vec<_>| !group.is_empty());
-        return groups;
-    }
     if object.is_some() {
         // The tools the dialect offers for the node, in DBeaver's order.
         let order: &[Maintenance] = if has_schemas {

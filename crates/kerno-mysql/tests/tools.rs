@@ -266,6 +266,7 @@ async fn genuine_round_trip(
         version: None,
         client_commands: true,
         stops: true,
+        substitution: false,
     };
     let refusal = tools::check_script(&check(&path), &AtomicBool::new(false)).unwrap_err();
     assert!(
@@ -512,6 +513,7 @@ fn stop_check(path: &Path) -> ScriptCheck {
         version: None,
         client_commands: false,
         stops: true,
+        substitution: false,
     }
 }
 

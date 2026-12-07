@@ -22,6 +22,7 @@ mod connections;
 mod data;
 mod data_compare_dialog;
 mod data_compare_tab;
+mod data_pump_dialog;
 mod database_dialog;
 mod dbeaver_import;
 mod engine_logo;

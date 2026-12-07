@@ -233,6 +233,7 @@ impl LocalClientsView {
                                 ClientFamily::Postgres => "local-clients-newest-postgres",
                                 ClientFamily::MySql => "local-clients-newest-mysql",
                                 ClientFamily::SqlServer => "local-clients-newest-mssql",
+                                ClientFamily::Oracle => "local-clients-newest-oracle",
                             })
                             .small()
                             .ghost()

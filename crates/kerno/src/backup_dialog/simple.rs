@@ -34,7 +34,9 @@ use crate::settings_ui::{self, OptionCards};
 fn simple_formats(family: ClientFamily) -> &'static [BackupFormat] {
     match family {
         ClientFamily::Postgres => &[BackupFormat::Custom, BackupFormat::Sql],
-        ClientFamily::MySql | ClientFamily::SqlServer => &[BackupFormat::Sql],
+        ClientFamily::MySql | ClientFamily::SqlServer | ClientFamily::Oracle => {
+            &[BackupFormat::Sql]
+        }
     }
 }
 
@@ -585,6 +587,10 @@ impl BackupDialog {
             ClientFamily::SqlServer => {
                 " sqlcmd stops at the first failed statement: what ran before it is kept."
             }
+            ClientFamily::Oracle => {
+                " sqlplus stops at the first failed statement, unless the script goes on after an \
+                 error: what ran before it is kept, unless it was not committed."
+            }
         };
         let old = match &self.input {
             Some(Ok(input))
@@ -980,7 +986,7 @@ impl BackupDialog {
                 self.backup.format,
                 BackupFormat::Sql | BackupFormat::Directory
             ),
-            ClientFamily::SqlServer => false,
+            ClientFamily::SqlServer | ClientFamily::Oracle => false,
         }
         .then(|| {
             // The "Writes" row shows only with "Faster" ticked (K74).
@@ -1002,8 +1008,9 @@ impl BackupDialog {
                      then is every part read at one moment. Otherwise each table is read by one \
                      connection."
                 ),
-                // The speed row is never offered for SQL Server (no dump tool).
-                ClientFamily::MySql | ClientFamily::SqlServer => format!(
+                // The speed row is never offered for SQL Server or Oracle
+                // (no dump tool).
+                ClientFamily::MySql | ClientFamily::SqlServer | ClientFamily::Oracle => format!(
                     "The backup is then a folder, one file per table, which Kerno restores on \
                      several connections too. A large InnoDB table with a single-column \
                      whole-number key is read in several parts at once, and a large table of any \
