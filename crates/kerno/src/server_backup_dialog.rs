@@ -52,6 +52,12 @@ type TasksChanged = dyn Fn(&mut App);
 /// How often the progress is drawn again while the server works.
 const TICK: Duration = Duration::from_millis(500);
 
+/// What the backup dialog says of a BACPAC, which Kerno does not offer
+/// (D-176): where a user would look for one.
+pub const NO_BACPAC: &str = "A BACPAC file (sqlpackage) is not offered: sqlpackage takes the \
+                             password only on its command line, where any user of this computer \
+                             can read it.";
+
 /// What the server said, in Kerno's words first.
 fn failure_words(error: &Error, mode: ServerMode, database: &str) -> String {
     let raw = describe(error).to_string();
@@ -1014,6 +1020,18 @@ impl Render for ServerBackupDialog {
                     .child(SharedString::from(self.where_text()))
                     .test_text(self.where_text()),
             )
+            // Where a user would look for a BACPAC: it is not offered (D-176, D-183).
+            .when(self.mode == ServerMode::Backup, |this| {
+                this.child(
+                    div()
+                        .id("server-backup-no-bacpac")
+                        .test_support()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(NO_BACPAC)
+                        .test_text(NO_BACPAC),
+                )
+            })
             .children(options)
             .child(
                 div()

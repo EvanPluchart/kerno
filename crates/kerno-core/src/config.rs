@@ -24,15 +24,16 @@ pub enum Engine {
     MariaDb,
     /// SQLite: a database in one file, opened by Kerno itself (no server).
     Sqlite,
-    /// Microsoft SQL Server, offered as a preview (K88, D-154, D-158).
+    /// Microsoft SQL Server (K88, D-154, D-158; out of preview in D-183).
     #[serde(rename = "sqlserver")]
     SqlServer,
-    /// Oracle Database, 12c and later, offered as a preview (K89, D-155,
-    /// D-163).
+    /// Oracle Database, 12c and later (K89, D-155, D-163; out of preview in
+    /// D-183).
     Oracle,
     /// Redis, and Valkey (its fork, the same protocol): a key-value server,
-    /// not SQL ([`Engine::is_sql`]). Offered as a preview that browses keys
-    /// and reads values only (K90, D-162, D-164).
+    /// not SQL ([`Engine::is_sql`]): keys browsed, read and edited, a
+    /// console, the administration (K90, D-162 to D-181; out of preview in
+    /// D-183).
     Redis,
 }
 
@@ -2076,7 +2077,7 @@ fn parse_descriptor(text: &str) -> Result<ParsedUrl> {
 mod tests {
     use super::*;
 
-    /// Oracle (K89, D-155, D-163): offered as a preview; `oracle://` URLs,
+    /// Oracle (K89, D-155, D-163): offered; `oracle://` URLs,
     /// JDBC thin URLs and connect descriptors open it, read into the
     /// dialog's fields; what Kerno cannot map is refused in words.
     #[test]
@@ -2212,8 +2213,8 @@ mod tests {
         assert_eq!(import_connections(&file).unwrap()[0].engine, ora);
     }
 
-    /// Redis and Valkey (K90, D-162, D-164): one engine, not SQL, offered
-    /// as a preview: the picker, a URL of any of its four schemes (the TLS
+    /// Redis and Valkey (K90, D-162, D-164): one engine, not SQL, offered:
+    /// the picker, a URL of any of its four schemes (the TLS
     /// ones ask for a checked certificate), a connection's check with an
     /// empty user (Redis's `default`), the export and the import. The
     /// command line and MCP refuse a saved one in words (`cli::run`'s test).

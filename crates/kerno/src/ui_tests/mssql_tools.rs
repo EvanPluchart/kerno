@@ -249,7 +249,8 @@ impl Fixture {
 /// asks, and runs; the restore reads the file's sets and moves its files
 /// under the new name. Mutations: the "own disk" sentence left out, the
 /// restore's moves left out (the server refuses: the files are the source
-/// database's), Tools ▸ without the server's entries.
+/// database's), Tools ▸ without the server's entries, the BACPAC sentence
+/// not drawn (D-183).
 #[gpui_kit::test]
 fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) || !container_tools() {
@@ -287,6 +288,8 @@ fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
     let backup = app.server_dialog(cx, SOURCE_DB, ServerMode::Backup);
     assert!(app.has(cx, "server-backup-where"));
     assert!(paints(&app, cx, "on its own disk"));
+    // D-183: where a BACPAC would be looked for, why there is none.
+    assert!(paints(&app, cx, crate::server_backup_dialog::NO_BACPAC));
     app.wait_until(cx, "the server's backup folder", |app, cx| {
         app.server_statement(cx, &backup)
             .contains(&format!("/var/opt/mssql/data/{SOURCE_DB}-"))

@@ -1461,7 +1461,7 @@ impl ConnectionDialog {
             .when(engines.is_empty(), |this| {
                 this.child(div().text_sm().text_color(theme.muted_foreground).child(
                     "No engine matches. Kerno speaks PostgreSQL, MySQL, MariaDB, SQLite, \
-                             SQL Server, and Redis and Valkey.",
+                             SQL Server, Oracle, and Redis and Valkey.",
                 ))
             })
             .child(
@@ -1492,10 +1492,22 @@ impl ConnectionDialog {
                                 this.pick_engine(engine, window, cx)
                             }))
                             .child(
-                                // The engine's own logo, with clear space around it.
+                                // The engine's own logo, with clear space around it;
+                                // where the vendor allows none, the glyph says why (D-183).
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "engine-glyph-{}",
+                                        engine_key(engine)
+                                    )))
+                                    .test_support()
                                     .flex_none()
                                     .p_1()
+                                    .when_some(crate::engine_logo::no_logo(engine), |this, why| {
+                                        this.aria_description(why).tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(why)
+                                                .build(window, cx)
+                                        })
+                                    })
                                     .child(engine_logo(engine, px(24.), cx)),
                             )
                             .child(

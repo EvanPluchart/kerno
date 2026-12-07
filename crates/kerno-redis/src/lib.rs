@@ -3,8 +3,8 @@
 //! no response timeout, one connection per database in use and one per
 //! console, the server's kind and version from `HELLO`, its command table
 //! read once and every command checked against it on the arguments sent,
-//! and Stop from a side connection. Not offered to users yet: the app's
-//! Redis surface is parts R2 to R5 of M13.
+//! and Stop from a side connection. The app's Redis surface (parts R2 to
+//! R5 of M13) is `crates/kerno/src/redis/`.
 
 #[cfg(test)]
 mod classify_tests;
