@@ -319,3 +319,38 @@ fn a_postgres_user_without_a_database_of_its_name_lists_through_postgres(cx: &mu
     assert!(app.shows_label(cx, "kerno"));
     app.press(cx, &["escape"]);
 }
+
+/// What the engine picker's card of `key` says beside its glyph (its
+/// tooltip, also its description for screen readers); `None` when the card
+/// is not drawn.
+fn glyph_says(app: &Fixture, cx: &mut TestAppContext, key: &str) -> Option<String> {
+    let id = gpui_kit::SharedString::from(format!("engine-glyph-{key}"));
+    app.step(cx, |window, _| {
+        window
+            .try_find(id)
+            .map(|found| found.description().unwrap_or_default().to_string())
+    })
+}
+
+/// D-183: an engine whose vendor allows Kerno no logo says why on its card,
+/// where the logo would be; an engine drawn with its logo says nothing
+/// there. Mutation: `engine_logo::no_logo` answering `None` for Oracle.
+#[gpui_kit::test]
+fn an_engine_without_its_logo_says_why_on_its_card(cx: &mut TestAppContext) {
+    let app = open(cx, memory_storage());
+    app.press(cx, &["secondary-n"]);
+    for (key, vendor) in [
+        ("sqlserver", "Microsoft"),
+        ("oracle", "Oracle allows"),
+        ("redis", "Redis's trademark policy"),
+    ] {
+        let said = glyph_says(&app, cx, key).unwrap_or_else(|| panic!("{key}: no card"));
+        assert!(
+            said.contains(vendor) && said.contains("plain cylinder"),
+            "{key}: {said}"
+        );
+    }
+    for key in ["postgres", "mysql", "mariadb", "sqlite"] {
+        assert_eq!(glyph_says(&app, cx, key).as_deref(), Some(""), "{key}");
+    }
+}

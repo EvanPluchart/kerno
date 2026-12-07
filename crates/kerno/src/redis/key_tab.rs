@@ -1144,7 +1144,7 @@ async fn other_read(
     }
     if word == "ReJSON-RL" && memory.is_some_and(|bytes| bytes > DOCUMENT_LIMIT) {
         return Ok(Err(format!(
-            "A JSON document of {}: not read whole, which this preview never does above {}.",
+            "A JSON document of {}: not read whole, which Kerno never does above {}.",
             byte_size(memory.unwrap_or(0) as u64),
             byte_size(DOCUMENT_LIMIT as u64)
         )));
@@ -1155,7 +1155,7 @@ async fn other_read(
     match (word, &reply) {
         ("ReJSON-RL", RespValue::Bulk(bytes)) if bytes.len() as i64 > DOCUMENT_LIMIT => {
             return Ok(Err(format!(
-                "A JSON document of {}: not read whole, which this preview never does above {}.",
+                "A JSON document of {}: not read whole, which Kerno never does above {}.",
                 byte_size(bytes.len() as u64),
                 byte_size(DOCUMENT_LIMIT as u64)
             )));

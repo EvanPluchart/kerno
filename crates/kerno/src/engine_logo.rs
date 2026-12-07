@@ -220,6 +220,26 @@ pub fn is_preview(engine: Engine) -> bool {
     matches!(engine, Engine::SqlServer | Engine::Oracle | Engine::Redis)
 }
 
+/// Why `engine` shows [`neutral_glyph`] and not its logo, said on the engine
+/// picker's card (D-183); `None` for an engine drawn with its own logo.
+pub fn no_logo(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => None,
+        Engine::SqlServer => Some(
+            "No SQL Server logo: Microsoft allows its logo only under a licence, so Kerno shows a \
+             plain cylinder.",
+        ),
+        Engine::Oracle => Some(
+            "No Oracle logo: Oracle allows its logo only with its written authorisation, so Kerno \
+             shows a plain cylinder.",
+        ),
+        Engine::Redis => Some(
+            "No Redis or Valkey logo: nothing in Redis's trademark policy allows its logo on a \
+             compatible tool, so Kerno shows a plain cylinder.",
+        ),
+    }
+}
+
 fn mark(path: &'static str, size: Pixels, cx: &App) -> AnyElement {
     svg()
         .path(path)

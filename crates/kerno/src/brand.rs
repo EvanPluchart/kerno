@@ -86,7 +86,7 @@ fn about_lines() -> [String; 5] {
     [
         format!("Version {}", env!("CARGO_PKG_VERSION")),
         // Two balanced lines, broken where the sentence breaks.
-        "A fast, native database client\nfor PostgreSQL, MySQL and MariaDB.".into(),
+        "A fast, native client for PostgreSQL, MySQL,\nMariaDB, SQLite, SQL Server, Oracle and Redis.".into(),
         "Licensed under MIT or Apache-2.0, at your option.".into(),
         "No telemetry: only the update check asks GitHub, and it can be turned off.".into(),
         "Third-party notices: THIRD_PARTY_NOTICES.md".into(),

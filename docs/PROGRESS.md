@@ -2962,3 +2962,22 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   wallet location; sqlplus's TCPS wallet too); a custom URL is said without its password.
 - Open, in D-185: the import overwriting the export's log, the unbounded log read-back, the end mark, the CLI's
   trigger warning.
+
+## 2026-12-08 — M13 wave 5: the Preview tags' removal written and held, docs and stated limits (D-183)
+
+- The removal of SQL Server's, Oracle's, and Redis and Valkey's **Preview** tag in a commit of its own, with
+  `no_engine_is_offered_as_a_preview`, and a docs commit that goes with it (headings, READMEs, `m14-engines`
+  captures). Held: D-182 keeps SQL Server's tag, D-185 has not judged Oracle's tools, no pass by hand, no CI run.
+- In the app, merged apart from the tag: the missing logo's reason on each engine card, BACPAC's absence said in
+  SQL Server's backup dialog, Oracle in the picker's no-match sentence, every engine in the About window, the
+  cards of a row at one height, "preview" gone from a Redis sentence.
+- Docs that hold either way: GUIDE (SQL Server's "Not there yet" completed), READMEs (Redis no longer "read
+  only"), ROADMAP, ARCHITECTURE (eight crates, the key-value trait), THIRD_PARTY_NOTICES (DBeaver lines for the
+  SQL Server and Oracle drivers), FEATURES (a row per driver), M13's status, a draft of the 2026.12.1 notes.
+- Still owed a line once D-185 and the tag's verdict are in: the notes' `TODO(owner pass)`, `TODO(D-185)` and
+  `TODO(CI)`; M13's O6 row and wave row 5; `tools::NO_SQL_SERVER_TOOLS` and `NO_ORACLE_TOOLS` (stale words);
+  the navigator's `tool_entries` comment ("no client tools in Kerno yet") and `workspace/toolbar.rs`'s;
+  THIRD_PARTY_NOTICES for D-177's Oracle DBeaver import, if it ports logic.
+- Checks: fmt, clippy `-D warnings` (workspace), deny; the app's connection, picker and dialog tests 41/42 (the
+  failure predates this: `each_secret_is_read_once_per_run` counts 3 secrets, a connection has 4 since D-178),
+  `ui_tests::mssql` 26/26, Redis 90/90, `cli` 33/33, `mcp` 19/19; Oracle's UI tests not run (held).
