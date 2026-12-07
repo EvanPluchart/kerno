@@ -345,6 +345,8 @@ fn tcps_security(params: &ConnectParams, options: &OracleOptions) -> Result<Stri
     let Some(folder) = &options.wallet else {
         return Err(Error::Unsupported(format!("{NEEDS}.")));
     };
+    // Windows: a share's folder is not even stated (D-185).
+    crate::local_path::check(folder, "wallet folder")?;
     if !folder.join("cwallet.sso").is_file() {
         return Err(Error::Unsupported(format!(
             "{} holds no cwallet.sso. {NEEDS}.",
@@ -2503,6 +2505,22 @@ mod tests {
         );
         connection.tls.cert_file = Some("/c/client.pem".into());
         assert!(sqlplus(&connection, &script()).is_err());
+    }
+
+    /// D-185: a wallet folder on another computer is refused before its
+    /// `cwallet.sso` is looked for (Windows only: a share's path logs in
+    /// with the user's account). Mutation: the check left out (then "holds
+    /// no cwallet.sso", after the share was looked at).
+    #[cfg(windows)]
+    #[test]
+    fn a_wallet_folder_on_a_share_is_not_looked_at() {
+        let mut connection = params();
+        connection.tls.mode = TlsMode::VerifyFull;
+        connection
+            .options
+            .insert(WALLET_OPTION.into(), r"\\host\share\wallet".into());
+        let error = sqlplus(&connection, &script()).unwrap_err().to_string();
+        assert!(error.contains("not a file of this computer"), "{error}");
     }
 
     /// Through an SSH tunnel the descriptor names a mark that `run`

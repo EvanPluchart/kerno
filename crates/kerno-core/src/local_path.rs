@@ -103,7 +103,12 @@ fn is_device(component: &str) -> bool {
 /// On Windows, why the `what` at `path` is not opened, in plain words; `None`
 /// when it is a file of this computer, and always on Unix.
 pub fn refusal(path: &Path, what: &str) -> Option<String> {
-    (cfg!(windows) && !is_local_file(&path.to_string_lossy())).then(|| {
+    refusal_on(path, what, cfg!(windows))
+}
+
+/// [`refusal`] with the system given: the rule itself, on every system.
+pub(crate) fn refusal_on(path: &Path, what: &str, windows: bool) -> Option<String> {
+    (windows && !is_local_file(&path.to_string_lossy())).then(|| {
         format!(
             "the {what} “{}” is not a file of this computer, and Kerno opens no file of \
              another computer (Windows would log in there with your account): use {LOCAL_FILE}.",

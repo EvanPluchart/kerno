@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -763,7 +763,7 @@ fn map_connection(
         map_sql_server(cfg, mssql_ssl, &mut config, not_mapped);
     }
     if engine == Engine::Oracle {
-        map_oracle(cfg, &mut config, not_mapped);
+        map_oracle(cfg, &mut config, not_mapped, cfg!(windows));
     }
     if let Some(hops) = jumps {
         apply_jumps(&mut config, hops, not_mapped);
@@ -872,12 +872,18 @@ fn map_sql_server(
 /// a provider one) and the folder of a TNS alias's `tnsnames.ora`
 /// (`@dbeaver-tns-path@`). Kerno connects by host, port and service or SID:
 /// an alias is read from that file when it can be, a custom URL through the
-/// connection dialog's parser; what cannot be mapped is said.
+/// connection dialog's parser; what cannot be mapped is said. A folder the
+/// file names (the TNS one, a wallet's) is neither opened, stated nor kept
+/// until [`crate::local_path`] takes it as this computer's (`windows`: the
+/// rule Windows needs, given for the tests): on Windows a folder of another
+/// computer would log in there as the import's preview is drawn (D-185).
 fn map_oracle(
     cfg: &Map<String, Value>,
     config: &mut ConnectionConfig,
     not_mapped: &mut Vec<String>,
+    windows: bool,
 ) {
+    let refusal = |folder: &Path, what| crate::local_path::refusal_on(folder, what, windows);
     let empty = Map::new();
     let provider = cfg
         .get("provider-properties")
@@ -913,12 +919,16 @@ fn map_oracle(
         "TNS" => {
             let alias = config.database.clone().unwrap_or_default();
             let folder = text(provider, "@dbeaver-tns-path@").map(PathBuf::from);
+            let refused = folder
+                .as_deref()
+                .and_then(|folder| refusal(folder, "TNS folder"));
             let read = match &folder {
                 None => Err(
                     "DBeaver found it through its Oracle client, which the file does not \
                              name"
                         .to_string(),
                 ),
+                Some(_) if refused.is_some() => Err(refused.clone().unwrap_or_default()),
                 Some(folder) => {
                     let file = folder.join("tnsnames.ora");
                     crate::tnsnames::read(&file).and_then(|aliases| {
@@ -946,7 +956,9 @@ fn map_oracle(
             }
             // A cloud wallet sits beside its tnsnames.ora.
             if let Some(folder) = folder.filter(|folder| {
-                folder.join("ewallet.pem").is_file() || folder.join("cwallet.sso").is_file()
+                refused.is_none()
+                    && (folder.join("ewallet.pem").is_file()
+                        || folder.join("cwallet.sso").is_file())
             }) {
                 config.options.insert(
                     crate::tools::oracle::WALLET_OPTION.into(),
@@ -1019,6 +1031,8 @@ fn map_oracle(
             not_mapped.push(format!(
                 "wallet “{location}” not read: choose the wallet's folder on the TLS tab"
             ));
+        } else if let Some(refused) = refusal(Path::new(&folder), "wallet folder") {
+            not_mapped.push(format!("wallet left out: {refused}"));
         } else {
             config
                 .options
@@ -1538,6 +1552,58 @@ mod tests {
         assert_eq!(shop.secrets.ssh_password, None);
         // Debug never shows them.
         assert!(!format!("{export:?}").contains("pg-secret"));
+    }
+
+    /// D-185: a folder the imported file names is not opened, stated nor
+    /// kept before `local_path` takes it; with Windows' rule a Unix
+    /// folder is another computer's, so this runs on every system. The TNS
+    /// folder holds a real `tnsnames.ora` and `ewallet.pem`: read, the host
+    /// would be filled and the wallet taken. Mutations: the TNS folder's
+    /// check left out (the alias read, the wallet taken); the wallet
+    /// location's left out (its option written).
+    #[test]
+    fn an_imported_folder_of_another_computer_is_never_opened() {
+        let tns = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tns.path().join("tnsnames.ora"),
+            "erp = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=far.example.com)(PORT=1522))\
+             (CONNECT_DATA=(SERVICE_NAME=erp)))\n",
+        )
+        .unwrap();
+        std::fs::write(tns.path().join("ewallet.pem"), "").unwrap();
+        let folder = tns.path().display().to_string();
+        for (cfg, what) in [
+            (
+                serde_json::json!({"host": "kept", "port": "1521", "database": "ERP",
+                    "provider-properties": {"@dbeaver-connection-type@": "TNS",
+                        "@dbeaver-tns-path@": folder}}),
+                "TNS folder",
+            ),
+            (
+                serde_json::json!({"host": "kept", "port": "1521", "database": "ERP",
+                    "properties": {"oracle.net.wallet_location": r"\\host\share\wallet"}}),
+                "wallet folder",
+            ),
+        ] {
+            let mut config = ConnectionConfig::new(Engine::Oracle);
+            config.host = "kept".into();
+            config.database = Some("ERP".into());
+            let mut notes = Vec::new();
+            map_oracle(cfg.as_object().unwrap(), &mut config, &mut notes, true);
+            assert_eq!(config.host, "kept", "{notes:#?}");
+            assert_eq!(
+                config.options.get(crate::tools::oracle::WALLET_OPTION),
+                None,
+                "{notes:#?}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|note| note.contains(&format!("the {what} “"))
+                        && note.contains("not a file of this computer")),
+                "{notes:#?}"
+            );
+        }
     }
 
     /// D-177: Oracle connections are imported, DBeaver's kinds mapped onto
