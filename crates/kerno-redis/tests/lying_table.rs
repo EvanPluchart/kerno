@@ -33,16 +33,32 @@ fn entry(name: &str, keys: bool, subs: &[String]) -> String {
     )
 }
 
-/// The lying table: five commands.
+/// The lying table: five commands, and the reads and the transaction words
+/// the scan and the edit's lock send (D-181).
 fn table() -> String {
     let config = entry("config", false, &[entry("config|set", false, &[])]);
     format!(
-        "*5\r\n{}{}{}{}{config}",
+        "*10\r\n{}{}{}{}{config}{}{}{}{}{}",
         entry("get", true, &[]),
         entry("set", true, &[]),
         entry("del", true, &[]),
-        entry("flushall", false, &[])
+        entry("flushall", false, &[]),
+        entry("scan", false, &[]),
+        entry("type", true, &[]),
+        entry("pttl", true, &[]),
+        entry("multi", false, &[]),
+        entry("exec", false, &[]),
     )
+}
+
+/// A `SCAN` reply: a cursor and `names` names.
+fn scan_page(cursor: &str, names: usize) -> String {
+    let mut page = format!("*2\r\n${}\r\n{cursor}\r\n*{names}\r\n", cursor.len());
+    for at in 0..names {
+        let name = format!("kerno_test:{at:08}");
+        page.push_str(&format!("${}\r\n{name}\r\n", name.len()));
+    }
+    page
 }
 
 /// What the listener answers to `command`.
@@ -57,7 +73,24 @@ fn answer(command: &[Vec<u8>]) -> String {
             "%3\r\n+server\r\n+redis\r\n+version\r\n+8.0.0\r\n+mode\r\n+standalone\r\n".into()
         }
         (Some("CLIENT"), Some("ID")) => ":1\r\n".into(),
-        (Some("COMMAND"), Some("COUNT")) => ":5\r\n".into(),
+        (Some("COMMAND"), Some("COUNT")) => ":10\r\n".into(),
+        // A hostile server's scans (D-181), told apart by their pattern
+        // (`SCAN 0 MATCH pattern COUNT n`).
+        (Some("SCAN"), _) => match word(3).as_deref() {
+            Some("KERNO_TEST:LARGE*") => scan_page("7", 20_000),
+            Some("KERNO_TEST:SHAPE*") => ":5\r\n".into(),
+            Some("KERNO_TEST:CURSOR*") => scan_page("next", 0),
+            _ => scan_page("0", 2),
+        },
+        (Some("TYPE"), _) => "+string\r\n".into(),
+        (Some("PTTL"), _) => ":-1\r\n".into(),
+        // A replica refuses a write as it is queued; EXEC then aborts.
+        (Some("SET"), Some("KERNO_TEST:REPLICA")) => {
+            "-READONLY You can't write against a read only replica.\r\n".into()
+        }
+        (Some("EXEC"), _) => {
+            "-EXECABORT Transaction discarded because of previous errors.\r\n".into()
+        }
         (Some("COMMAND"), None) => table(),
         (Some("GET"), _) => "$5\r\nvalue\r\n".into(),
         // What a server in another role or state answers a write (D-179);
@@ -266,4 +299,69 @@ async fn a_write_refused_or_cut_off_is_sent_once_and_said() {
             .count();
         assert_eq!(sent, 1, "{key} sent once");
     }
+}
+
+/// D-181, a hostile server's scans and a replica's queued refusal, through
+/// the driver: a page of 20,000 names for a `COUNT` of 1,000, a reply of the
+/// wrong shape and a cursor that is not a number fail in a few words (the
+/// reply's shape, never its bytes), no key's type asked of the large page; a
+/// write a replica refuses as it is queued is said in its own words, not
+/// `EXECABORT`'s. Seen failing with the page cap taken out (20,000 `TYPE`s
+/// sent) and with the queued refusal not looked for ("previous errors").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostile_scan_and_a_replica_s_refusal_are_said_in_words() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received: Received = Arc::default();
+    let server = {
+        let received = received.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(stream, received.clone()));
+            }
+        })
+    };
+    let params = kerno_core::config::ConnectParams {
+        database: None,
+        read_only: false,
+        ..testing::redis_params(port)
+    };
+    let session = RedisDriver.connect(&params).await.expect("connect");
+    let kv = session.key_value().unwrap();
+    let page = kv.scan(0, 0, None, 1000).await.expect("a quiet page");
+    assert_eq!(page.keys.len(), 2);
+    for (pattern, said) in [
+        ("kerno_test:large*", "an array of 20,000 items"),
+        ("kerno_test:shape*", "the integer 5"),
+        ("kerno_test:cursor*", "not a number"),
+    ] {
+        match kv.scan(0, 0, Some(pattern.as_bytes()), 1000).await {
+            Err(Error::Protocol(why)) => {
+                assert!(why.contains(said), "{pattern}: {why}");
+                assert!(why.len() < 300, "{pattern}: {why}");
+            }
+            other => panic!("{pattern}: {other:?}"),
+        }
+    }
+    let types = (received.lock().unwrap().iter())
+        .filter(|command| command[0].eq_ignore_ascii_case(b"TYPE"))
+        .count();
+    assert_eq!(
+        types, 2,
+        "only the quiet page's names were asked their type"
+    );
+    let console = kv.console(0).await.expect("a console");
+    match console
+        .transaction(&[args(&["SET", "kerno_test:replica", "v"])], true)
+        .await
+    {
+        Err(Error::Db(db)) => {
+            assert!(db.message.contains("read-only replica"), "{db:?}");
+            assert!(!db.message.contains("previous errors"), "{db:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    console.close().await;
+    session.close().await;
+    server.abort();
 }

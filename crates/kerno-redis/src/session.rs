@@ -34,6 +34,11 @@ use crate::value::resp;
 const NOT_SQL: &str = "Redis has no SQL, tables or schemas: its keys and commands are in \
                        Kerno's Redis views";
 
+/// How many times the names a `SCAN` page asked for (`COUNT`) a page may
+/// hold before Kerno refuses it (D-181): a server passes the hint by a few
+/// names of a hash bucket, a broken or hostile one by any number.
+const PAGE_OVERSHOOT: usize = 10;
+
 /// A session on a Redis or Valkey server.
 pub struct RedisSession {
     target: Arc<Target>,
@@ -352,19 +357,44 @@ impl KeyValue for RedisSession {
         args.push(b"COUNT".to_vec());
         args.push(count.to_string().into_bytes());
         let page = self.run(db, &args, false).await?;
-        let (next, names) = match page.items() {
-            Some([next, RespValue::Array(names)]) => (next, names),
-            _ => return Err(Error::Protocol(format!("SCAN answered {page:?}"))),
+        // What a broken or hostile server answers is said by its shape, never
+        // by its bytes (D-181).
+        let (next, listed, names) = match page.items() {
+            Some([next, listed @ RespValue::Array(names)]) => (next, listed, names),
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "SCAN answered {} where a server answers a cursor and a list of names",
+                    page.shape()
+                )));
+            }
         };
         let next = next
             .text()
             .and_then(|text| text.parse().ok())
-            .ok_or_else(|| Error::Protocol(format!("SCAN's cursor is {next:?}")))?;
+            .ok_or_else(|| {
+                Error::Protocol(format!(
+                    "SCAN answered a cursor that is not a number ({})",
+                    next.shape()
+                ))
+            })?;
+        // `COUNT` is a hint a server may pass a little; a page far larger
+        // would be held whole and have the type of each name asked.
+        let most = count as usize * PAGE_OVERSHOOT;
+        if names.len() > most {
+            return Err(Error::Protocol(format!(
+                "SCAN answered a page that is {} where Kerno asked for about {count} names: \
+                 Kerno holds no page larger than {most}",
+                listed.shape()
+            )));
+        }
         let names: Vec<Vec<u8>> = names
             .iter()
             .map(|name| match name {
                 RespValue::Bulk(bytes) => Ok(bytes.clone()),
-                other => Err(Error::Protocol(format!("SCAN listed {other:?}"))),
+                other => Err(Error::Protocol(format!(
+                    "SCAN listed {} as a key name",
+                    other.shape()
+                ))),
             })
             .collect::<Result<_>>()?;
         let questions: Vec<Vec<Vec<u8>>> = names

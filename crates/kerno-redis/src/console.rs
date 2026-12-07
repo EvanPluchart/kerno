@@ -203,12 +203,29 @@ impl Console for RedisConsole {
             .send_packed_commands(&pipe, 0, all.len())
             .await
             .map_err(|error| command_error(&error));
-        let reply = replies.and_then(|replies| match replies.into_iter().last() {
-            Some(redis::Value::ServerError(error)) => {
-                Err(db_error(error.code(), error.details().unwrap_or_default()).into())
+        let reply = replies.and_then(|replies| {
+            // A command the server refused as it was queued (a replica's
+            // `READONLY`, a cluster's `MOVED`, `OOM`) makes `EXEC` answer
+            // `EXECABORT`: what is said is that command's own refusal, in its
+            // words (D-181), not "previous errors".
+            let queued =
+                (replies.iter().take(replies.len().saturating_sub(1))).find_map(
+                    |reply| match reply {
+                        redis::Value::ServerError(error) => Some(error.clone()),
+                        _ => None,
+                    },
+                );
+            match replies.into_iter().last() {
+                Some(redis::Value::ServerError(error)) => {
+                    let error = match queued {
+                        Some(queued) if error.code() == "EXECABORT" => queued,
+                        _ => error,
+                    };
+                    Err(db_error(error.code(), error.details().unwrap_or_default()).into())
+                }
+                Some(value) => Ok(resp(value)),
+                None => Err(Error::Protocol("no reply to EXEC".into())),
             }
-            Some(value) => Ok(resp(value)),
-            None => Err(Error::Protocol("no reply to EXEC".into())),
         });
         self.finish(reply)
     }

@@ -1151,3 +1151,102 @@ async fn tls_is_kerno_s_own_and_checks_what_each_level_promises() {
         session.ping().await.unwrap();
     }
 }
+
+/// D-181: every `CONFIG GET *` parameter and every `INFO everything` field
+/// of both servers (Redis 8's modules' own parameters and sections
+/// included) against the administration's mask (`names_a_secret`, which
+/// both its lists use): each name that says it holds a secret is masked,
+/// and no value left shown holds a password of the test servers
+/// (`requirepass` is `kerno_test_pw` there). The table of D-181 is this
+/// test's output (`--show-output`): server, list, name, masked or shown,
+/// never a value. Seen failing with the mask reading `pass` only (Valkey's
+/// `primaryauth` and both servers' `masterauth` shown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_parameter_and_field_that_names_a_secret_is_masked() {
+    use kerno_core::keyvalue::{AdminRead, names_a_secret};
+    let _server = shared().await;
+    let says_secret = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        ["pass", "auth", "secret", "token", "cred"]
+            .iter()
+            .any(|word| name.contains(word))
+    };
+    let leaks = |value: &[u8]| {
+        [testing::DB_PASSWORD, testing::REDIS_READONLY_PASSWORD]
+            .iter()
+            .any(|secret| value.windows(secret.len()).any(|w| w == secret.as_bytes()))
+    };
+    for target in targets() {
+        let session = connect(&target.params).await;
+        let kv = kv(&session);
+        let config = kv.admin(0, AdminRead::ConfigGet("*".into())).await.unwrap();
+        let info = kv
+            .admin(0, AdminRead::Info(Some("everything".into())))
+            .await
+            .unwrap();
+        session.close().await;
+        let text = |value: &RespValue| match value {
+            RespValue::Bulk(bytes) => bytes.clone(),
+            other => other.text().unwrap_or_default().as_bytes().to_vec(),
+        };
+        let mut rows: Vec<(&str, String, Vec<u8>)> = match &config {
+            RespValue::Map(pairs) => (pairs.iter())
+                .map(|(name, value)| {
+                    (
+                        "config",
+                        String::from_utf8_lossy(&text(name)).into(),
+                        text(value),
+                    )
+                })
+                .collect(),
+            other => (other.items().unwrap_or_default().chunks(2))
+                .map(|pair| {
+                    (
+                        "config",
+                        String::from_utf8_lossy(&text(&pair[0])).into(),
+                        text(&pair[1]),
+                    )
+                })
+                .collect(),
+        };
+        let mut section = String::new();
+        for line in String::from_utf8_lossy(&text(&info)).lines() {
+            if let Some(name) = line.strip_prefix('#') {
+                section = name.trim().to_string();
+            } else if let Some((field, value)) = line.split_once(':') {
+                rows.push((
+                    "info",
+                    format!("{section}/{field}"),
+                    value.as_bytes().to_vec(),
+                ));
+            }
+        }
+        rows.sort();
+        assert!(rows.len() > 200, "{}: {} rows", target.name, rows.len());
+        for (list, name, value) in &rows {
+            let field = name.rsplit('/').next().unwrap_or(name);
+            let masked = names_a_secret(field.as_bytes()) && !value.is_empty();
+            let said = match (masked, value.is_empty()) {
+                (true, _) => "masked",
+                (false, true) if names_a_secret(field.as_bytes()) => "masked once set (empty)",
+                (false, true) => "shown (empty)",
+                (false, false) => "shown",
+            };
+            println!("{}\t{list}\t{name}\t{said}", target.name);
+            if says_secret(field) {
+                assert!(
+                    names_a_secret(field.as_bytes()),
+                    "{}: {list} {name} names a secret and is not masked",
+                    target.name
+                );
+            }
+            if !masked {
+                assert!(
+                    !leaks(value),
+                    "{}: {list} {name} shows a password",
+                    target.name
+                );
+            }
+        }
+    }
+}

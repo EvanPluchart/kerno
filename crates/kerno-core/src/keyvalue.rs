@@ -221,6 +221,45 @@ impl RespValue {
         }
     }
 
+    /// What the reply is, in a few words: its kind and its size, never its
+    /// bytes (D-181). What an error says of a reply of the wrong shape: a
+    /// hostile server's 10 MiB answer makes a line of a few words.
+    pub fn shape(&self) -> String {
+        fn many(count: usize, one: &str, many: &str) -> String {
+            let digits = count.to_string();
+            let mut grouped = String::new();
+            for (at, digit) in digits.chars().enumerate() {
+                if at > 0 && (digits.len() - at).is_multiple_of(3) {
+                    grouped.push(',');
+                }
+                grouped.push(digit);
+            }
+            match count {
+                1 => format!("1 {one}"),
+                _ => format!("{grouped} {many}"),
+            }
+        }
+        match self {
+            Self::Nil => "nothing (nil)".into(),
+            Self::Int(number) => format!("the integer {number}"),
+            Self::Bulk(bytes) => format!("a string of {}", many(bytes.len(), "byte", "bytes")),
+            Self::Simple(text) => format!("a status of {}", many(text.len(), "byte", "bytes")),
+            Self::Okay => "OK".into(),
+            Self::Array(items) => format!("an array of {}", many(items.len(), "item", "items")),
+            Self::Map(pairs) => format!("a map of {}", many(pairs.len(), "entry", "entries")),
+            Self::Set(items) => format!("a set of {}", many(items.len(), "member", "members")),
+            Self::Double(_) => "a double".into(),
+            Self::Boolean(_) => "a boolean".into(),
+            Self::Verbatim { text, .. } => {
+                format!("a text of {}", many(text.len(), "byte", "bytes"))
+            }
+            Self::BigNumber(_) => "a big number".into(),
+            Self::Push { data, .. } => format!("a push of {}", many(data.len(), "item", "items")),
+            Self::Attribute { .. } => "a reply with attributes".into(),
+            Self::Error { .. } => "an error".into(),
+        }
+    }
+
     /// The value of `key` in a map (RESP3) or a flat array of pairs (RESP2).
     pub fn field(&self, key: &str) -> Option<&RespValue> {
         match self {
@@ -1517,6 +1556,22 @@ pub fn cli_split(line: &str) -> std::result::Result<Vec<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-181: a reply of the wrong shape is said by its kind and size, in a
+    /// few words, whatever its size: never its bytes.
+    #[test]
+    fn a_reply_s_shape_is_a_few_words() {
+        let huge = RespValue::Bulk(vec![b'x'; 10 << 20]);
+        assert_eq!(huge.shape(), "a string of 10,485,760 bytes");
+        let page = RespValue::Array(vec![RespValue::Nil; 200_000]);
+        assert_eq!(page.shape(), "an array of 200,000 items");
+        assert_eq!(RespValue::Int(5).shape(), "the integer 5");
+        assert_eq!(
+            RespValue::Array(vec![RespValue::Okay]).shape(),
+            "an array of 1 item"
+        );
+        assert_eq!(RespValue::Map(Vec::new()).shape(), "a map of 0 entries");
+    }
 
     /// The seed's odd key and every byte value, quoted for `redis-cli` and
     /// read back as the server reads a line: the same bytes.
