@@ -137,7 +137,23 @@ screenshot, name, colour or wording of either is included.
     `DataSourceParser.java` (the connections, folders, connection types, network handlers and saved
     credentials), `DefaultValueEncryptor.java` and `BaseProjectImpl.java` (the credentials file's cipher, its
     key and the script bindings of `project-metadata.json`), `SSHUtils.java` (an SSH tunnel's jump servers,
-    K58).
+    K58); a SQL Server connection's providers and settings follow `ext.mssql/plugin.xml` and
+    `SQLServerDataSource.java` (K88).
+  - `crates/kerno-mssql/src/introspect.rs`: the catalog queries were checked against `SQLServerSchema`,
+    `SQLServerTableBase` and `SQLServerUtils.prepareTableStatisticLoadStatement` (K88).
+  - `crates/kerno-mssql/src/dialect.rs`: renames through `sp_rename` and comments through `MS_Description`
+    follow `SQLServerTableColumnManager`, `SQLServerBaseTableManager` and
+    `SQLServerUtils.getCommentProcedureName`; `crates/kerno-mssql/src/ddl.rs`: a module's source as
+    `SQLServerUtils.extractSource` reads it; `crates/kerno-mssql/src/admin.rs`: sessions and their requests
+    as `SQLServerSessionManager` reads them (K88).
+  - `crates/kerno-oracle/src/introspect.rs`: the catalog queries were checked against `OracleSchema`,
+    `OracleTableBase`, `OracleTableColumn` and `OracleUtils`, and a column's type text is written as
+    `OracleTableColumn` writes it (K89).
+  - `crates/kerno-oracle/src/ddl.rs`: an object's DDL from `DBMS_METADATA` as `OracleUtils.getDDL` reads it;
+    `crates/kerno-oracle/src/plan.rs`: plans as `OracleExecutionPlan` reads them;
+    `crates/kerno-oracle/src/admin.rs`: sessions and locks as `OracleServerSessionManager` and
+    `OracleLockManager` read them; `crates/kerno-oracle/src/dialect.rs`: a table without a key edited through
+    its `ROWID`, as DBeaver's `oracle.support.rowid` option does (K89).
 - **Beekeeper Studio** (https://github.com/beekeeper-studio/beekeeper-studio, GPL-3.0) was read to understand
   behaviour and user experience only. None of its code was translated or copied, and its commercially
   licensed directories were never opened.

@@ -20,15 +20,13 @@ out of v1 follow in the sections below; IDs refer to `docs/DBEAVER-PARITY.md`.
    editing the rows of a query result (column origins, `column_metadata`); loadable extensions; check
    constraints in the structure tabs; a column whose rows mix storage classes shown cell by cell (the result
    model has one kind per column).
-4. **Other engines**, one crate each, through the same layer: SQL Server (a preview since K88, D-154 to D-158:
-   still to come its client tools and the copy to and from other engines, part S5 of `docs/plans/M13.md`, the
-   compares, `PRINT` messages, Windows authentication, DBeaver's SQL Server connections), Oracle (a preview
-   since K89, D-155 to D-163: still to come its client tools, `sqlplus`, SQLcl and Data Pump, and the copy to and
-   from other engines, part O5, the compares, wallets and `tnsnames.ora`, a form for a user who logs in, an
-   expired password changed at connect, a container switched by `ALTER SESSION`), Redis and Valkey (a preview
-   that browses and reads since K90 R2, D-162 and D-164: still to come the command console (R3), edits with
-   their confirmations (R4), the administration (R5), publish/subscribe, Cluster and Sentinel, the `redis`
-   crate's 2.0 once released), ClickHouse, DuckDB. Each
+4. **Other engines**, one crate each, through the same layer. SQL Server, Oracle, and Redis and Valkey are
+   built (see below); what is left of them: for SQL Server, Windows authentication and Kerberos, the server's
+   `PRINT` messages (the driver drops them), BACPAC (`sqlpackage` takes the password only on its command
+   line), `bcp` runs, Tools ▸ entries for statistics and index rebuilds; for Oracle, what its part of
+   [GUIDE.md](GUIDE.md) lists under "Not there yet"; for Redis and Valkey, publish/subscribe, Cluster and
+   Sentinel, the `redis` crate's 2.0 once released; for all three, a copy to and from SQLite. Next:
+   ClickHouse, DuckDB. Each
    brings its own `Dialect` (quoting, `LIMIT` or `TOP`/`FETCH`, `explain`, `parse_plan`), its introspection
    queries, a `TypeKind` mapping and a cancel mechanism. Where a feature has no equivalent, the provided
    `Dialect` defaults refuse and the UI hides the entry (as it does for engines without schemas). If a new
@@ -55,6 +53,14 @@ SQLite (Generate Test Data… in the palette), rows made from a seed, exact abou
 keys, written as a script in a query tab or inserted in one transaction. Still to come: a sample from a file or
 another table, `CHECK` rules read and kept, values that refer to each other across columns (a city that matches
 its country), saving the settings as a task. No trait change.
+
+Built for 2026.12.1 and no longer on this list: **SQL Server** (K88; D-154, D-156 to D-158, D-160, D-170,
+D-172, D-176), **Oracle** (K89; D-155, D-159, D-161, D-163, D-166, D-168, D-174, D-178) and **Redis and
+Valkey** (K90; D-162, D-164, D-167, D-169, D-171, D-173, D-175, D-179 to D-181), out of preview in D-183. SQL Server and Oracle each have their crate behind the driver
+trait (`kerno-mssql`, `kerno-oracle`), with the copy between engines, both compares and the engine's tools;
+Redis and Valkey have theirs (`kerno-redis`) behind the key-value trait beside it (keys browsed, read and
+edited with every write shown and asked first, a console, the administration). What is left of each is under
+item 4.
 
 Built in v1.1 and no longer on this list: **ER diagrams** (NAV-58, OBJ-20, CM-47; J18, D-069), read-only; still to come: editing the schema
 from the diagram, layouts saved between runs, a diagram of several schemas or of a multi-selection of the tree (needs NAV-34).

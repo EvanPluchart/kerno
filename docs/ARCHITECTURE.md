@@ -1,6 +1,6 @@
 # Architecture
 
-Kerno is a Cargo workspace of five crates. The dependency direction is one way: the app depends on the
+Kerno is a Cargo workspace of eight crates. The dependency direction is one way: the app depends on the
 drivers and the core; the drivers depend on the core; the core depends on neither.
 
 | Crate | Role |
@@ -9,6 +9,9 @@ drivers and the core; the drivers depend on the core; the core depends on neithe
 | `crates/kerno-postgres` | `PostgresDriver` on `tokio-postgres` with rustls. |
 | `crates/kerno-mysql` | `MysqlDriver` on `mysql_async`; one driver for MySQL and MariaDB. |
 | `crates/kerno-sqlite` | `SqliteDriver` on the bundled `rusqlite`: a database file, each session's connection owned by a thread of its own (D-102). |
+| `crates/kerno-mssql` | `MssqlDriver` on `tiberius-ng`: SQL Server, SQL logins, TLS through rustls (D-154, D-157). |
+| `crates/kerno-oracle` | `OracleDriver` on `oracledb`, Oracle's thin driver (blocking): one owner thread per session, Kerno's relay for Stop and TCPS (D-155, D-161, D-178). |
+| `crates/kerno-redis` | `RedisDriver` on the `redis` crate's async client: Redis and Valkey, a session whose SQL side refuses and whose `KeyValue` side carries every command (D-162). |
 | `crates/kerno` | The app binary (GPUI through the `gpui-kit` facade, D-001 in [DECISIONS.md](DECISIONS.md)): windows, views, actions, keymap, theme. |
 
 The pinned toolchain is in `rust-toolchain.toml`; dependency licences are checked by `deny.toml`.
@@ -47,7 +50,7 @@ query tab makes an `exec::StopFlag` with each run, before its session is open, a
 `exec::run_until` sends nothing once it is asked, and a driver whose cancel only reaches a running statement
 reads it again through `ExecSink::stop_asked` once its session is its own (SQL Server's does, D-158).
 
-SQL Server (`kerno-mssql`, a preview, D-154 to D-158) has schemas and no read-only session: a careful
+SQL Server (`kerno-mssql`, D-154 to D-158) has schemas and no read-only session: a careful
 connection relies on Kerno's reading of the text and on the server's count of its statements
 (`Session::one_statement`), and reads the login's rights at connect (`Dialect::write_rights_sql`). What it
 lacks is said by dialect methods with defaults that keep the other engines as they were
@@ -55,7 +58,7 @@ lacks is said by dialect methods with defaults that keep the other engines as th
 named instance and its way of logging in are connection options (`instance`, `authentication`) the dialog
 edits in fields of their own.
 
-Oracle (`kerno-oracle`, a preview, D-155 to D-163) has schemas (its users) and, on 23ai, a read-only session that
+Oracle (`kerno-oracle`, D-155 to D-163) has schemas (its users) and, on 23ai, a read-only session that
 stops less than it sounds: a careful connection reads the user's rights at connect too (`write_rights_sql`
 answers `none` for a user that can write nothing). Its SID and administrative role are connection options
 (`sid`, `role`); Oracle connect strings (JDBC thin URLs, descriptors) are read by
@@ -68,15 +71,16 @@ drop keeps (Oracle's recycle bin). A table without a key is ordered and edited t
 A Stop the server has not read leaves the tab "Stopping…" and offers to disconnect it (`QueryTab::disconnect_tab`
 closes the session without the rollback a closing tab sends first).
 
-Redis and Valkey (`kerno-redis`, a preview, D-162, D-164) speak no SQL (`Engine::is_sql` false): the session's
-SQL side refuses in words and `Session::key_value()` gives the `KeyValue` trait (commands as byte arguments,
-`SCAN` pages, Kerno's fixed admin reads, consoles), every command checked by the server's own command table
-(`keyvalue::CommandTable`). The app's surface is `crates/kerno/src/redis/`: `tree.rs` (the key browser as plain
-data: databases, keys merged by name and grouped by prefix), `browse.rs` (the navigator's reads, rows and menus
-for it, in `impl Navigator` blocks), `key_tab.rs` (a key's tab, paged by type) and `mod.rs`'s `Reader`, the one
-door every command goes through: it sends only what the table counts as a read on a read-only connection, and the
-connection's sessions are opened read-only too (`Connections::connect`), so this preview cannot write. Every
-SQL-only surface asks `Engine::is_sql()` and hides itself (the sidebar's connection menu, the toolbar, the
+Redis and Valkey (`kerno-redis`, D-162 to D-181) speak no SQL (`Engine::is_sql` false): the session's SQL side
+refuses in words and `Session::key_value()` gives the key-value trait (below), every command checked by the
+server's own command table (`keyvalue::CommandTable`). The app's surface is `crates/kerno/src/redis/`: `tree.rs`
+(the key browser as plain data: databases, keys merged by name and grouped by prefix), `browse.rs` (the
+navigator's reads, rows and menus for it, in `impl Navigator` blocks), `key_tab.rs` (a key's tab, paged by type),
+`edit.rs` and `filter_dialog.rs` (edits and the key filter), `console.rs`, `admin.rs` (the administration tab)
+and `mod.rs`'s `Reader`, the one door every command goes through: it sends a read at once, and anything else only
+with a `Yes`, the user's answer to the app's confirmation that showed the exact command; only the private `yes`
+module makes one. A read-only connection's sessions are opened read-only too (`Connections::connect`), and its
+`Reader` sends only what the table counts as a read. Every SQL-only surface asks `Engine::is_sql()` and hides itself (the sidebar's connection menu, the toolbar, the
 palette, the status bar's Administration); a query tab never takes a Redis connection, and `Connector::bootstrap`
 runs nothing on one.
 
@@ -94,6 +98,29 @@ refusing: rename and drop, cancel and terminate session SQL, maintenance tools, 
 database, replace source, extensions, enums, `create_table_sql` and `alter_table_sql` (from the table
 editor's `TableDraft` and `TableChange`), `parse_plan` (EXPLAIN output to the `Plan` tree), and the
 read-only session statement. The UI asks the dialect and never branches on the engine name for SQL text.
+
+### The key-value trait
+
+Defined in `crates/kerno-core/src/keyvalue.rs`, beside the driver trait: an engine that speaks commands
+instead of SQL keeps its `Driver` and `Session` (connect, ping, cancel, close, the server's version) and
+answers `Session::key_value()` (`None` by default) with a `KeyValue`. Redis and Valkey are its one
+implementation (`kerno-redis`).
+
+- Identity: `server_kind` (Redis or Valkey, with the version `HELLO` gave), `commands` (the server's
+  command table, its `COMMAND` reply read once at connect), `read_only`.
+- `classify(args)`: what a command is on this connection, from the server's table and Kerno's fixed lists
+  (`CommandClass`: `Read`, `ConnectionLocal`, `Write`, `Dangerous(reason)`, `Refused(reason)`). Every call
+  below classifies again on the very bytes it sends and refuses a write or a dangerous command that was not
+  `confirmed`.
+- `run(db, args, confirmed)` and `run_many` (one round trip, each command checked before any is sent), on
+  one connection per database in use.
+- `scan(db, cursor, pattern, count)`: one `SCAN` page with each key's `TYPE` and `PTTL`.
+- `admin(db, AdminRead)`: Kerno's own administrative reads, their words fixed (`INFO`, `CONFIG GET`,
+  `CLIENT LIST`, `SLOWLOG GET`, Valkey's `COMMANDLOG GET`, `MEMORY USAGE`), allowed on a read-only connection.
+- `console(db)`: a `Console` with its own connection (`run`, `transaction` for `MULTI`/`EXEC`, `is_running`,
+  `stop` from a side connection, `close`).
+
+The app reaches it only through `redis::Reader` (above).
 
 ### Execution and the result model
 

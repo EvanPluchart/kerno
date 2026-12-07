@@ -9,9 +9,9 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 
 - [Supported servers](#supported-servers)
 - [SQLite](#sqlite)
-- [SQL Server (preview)](#sql-server-preview)
-- [Oracle (preview)](#oracle-preview)
-- [Redis and Valkey (preview)](#redis-and-valkey-preview)
+- [SQL Server](#sql-server)
+- [Oracle](#oracle)
+- [Redis and Valkey](#redis-and-valkey)
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
@@ -41,15 +41,12 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 ## Supported servers
 
 PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
-5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
-CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). Oracle, as a
-preview, is tested on Oracle AI Database Free 23.26 (23ai); its driver reads 12c and later, untested here
-([Oracle (preview)](#oracle-preview)). Redis and Valkey, as a preview, are tested on Redis 8.12
-and Valkey 9.2 and need Redis 7 or later (or any Valkey)
-([Redis and Valkey (preview)](#redis-and-valkey-preview)). There is one
-MySQL engine to pick, whatever the
-release: Kerno reads the server's version when it connects ("Connected to MySQL 5.1.73") and uses what that
-release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
+5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server is tested on 2022 (16.0 CU28); Kerno
+uses nothing newer than 2016 SP1 ([SQL Server](#sql-server)). Oracle is tested on Oracle AI Database Free 23.26
+(23ai); its driver reads 12c and later, untested here ([Oracle](#oracle)). Redis and Valkey are tested on Redis
+8.12 and Valkey 9.2 and need Redis 7 or later (or any Valkey) ([Redis and Valkey](#redis-and-valkey)). There is
+one MySQL engine to pick, whatever the release: Kerno reads the server's version when it connects ("Connected
+to MySQL 5.1.73") and uses what that release has (D-094). Where an old release lacks something Kerno offers, Kerno says so in words that name the
 release it needs, instead of a syntax error:
 
 | What | MySQL 5.1 | 5.5 | 5.6 | 5.7 | What Kerno does without it |
@@ -128,12 +125,15 @@ work as on the other engines, with these differences:
   tab, copying tables to or from another connection, opening a file from the shell (`kerno shop.db`),
   attached databases, and editing the rows of a query result (a table's data tab edits them).
 
-## SQL Server (preview)
+<a id="sql-server-preview"></a>
 
-SQL Server is in the engine picker with a **Preview** tag: connecting, browsing, querying, plans, editing data
-and tables, the administration tab, Execute script through `sqlcmd` and the server's own backup and restore work;
-a few other parts are still to come, listed below. Kerno shows a plain database cylinder where other engines have their logo: Microsoft allows its logo only
-under a licence.
+## SQL Server
+
+SQL Server is in the engine picker as every other engine: connecting, browsing, querying, plans, editing data
+and tables, the administration tab, copying tables and comparing databases, Execute script through `sqlcmd` and
+the server's own backup and restore. What Kerno does not do with SQL Server is listed at the end of this part, and
+said in the app where you would look for it. Kerno shows a plain database cylinder where other engines have
+their logo (its tooltip says why): Microsoft allows its logo only under a licence.
 
 **Connecting.** Host, port (1433), an optional **Instance** (a named instance: `host\INSTANCE` typed in Host is
 split into the two fields), user, password, database (**List…** shows the server's). With an instance and port
@@ -327,15 +327,20 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   Tools ▸ Tasks (a server task opens its dialog on its settings: press its button to run it) and with `kerno task
   run` (below).
 
-**Not there yet**: BACPAC, a copy between SQL Server and SQLite (SQLite's mapping is still to come for every
-engine), the server's `PRINT` messages, and Windows authentication.
+**Not there yet**: Windows authentication and Kerberos (the dialog's password menu says so), the server's
+`PRINT` messages and `RAISERROR` below severity 11 (the driver Kerno uses drops them; a run that holds one says
+so), BACPAC (above; the backup dialog says why), `bcp` runs, Tools ▸ entries for statistics and index rebuilds
+(run `UPDATE STATISTICS` or `ALTER INDEX … REBUILD` in a query tab), and a copy between SQL Server and SQLite
+(SQLite's mapping is still to come for every engine).
 
-## Oracle (preview)
+<a id="oracle-preview"></a>
 
-Oracle is in the engine picker with a **Preview** tag: connecting, browsing, querying with PL/SQL, Stop, plans,
-editing data and tables, and the administration tab work; the client tools and a few other parts are still to
-come, listed below. Kerno shows a plain database cylinder where other engines have their logo: Oracle allows its
-logo only with its written authorisation.
+## Oracle
+
+Oracle is in the engine picker as every other engine: connecting, browsing, querying with PL/SQL, Stop, plans,
+editing data and tables, the administration tab, copying tables and comparing schemas. What Kerno does not do
+with Oracle is listed at the end of this part. Kerno shows a plain database cylinder where other engines have
+their logo (its tooltip says why): Oracle allows its logo only with its written authorisation.
 
 **Connecting.** Host, port (1521), user, password, and a **Service name** (a pluggable database's, such as
 `FREEPDB1` or `ORCLPDB1`) or a **SID** (the choice above the field). **Role** connects `AS SYSDBA` or `AS
@@ -541,13 +546,17 @@ a `BLOB` value past 2,000 bytes into Oracle, `cwallet.sso` and `ewallet.p12` wal
 `ewallet.pem`), mutual TLS with a server whose certificate your own CA signed, TCPS through an SSH tunnel, a
 container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the connection's).
 
-## Redis and Valkey (preview)
+<a id="redis-and-valkey-preview"></a>
 
-One card in the engine picker, **Redis** ("Redis and Valkey", tagged **Preview**), connects to both servers:
+## Redis and Valkey
+
+One card in the engine picker, **Redis** ("Redis and Valkey"), connects to both servers:
 they speak the same protocol, and Kerno reads which one answers (the status bar says "Valkey 9.2.1" or "Redis
-8.12.0"). It browses keys, reads values, edits keys and runs commands in a console. **Every write is shown
-as the command it sends and asked first**, as SQL edits are: Redis has no undo, so there are no pending edits, and
-production asks a second time. A read-only connection sends no write at all.
+8.12.0"). It browses keys, reads values, edits keys, runs commands in a console and shows the server's
+administration. **Every write is shown as the command it sends and asked first**, as SQL edits are: Redis has no
+undo, so there are no pending edits, and production asks a second time. A read-only connection sends no write at
+all. Kerno shows a plain database cylinder where other engines have their logo (its tooltip says why): nothing in
+Redis's trademark policy allows its logo on a compatible tool.
 
 **Connecting.** Host, port (6379 by default), user and password. Leave the user empty for the server's
 `default` user (a server with only `requirepass` takes the password alone). The database is a number, 0 by
