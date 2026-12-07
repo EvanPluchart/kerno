@@ -1056,6 +1056,29 @@ fn table_diff(
     }
 
     let line = |phase, kind, text: String| Line { phase, kind, text };
+    // A changed type converts every value the column holds, and a narrower
+    // one loses digits without a word: SQL Server rounded a decimal's scale,
+    // a time's fraction and a float made real (seen on `kerno-mssql`, D-182).
+    for change in &rest {
+        if let TableChange::AlterColumn { name, from, to } = change
+            && !table_draft::ColumnDraft::from(from)
+                .data_type
+                .trim()
+                .eq_ignore_ascii_case(to.data_type.trim())
+            && !refused.iter().any(|(refused, _)| refused == change)
+        {
+            lines.push(line(
+                Phase::AlterTables,
+                LineKind::Note,
+                format!(
+                    "Column {name} changes type ({} → {}): the server converts the values it \
+                     holds, and a narrower type can round or cut them without a word. Check \
+                     them before running this.",
+                    from.data_type, to.data_type
+                ),
+            ));
+        }
+    }
     lines.extend(
         statements
             .into_iter()
@@ -1840,6 +1863,13 @@ mod tests {
                 "ALTER TABLE \"b\".\"orders\" ALTER COLUMN \"price\" TYPE numeric(12,2);"
             )
         );
+        // D-182: a changed type is said before its statement (a narrower
+        // one rounds or cuts in silence); the other changes say nothing.
+        let said = "-- Column price changes type (numeric(10,2) → numeric(12,2)): the server \
+                    converts the values";
+        let at = script.find(said).unwrap_or_else(|| panic!("{script}"));
+        assert!(at < script.find("TYPE numeric(12,2)").unwrap(), "{script}");
+        assert_eq!(script.matches("changes type").count(), 1, "{script}");
     }
 
     #[test]
