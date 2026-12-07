@@ -8,10 +8,12 @@
 //! from the same fields ([`descriptor`]).
 //!
 //! `sqlplus` starts with `/nolog` and gets everything on its standard input:
-//! `SET DEFINE OFF` (an `&` of the password would otherwise ask for a value),
-//! `SET EXITCOMMIT OFF` (an end without Kerno's `EXIT … COMMIT` undoes what
-//! was not committed), `WHENEVER SQLERROR EXIT FAILURE ROLLBACK`, then
-//! `CONNECT user/"password"@"descriptor"`, then the script, then a line it
+//! `SET DEFINE OFF` and `SET CMDSEP OFF` (an `&` or a `;` of the password
+//! would otherwise be read as syntax), `SET EXITCOMMIT OFF` (an end without
+//! Kerno's `EXIT … COMMIT` undoes what was not committed), `WHENEVER SQLERROR
+//! EXIT FAILURE ROLLBACK`, then `CONNECT user/"password"@"descriptor"`, then
+//! the settings the scan relies on again (the site profile runs after each
+//! login, D-185), then the script, then a line it
 //! prints ([`END_MARK`]); Kerno sends `EXIT SUCCESS COMMIT` only once it read
 //! that line and no line before it stopped the run (a unit created with
 //! compilation errors, a line sqlplus could not run: sqlplus goes on after
@@ -426,7 +428,8 @@ pub(super) fn sqlplus_command(
         args.extend(["-R".into(), "3".into()]);
     }
     args.push("/nolog".into());
-    let mut after = String::new();
+    // The user's switches after Kerno's settings, which would undo them.
+    let mut after = lines(AFTER_LOGIN);
     if script.go_on {
         after.push_str("WHENEVER SQLERROR CONTINUE NONE\nWHENEVER OSERROR CONTINUE NONE\n");
     }
@@ -434,20 +437,12 @@ pub(super) fn sqlplus_command(
         after.push_str("SET DEFINE ON\n");
     }
     let mut stdin_parts = vec![
-        // DEFINE first: an `&` in the password would otherwise ask for a
-        // value (checked: "Enter value for b:" on `CONNECT u/"a&b"@…`).
-        StdinPart::Text(
-            "SET DEFINE OFF\nSET EXITCOMMIT OFF\nWHENEVER SQLERROR EXIT FAILURE ROLLBACK\n\
-             WHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
-                .into(),
-        ),
+        StdinPart::Text(lines(BEFORE_LOGIN)),
         StdinPart::Secret(Secret::new(format!(
             "CONNECT {user}/\"{password}\"@\"{descriptor}\"{role}\n"
         ))),
+        StdinPart::Text(after),
     ];
-    if !after.is_empty() {
-        stdin_parts.push(StdinPart::Text(after));
-    }
     stdin_parts.push(StdinPart::File {
         path: input.to_path_buf(),
         range: script.skip..u64::MAX,
@@ -489,6 +484,48 @@ pub(super) fn sqlplus_command(
     })
 }
 
+/// What Kerno sends before `CONNECT`. The site profile (`glogin.sql` in
+/// `ORACLE_HOME/sqlplus/admin`, which `-R 3` does not turn off) runs first
+/// and may have set these: `DEFINE` would ask for a value on an `&` of the
+/// password (checked: "Enter value for b:" on `CONNECT u/"a&b"@…`), `CMDSEP`
+/// would cut the line at a `;` of the password and print the rest
+/// ("SP2-0734: unknown command beginning "…"", checked with SQL*Plus
+/// 23.26.4 and a profile setting `CMDSEP ON`: the review of D-177, D-185).
+const BEFORE_LOGIN: &[&str] = &[
+    "SET DEFINE OFF",
+    "SET CMDSEP OFF",
+    "SET EXITCOMMIT OFF",
+    "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
+    "WHENEVER OSERROR EXIT FAILURE ROLLBACK",
+];
+
+/// What Kerno sends after `CONNECT`: sqlplus runs the site profile again
+/// after each login (checked), so every setting the scan reads the script
+/// by ([`SET_REFUSED`]), the commit at the end only and the exit on an
+/// error are set again here, to the values the scan assumes (D-185).
+const AFTER_LOGIN: &[&str] = &[
+    "SET DEFINE OFF",
+    "SET CMDSEP OFF",
+    "SET SQLTERMINATOR ON",
+    "SET BLOCKTERMINATOR ON",
+    "SET SQLPREFIX #",
+    "SET ESCAPE OFF",
+    "SET CONCAT ON",
+    "SET SQLBLANKLINES OFF",
+    "SET SQLCASE MIXED",
+    "SET PAUSE OFF",
+    "SET EXITCOMMIT OFF",
+    "SET AUTOCOMMIT OFF",
+    "SET MARKUP HTML OFF",
+    "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
+    "WHENEVER OSERROR EXIT FAILURE ROLLBACK",
+];
+
+/// `lines`, each ended by a line break.
+fn lines(lines: &[&str]) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
 /// The line sqlplus prints once it read the whole script (see the module's
 /// documentation).
 pub const END_MARK: &str = "KERNO-END-OF-SCRIPT";
@@ -505,16 +542,12 @@ pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String
         Some(_) => "the SSH tunnel's end".to_string(),
         None => format!("{}:{}", params.host, params.port),
     };
-    let mut lines = vec![
-        "SET DEFINE OFF".to_string(),
-        "SET EXITCOMMIT OFF".into(),
-        "WHENEVER SQLERROR EXIT FAILURE ROLLBACK".into(),
-        "WHENEVER OSERROR EXIT FAILURE ROLLBACK".into(),
-        format!(
-            "CONNECT {}/\"•••\"@\"(DESCRIPTION=… {target} …)\"{role}",
-            params.user.trim()
-        ),
-    ];
+    let mut lines: Vec<String> = BEFORE_LOGIN.iter().map(|line| line.to_string()).collect();
+    lines.push(format!(
+        "CONNECT {}/\"•••\"@\"(DESCRIPTION=… {target} …)\"{role}",
+        params.user.trim()
+    ));
+    lines.extend(AFTER_LOGIN.iter().map(|line| line.to_string()));
     if script.go_on {
         lines.push("WHENEVER SQLERROR CONTINUE NONE".into());
         lines.push("WHENEVER OSERROR CONTINUE NONE".into());
@@ -603,8 +636,10 @@ pub(super) fn byte_order_mark(path: &Path) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// Acts on this computer: reads or writes a file, runs a program
-    /// (`HOST`, `@`, `SPOOL`…). Refused unless client commands are allowed;
-    /// restricted mode refuses it too when they are not.
+    /// (`HOST`, `@`, `SPOOL`…), or reaches another computer (`PING`, any
+    /// host and port). Refused unless client commands are allowed;
+    /// restricted mode refuses it too when they are not (checked: `PING`
+    /// and `OERR` are SP2-0738 under `-R 3`, D-185).
     Client,
     /// Ends `sqlplus` (`EXIT`, `QUIT`): refused before the end (K85).
     Stop,
@@ -644,10 +679,10 @@ const COMMANDS: &[(&str, &str, Kind)] = &[
     ("HO", "HOST", Kind::Client),
     ("I", "INPUT", Kind::Allowed),
     ("L", "LIST", Kind::Allowed),
-    ("OERR", "OERR", Kind::Allowed),
+    ("OERR", "OERR", Kind::Client),
     ("PASSW", "PASSWORD", Kind::Never(ASKS_INPUT)),
     ("PAU", "PAUSE", Kind::Never(ASKS_INPUT)),
-    ("PING", "PING", Kind::Allowed),
+    ("PING", "PING", Kind::Client),
     ("PRI", "PRINT", Kind::Allowed),
     ("PRO", "PROMPT", Kind::Allowed),
     ("QUIT", "QUIT", Kind::Stop),
@@ -916,6 +951,19 @@ fn substitutions(text: &str) -> Vec<String> {
     found
 }
 
+/// The longest line, in bytes without its line feed, that this `sqlplus`
+/// reads: 4998 (checked with SQL*Plus 23.26.4: a line of 4999 bytes is
+/// "SP2-0027: Input is too long (> 4999 characters) - line ignored", and a
+/// line of 2,600 two-byte characters too, so bytes are what counts). Older
+/// releases than 12.2 cut at 2499, by their documentation; a version Kerno
+/// could not read gets that too (D-185).
+pub(super) fn longest_line(version: Option<&ToolVersion>) -> usize {
+    match version {
+        Some(version) if version.number >= (12, 2, 0) => 4998,
+        _ => 2498,
+    }
+}
+
 /// Reads a script as `sqlplus` will, line by line (see [`Mode`]): its client
 /// commands (when `commands`), a stop before the end (when `stops`), what is
 /// never let through, and with `substitution` every `&name` that no `DEFINE`
@@ -930,6 +978,7 @@ pub(super) fn scan(
     commands: bool,
     stops: bool,
     substitution: bool,
+    longest: usize,
     cancel: &AtomicBool,
 ) -> Result<ScriptFindings> {
     let mut found = ScriptFindings::default();
@@ -992,6 +1041,22 @@ pub(super) fn scan(
                 path.display()
             )));
         }
+        // A line sqlplus ignores whole (SP2-0027) leaves it where it was,
+        // where the scan would have moved on: a statement it opens would
+        // hide the next lines from the scan, which sqlplus runs as commands
+        // (checked, the review of D-177, D-185). Bytes are counted, its
+        // carriage return too: a refusal at worst.
+        let length = line.strip_suffix(b"\n").unwrap_or(&line).len();
+        if length > longest && found.never.is_none() {
+            found.never = Some(Finding {
+                line: number,
+                command: format!(
+                    "a line of {length} bytes\u{0}is longer than sqlplus reads ({longest} \
+                     bytes): it ignores the whole line and reads the next ones as if it were \
+                     not there, where Kerno's check cannot follow it. Break the line in two"
+                ),
+            });
+        }
         let text = String::from_utf8_lossy(&line);
         let whole = lax_trim(&text);
         if pending_stop.is_some() && !whole.is_empty() {
@@ -1018,8 +1083,8 @@ pub(super) fn scan(
             });
         }
         if substitution {
-            for name in used.iter().cloned() {
-                if !defined.contains(&name) && found.never.is_none() {
+            for name in &used {
+                if !defined.contains(name) && found.never.is_none() {
                     found.never = Some(Finding {
                         line: number,
                         command: format!(
@@ -2159,10 +2224,11 @@ mod tests {
         assert_eq!(
             fed(&command),
             [
-                "text:SET DEFINE OFF\nSET EXITCOMMIT OFF\nWHENEVER SQLERROR EXIT FAILURE \
-                 ROLLBACK\nWHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
+                "text:SET DEFINE OFF\nSET CMDSEP OFF\nSET EXITCOMMIT OFF\nWHENEVER SQLERROR \
+                 EXIT FAILURE ROLLBACK\nWHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
                     .to_string(),
                 format!("secret:CONNECT kerno/\"{PASSWORD}\"@\"{descriptor}\"\n"),
+                format!("text:{}", lines(AFTER_LOGIN)),
                 "file:/s/load.sql:0..:true".into(),
                 "closing:\n.\nPROMPT KERNO-END-OF-SCRIPT\n".into(),
                 "await:KERNO-END-OF-SCRIPT".into(),
@@ -2202,7 +2268,34 @@ mod tests {
         // What the dialog shows of the login.
         let login = shown_login(&params(), &SqlplusScript::default());
         assert!(login.iter().all(|line| !line.contains(PASSWORD)));
-        assert!(login[4].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
+        assert!(login[5].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
+        assert_eq!(login[6..6 + AFTER_LOGIN.len()], *AFTER_LOGIN);
+    }
+
+    /// D-185: after the login every setting the scan reads the script by is
+    /// set again to the value it assumes, since the site profile runs again
+    /// there and may have changed it; before it, `CMDSEP` too (a `;` of the
+    /// password). Mutation: an option of `SET_REFUSED` left out of
+    /// `AFTER_LOGIN` (this test names it).
+    #[test]
+    fn every_setting_the_scan_relies_on_is_set_again_after_the_login() {
+        for (short, full, _) in SET_REFUSED {
+            if matches!(*full, "INSTANCE") {
+                // Where a later CONNECT goes: CONNECT is refused anyway.
+                continue;
+            }
+            // `SCAN` is DEFINE's old name: `SET DEFINE OFF` sets it.
+            let wanted = if *full == "SCAN" { "DEFINE" } else { full };
+            assert!(
+                AFTER_LOGIN
+                    .iter()
+                    .any(|line| line.starts_with(&format!("SET {wanted} "))),
+                "{full} ({short}) is not set again after the login"
+            );
+        }
+        for line in ["SET DEFINE OFF", "SET CMDSEP OFF"] {
+            assert!(BEFORE_LOGIN.contains(&line), "{line}");
+        }
     }
 
     /// Each option's part: a role after the descriptor, substitution and
@@ -2225,9 +2318,14 @@ mod tests {
         assert_eq!(command.env[0].1, "AMERICAN_AMERICA.WE8MSWIN1252");
         let parts = fed(&command);
         assert!(parts[1].ends_with("\" AS SYSDBA\n"), "{parts:?}");
+        // After Kerno's settings, which would undo them.
         assert_eq!(
             parts[2],
-            "text:WHENEVER SQLERROR CONTINUE NONE\nWHENEVER OSERROR CONTINUE NONE\nSET DEFINE ON\n"
+            format!(
+                "text:{}WHENEVER SQLERROR CONTINUE NONE\nWHENEVER OSERROR CONTINUE NONE\nSET \
+                 DEFINE ON\n",
+                lines(AFTER_LOGIN)
+            )
         );
         assert!(
             parts[3].ends_with(":3..:true"),
@@ -2583,6 +2681,7 @@ mod tests {
             commands,
             true,
             substitution,
+            4998,
             &AtomicBool::new(false),
         )
         .unwrap()
@@ -2623,6 +2722,10 @@ mod tests {
             "prompt a\r host ls\n",
             "select 1 from dual;\nhost ls\n",
             "begin\n  null;\nend;\n/\nhost ls\n",
+            // D-185: restricted by `-R 3` too; PING reaches any host.
+            "ping db.example.net:1521/x\n",
+            "PING\n",
+            "oerr ora 942\n",
         ] {
             assert!(client(text).is_some(), "{text:?}");
         }
@@ -2845,11 +2948,50 @@ mod tests {
                 true,
                 true,
                 false,
+                4998,
                 &AtomicBool::new(false),
             )
         };
         assert!(read(b"\xFF\xFEs\0e\0").is_err());
         assert!(read(b"select\0 1;\n").is_err());
+    }
+
+    /// D-185: a line longer than sqlplus reads is ignored by it whole, so a
+    /// statement it opens never opens there, and the next line runs as a
+    /// command where the scan read the statement's text (checked against
+    /// SQL*Plus 23.26.4 by the server test). Refused, in every mode; bytes
+    /// counted. Mutation: the length check left out (the `HOST` is not
+    /// found).
+    #[test]
+    fn a_line_sqlplus_ignores_is_refused() {
+        let refused = |text: &str| {
+            scanned(text, true, false)
+                .never
+                .is_some_and(|found| found.command.contains("longer than sqlplus reads"))
+        };
+        assert!(refused(&format!(
+            "SELECT '{}' FROM dual\nHOST echo x\n;\n",
+            "a".repeat(5000)
+        )));
+        assert!(refused(&format!(
+            "/* {}\nHOST echo x\n*/\n",
+            "b".repeat(5000)
+        )));
+        // Bytes: 2,500 two-byte letters are 5,000 bytes.
+        assert!(refused(&format!("PROMPT {}\n", "é".repeat(2500))));
+        // 4,998 bytes are read whole (checked); 4,999 are not.
+        assert!(!refused(&format!("REM {}\n", "b".repeat(4994))));
+        assert!(refused(&format!("REM {}\n", "b".repeat(4995))));
+        let version = |number| ToolVersion {
+            text: String::new(),
+            number,
+            mariadb: false,
+            go: false,
+        };
+        assert_eq!(longest_line(Some(&version((23, 26, 4)))), 4998);
+        assert_eq!(longest_line(Some(&version((12, 2, 0)))), 4998);
+        assert_eq!(longest_line(Some(&version((12, 1, 0)))), 2498);
+        assert_eq!(longest_line(None), 2498);
     }
 
     fn export() -> DataPumpExport {

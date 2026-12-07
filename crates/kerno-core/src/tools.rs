@@ -3797,6 +3797,7 @@ pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<Script
             check.client_commands,
             check.stops,
             check.substitution,
+            oracle::longest_line(check.version.as_ref()),
             cancel,
         );
     }
