@@ -735,14 +735,11 @@ impl ConsoleTab {
                     let _ = this.update_in(cx, |this, window, cx| match taken {
                         Ok(RespValue::Int(found)) => {
                             let said = match found {
-                                0 => format!(
-                                    "No key is named {} yet.",
-                                    KeyName(args[2].clone()).display()
-                                ),
+                                0 => format!("No key is named {} yet.", super::label(&args[2])),
                                 _ => format!(
                                     "A key named {} exists: RENAME replaces it, and its value is \
                                      lost.",
-                                    KeyName(args[2].clone()).display()
+                                    super::label(&args[2])
                                 ),
                             };
                             let line = Asked {
@@ -1894,16 +1891,8 @@ fn cut_text(mut text: String, left: &mut (usize, usize)) -> String {
 /// Bytes as the key browser shows them, cut at [`BYTES_SHOWN`] with what is
 /// left said: a 512 MB string is never laid out.
 pub fn cut_bytes(bytes: &[u8]) -> String {
-    let mut end = bytes.len().min(BYTES_SHOWN);
-    // A UTF-8 character cut in two is left out whole.
-    if let Err(error) = std::str::from_utf8(&bytes[..end])
-        && error.error_len().is_none()
-        && end < bytes.len()
-    {
-        end = error.valid_up_to();
-    }
-    let shown = KeyName(bytes[..end].to_vec()).display();
-    match bytes.len() - end {
+    let (shown, left) = super::head(bytes, BYTES_SHOWN);
+    match left {
         0 => format!("\"{shown}\""),
         left => format!(
             "\"{shown}\" … ({} not shown: copy it to get it whole)",
@@ -2316,7 +2305,10 @@ impl ConsoleTab {
                             .truncate()
                             .font_family(mono.clone())
                             .text_sm()
-                            .child(SharedString::from(format!("> {}", block.line)))
+                            .child(SharedString::from(format!(
+                                "> {}",
+                                super::cut_text(&block.line, super::LINE_SHOWN)
+                            )))
                             .test_text(block.line.clone()),
                     )
                     .child(

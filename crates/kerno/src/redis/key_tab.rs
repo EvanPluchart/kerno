@@ -25,7 +25,7 @@ use gpui_kit::{
     Styled as _, Task, TestSupportExt as _, WeakEntity, Window, div, px, uniform_list,
 };
 use kerno_core::format::{byte_size, pretty_json, unix_time_hint};
-use kerno_core::keyvalue::{KeyKind, KeyName, RespValue, cli_line};
+use kerno_core::keyvalue::{KeyKind, RespValue, cli_line};
 use kerno_core::{Column, Error, TxState, TypeKind, describe};
 
 use super::edit::{self, After, EditForm, Field, Plan, Where};
@@ -210,7 +210,7 @@ impl KeyTab {
     }
 
     pub fn title(&self) -> SharedString {
-        SharedString::from(KeyName(self.name.clone()).display())
+        SharedString::from(super::label(&self.name))
     }
 
     fn connection_name(&self, cx: &App) -> String {
@@ -405,7 +405,7 @@ impl KeyTab {
     /// The value as the value viewer takes it: a text, or bytes.
     fn column(&self) -> Column {
         Column {
-            name: KeyName(self.name.clone()).display(),
+            name: super::label(&self.name),
             type_name: "string".into(),
             kind: TypeKind::Text,
             origin: None,
@@ -864,7 +864,7 @@ fn groups(value: &RespValue) -> Vec<Group> {
         .map(|group| Group {
             name: group
                 .field("name")
-                .map(|v| KeyName(bulk(v)).display())
+                .map(|v| super::label(&bulk(v)))
                 .unwrap_or_default(),
             consumers: group.field("consumers").and_then(int).unwrap_or(0),
             pending: group.field("pending").and_then(int).unwrap_or(0),
@@ -1803,15 +1803,7 @@ fn row_menu(
 /// a value that hides or reorders text, or looks like another, is escaped
 /// (a line feed reads `\n`, on its one line).
 fn cell(bytes: &[u8]) -> SharedString {
-    let mut end = bytes.len().min(400);
-    // A character cut in two is left out whole, as the console's `cut_bytes`.
-    if let Err(error) = std::str::from_utf8(&bytes[..end])
-        && error.error_len().is_none()
-        && end < bytes.len()
-    {
-        end = error.valid_up_to();
-    }
-    SharedString::from(KeyName(bytes[..end].to_vec()).display())
+    SharedString::from(super::head(bytes, 400).0)
 }
 
 impl Render for KeyTab {

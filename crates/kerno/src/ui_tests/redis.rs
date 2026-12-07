@@ -5680,3 +5680,95 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
         );
     }
 }
+
+// What D-181 left (D-184) ------------------------------------------------------------------
+
+/// The length of the longest text the window's last frame painted.
+fn longest_painted(app: &Fixture, cx: &mut TestAppContext) -> usize {
+    app.step(cx, |window, _| {
+        (gpui_kit::base::test_support::texts(window).into_iter())
+            .map(|text| text.text().len())
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// D-181's "not done": a key name of 10 MiB, a server's to choose, is drawn
+/// cut with the bytes left out said, in the tree, the key tab's title and
+/// the delete confirmation (its explanation and its command), and no text
+/// painted is longer than a few kilobytes; "Copy name" copies it whole, and
+/// a declined delete sends nothing. Seen failing with `label` returning the
+/// whole name (the tree's label 10 MiB long).
+#[gpui_kit::test]
+fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
+    const LONG: usize = 10 * 1024 * 1024;
+    let name = [&b"kerno_test:"[..], &vec![b'x'; LONG]].concat();
+    let scanned = name.clone();
+    let fake = Fake::start(move |command| {
+        let verb = String::from_utf8_lossy(&command[0]).to_ascii_uppercase();
+        Some(match verb.as_str() {
+            "SCAN" => scan_reply(b"0", [scanned.clone()]),
+            "TYPE" => b"+string\r\n".to_vec(),
+            "PTTL" => resp_int(-1),
+            "OBJECT" | "MEMORY" => b"_\r\n".to_vec(),
+            "STRLEN" => resp_int(4),
+            "GETRANGE" | "GET" => resp_bulk(b"read"),
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, writable(fake.config(false)), "any");
+    scan_end(&app, cx, "the scan");
+    app.toggle(cx, &["db0", "kerno_test:"]);
+    let said = |left: usize| {
+        format!(
+            "… ({} bytes not shown)",
+            crate::redis::tree::thousands(left as u64)
+        )
+    };
+    // The row shows the name after its group's prefix.
+    let row_said = said(LONG - crate::redis::NAME_SHOWN);
+    let label = (labels(&app, cx).into_iter())
+        .find(|label| label.starts_with("xxx"))
+        .expect("the key's row");
+    assert!(
+        label.ends_with(&row_said),
+        "{}",
+        &label[label.len().saturating_sub(80)..]
+    );
+    assert!(label.len() < 2048, "{}", label.len());
+    // The row is drawn, by that label.
+    let path = ["db0", "kerno_test:", label.as_str()];
+    app.tree_row(cx, &path);
+    assert!(longest_painted(&app, cx) < 8192);
+    // A key's action, as its menu entry or its key runs it.
+    let on_key = |app: &Fixture, cx: &mut TestAppContext, action| {
+        app.click_row(cx, &path, false);
+        let navigator = navigator_of(app, cx);
+        app.step(cx, |window, cx| {
+            navigator.update(cx, |navigator, cx| {
+                navigator.perform_on_selected(action, window, cx)
+            })
+        });
+    };
+    // Copied whole.
+    on_key(&app, cx, crate::navigator::actions::Action::CopyName);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.map(|text| text.len()), Some(name.len()));
+    // The tab's title.
+    let tab = open_key(&app, cx, 0, &name);
+    let title = cx.update(|cx| tab.read(cx).title().to_string());
+    let title_said = said(name.len() - crate::redis::NAME_SHOWN);
+    assert!(
+        title.len() < 2048 && title.ends_with(&title_said),
+        "{}",
+        title.len()
+    );
+    assert!(longest_painted(&app, cx) < 8192);
+    // The delete's confirmation, declined.
+    on_key(&app, cx, crate::navigator::actions::Action::Drop);
+    app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+    assert!(paints(&app, cx, "bytes not shown"));
+    assert!(longest_painted(&app, cx) < 8192);
+    app.click(cx, "sql-cancel");
+    assert!(fake.sent("UNLINK").is_empty() && fake.sent("DEL").is_empty());
+}
