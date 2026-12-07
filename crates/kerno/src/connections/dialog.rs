@@ -1468,6 +1468,9 @@ impl ConnectionDialog {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
+                    // A card with a subtitle (Redis) is taller: the others
+                    // of its row take its height.
+                    .items_stretch()
                     .children(engines.into_iter().map(|engine| {
                         let selected = engine == self.form.engine;
                         h_flex()
