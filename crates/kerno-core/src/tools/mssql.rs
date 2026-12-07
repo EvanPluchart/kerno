@@ -368,7 +368,15 @@ fn command_of(line: &str) -> Option<(Command, String)> {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
     let after = rest[name.len()..].chars().next();
-    let ends = after.is_none_or(|c| c.is_whitespace() || c == '(');
+    // sqlcmd 18.7 reads a colon command glued to what follows: `:r/x.sql`,
+    // `:r"x.sql"`, `:r$(F)`, `:out/x`, `:Error"x"` all ran (D-182). Only a
+    // letter or a digit makes another word of it (`:rx`, `:r1` reach the
+    // server); anything else after a colon command is read as one.
+    let ends = if colon {
+        after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    } else {
+        after.is_none_or(|c| c.is_whitespace() || c == '(')
+    };
     if name.is_empty() || !ends {
         return None;
     }
@@ -1552,6 +1560,16 @@ mod tests {
             (":perftrace stdout\n", ":perftrace"),
             (":listvar\n", ":listvar"),
             (":serverlist\n", ":serverlist"),
+            // Glued to their argument: each ran in sqlcmd 18.7 (D-182).
+            (":r/tmp/x.sql\n", ":r"),
+            (":R\"/tmp/x.sql\"\n", ":R"),
+            (":setvar F /x.sql\n:r$(F)\n", ":r"),
+            (":r-x\n", ":r"),
+            (":out/tmp/x\n", ":out"),
+            (":OUT\"/tmp/x\"\n", ":OUT"),
+            (":out'/tmp/x'\n", ":out"),
+            (":Error\"/tmp/e\"\n", ":Error"),
+            (":perftrace/tmp/p\n", ":perftrace"),
         ] {
             let found = scanned(text, true).command.unwrap();
             assert_eq!(found.command, command, "{text}");
@@ -1572,6 +1590,7 @@ mod tests {
         for (text, line) in [
             ("SELECT 1\n:on error ignore\n", 2),
             (":CONNECT other -U sa\n", 1),
+            (":connect\"other\"\n", 1),
         ] {
             let found = scanned(text, false);
             assert_eq!(found.never.unwrap().line, line, "{text}");
