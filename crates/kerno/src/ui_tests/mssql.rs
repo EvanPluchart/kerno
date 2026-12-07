@@ -1,4 +1,4 @@
-//! SQL Server in the app, as a preview (K88 S4, D-158): the dialog, the
+//! SQL Server in the app (K88 S4, D-158; out of preview in D-183): the dialog, the
 //! tree, queries, plans, edits, structure and the admin tab, against
 //! `kerno-mssql` (`scripts/test-env.sh up --mssql`); each test skips with
 //! its `SKIPPED` line when the container is down. Scratch objects live in
@@ -11,7 +11,7 @@ use crate::connections::manager::LoginRights;
 /// The test server's login that may only read `kerno` (01_setup.sql).
 const READER: &str = "kerno_reader";
 
-/// The plan's acceptance 1: SQL Server's card says Preview; the dialog has
+/// The plan's acceptance 1: SQL Server's card is offered; the dialog has
 /// the instance field (filled from `host\INSTANCE`), the TLS words of
 /// D-154 and the read-only limit; the database list is the server's; the
 /// test names SQL Server; saving and connecting opens the tree on the
@@ -25,8 +25,6 @@ fn a_sql_server_connection_is_made_tested_and_opened(cx: &mut TestAppContext) {
     }
     let app = open(cx, memory_storage());
     app.press(cx, &["secondary-n"]);
-    assert!(app.has(cx, "engine-preview-sqlserver"), "marked Preview");
-    assert!(!app.has(cx, "engine-preview-postgres"));
     app.click(cx, "engine-sqlserver");
     assert!(app.has(cx, "conn-instance"));
     assert!(paints(

@@ -1474,7 +1474,7 @@ impl ConnectionDialog {
                             .id(SharedString::from(format!("engine-{}", engine_key(engine))))
                             .test_support()
                             // Four engines on one row of the 720 px dialog;
-                            // a card with its Preview tag grows to hold it.
+                            // a longer name grows its card.
                             .min_w(px(152.))
                             .p_2()
                             .gap_2()
@@ -1526,9 +1526,6 @@ impl ConnectionDialog {
                                             .test_text(line)
                                     })),
                             )
-                            .when(crate::engine_logo::is_preview(engine), |this| {
-                                this.child(preview_tag(engine, cx))
-                            })
                     })),
             )
     }
@@ -2872,26 +2869,6 @@ fn ssh_user_placeholder(client: SshClient) -> &'static str {
 /// Valkey too (K90, D-164).
 fn card_subtitle(engine: Engine) -> Option<&'static str> {
     (engine == Engine::Redis).then_some("Redis and Valkey")
-}
-
-/// The small "Preview" tag of an engine card: the engine works, and part of
-/// what Kerno does for the others is still to come (D-158).
-fn preview_tag(engine: Engine, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .id(SharedString::from(format!(
-            "engine-preview-{}",
-            engine_key(engine)
-        )))
-        .test_support()
-        .flex_none()
-        .px_1()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child("Preview")
 }
 
 fn engine_key(engine: Engine) -> &'static str {
