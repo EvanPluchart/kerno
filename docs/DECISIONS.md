@@ -9125,9 +9125,11 @@ answers.
   (`a_read_only_connection_sends_no_write_from_any_key_or_command`). Held. The test itself broke first: it focused
   the console without making its tab active, and after a split or a duplicate a run went to another tab, so the
   sweep ran nothing (it now activates each tab by its entity and asserts the console ran). Seen failing: the paste
-  asks instead of refusing with the read-only door open. Opening every read-only check at once (the door, the
-  core's writer list and the table's allow-list) still sent nothing: a write waits for the user's yes, and Enter on
-  the confirmation declines. Four locks, each enough. The fakes now hold the servers' shared lock: their writes,
+  asks instead of refusing with the read-only door open. With the three read-only checks opened together (the
+  door, the core's writer list and the table's allow-list), the confirmation still held: a write waits for the
+  user's yes, and Enter on it declines. The sweep's own "no write received" assertion never failed under any of
+  these mutations; its strength is the paste's and the "every line the sweep ran was refused" checks. Each check
+  alone was not mutated. The fakes now hold the servers' shared lock: their writes,
   recorded as Valkey, reached `the_preview_sends_nothing_but_reads` (run alone, it reads the recorder) once.
 - *10,000 lines queued in a `MULTI`.* Broke: the console took each line by calling itself, and 10,000 queued lines
   overflowed the stack (the app would have crashed). Lines are now taken in a loop. They ask once and are sent
