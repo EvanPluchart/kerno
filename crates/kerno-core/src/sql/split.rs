@@ -948,6 +948,43 @@ mod tests {
         assert!(!breaks_inside("SELECT 10\n/\n2\nGO\nx", LexRules::POSTGRES));
     }
 
+    /// D-186, the main session's question on 911aecc: a spec whose stored
+    /// text (INVALID) holds a `/` line and a body of the attacker's, as
+    /// `GET_DDL` gives it back on 23ai (`SQLTERMINATOR` on). With the real
+    /// body after it, the second body is a break. Without a real body, the
+    /// fake one passes, as the package's own body (one CREATE of the same
+    /// object per part). A body part whose text goes on after its `END;`
+    /// (`CREATE TABLE …; GRANT …;`) stays ONE statement up to the next `/`
+    /// line or the end: Oracle stores it all as the body's source, INVALID,
+    /// and runs none of it (seen on 23ai). Mutation: a PL/SQL unit ending at
+    /// its `END;` (the tail ran as two statements).
+    #[test]
+    fn a_fake_body_in_a_package_spec_is_one_create_per_part() {
+        let ora = |text: &str| breaks_inside(text, LexRules::ORACLE);
+        let spec = "CREATE OR REPLACE EDITIONABLE PACKAGE \"S\".\"P\" AS FUNCTION F RETURN \
+                    NUMBER; END;\n/\n";
+        let fake = "CREATE PACKAGE BODY \"S\".\"P\" AS FUNCTION F RETURN NUMBER IS BEGIN RETURN \
+                    2; END; END;";
+        let real = "CREATE OR REPLACE EDITIONABLE PACKAGE BODY \"S\".\"P\" AS FUNCTION F RETURN \
+                    NUMBER IS BEGIN RETURN 1; END; END;\n/";
+        assert!(ora(&format!("{spec}{fake}\n/\n{real}")));
+        let alone = format!("{spec}{fake}\n/");
+        assert!(!ora(&alone));
+        let parts = texts(&alone, LexRules::ORACLE);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[1].starts_with("CREATE PACKAGE BODY \"S\".\"P\""));
+        let tail = "\nCREATE TABLE \"S\".MARK2 (X NUMBER);\nGRANT SELECT ON \"S\".LINES TO PUBLIC;";
+        let tailed = format!("{spec}{fake}{tail}\n/");
+        assert!(!ora(&tailed));
+        let parts = texts(&tailed, LexRules::ORACLE);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], format!("{fake}{tail}"));
+        // Its tail holding a `/` line of its own: a break.
+        assert!(ora(&format!(
+            "{spec}{fake}\n/\nGRANT SELECT ON \"S\".LINES TO PUBLIC;\n/"
+        )));
+    }
+
     #[test]
     fn t_sql_blocks_and_definitions_keep_their_semicolons() {
         assert_eq!(
