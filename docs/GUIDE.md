@@ -348,8 +348,8 @@ picker and in the multi-run and copy pickers (its tooltip: every right on this d
 own). Every write on it is asked twice, as on production, whatever its environment: the query tab, pending
 edits, the structure form, drop and truncate, CSV import, test data, the admin tab's Cancel and Terminate, a
 run on several connections; the confirmation says "This connection is AS SYSDBA". Its environment's colour is
-not changed by the role, and Read-only works as on any connection. DBeaver's import leaves Oracle connections
-out, so it never brings a role in. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
+not changed by the role, and Read-only works as on any connection. DBeaver's import brings the role DBeaver
+set (SYSDBA or SYSOPER) and says so under the connection. `oracle://user@host:1521/service` URLs, JDBC thin URLs (`jdbc:oracle:thin:@//host:1521/service`,
 `jdbc:oracle:thin:@host:1521:SID`) and a connect descriptor (`(DESCRIPTION=(ADDRESS=…)(CONNECT_DATA=…))`)
 fill the dialog and open from the shell. Kerno always connects to one address itself (through its own relay,
 for Stop, or an SSH tunnel), so a descriptor with several addresses, a failover list or a key Kerno does not read,
@@ -535,8 +535,72 @@ zoned time with its zone (the same instant at another offset is a difference), a
 left out and said, a LOB longer than Kerno reads refuses the compare in words. Its script cannot give a row its
 key when Oracle always makes it (`GENERATED ALWAYS`): it says so and writes none.
 
-**Not there yet**: backup, restore and Execute script (`sqlplus`, SQLcl, Data Pump: the Tools ▸ menu holds only
-the copy and the compare), a copy between Oracle and SQLite (SQLite's mapping is still to come for every engine),
+**Tools.** Tools ▸ on a schema holds **Execute script…**, **Export on the server (Data Pump)…** and **Import on
+the server (Data Pump)…** beside the copy and the compare, then **Analyze…**, the dashboard, sessions, locks and
+tasks; on a table, the export of that table and Analyze.
+
+- **Local clients.** Settings ▸ Local clients lists Oracle's tools found on this computer: `sqlplus`, SQLcl
+  (`sql`, taken for SQLcl only beside its own `lib/dbtools-sqlcl.jar`), `expdp` and `impdp`, each with its
+  version, in Instant Client folders (`/opt/oracle`, `/usr/lib/oracle`), Homebrew's SQLcl and PATH, and the
+  folders you add. Only `sqlplus` runs: SQLcl, `expdp` and `impdp` are listed, not run (Data Pump runs on the
+  server, below).
+- **Execute script** runs a file with `sqlplus`, in restricted mode (`-R 3`: `HOST`, `@`, `SPOOL`, `EDIT` and
+  the other commands that read or write a file of this computer do nothing, and `login.sql` is not read). The
+  password goes on `sqlplus`'s input, in its `CONNECT` line, never on its command line or in its environment, and
+  the command shown has none. Before the file Kerno sends `SET DEFINE OFF` (an `&` stays an `&`; **Substitution**
+  turns `&name` back on), and `WHENEVER SQLERROR EXIT FAILURE ROLLBACK`: the first failed statement ends the run,
+  its work undone (**Go on after an error** goes on instead). The script's work is committed only when `sqlplus`
+  reached its end: a line it could not run (`SP2-…`) or a unit created with compilation errors ends the run there
+  and undoes what was not committed. The **character set** is the file's, given to `sqlplus` as `NLS_LANG`:
+  `AL32UTF8` when empty, or a one-byte set (`WE8MSWIN1252`, `WE8ISO8859P1`…); the others are refused, because in
+  them a command could be spelt with bytes Kerno's check does not see. Before the run Kerno reads the file as
+  `sqlplus` will: a line at the command level must be a statement, a block, a comment or a SQL*Plus command Kerno
+  knows, else the file is refused ("is neither a statement nor a SQL*Plus command Kerno knows"). A command that
+  acts on this computer (`HOST`, `!`, `@`, `@@`, `START`, `SPOOL`, `GET`, `SAVE`, `STORE`, `EDIT`, `HISTORY`)
+  needs "Run it anyway", as psql's and mysql's client commands do, and then runs without restricted mode. Refused
+  whatever is ticked: `EXIT` or `QUIT` before the end, `CONNECT`, `DISCONNECT` and `COPY` (another login),
+  `ACCEPT`, `PAUSE`, `PASSWORD` (they would read the script's next line as the answer), `STARTUP`, `SHUTDOWN`,
+  `RECOVER`, a `WHENEVER` other than `EXIT FAILURE`, `WARNING` or a number from 1 to 255, and the `SET` options
+  that change how the file is read (`SQLTERMINATOR`, `BLOCKTERMINATOR`, `CMDSEP`, `ESCAPE`, `CONCAT`,
+  `SQLBLANKLINES`, `SQLPREFIX`, `EXITCOMMIT`, `DEFINE` and `SCAN` other than `OFF`); so are a UTF-16 file, a file
+  with a NUL byte and a block still open at its end. A run that waits for an answer is ended, never left hanging.
+  Over TCPS `sqlplus` checks the server's certificate against an Oracle wallet only: the connection's wallet
+  folder must also hold an auto-login wallet, `cwallet.sso` (Kerno's driver reads `ewallet.pem` there); TCPS
+  through an SSH tunnel and a client certificate in files are refused in words. A password with a double quote
+  or a control character cannot be written in `CONNECT`: refused, run the script from Kerno's editor. A
+  connection AS SYSDBA or SYSOPER logs in so. Refused on a read-only connection, asked twice on production and
+  on a SYSDBA or SYSOPER connection.
+- **Data Pump on the server.** Oracle's export and import run on the server, through `DBMS_DATAPUMP`, with no
+  client on this computer, and **the server writes and reads the dump file in one of its directory objects, a
+  folder on its own disk, with the database's own account**, not on this computer: the dialog says so first, and
+  lists the directories this user can see with their folder and its rights (the export needs WRITE on the one
+  chosen, the import READ). Export options: the content (objects and rows, objects only, rows only), the
+  compression (objects only, Data Pump's default; rows or everything need Advanced Compression, which Oracle Free
+  and Standard Edition do not have: their refusal is said in words), the release that must read the file
+  (`VERSION`), and "Replace a file of that name". Import options: the schema in the file and the one it goes
+  into (`REMAP_SCHEMA`, which must exist), the content, what to do with a table that exists (skip it, add the
+  rows, empty it first, or drop and create it again: the last two say in the confirmation "The rows those tables
+  hold now are lost" and are asked twice), and **Leave out triggers**. The import never brings a user, its
+  system privileges, granted roles, default roles, quotas, password history or proxies: those of the file are
+  left out. The PL/SQL block is shown,
+  then asked; the job runs on a session of Kerno's own, its progress and log lines read from another; **Cancel**
+  stops the job (`STOP_JOB`) and deletes the dump file it began. The job's log is written beside the dump
+  (`.log`) and shown at the end. Export of another schema needs `DATAPUMP_EXP_FULL_DATABASE`, an import into
+  another `DATAPUMP_IMP_FULL_DATABASE`: their refusal is said in words. Both are refused on a read-only connection
+  (an export has the server write a file and a job table in your schema); an import, and an export that replaces
+  a file, are asked twice on production and on a SYSDBA or SYSOPER connection. Importing into another schema has limits of Oracle's own: code that names
+  its own schema (`shop.orders` in a view, a trigger `ON shop.orders`) still names it after the remap (a trigger
+  so written would be made on the source's table: tick "Leave out triggers", and check such code after), and a
+  domain needs `CREATE ANY DOMAIN` for the job's user.
+- **Analyze** gathers the optimizer's statistics (`DBMS_STATS.GATHER_TABLE_STATS` on a table,
+  `GATHER_SCHEMA_STATS` on a schema, DBeaver's "Gather statistics"); on another user's table it needs `ANALYZE
+  ANY`, and the server's refusal is shown.
+- **Tasks.** Execute script and the Data Pump export and import are saved as tasks ("Save as task…"), run from
+  Tools ▸ Tasks (a Data Pump task opens its dialog on its settings: press its button to run it) and with `kerno
+  task run` (below).
+
+**Not there yet**: SQLcl, `expdp` and `impdp` run from Kerno, a dump file moved between the server and this
+computer, a copy between Oracle and SQLite (SQLite's mapping is still to come for every engine),
 a `BLOB` value past 2,000 bytes into Oracle, `cwallet.sso` and `ewallet.p12` wallets (convert them to
 `ewallet.pem`), mutual TLS with a server whose certificate your own CA signed, TCPS through an SSH tunnel, a
 container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the connection's).
@@ -1743,11 +1807,12 @@ left out) with an `id` (a UUID) that the tasks name. A task is:
 
 - `name`: unique; an import replaces the task of the same name.
 - `connection_id`: the id of its connection, in the file or saved here.
-- `engine`: that connection's engine, `postgres`, `mysql`, `mariadb` or `sqlserver`. A task whose engine is not
-  its connection's is refused. SQLite, Oracle and Redis have no client tools in Kerno yet: a task on one of them
-  is refused.
+- `engine`: that connection's engine, `postgres`, `mysql`, `mariadb`, `sqlserver` or `oracle`. A task whose
+  engine is not its connection's is refused. SQLite and Redis have no client tools in Kerno yet: a task on one of
+  them is refused.
 - `settings`: `{"kind": …, "settings": {…}}`, the kind one of `backup`, `restore`, `global_backup`,
-  `execute_script`, and on SQL Server `execute_script`, `server_backup`, `server_restore`.
+  `execute_script`, on SQL Server `execute_script`, `server_backup`, `server_restore`, and on Oracle
+  `execute_script`, `data_pump_export`, `data_pump_import`.
 
 A field left out takes the value Kerno's own dialogs give it **on the task's engine**. Up to Kerno 2026.11.6 it took
 one value for every engine, and a PostgreSQL script task that left `no_beep` out got MySQL's beep and could not
@@ -2139,6 +2204,17 @@ The fields of each kind, their value when left out, and the engine they belong t
 | `server_restore` | `database` (restored into), `path` | required | SQL Server |
 | `server_restore` | `set` | the newest full backup the file holds | SQL Server |
 | `server_restore` | `replace`, `checksum` | off (without `replace`, a database that exists is refused) | SQL Server |
+| `execute_script` | `charset` | `AL32UTF8` (a one-byte set: `WE8MSWIN1252`, `WE8ISO8859P1`…) | Oracle |
+| `execute_script` | `substitution`, `go_on_error` | off | Oracle |
+| `data_pump_export`, `data_pump_import` | `schema`, `directory`, `file` | required (a directory object of the server; the log is the file's name, `.log`) | Oracle |
+| `data_pump_export`, `data_pump_import` | `tables` | the whole schema | Oracle |
+| `data_pump_export`, `data_pump_import` | `content` | `all` (`metadata_only`, `data_only`) | Oracle |
+| `data_pump_export` | `compression` | `metadata_only` (`none`, `data_only`, `all`) | Oracle |
+| `data_pump_export` | `version` | `COMPATIBLE` (`LATEST`, `21`, `19`, `18`, `12.2`) | Oracle |
+| `data_pump_export` | `reuse_file` | off (a file of that name there is refused) | Oracle |
+| `data_pump_import` | `target_schema` | the file's schema | Oracle |
+| `data_pump_import` | `table_exists` | `skip` (`append`, `truncate`, `replace`) | Oracle |
+| `data_pump_import` | `skip_triggers` | off | Oracle |
 
 `leave_out_missing` (PostgreSQL archives): before the run, Kerno reads the archive's list and asks the server
 what it lacks; the extensions it does not offer are left out with their comments, and when the backup gives its

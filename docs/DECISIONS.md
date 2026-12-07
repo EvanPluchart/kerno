@@ -8671,6 +8671,137 @@ installed here and are written from their documentation only.
   proves** the Go sqlcmd (not installed here) and sqlpackage's version on GitHub's Ubuntu runner
   (`sqlpackage_where_it_is_installed` prints `SKIPPED` here).
 
+## D-177 — Oracle's client tools: sqlplus, Data Pump on the server, tasks, the DBeaver import (K89 O5b; 2026-12-07)
+
+The last part of M13's "From preview to complete" for Oracle (`docs/plans/M13.md`, row O5): its tools built as the
+other engines' are (the wizards, the local clients, D-165's tasks). Oracle's SQL*Plus User's Guide (23ai) and the
+`DBMS_DATAPUMP` and `DBMS_STATS` references were read; DBeaver's `ext.oracle` (`OracleConstants`,
+`OracleDataSourceProvider`, `OracleAuthModelDatabaseNative`, Apache-2.0) was ported for the import, as its module's
+comment says. What is "checked" below was run against `kerno-oracle`'s own SQL*Plus 23.26.4 (`docker exec`, or
+the app's run through a wrapper that execs it); SQLcl, `expdp` and `impdp` are not installed on this computer:
+their test prints SKIPPED. No new dependency; `Cargo.lock` unchanged.
+
+- **Local clients.** `ClientFamily::Oracle` with `Tool::Sqlplus`, `Tool::Sqlcl` (`sql`), `Tool::Expdp`,
+  `Tool::Impdp`, found in Instant Client folders (`/opt/oracle/instantclient_*`, `/usr/lib/oracle/*/client64/bin`),
+  Homebrew's SQLcl cask and PATH. A `sql` is SQLcl only beside its `lib/dbtools-sqlcl.jar` (another program has
+  that name); otherwise it is neither listed nor asked for its version. Versions: `sqlplus -V`, `sql -V`, and
+  `help=y` for Data Pump's clients (`expdp -V` answers LRM-00101). Only `sqlplus` runs.
+- **Execute script through sqlplus.** `sqlplus -S -R 3 /nolog`, everything else on its standard input:
+  `SET DEFINE OFF`, `SET EXITCOMMIT OFF`, `WHENEVER SQLERROR` and `OSERROR EXIT FAILURE ROLLBACK`, then
+  `CONNECT user/"password"@"descriptor"[ AS SYSDBA|SYSOPER]`, then the go-on and substitution lines if ticked,
+  then the file, then `.` and `PROMPT KERNO-END-OF-SCRIPT`. **The password** is only in that line: not in the
+  arguments (the process list), the environment, the command shown, a log or a task. **The commit gate**:
+  `EXIT SUCCESS COMMIT` is sent only once the end line was read and nothing before it stopped the run
+  (`StdinPart::AwaitLine`); an `SP2-` line (a line sqlplus could not run and went on after), "Warning: … created
+  with compilation errors" and a question (`Enter value for`) end the run, and with `EXITCOMMIT OFF` what was not
+  committed is undone (the UI test's mutation: without Kerno's closing line the row is not there). `-R 3` turns
+  off `HOST`, `@`, `@@`, `START`, `SPOOL`, `EDIT`, `GET`, `SAVE`, `STORE` and `login.sql` (checked: SP2-0738);
+  "Run it anyway" drops it. The descriptor is the driver's own (`tools::oracle::descriptor`, moved from
+  `kerno-oracle`'s `connect.rs`), so both reach one address the same way; an SSH tunnel's local port is a mark
+  replaced at run time. `NLS_LANG` = `AMERICAN_AMERICA.<charset>`: `AL32UTF8` or a one-byte set; another set is
+  refused (a command could be spelt in bytes the scan does not read). **TCPS**: sqlplus checks the certificate
+  only against an auto-login wallet, `cwallet.sso` in the connection's wallet folder (`MY_WALLET_DIRECTORY`,
+  `SSL_SERVER_DN_MATCH=YES`); without one, through an SSH tunnel, or with certificate files: refused in words.
+  Not run against TCPS here (the test wallet has no `cwallet.sso`).
+- **The scan: an allow-list, read as sqlplus reads.** After D-176's lesson (a sqlcmd command the scan did not
+  know ran), a line at the command level must begin a statement (`SQL_STARTS`), a block (`DECLARE`, `BEGIN`,
+  `CREATE [OR REPLACE] [NON]EDITIONABLE FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE`), a comment, `/`, `.`, `(`, or a
+  SQL*Plus command of the 23ai list by its abbreviations; anything else is refused ("is neither a statement nor a
+  SQL*Plus command Kerno knows"). Client commands need the opt-in. Refused whatever is ticked: `EXIT`/`QUIT`
+  before the end, `CONNECT`, `DISCONNECT`, `COPY`, `ACCEPT`, `PAUSE`, `PASSWORD`, `ARGUMENT`, `STARTUP`,
+  `SHUTDOWN`, `RECOVER`, `ARCHIVE`, a `WHENEVER` other than `EXIT FAILURE|WARNING|1..255 [COMMIT|ROLLBACK]` (`EXIT
+  SQL.SQLCODE` ends with 0 when the number is a multiple of 256), and the `SET` options that change the syntax
+  (`SQLTERMINATOR`, `BLOCKTERMINATOR`, `CMDSEP`, `SQLPREFIX`, `ESCAPE`, `CONCAT`, `SQLBLANKLINES`, `EXITCOMMIT`,
+  `INSTANCE`; `DEFINE`, `SCAN`, `PAUSE` other than `OFF`; `SQLCASE` other than `MIXED`). Words are split as
+  sqlplus splits them: `HO/bin/echo`, `@"f"`, `STAf`, `SPOf`, tab-led lines, `SET DEF"ON"`. A line ending in `-`
+  continues: its next line is read as the same command. A statement ends at a `;` ending a line, a blank line, `/`
+  or `.`; a block at `/` or `.`. **Comments** (the review of 3fac8fb, each form checked on the server): what
+  follows `*/` on its line is a line of its own (`*/ HOST …`, `/* x */ HOST`, `/*x*/HOST` run); `/*x` and `/*+
+  hint` open a comment as `/* ` does; a continued line never opens one (`PROMPT a -` then `/* x`: the next line
+  runs); a `;` or `/` inside a comment within a statement or block ends it; `REMARK x -` swallows the next line,
+  `-- x -` does not. A UTF-16 file, a NUL byte and a block still open at the end are refused.
+- **No value Kerno writes changes how the login line is read** (the reviewer's note on e5aedb3, D-182): user (an
+  ordinary name, or quoted without `"`, `/`, `@` or a control character), password (no `"`, no control
+  character), host, service and SID (no `()='"\`, whitespace or control character), wallet folder (an allow-list
+  of characters), role (SYSDBA or SYSOPER), charset (a list). Each field was tried with a line break, a carriage
+  return, a lone `/`, `;`, a final `-`, `&`, a double and a single quote and a space: each is refused in words or
+  stays inside the line's double quotes (`;` and `&` are inert there, `SET DEFINE OFF` first). Unit test
+  `no_value_in_the_login_line_changes_how_sqlplus_reads_it`; server test
+  `sqlplus_logs_in_with_a_password_full_of_syntax` (a user whose password is `k;e&y-/@x 'q' -` logs in through the
+  real sqlplus).
+- **Data Pump on the server.** `DBMS_DATAPUMP` blocks run on a session of Kerno's own: `OPEN`, the log `ADD_FILE`
+  first (a refused dump file is still logged), the dump, `SCHEMA_LIST` / `NAME_EXPR` filters (names are refused
+  rather than quoted unless plain: Data Pump reads its filters as SQL of its own), `INCLUDE_ROWS` /
+  `INCLUDE_METADATA`, `COMPRESSION`, `VERSION`, `REUSE_DUMPFILES`; the import's `REMAP_SCHEMA`,
+  `TABLE_EXISTS_ACTION`, and one `EXCLUDE_PATH_EXPR` list: `USER`, `SYSTEM_GRANT`, `ROLE_GRANT`, `DEFAULT_ROLE`,
+  `TABLESPACE_QUOTA`, `PASSWORD_HISTORY`, `PROXY`, and `TRIGGER` with "Leave out triggers". A failure in the block
+  runs `STOP_JOB(h, 1, 0)` in its handler, so a refused job leaves no master table. A second session reads the
+  job's state and its log file back once the log exists and is this job's; Cancel sends `ATTACH` and
+  `STOP_JOB(h, 1, 0)`, retried each tick until the server takes it: the job and its master table go, and the
+  server deletes the part of the dump it wrote (the log stays). The dialog says first where the file goes (the
+  server's disk, its account), lists `ALL_DIRECTORIES` with the user's rights, shows the block and confirms it (an
+  import always; twice on production, a role, or a destructive `TABLE_EXISTS_ACTION`; an export when it replaces
+  a file); a read-only connection opens neither dialog. Failures are said in words first (no Advanced Compression:
+  ORA-00439; the file cannot be written or read; another schema needs `DATAPUMP_EXP|IMP_FULL_DATABASE`; a job of
+  that name exists), then the server's text, the detail's repeat of the message said once (seen in the capture).
+  The dialog's body scrolls (a finished job's log pushed the buttons out of the window).
+- **What the round trip showed: Oracle's limits.** SHOP exported, imported into a scratch schema and compared (as
+  SYSTEM: the copy's user cannot read SHOP's dictionary): same objects and row counts, with three things the remap
+  does not do. Code that names `shop.` (views, a materialized view, triggers) keeps naming it, so the copy needs
+  SHOP's own rights and rights on SHOP's tables, or the import ends with ORA-39082 compilation warnings; a trigger
+  written `ON shop.orders` is made on the source's table (hence `skip_triggers`, used by the test); the
+  materialized view's comment ("snapshot table for snapshot SHOP.PRODUCT_SALES") differs. Importing a domain into
+  another schema needs `CREATE ANY DOMAIN` and `EXECUTE ANY DOMAIN` for the job's user (ORA-31685 otherwise). The
+  GUIDE says these.
+- **Tasks and `kerno task run`.** `execute_script` (Oracle's `charset`, `substitution`, `go_on_error`),
+  `data_pump_export`, `data_pump_import` (with `skip_triggers`); a field of another engine refused as D-176's are;
+  `tests/fixtures/tasks/oracle.json` is the GUIDE's example. From the command line a Data Pump task shows its block
+  (`--dry-run` stops there) and streams the job's lines; from Tools ▸ Tasks it opens the dialog on its settings.
+- **Analyze** is `DBMS_STATS` (DBeaver's "Gather statistics"): `CALL SYS.DBMS_STATS.GATHER_TABLE_STATS('S', 'T')`
+  or `GATHER_SCHEMA_STATS('S')`. Checked: a scratch table gets `NUM_ROWS` 10; as `kerno` on `SHOP.ORDERS` the
+  server answers ORA-20000 "insufficient privileges", shown as is.
+- **The DBeaver import of Oracle connections.** Basic (host, port, service), SID (`@dbeaver-sid-service@` = SID, to
+  Kerno's `sid` option), TNS (the alias read from the `tnsnames.ora` DBeaver names, through D-178's parser; Kerno
+  keeps the host, port and service, not the alias, and says so; an alias that cannot be read is kept as the service
+  with a note; a wallet folder beside it taken), a custom URL (through the dialog's parser, or noted),
+  `oracle.logon-as` SYSDBA or SYSOPER kept and said in D-168's words ("Normal" ignored, other roles noted), OS
+  authentication noted (Kerno cannot), `oracle.net.wallet_location` taken. The sample project's engine Kerno does
+  not have is now Db2.
+- **A driver fix found on the way** (f0506ce): the statement cache handed back a cursor Oracle had closed after
+  an error raised during a fetch (a LOB read from a missing file); the next run of the same text failed with
+  ORA-01002. Statements are no longer cached; `a_query_that_failed_while_fetching_runs_again` runs one three times.
+- **Mutations**, each seen failing: `sqlplus_logs_in_on_its_input_and_the_password_is_nowhere_else` (`-R 3` left
+  out; the CONNECT line made a plain text part); `no_value_in_the_login_line_changes_how_sqlplus_reads_it` (`plain`
+  without its whitespace check; `connect_password` without its control check);
+  `glued_and_continued_commands_are_read_as_sqlplus_reads_them` and `every_command_sqlplus_runs_is_found` (words
+  split at spaces only; `SET` words split at spaces only; a continued line's next line read as a statement; the
+  list of line starts left out); `what_follows_a_comment_is_read_as_sqlplus_reads_it` (the text after `*/` not
+  read; a continued line opening a comment); `the_closing_words_wait_for_the_line_and_for_no_stop` (the gate
+  always open: "after" printed; never open: the run hangs); `sqlplus_runs_a_script_with_the_login_on_its_input`
+  (`SET DEFINE OFF` left out; `EXIT FAILURE` without `ROLLBACK`; the compilation watch left out);
+  `sqlplus_logs_in_with_a_password_full_of_syntax` (`SET DEFINE OFF` after the CONNECT line);
+  `a_schema_exported_and_imported_elsewhere_is_the_same` (the `REMAP_SCHEMA` step left out; the state line left
+  out; the final log read left out); `a_cancelled_export_stops_the_job_on_the_server` (the stop never sent);
+  `data_pump_refusals_are_said_in_words` (the ORA-31631 words removed); `analyze_gathers_statistics_or_says_why_not`
+  (schema and table swapped); `oracle_connections_are_imported` (the provider left out; the SID left in the
+  service; the alias never read); `a_query_that_failed_while_fetching_runs_again` (the statement kept in the
+  cache); UI `data_pump_exports_and_imports_from_the_dialog` (the "own disk" sentence left out; the directories
+  never read; the confirmation skipped; `TABLE_EXISTS_ACTION` left out of the block),
+  `a_read_only_connection_opens_no_data_pump` (the read-only check left out), `oracle_s_script_runs_in_sqlplus`
+  (the scan not read; the closing `EXIT SUCCESS COMMIT` left out). The new half of
+  `data_pump_failures_are_said_in_words` (the detail's repeat) fails on the old code by construction; it was not
+  run as a mutation.
+- **Captures** (headless, light and dark, looked at): `docs/screenshots/final/m14-oracle-tools-pump-{export,
+  confirm,done,import,import-confirm}-*`. Execute script's wizard was not captured: it needs a local `sqlplus`,
+  which this computer does not have (the UI test runs it through a wrapper).
+- **Not done.** SQLcl, `expdp` and `impdp` found, not run (the server's Data Pump needs no client); moving a dump
+  file between the server and this computer; sqlplus over TCPS against the server (no `cwallet.sso` in the test
+  wallet; unit-tested refusals only); a schedule (DBeaver Community has none).
+- **Open, for the owner.** "Leave out triggers" is off by default, so an import into another schema can make a
+  trigger on the source's table: the dialog and the confirmation say so, and Kerno does not rewrite the code. The
+  import never brings users and grants. The scan refuses any line at the command level it does not know, which can
+  refuse a script sqlplus would run well (the message names the line): chosen over a list of known dangers.
+
 ## D-179 — Review of K90 R3, R4 and R5: Redis and Valkey writes attacked (2026-12-01)
 
 An adversarial pass on the promises R3 to R5 made once Kerno could write to a Redis server: a read-only
