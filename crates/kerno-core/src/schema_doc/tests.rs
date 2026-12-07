@@ -140,6 +140,7 @@ pub(super) fn shop() -> Document {
         date: "2026-11-21".into(),
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: vec![
                 table("orders", orders),
                 table("customers", customers),
@@ -192,6 +193,7 @@ pub(super) fn hostile() -> Document {
         title: format!("{HOSTILE_TABLE}\nDROP TABLE kerno_test_victim;"),
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: vec![
                 table(HOSTILE_TABLE, structure),
                 ddl(
@@ -578,6 +580,7 @@ fn the_diagram_is_left_out_when_not_asked_or_without_tables() {
     let empty = Document {
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: Vec::new(),
         },
         ..shop()
@@ -826,6 +829,7 @@ fn mermaid_names_stay_on_their_line() {
     let doc = Document {
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: vec![table(
                 "t\nDROP TABLE kerno_test_victim;",
                 TableStructure {
@@ -910,6 +914,7 @@ fn a_wide_table_and_long_text_stay_in_their_cells() {
     let doc = Document {
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: vec![table("wide", structure)],
         },
         ..shop()

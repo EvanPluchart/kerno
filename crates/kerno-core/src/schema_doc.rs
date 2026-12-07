@@ -1147,6 +1147,7 @@ fn to_sql(doc: &Document, dialect: &dyn Dialect) -> String {
     }
     let empty = Side {
         schema: doc.side.schema.clone(),
+        names_with_case: doc.side.names_with_case,
         objects: Vec::new(),
     };
     let items = compare::compare(&doc.side, &empty, dialect, dialect);

@@ -416,3 +416,191 @@ async fn the_rows_of_two_sql_server_tables_are_compared_and_synced() {
     })
     .await;
 }
+
+// D-186: case-sensitive databases, NUL and uniqueidentifier keys --------------------
+
+const CS_A: &str = "kerno_test_f_cs_a";
+const CS_B: &str = "kerno_test_f_cs_b";
+
+/// Makes `CS_A` and `CS_B` case sensitive (`_CS_`), then runs `checks`.
+async fn in_case_sensitive(checks: impl Future<Output = ()> + Send + 'static) {
+    in_scratch(&[CS_A, CS_B], async {
+        let admin = open_on("kerno").await;
+        for name in [CS_A, CS_B] {
+            let sql = format!("ALTER DATABASE [{name}] COLLATE Latin1_General_100_CS_AS");
+            run(&admin, &sql).await;
+        }
+        admin.close().await;
+        checks.await;
+    })
+    .await;
+}
+
+/// D-186: in a case-sensitive database (`_CS_`) `Item` and `ITEM` are two
+/// tables: the compare reads the database's collation and matches names as
+/// written there, so `ITEM` is only in the source and the target's `Item`,
+/// the same on both sides, keeps its column and its row. Mutation: names
+/// matched without case whatever the collation (D-172's rule).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_case_sensitive_database_keeps_names_that_differ_by_case_apart() {
+    if !testing::available(MS) {
+        return;
+    }
+    in_case_sensitive(async {
+        let (source, target) = (open_on(CS_A).await, open_on(CS_B).await);
+        run(&source, "CREATE TABLE dbo.Item (a int NOT NULL)").await;
+        run(&source, "CREATE TABLE dbo.ITEM (b int NOT NULL)").await;
+        run(&target, "CREATE TABLE dbo.Item (a int NOT NULL)").await;
+        run(&target, "INSERT INTO dbo.Item VALUES (1)").await;
+        let items = compared(&source, &target).await;
+        let mut found = states(&items);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            found,
+            [
+                ("ITEM".into(), State::OnlyInSource),
+                ("Item".into(), State::Same)
+            ],
+            "{items:#?}"
+        );
+        let script = compare::script(&items, |_| true, true);
+        run_script(&target, &script).await;
+        let left: Vec<_> = compared(&source, &target)
+            .await
+            .into_iter()
+            .filter(|item| item.state != State::Same)
+            .map(|item| item.name)
+            .collect();
+        assert!(left.is_empty(), "{left:?}\n{script}");
+        let kept = exec::collect(target.clone(), "SELECT a FROM dbo.Item").await;
+        assert_eq!(kept.unwrap().results[0].row_count(), 1, "{script}");
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}
+
+/// D-186: keys are matched by their exact characters, then as the target's
+/// collation holds them: a source key in `_CS_` holding `a` and `A` into a
+/// target key without case holding `A` (`a` is held: no statement, said),
+/// and one with a NUL, which every collation but a binary one ignores
+/// (`a<NUL>b` is the target's `ab`: updated to the source's spelling, NUL
+/// kept); a uniqueidentifier key, which SQL Server sorts by its last bytes
+/// first, compared in the order of its text. The script runs whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_are_matched_by_their_characters_whatever_the_collation() {
+    if !testing::available(MS) {
+        return;
+    }
+    in_case_sensitive(async {
+        let (source, target) = (open_on(CS_A).await, open_on(CS_B).await);
+        let k = |collation: &str| {
+            format!(
+                "CREATE TABLE dbo.k (k nvarchar(10) COLLATE {collation} NOT NULL PRIMARY KEY, \
+                 n int NOT NULL)"
+            )
+        };
+        let g = "CREATE TABLE dbo.g (id uniqueidentifier NOT NULL PRIMARY KEY, n int NOT NULL)";
+        let guids = [
+            "00000000-0000-0000-0000-000000000002",
+            "00000000-0000-0000-0001-000000000000",
+            "00000000-0000-0001-0000-000000000000",
+            "00000001-0000-0000-0000-000000000000",
+            "FFFFFFFF-0000-0000-0000-000000000001",
+        ];
+        let all: Vec<String> = guids.iter().map(|id| format!("('{id}', 1)")).collect();
+        let theirs = format!(
+            "('{}', 1), ('{}', 1), ('{}', 2), ('{}', 1)",
+            guids[0], guids[2], guids[3], guids[4]
+        );
+        for sql in [
+            k("Latin1_General_100_CS_AS"),
+            "INSERT INTO dbo.k VALUES (N'a', 1), (N'A', 2), (N'a' + NCHAR(0) + N'b', 3), \
+             (N'z', 4)"
+                .into(),
+            g.into(),
+            format!("INSERT INTO dbo.g VALUES {}", all.join(", ")),
+        ] {
+            run(&source, &sql).await;
+        }
+        for sql in [
+            k("Latin1_General_100_CI_AS"),
+            "INSERT INTO dbo.k VALUES (N'A', 2), (N'ab', 3), (N'z', 5)".into(),
+            g.into(),
+            format!("INSERT INTO dbo.g VALUES {theirs}"),
+        ] {
+            run(&target, &sql).await;
+        }
+        let plan_of = |table: &'static str| {
+            let (source, target) = (source.clone(), target.clone());
+            async move {
+                let at = TableRef::new("dbo", table);
+                let a = source.table_structure(&at).await.unwrap();
+                let b = target.table_structure(&at).await.unwrap();
+                let shape = Shape::of(&a, &b).unwrap();
+                let request = Request {
+                    source: at.clone(),
+                    target: at,
+                    key: shape.keys[0].clone(),
+                    columns: shape.shared.iter().map(|c| c.name.clone()).collect(),
+                };
+                data_compare::Plan::new(&request, &a, &b).unwrap()
+            }
+        };
+        let rows_of = |plan: &data_compare::Plan| {
+            let plan = plan.clone();
+            async move {
+                let sessions = [open_on(CS_A).await, open_on(CS_B).await];
+                let outcome = data_compare::run(
+                    sessions.clone(),
+                    &plan,
+                    Limits::default(),
+                    |_| {},
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error}", plan.source.name));
+                for session in sessions {
+                    session.close().await;
+                }
+                outcome
+            }
+        };
+
+        let g = plan_of("g").await;
+        let found = rows_of(&g).await;
+        let lines: Vec<String> = summary(&g, &found)
+            .iter()
+            .map(|l| l.to_lowercase())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "+ 00000000-0000-0000-0001-000000000000",
+                "≠ 00000001-0000-0000-0000-000000000000 n"
+            ]
+        );
+        let script = data_compare::script(&g, &found, target.dialect(), true).unwrap();
+        run_script(&target, &script).await;
+        assert!(rows_of(&g).await.rows.is_empty(), "{script}");
+
+        let k = plan_of("k").await;
+        let found = rows_of(&k).await;
+        assert_eq!(summary(&k, &found), ["+ a", "≠ a\u{0}b", "≠ z n"]);
+        let flags: Vec<(bool, bool)> = found.rows.iter().map(|r| (r.held, r.respelled)).collect();
+        assert_eq!(flags, [(true, false), (false, true), (false, false)]);
+        let script = data_compare::script(&k, &found, target.dialect(), true).unwrap();
+        run_script(&target, &script).await;
+        let held = exec::collect(target.clone(), "SELECT k, n FROM dbo.k ORDER BY n").await;
+        let held = held.unwrap().results[0].rows();
+        let text = |k: &str, n: &str| vec![Some(k.to_string()), Some(n.to_string())];
+        assert_eq!(
+            held,
+            [text("A", "2"), text("a\u{0}b", "3"), text("z", "4")],
+            "{script}"
+        );
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}

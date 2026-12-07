@@ -61,10 +61,10 @@ impl Family {
     /// index, constraint and routine names without case on every platform;
     /// table, view and trigger names are compared as written (as on a Linux
     /// server, `lower_case_table_names = 0`). SQL Server compares every
-    /// name by the database's collation, without case by default. Oracle
-    /// compares names as stored (an unquoted name is stored in upper case).
-    // ponytail: a case-sensitive SQL Server database (`_CS_` collation)
-    // would need the collation read here.
+    /// name by the database's collation, without case by default (a
+    /// case-sensitive one is read by [`read`]: [`compare`] then passes no
+    /// family). Oracle compares names as stored (an unquoted name is stored
+    /// in upper case).
     fn same(family: Option<Family>, folded: bool, a: &str, b: &str) -> bool {
         match family {
             Some(Family::MySql) if folded => a.to_lowercase() == b.to_lowercase(),
@@ -189,6 +189,10 @@ pub struct Object {
 pub struct Side {
     pub schema: String,
     pub objects: Vec<Object>,
+    /// SQL Server: the database's collation tells names apart by case (a
+    /// `_CS_` or binary collation; D-186). Its names then compare as
+    /// written.
+    pub names_with_case: bool,
 }
 
 /// How far a side's load is: objects read and to read.
@@ -306,6 +310,15 @@ pub(crate) async fn read(
     cancel: &AtomicBool,
 ) -> Result<Side> {
     let Listing { tables, others } = listing;
+    let names_with_case = Family::of(session.engine()) == Some(Family::SqlServer) && {
+        let sql = "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128))";
+        let read = crate::exec::collect(session.clone(), sql).await?;
+        let collation = (read.results.first())
+            .and_then(|r| r.rows().into_iter().next())
+            .and_then(|row| row.into_iter().next().flatten())
+            .unwrap_or_default();
+        collation.contains("_CS") || collation.contains("_BIN")
+    };
     let total = tables.len() + others.len();
     let mut done = 0;
     progress(Progress { done, total });
@@ -351,6 +364,7 @@ pub(crate) async fn read(
     Ok(Side {
         schema: schema.to_string(),
         objects,
+        names_with_case,
     })
 }
 
@@ -591,6 +605,7 @@ fn retargeted(side: &Side, to: &str, dialect: &dyn Dialect) -> Side {
                 },
             })
             .collect(),
+        names_with_case: side.names_with_case,
     }
 }
 
@@ -1266,7 +1281,11 @@ pub fn compare(
     source_dialect: &dyn Dialect,
     target_dialect: &dyn Dialect,
 ) -> Vec<Item> {
-    let family = Family::of(target_dialect.engine());
+    // A case-sensitive SQL Server database on either side (D-186): its
+    // names compare as written, as PostgreSQL's do; no family rule folds
+    // them (the family is only read for names and Oracle's own ways).
+    let family = Family::of(target_dialect.engine())
+        .filter(|_| !(source.names_with_case || target.names_with_case));
     // T-SQL runs a `CREATE VIEW`, `PROCEDURE`, `FUNCTION` or `TRIGGER`
     // alone in its batch: each statement of the script ends one (`GO`).
     let batch_end = if target_dialect.lex_rules().go_batches {
@@ -1751,6 +1770,7 @@ mod tests {
     fn side(schema: &str, objects: Vec<Object>) -> Side {
         Side {
             schema: schema.into(),
+            names_with_case: false,
             objects,
         }
     }

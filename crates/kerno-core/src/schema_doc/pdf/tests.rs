@@ -335,6 +335,7 @@ fn wide() -> Document {
         title: "y".repeat(300),
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: vec![relation(&"n".repeat(300), structure)],
         },
         ..shop()
@@ -541,6 +542,7 @@ fn an_empty_pick_and_no_diagram() {
     let empty = Document {
         side: Side {
             schema: "shop".into(),
+            names_with_case: false,
             objects: Vec::new(),
         },
         ..shop()
