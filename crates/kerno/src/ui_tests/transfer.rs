@@ -1354,6 +1354,67 @@ fn a_batch_past_a_thousand_rows_is_split_for_sql_server() {
     });
 }
 
+/// D-182: floats appended into SQL Server's existing exact columns. SQL
+/// Server cut 1.5 to 1 in an `int` and stored PostgreSQL's `1e-05` as 0.00
+/// in a `decimal(10,2)`, without a word: each is refused now, and the batch
+/// leaves nothing. Mutation: `fitted`'s whole-number check gated on Oracle
+/// again (the `int` row is written as 1).
+#[test]
+fn a_float_sql_server_would_cut_is_refused_in_an_append() {
+    if !testing::available(Engine::Postgres) || !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let _source = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_test_r_xfer_num CASCADE"],
+        &[
+            "CREATE SCHEMA kerno_test_r_xfer_num",
+            "CREATE TABLE kerno_test_r_xfer_num.whole (id integer, n double precision)",
+            "INSERT INTO kerno_test_r_xfer_num.whole VALUES (1, 2), (2, 1.5)",
+            "CREATE TABLE kerno_test_r_xfer_num.tiny (id integer, n double precision)",
+            "INSERT INTO kerno_test_r_xfer_num.tiny VALUES (1, 0.25), (2, 0.00001)",
+        ],
+    );
+    let database = "kerno_test_r_xfer_num";
+    let _target = mssql_scratch(
+        database,
+        &[
+            "CREATE TABLE dbo.whole (id int, n int)",
+            "CREATE TABLE dbo.tiny (id int, n decimal(10, 2))",
+        ],
+    );
+    block_on(async move {
+        let (postgres, sql_server) = (session(Engine::Postgres).await, mssql_on(database).await);
+        let tables = [
+            TableRef::new("kerno_test_r_xfer_num", "whole"),
+            TableRef::new("kerno_test_r_xfer_num", "tiny"),
+        ];
+        let mut plan = plan_for(&postgres, &sql_server, &tables, "dbo").await;
+        plan.mode = TransferMode::Append;
+        plan.on_error = transfer::OnError::SkipTable;
+        let report = copy(&postgres, &sql_server, plan, Arc::default(), |_| {}).await;
+        for (outcome, why) in report
+            .tables
+            .iter()
+            .zip(["not a whole number", "digits after"])
+        {
+            match &outcome.status {
+                TableStatus::Failed { error, .. } => assert!(error.contains(why), "{error}"),
+                other => panic!("{other:?}: {}", report.text()),
+            }
+            assert_eq!(outcome.written, 0);
+        }
+        let left = rows(
+            &sql_server,
+            "SELECT (SELECT COUNT(*) FROM dbo.whole), (SELECT COUNT(*) FROM dbo.tiny)",
+        )
+        .await;
+        assert_eq!(left[0], [Some("0".into()), Some("0".into())]);
+        postgres.close().await;
+        sql_server.close().await;
+    });
+}
+
 const MS_SOURCE: &str = "kerno_test_xfer_mssrc";
 
 /// The SQL Server source of [`sql_server_extremes_reach_every_engine`]:
