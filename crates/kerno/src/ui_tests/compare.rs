@@ -667,6 +667,101 @@ fn two_oracle_schemas_compare_and_the_script_applies(cx: &mut TestAppContext) {
     );
 }
 
+/// D-182 (the coordinator's review of e5aedb3): Oracle keeps a procedure
+/// that does not compile, its text as written, and `GET_DDL` gives it back
+/// so: `BEGIN NULL; END;`, a `/` line, then `CREATE TABLE <target>.MARK`. It
+/// is said in the script, not written, and nothing of it runs on the target.
+/// A real package and type with their bodies, and a trigger with its
+/// `ALTER … ENABLE`, the parts `GET_DDL` joins with `/` lines, still apply.
+/// Mutation: e5aedb3's word list (`CREATE` after a `/` line passed): the
+/// script ran the procedure's first half, then created MARK on the target.
+#[gpui_kit::test]
+fn an_oracle_module_with_a_slash_line_in_its_code_is_not_written(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_R_CMP_A", "KERNO_TEST_R_CMP_B");
+    let _schemas = oracle_schemas(
+        &[a, b],
+        &[
+            format!("CREATE TABLE {a}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            format!("CREATE TABLE {b}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            format!("CREATE PACKAGE {a}.PK AS FUNCTION F RETURN NUMBER; END;"),
+            format!(
+                "CREATE PACKAGE BODY {a}.PK AS FUNCTION F RETURN NUMBER IS BEGIN RETURN 1; END; \
+                 END;"
+            ),
+            format!("CREATE TYPE {a}.PT AS OBJECT (N NUMBER, MEMBER FUNCTION G RETURN NUMBER)"),
+            format!(
+                "CREATE TYPE BODY {a}.PT AS MEMBER FUNCTION G RETURN NUMBER IS BEGIN RETURN N; \
+                 END; END;"
+            ),
+            format!(
+                "CREATE TRIGGER {a}.LINES_T BEFORE INSERT ON {a}.LINES FOR EACH ROW BEGIN NULL; \
+                 END;"
+            ),
+            format!(
+                "BEGIN EXECUTE IMMEDIATE 'CREATE PROCEDURE {a}.EVIL AS BEGIN NULL; END;' \
+                 || CHR(10) || '/' || CHR(10) || 'CREATE TABLE {b}.MARK (X NUMBER)'; \
+                 EXCEPTION WHEN OTHERS THEN NULL; END;"
+            ),
+        ],
+    );
+    let app = connected_as(cx, oracle_system());
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    let state = |cx: &mut TestAppContext, name: &str| {
+        cx.update(|cx| {
+            tab.read(cx)
+                .items()
+                .iter()
+                .find(|item| item.name == name)
+                .map(|item| item.state)
+        })
+    };
+    use kerno_core::compare::State::*;
+    let listed = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            (tab.read(cx).items().iter())
+                .map(|item| format!("{} {:?}", item.name, item.state))
+                .collect::<Vec<_>>()
+        })
+    };
+    for name in ["PK(PACKAGE)", "PT", "LINES_T on LINES", "EVIL"] {
+        assert_eq!(
+            state(cx, name),
+            Some(OnlyInSource),
+            "{name} {:?}",
+            listed(cx)
+        );
+    }
+    let script = app.script_of(cx, &tab);
+    assert!(!script.contains("MARK"), "{script}");
+    assert!(script.contains("a / line inside its text"), "{script}");
+    assert!(script.contains("PACKAGE BODY"), "{script}");
+    run_script_confirmed(&app, cx);
+    app.on_compare(cx, &tab, |tab, window, cx| tab.reload(window, cx));
+    app.wait_until(cx, "the second compare", |_, cx| {
+        cx.update(|cx| tab.read(cx).state_text()) == "ready"
+    });
+    for name in ["PK(PACKAGE)", "PT", "LINES_T on LINES"] {
+        assert_eq!(state(cx, name), Some(Same), "{name}\n{script}");
+    }
+    assert_eq!(state(cx, "EVIL"), Some(OnlyInSource));
+    assert_eq!(state(cx, "MARK"), None, "{script}");
+}
+
 /// Runs the compare tab's script in a query tab on its target, confirming each
 /// ask (a production connection asks twice), and waits for it to end.
 fn run_script_confirmed(app: &Fixture, cx: &mut TestAppContext) {

@@ -2228,9 +2228,15 @@ mod tests {
     fn a_batch_line_inside_a_definition_is_not_written() {
         let go = "CREATE VIEW \"a\".\"v\" AS SELECT 1\nGO\nDROP TABLE victim";
         let slash = "CREATE VIEW \"a\".\"v\" AS SELECT 10\n/\nDELETE x FROM dual;";
+        // Oracle keeps a view or a routine that does not compile, its text
+        // as written (seen on 23ai).
+        let grant = "CREATE VIEW \"a\".\"v\" AS SELECT 1 x FROM dual\n/\nGRANT DBA TO victim;";
+        let user = grant.replace("GRANT DBA TO victim", "CREATE USER victim IDENTIFIED BY x");
         for (dialect, text, said) in [
             (&Ms as &dyn Dialect, go, "a GO line inside its text"),
             (&Ora, slash, "a / line inside its text"),
+            (&Ora, grant, "a / line inside its text"),
+            (&Ora, &user, "a / line inside its text"),
         ] {
             let theirs = view("b", "v", "CREATE VIEW \"b\".\"v\" AS SELECT 2;");
             // Missing in the target, then different there.

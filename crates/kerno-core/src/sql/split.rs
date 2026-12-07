@@ -563,35 +563,136 @@ fn go_line(source: &str, token: &Token) -> Option<(usize, usize)> {
 }
 
 /// Whether `definition`, one object's text as its server keeps it, holds a
-/// batch line inside its code (D-182): a T-SQL `GO` line with code after it
-/// (a module is one batch, so `GO` there is a name: `SELECT 1\nGO\n…`), or
-/// an Oracle `/` line followed by anything but the next statement `GET_DDL`
-/// writes (`CREATE`, `ALTER`, `GRANT`, reserved words, never an operand): `/`
-/// there is a division. Split as written, what follows the line would run as
-/// statements of their own.
+/// batch line inside its code (D-182): split as written, what follows the
+/// line would run as statements of their own, chosen by whoever wrote the
+/// object on the source. A T-SQL module is one batch, so any `GO` line with
+/// code after it counts (`GO` is a name there: `SELECT 1\nGO\nGRANT …`).
+/// Oracle keeps a module that does not compile, so a `/` line in its code
+/// can be followed by anything; the only `/` lines allowed are the ones
+/// `GET_DDL` writes between the parts it joins: before the body of the same
+/// type or package (`CREATE … TYPE BODY "S"."T"`, once), and before the
+/// last statement of a trigger's text, `ALTER TRIGGER "S"."T" ENABLE;` (or
+/// `DISABLE`), the same trigger, nothing after it. No word list: `GRANT`,
+/// `CREATE USER` or another object's name after a `/` line is a break.
 pub fn breaks_inside(definition: &str, rules: LexRules) -> bool {
     let tokens = lex(definition, rules);
     let code_after = |line_end: usize| {
         tokens
             .iter()
-            .find(|token| token.range.start >= line_end && !token.kind.is_trivia())
+            .position(|token| token.range.start >= line_end && !token.kind.is_trivia())
     };
-    tokens.iter().enumerate().any(|(index, token)| {
+    let first = head(definition, &tokens, 0);
+    let mut body_seen = false;
+    for (index, token) in tokens.iter().enumerate() {
         if rules.go_batches
             && let Some((_, line_end)) = go_line(definition, token)
+            && code_after(line_end).is_some()
         {
-            return code_after(line_end).is_some();
+            return true;
         }
-        if rules.plsql_blocks
-            && let Some((_, line_end)) = slash_line(definition, &tokens, index)
-        {
-            return code_after(line_end).is_some_and(|next| {
-                !["CREATE", "ALTER", "GRANT"]
+        if !rules.plsql_blocks {
+            continue;
+        }
+        let Some((_, line_end)) = slash_line(definition, &tokens, index) else {
+            continue;
+        };
+        let Some(next) = code_after(line_end) else {
+            continue;
+        };
+        let (Some(first), Some(part)) = (&first, head(definition, &tokens, next)) else {
+            return true;
+        };
+        let same = first.verb == "CREATE" && part.name == first.name;
+        let body = same
+            && !body_seen
+            && !first.body
+            && part.verb == "CREATE"
+            && part.body
+            && part.kind == first.kind
+            && matches!(first.kind.as_str(), "TYPE" | "PACKAGE");
+        let enable =
+            same && first.kind == "TRIGGER" && part.verb == "ALTER" && part.kind == "TRIGGER" && {
+                let rest: Vec<&Token> = tokens[part.next..]
                     .iter()
-                    .any(|word| is_word(definition, next, word))
-            });
+                    .filter(|token| !token.kind.is_trivia())
+                    .collect();
+                rest.len() == 2
+                    && (is_word(definition, rest[0], "ENABLE")
+                        || is_word(definition, rest[0], "DISABLE"))
+                    && &definition[rest[1].range.clone()] == ";"
+            };
+        if !body && !enable {
+            return true;
         }
-        false
+        body_seen |= body;
+    }
+    false
+}
+
+/// A statement's head as `GET_DDL` writes it: `CREATE [OR REPLACE]
+/// [EDITIONABLE | NONEDITIONABLE] <kind> [BODY] <name>` or `ALTER <kind>
+/// <name>`, read from the first code token at or after `from`.
+struct Head {
+    verb: String,
+    kind: String,
+    body: bool,
+    /// As written (`"S"."T"`), compared exactly.
+    name: String,
+    /// The index of the token after the name.
+    next: usize,
+}
+
+fn head(source: &str, tokens: &[Token], from: usize) -> Option<Head> {
+    let code: Vec<usize> = (from..tokens.len())
+        .filter(|&index| !tokens[index].kind.is_trivia())
+        .take(9)
+        .collect();
+    let text = |at: usize| {
+        code.get(at)
+            .map(|&index| &source[tokens[index].range.clone()])
+    };
+    let word = |at: usize| {
+        code.get(at)
+            .filter(|&&index| tokens[index].kind == TokenKind::Word)
+            .map(|&index| source[tokens[index].range.clone()].to_ascii_uppercase())
+    };
+    let name_part = |at: usize| {
+        code.get(at)
+            .filter(|&&index| {
+                matches!(tokens[index].kind, TokenKind::Word | TokenKind::QuotedIdent)
+            })
+            .map(|&index| &source[tokens[index].range.clone()])
+    };
+    let verb = word(0).filter(|verb| verb == "CREATE" || verb == "ALTER")?;
+    let mut at = 1;
+    if verb == "CREATE" {
+        if word(at).as_deref() == Some("OR") && word(at + 1).as_deref() == Some("REPLACE") {
+            at += 2;
+        }
+        if matches!(word(at).as_deref(), Some("EDITIONABLE" | "NONEDITIONABLE")) {
+            at += 1;
+        }
+    }
+    let kind = word(at)?;
+    at += 1;
+    let body = word(at).as_deref() == Some("BODY");
+    if body {
+        at += 1;
+    }
+    let mut name = name_part(at)?.to_string();
+    at += 1;
+    if text(at) == Some(".")
+        && let Some(second) = name_part(at + 1)
+    {
+        name = format!("{name}.{second}");
+        at += 2;
+    }
+    Some(Head {
+        verb,
+        kind,
+        body,
+        name,
+        next: code.get(at).copied().unwrap_or(tokens.len()),
     })
 }
 
@@ -760,6 +861,89 @@ mod tests {
         assert!(!ora(
             "CREATE TRIGGER t BEFORE INSERT ON x BEGIN NULL; END;\n/\nALTER TRIGGER t ENABLE;"
         ));
+        // The coordinator's review of e5aedb3: Oracle keeps a module that
+        // does not compile (seen on 23ai: `x := 1\n/\nGRANT …` stored
+        // INVALID, and `GET_DDL` gives it back so); no word after a `/` line
+        // passes for being a word.
+        let proc = |tail: &str| {
+            format!(
+                "CREATE OR REPLACE EDITIONABLE PROCEDURE \"KERNO\".\"P\" AS x NUMBER; BEGIN \
+                 x := 1\n/\n{tail}\nEND;\n/"
+            )
+        };
+        for tail in [
+            "GRANT DBA TO attacker;",
+            "CREATE USER attacker IDENTIFIED BY x;",
+            "ALTER USER SYS IDENTIFIED BY x;",
+            "ALTER TRIGGER \"KERNO\".\"P\" ENABLE;",
+            "CREATE OR REPLACE PACKAGE BODY \"KERNO\".\"P\" AS END;",
+        ] {
+            assert!(ora(&proc(tail)), "{tail}");
+            // In a string or a comment the line ends nothing: one statement.
+            for hidden in [
+                format!(
+                    "CREATE PROCEDURE p AS s VARCHAR2(99) := '\n/\n{}'; BEGIN NULL; END;\n/",
+                    tail.replace('\'', "''")
+                ),
+                format!("CREATE PROCEDURE p AS BEGIN NULL; /*\n/\n{tail}\n*/ END;\n/"),
+            ] {
+                assert!(!ora(&hidden), "{hidden}");
+                assert_eq!(texts(&hidden, LexRules::ORACLE).len(), 1, "{hidden}");
+            }
+        }
+        // `GET_DDL`'s own joins, as 23ai wrote them (a spec without its `;`,
+        // a name split over lines), pass; another object's, a second body, or
+        // anything after the trigger's `ALTER`, do not.
+        let spec =
+            "CREATE OR REPLACE EDITIONABLE PACKAGE \"KERNO\".\"PK\" AS PROCEDURE p; END;\n/\n";
+        let body = |name: &str| {
+            format!(
+                "CREATE OR REPLACE EDITIONABLE PACKAGE BODY {name} AS PROCEDURE p IS BEGIN NULL; END; END;\n/\n"
+            )
+        };
+        assert!(!ora(&format!("{spec}{}", body("\"KERNO\"\n.\"PK\""))));
+        assert!(!ora(
+            "CREATE OR REPLACE EDITIONABLE TYPE \"KERNO\".\"T\" AS OBJECT (a NUMBER)\n/\nCREATE \
+             OR REPLACE EDITIONABLE TYPE BODY \"KERNO\".\"T\" AS END;\n/"
+        ));
+        assert!(ora(&format!("{spec}{}", body("\"KERNO\".\"OTHER\""))));
+        assert!(ora(&format!("{spec}{}", body("\"OTHER\".\"PK\""))));
+        assert!(ora(&format!(
+            "{spec}{}{}",
+            body("\"KERNO\".\"PK\""),
+            body("\"KERNO\".\"PK\"")
+        )));
+        assert!(ora(&format!(
+            "{spec}CREATE OR REPLACE TYPE BODY \"KERNO\".\"PK\" AS END;\n/"
+        )));
+        let trigger = "CREATE OR REPLACE EDITIONABLE TRIGGER \"KERNO\".\"TRG\" BEFORE INSERT ON x\n\
+                       FOR EACH ROW BEGIN NULL; END;\n/\n";
+        assert!(!ora(&format!(
+            "{trigger}ALTER TRIGGER \"KERNO\".\"TRG\" ENABLE;\n"
+        )));
+        assert!(!ora(&format!(
+            "{trigger}ALTER TRIGGER \"KERNO\".\"TRG\" DISABLE;"
+        )));
+        assert!(ora(&format!(
+            "{trigger}ALTER TRIGGER \"KERNO\".\"OTHER\" ENABLE;"
+        )));
+        assert!(ora(&format!(
+            "{trigger}ALTER TRIGGER \"KERNO\".\"TRG\" ENABLE; GRANT DBA TO a;"
+        )));
+        assert!(ora(&format!(
+            "{trigger}ALTER TRIGGER \"KERNO\".\"TRG\" COMPILE;"
+        )));
+        // SQL Server: no word list either.
+        for tail in [
+            "GRANT CONTROL TO attacker",
+            "CREATE LOGIN a WITH PASSWORD = 'x'",
+            "ALTER LOGIN sa ENABLE",
+        ] {
+            assert!(
+                ms(&format!("CREATE PROCEDURE p AS SELECT 1\nGO\n{tail}")),
+                "{tail}"
+            );
+        }
         // Each rule only for its own engine.
         assert!(!breaks_inside("SELECT 10\n/\n2\nGO\nx", LexRules::POSTGRES));
     }
