@@ -9,9 +9,9 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 
 - [Supported servers](#supported-servers)
 - [SQLite](#sqlite)
-- [SQL Server](#sql-server)
-- [Oracle](#oracle)
-- [Redis and Valkey](#redis-and-valkey)
+- [SQL Server (preview)](#sql-server-preview)
+- [Oracle (preview)](#oracle-preview)
+- [Redis and Valkey (preview)](#redis-and-valkey-preview)
 - [SSH](#ssh)
 - [Passwords from a command, AWS RDS IAM, 1Password, .pgpass and .my.cnf](#passwords-from-a-command-aws-rds-iam-1password-pgpass-and-mycnf)
 - [Open a connection from the shell](#open-a-connection-from-the-shell)
@@ -41,10 +41,11 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 ## Supported servers
 
 PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
-5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server is tested on 2022 (16.0 CU28); Kerno
-uses nothing newer than 2016 SP1 ([SQL Server](#sql-server)). Oracle is tested on Oracle AI Database Free 23.26
-(23ai); its driver reads 12c and later, untested here ([Oracle](#oracle)). Redis and Valkey are tested on Redis
-8.12 and Valkey 9.2 and need Redis 7 or later (or any Valkey) ([Redis and Valkey](#redis-and-valkey)). There is
+5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server, as a preview, is tested on 2022 (16.0
+CU28); Kerno uses nothing newer than 2016 SP1 ([SQL Server (preview)](#sql-server-preview)). Oracle, as a
+preview, is tested on Oracle AI Database Free 23.26 (23ai); its driver reads 12c and later, untested here
+([Oracle (preview)](#oracle-preview)). Redis and Valkey, as a preview, are tested on Redis 8.12 and Valkey 9.2
+and need Redis 7 or later (or any Valkey) ([Redis and Valkey (preview)](#redis-and-valkey-preview)). There is
 one MySQL engine to pick, whatever the release: Kerno reads the server's version when it connects ("Connected
 to MySQL 5.1.73") and uses what that release has (D-094). Where an old release lacks something Kerno offers,
 Kerno says so in words that name the release it needs, instead of a syntax error:
@@ -125,11 +126,9 @@ work as on the other engines, with these differences:
   tab, copying tables to or from another connection, opening a file from the shell (`kerno shop.db`),
   attached databases, and editing the rows of a query result (a table's data tab edits them).
 
-<a id="sql-server-preview"></a>
+## SQL Server (preview)
 
-## SQL Server
-
-SQL Server is in the engine picker as every other engine: connecting, browsing, querying, plans, editing data
+SQL Server is in the engine picker with a **Preview** tag: connecting, browsing, querying, plans, editing data
 and tables, the administration tab, copying tables and comparing databases, Execute script through `sqlcmd` and
 the server's own backup and restore. What Kerno does not do with SQL Server is listed at the end of this part, and
 said in the app where you would look for it. Kerno shows a plain database cylinder where other engines have
@@ -333,11 +332,9 @@ so), BACPAC (above; the backup dialog says why), `bcp` runs, Tools ▸ entries f
 (run `UPDATE STATISTICS` or `ALTER INDEX … REBUILD` in a query tab), and a copy between SQL Server and SQLite
 (SQLite's mapping is still to come for every engine).
 
-<a id="oracle-preview"></a>
+## Oracle (preview)
 
-## Oracle
-
-Oracle is in the engine picker as every other engine: connecting, browsing, querying with PL/SQL, Stop, plans,
+Oracle is in the engine picker with a **Preview** tag: connecting, browsing, querying with PL/SQL, Stop, plans,
 editing data and tables, the administration tab, copying tables and comparing schemas. What Kerno does not do
 with Oracle is listed at the end of this part. Kerno shows a plain database cylinder where other engines have
 their logo (its tooltip says why): Oracle allows its logo only with its written authorisation.
@@ -546,11 +543,9 @@ a `BLOB` value past 2,000 bytes into Oracle, `cwallet.sso` and `ewallet.p12` wal
 `ewallet.pem`), mutual TLS with a server whose certificate your own CA signed, TCPS through an SSH tunnel, a
 container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the connection's).
 
-<a id="redis-and-valkey-preview"></a>
+## Redis and Valkey (preview)
 
-## Redis and Valkey
-
-One card in the engine picker, **Redis** ("Redis and Valkey"), connects to both servers:
+One card in the engine picker, **Redis** ("Redis and Valkey", tagged **Preview**), connects to both servers:
 they speak the same protocol, and Kerno reads which one answers (the status bar says "Valkey 9.2.1" or "Redis
 8.12.0"). It browses keys, reads values, edits keys, runs commands in a console and shows the server's
 administration. **Every write is shown as the command it sends and asked first**, as SQL edits are: Redis has no

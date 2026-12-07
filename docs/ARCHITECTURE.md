@@ -406,8 +406,8 @@ for a second driver; the PostgreSQL crate is the model for an engine with schema
    and the vendor's trademark notice in `THIRD_PARTY_NOTICES.md`. Follow the vendor's usage guidelines and
    never use the logo as part of Kerno's own branding (CLAUDE.md §1). A vendor that allows no logo (SQL Server,
    Oracle)
-   gets `engine_logo::neutral_glyph`, the reason in the notices and in `engine_logo::no_logo` (the engine
-   card's tooltip). No engine is offered as a preview: an engine joins the picker once its parts are there.
+   gets `engine_logo::neutral_glyph` and the reason in the notices; an engine offered before all of its parts
+   are there is marked by `engine_logo::is_preview`.
 6. **Notices and docs.** If logic is ported from DBeaver, say so in a comment naming the source file and list it
    in `THIRD_PARTY_NOTICES.md`. Add the engine's rows to [FEATURES.md](FEATURES.md) as it passes tests.
    Check `cargo deny check` for new dependency licences.

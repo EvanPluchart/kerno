@@ -214,6 +214,12 @@ pub fn neutral_glyph(size: Pixels, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Whether `engine` is offered as a preview: part of what a user expects
+/// of it is still to come, and the engine picker says so (D-158).
+pub fn is_preview(engine: Engine) -> bool {
+    matches!(engine, Engine::SqlServer | Engine::Oracle | Engine::Redis)
+}
+
 /// Why `engine` shows [`neutral_glyph`] and not its logo, said on the engine
 /// picker's card (D-183); `None` for an engine drawn with its own logo.
 pub fn no_logo(engine: Engine) -> Option<&'static str> {

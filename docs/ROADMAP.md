@@ -60,8 +60,8 @@ Valkey** (K90; D-162, D-164, D-167, D-169, D-171, D-173, D-175, D-179 to D-181).
 have their crate behind the driver trait (`kerno-mssql`, `kerno-oracle`), with the copy between engines, both
 compares and the engine's tools; Redis and Valkey have theirs (`kerno-redis`) behind the key-value trait beside
 it (keys browsed, read and edited with every write shown and asked first, a console, the administration). What
-is left of each is under item 4. Out of preview since D-183 (the reviews' verdicts, the whole check on GitHub's
-three systems, a pass by hand).
+is left of each is under item 4. Each keeps its **Preview** tag in the engine picker until the conditions of
+D-183 hold (the reviews' verdicts, the whole check on GitHub's three systems, a pass by hand).
 
 Built in v1.1 and no longer on this list: **ER diagrams** (NAV-58, OBJ-20, CM-47; J18, D-069), read-only; still to come: editing the schema
 from the diagram, layouts saved between runs, a diagram of several schemas or of a multi-selection of the tree (needs NAV-34).

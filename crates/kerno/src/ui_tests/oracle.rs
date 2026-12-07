@@ -167,7 +167,7 @@ fn settle(cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-/// The plan's O4 (D-163): Oracle's card is offered and has no logo of
+/// The plan's O4 (D-163): Oracle's card says Preview and has no logo of
 /// Oracle's; the dialog asks for a service name or a SID, offers the
 /// SYSDBA and SYSOPER roles, reads a JDBC URL and a connect descriptor, says
 /// what its TLS levels do and what a read-only connection is; the test names
@@ -182,6 +182,8 @@ fn an_oracle_connection_is_made_tested_and_opened(cx: &mut TestAppContext) {
     }
     let app = open(cx, memory_storage());
     app.press(cx, &["secondary-n"]);
+    assert!(app.has(cx, "engine-preview-oracle"), "marked Preview");
+    assert!(app.has(cx, "engine-preview-sqlserver"));
     app.click(cx, "engine-oracle");
     assert!(app.has(cx, "conn-oracle-target"));
     assert!(app.has(cx, "conn-oracle-role"));
