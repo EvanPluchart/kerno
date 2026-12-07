@@ -9249,3 +9249,17 @@ values meet the scale checks.
   their line breaks) can hold a `/` line too, but only as a division in an expression that must be valid: what
   follows starts with an operand and holds no `;`, so it runs as one statement that fails. Not changed; the
   "Show DDL" and source-editor paths run text the user sees, on the server it came from.
+
+**Not tried**: D-177 (`sqlplus`, Data Pump: not in the base); the Go `sqlcmd` (the scan's fix was proved with ODBC
+18.7 only); a Windows server (the path rules are read, not run); a session time zone other than UTC, NUL bytes in
+text and LOBs past 16 MiB in a copy; a case-sensitive (`_CS_`) SQL Server collation in the data compare.
+
+**Checks run** (2026-12-07, at 8a5b536): `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`
+and `cargo deny check` clean; `kerno-core` unit 939/939 (2 ignored) and its integration tests (ai 7, openssh 15,
+password 2, sql_hard_inputs 47, ssh 11, windows 3), twice; `kerno-mssql` unit 31, compare 2, dialect 10,
+introspect 5, mssql 17, tools 4, twice; `kerno-oracle` unit 36, lifetime 1, oracle 51, twice; the app's UI
+modules transfer 25, compare 11, data_compare 11, tool_wizards 15, tools_menu 3, backup_simple 10, tasks 5,
+mssql_tools 3, mssql 22, dbeaver_import 8, tool_passwords 1, oracle 21 of 22; `tests/cli.rs` 33, `tests/mcp.rs`
+19. The one failure, `ui_tests::oracle::an_oracle_connection_is_made_tested_and_opened` (line 244, "Stop needs the
+ALTER SYSTEM privilege" not painted), fails the same way alone; neither the test nor the dialog changed since the
+base (the sentence came with D-178): left to D-178's owner.
