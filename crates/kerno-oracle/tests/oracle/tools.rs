@@ -230,7 +230,7 @@ async fn sqlplus_runs_a_script_with_the_login_on_its_input() {
          INSERT INTO notes VALUES (1, 'été & co');\n",
     );
     let (ran, lines) = sqlplus(&client, SCRIPT_USER, &options(first)).await;
-    assert_eq!(ran.unwrap(), true, "{lines:#?}");
+    assert!(ran.unwrap(), "{lines:#?}");
     assert_eq!(
         seen(&format!("SELECT note FROM {SCRIPT_USER}.notes")).as_deref(),
         Some("été & co")
@@ -243,7 +243,7 @@ async fn sqlplus_runs_a_script_with_the_login_on_its_input() {
          INSERT INTO notes VALUES (3, 'never');\n",
     );
     let (ran, lines) = sqlplus(&client, SCRIPT_USER, &options(failing.clone())).await;
-    assert_eq!(ran.unwrap(), false, "{lines:#?}");
+    assert!(!ran.unwrap(), "{lines:#?}");
     assert!(
         lines.iter().any(|line| line.contains("ORA-00942")),
         "{lines:#?}"
@@ -255,7 +255,7 @@ async fn sqlplus_runs_a_script_with_the_login_on_its_input() {
     let mut go_on = options(failing);
     go_on.go_on_error = true;
     let (ran, lines) = sqlplus(&client, SCRIPT_USER, &go_on).await;
-    assert_eq!(ran.unwrap(), true, "{lines:#?}");
+    assert!(ran.unwrap(), "{lines:#?}");
     assert_eq!(count().as_deref(), Some("3"));
 
     // A unit created with compilation errors ends the run in words.
@@ -284,7 +284,7 @@ async fn sqlplus_runs_a_script_with_the_login_on_its_input() {
     ));
     defined.substitution = true;
     let (ran, lines) = sqlplus(&client, SCRIPT_USER, &defined).await;
-    assert_eq!(ran.unwrap(), true, "{lines:#?}");
+    assert!(ran.unwrap(), "{lines:#?}");
     assert_eq!(
         seen(&format!(
             "SELECT note FROM {SCRIPT_USER}.notes WHERE id = 5"

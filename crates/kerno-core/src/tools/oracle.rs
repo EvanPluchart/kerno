@@ -1018,8 +1018,8 @@ pub(super) fn scan(
             });
         }
         if substitution {
-            for name in used.iter().cloned() {
-                if !defined.contains(&name) && found.never.is_none() {
+            for name in used.iter() {
+                if !defined.contains(name) && found.never.is_none() {
                     found.never = Some(Finding {
                         line: number,
                         command: format!(
