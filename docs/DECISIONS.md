@@ -8938,6 +8938,8 @@ under a mutation" were not; after that the Docker daemon stopped answering
   (`ci.yml` unchanged: it runs `scripts/test-env.sh up … --oracle`, which now generates the wallet and starts the
   TCPS listener; not run on Linux here). A fresh volume (re-seed and TCPS together) was not tried: only a new
   container on the existing volume and the script run again in place.
+- **Taken later (D-177's session, server up):** the three captures above, headless, light and dark, looked at:
+  `docs/screenshots/final/m14-oracle-connect-{user-form,user-confirm,expired}-*`.
 - **Open, for the owner.** The wallet password is a fourth key per connection in the secret store, read with the
   others (a missing key: no keychain prompt, read once). `cwallet.sso` could be read by Kerno (its format is now
   known) but is not: it would mean parsing PKCS #12 with a new dependency. The navigator's "Create schema" keeps
