@@ -98,7 +98,7 @@ const DATA_PUMP_EXPORT_FIELDS: [&str; 8] = [
     "version",
     "reuse_file",
 ];
-const DATA_PUMP_IMPORT_FIELDS: [&str; 7] = [
+const DATA_PUMP_IMPORT_FIELDS: [&str; 8] = [
     "schema",
     "target_schema",
     "tables",
@@ -106,6 +106,7 @@ const DATA_PUMP_IMPORT_FIELDS: [&str; 7] = [
     "file",
     "content",
     "table_exists",
+    "skip_triggers",
 ];
 /// `pg_dump`'s options in a backup's `engine` block.
 const PG_DUMP_FIELDS: [&str; 9] = [

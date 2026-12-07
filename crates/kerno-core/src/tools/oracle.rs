@@ -9,8 +9,14 @@
 //!
 //! `sqlplus` starts with `/nolog` and gets everything on its standard input:
 //! `SET DEFINE OFF` (an `&` of the password would otherwise ask for a value),
-//! `WHENEVER SQLERROR EXIT FAILURE ROLLBACK`, then `CONNECT user/"password"@
-//! "descriptor"`, then the script, then `EXIT`. The password is never in its
+//! `SET EXITCOMMIT OFF` (an end without Kerno's `EXIT … COMMIT` undoes what
+//! was not committed), `WHENEVER SQLERROR EXIT FAILURE ROLLBACK`, then
+//! `CONNECT user/"password"@"descriptor"`, then the script, then a line it
+//! prints ([`END_MARK`]); Kerno sends `EXIT SUCCESS COMMIT` only once it read
+//! that line and no line before it stopped the run (a unit created with
+//! compilation errors, a line sqlplus could not run: sqlplus goes on after
+//! those, and would otherwise reach the commit before Kerno ends it). The
+//! password is never in its
 //! arguments (the process list), its environment, the command shown, a log or
 //! a task. Checked with SQL*Plus 23.26.4 (the test server's): a failed
 //! `CONNECT` under `WHENEVER SQLERROR EXIT` ends with status 1; without it,
@@ -431,7 +437,7 @@ pub(super) fn sqlplus_command(
         // DEFINE first: an `&` in the password would otherwise ask for a
         // value (checked: "Enter value for b:" on `CONNECT u/"a&b"@…`).
         StdinPart::Text(
-            "SET DEFINE OFF\nWHENEVER SQLERROR EXIT FAILURE ROLLBACK\n\
+            "SET DEFINE OFF\nSET EXITCOMMIT OFF\nWHENEVER SQLERROR EXIT FAILURE ROLLBACK\n\
              WHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
                 .into(),
         ),
@@ -449,8 +455,14 @@ pub(super) fn sqlplus_command(
     });
     // A lone `.` ends a statement or a block left open without running it
     // (checked: nothing runs, and at the command level it does nothing);
-    // then the end. A script that ends with its own EXIT never reads these.
-    stdin_parts.push(StdinPart::Closing("\n.\nEXIT SUCCESS COMMIT\n".into()));
+    // then the end, sent once sqlplus printed that it read the whole script
+    // and nothing before stopped the run. A script that ends with its own
+    // EXIT never reads these.
+    stdin_parts.extend([
+        StdinPart::Closing(format!("\n.\nPROMPT {END_MARK}\n")),
+        StdinPart::AwaitLine(END_MARK.into()),
+        StdinPart::Closing("EXIT SUCCESS COMMIT\n".into()),
+    ]);
     Ok(ToolCommand {
         program: tool_path.to_path_buf(),
         args,
@@ -477,6 +489,10 @@ pub(super) fn sqlplus_command(
     })
 }
 
+/// The line sqlplus prints once it read the whole script (see the module's
+/// documentation).
+pub const END_MARK: &str = "KERNO-END-OF-SCRIPT";
+
 /// What Kerno writes on `sqlplus`'s standard input before the script, as
 /// shown to the user: the password as `•••`.
 pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String> {
@@ -491,6 +507,7 @@ pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String
     };
     let mut lines = vec![
         "SET DEFINE OFF".to_string(),
+        "SET EXITCOMMIT OFF".into(),
         "WHENEVER SQLERROR EXIT FAILURE ROLLBACK".into(),
         "WHENEVER OSERROR EXIT FAILURE ROLLBACK".into(),
         format!(
@@ -506,7 +523,8 @@ pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String
         lines.push("SET DEFINE ON".into());
     }
     lines.push("<the script>".into());
-    lines.push("EXIT SUCCESS COMMIT".into());
+    lines.push(format!("PROMPT {END_MARK}"));
+    lines.push("EXIT SUCCESS COMMIT (once sqlplus printed that line)".into());
     lines
 }
 
@@ -676,18 +694,25 @@ fn command(word: &str) -> Option<(&'static str, Kind)> {
 }
 
 /// The `SET` options the scan refuses (see [`SETS_SYNTAX`]), by their
-/// shortest abbreviation and full name: `DEFINE` and `SCAN` may only be
-/// turned `OFF`.
-const SET_REFUSED: &[(&str, &str)] = &[
-    ("DEF", "DEFINE"),
-    ("SCAN", "SCAN"),
-    ("SQLT", "SQLTERMINATOR"),
-    ("BLO", "BLOCKTERMINATOR"),
-    ("CMDS", "CMDSEP"),
-    ("SQLPRE", "SQLPREFIX"),
-    ("ESC", "ESCAPE"),
-    ("CON", "CONCAT"),
-    ("SQLBL", "SQLBLANKLINES"),
+/// shortest abbreviation and full name, with the one value a script may
+/// give them, if any: `DEFINE` and `SCAN` may only be turned `OFF`.
+/// `EXITCOMMIT` is Kerno's (the commit only at the end, D-177), `PAUSE`
+/// waits for an answer, `SQLCASE` changes the text of what runs,
+/// `INSTANCE` where a later connection goes.
+const SET_REFUSED: &[(&str, &str, Option<&str>)] = &[
+    ("DEF", "DEFINE", Some("OFF")),
+    ("SCAN", "SCAN", Some("OFF")),
+    ("SQLT", "SQLTERMINATOR", None),
+    ("BLO", "BLOCKTERMINATOR", None),
+    ("CMDS", "CMDSEP", None),
+    ("SQLPRE", "SQLPREFIX", None),
+    ("ESC", "ESCAPE", None),
+    ("CON", "CONCAT", None),
+    ("SQLBL", "SQLBLANKLINES", None),
+    ("EXITC", "EXITCOMMIT", None),
+    ("PAU", "PAUSE", Some("OFF")),
+    ("SQLC", "SQLCASE", Some("MIXED")),
+    ("INSTANCE", "INSTANCE", None),
 ];
 
 /// The first word of a line read as a command: letters, digits and `_ $ #`;
@@ -739,13 +764,21 @@ fn classify(text: &str) -> Option<(Kind, String)> {
             }
         }
         "SET" => {
+            // Every run of letters is a word here: `SET DEF"ON"` and
+            // `SET SQLT'!'` are read as sqlplus reads them (the reviews of
+            // K88 and D-177: sqlcmd ran commands glued to their argument).
+            let words: Vec<String> = text
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#')))
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_uppercase)
+                .collect();
             for (index, option) in words.iter().enumerate().skip(1) {
-                let refused = SET_REFUSED.iter().find(|(short, full)| {
+                let refused = SET_REFUSED.iter().find(|(short, full, _)| {
                     option.len() >= short.len() && full.starts_with(option.as_str())
                 });
-                if let Some((_, full)) = refused {
-                    let off = words.get(index + 1).map(String::as_str) == Some("OFF");
-                    if !(matches!(*full, "DEFINE" | "SCAN") && off) {
+                if let Some((_, _, allowed)) = refused {
+                    let value = words.get(index + 1).map(String::as_str);
+                    if allowed.is_none() || value != *allowed {
                         return Some((Kind::Never(SETS_SYNTAX), written));
                     }
                 }
@@ -766,6 +799,9 @@ enum Mode {
     Sql(u64),
     /// Inside a PL/SQL block or unit: it ends at a lone `/` or `.`.
     PlSql(u64),
+    /// Inside a `/* … */` comment begun at the command level: it ends at
+    /// the line holding `*/` (checked: a `HOST` line inside never runs).
+    Comment,
 }
 
 /// The words that begin a SQL statement for `sqlplus` (checked one by one
@@ -830,6 +866,26 @@ fn plsql_start(words: &[String]) -> bool {
     }
 }
 
+/// Why a line at the command level that is neither a SQL*Plus command nor
+/// the start of a statement, a block or a comment is refused: what a line
+/// there may begin with is a list (the review of D-177), not the commands
+/// Kerno knows to be dangerous.
+const UNKNOWN_START: &str = "is neither a statement nor a SQL*Plus command Kerno knows: sqlplus \
+     reads it as a command (SP2-0042, unknown, or a part of it as one), where Kerno's check \
+     cannot follow it";
+
+/// Whether a line at the command level begins something sqlplus does not
+/// read as a command: a statement, a block, a comment, the end of a buffer.
+fn starts_statement(whole: &str, words: &[String]) -> bool {
+    ["--", "/*", "/", ".", "("]
+        .iter()
+        .any(|lead| whole.starts_with(lead))
+        || plsql_start(words)
+        || words
+            .first()
+            .is_some_and(|word| SQL_STARTS.contains(&word.as_str()))
+}
+
 /// `text` without what may stand before a command: spaces, tabs, control
 /// characters, and any character that is not ASCII (a no-break space, a
 /// byte-order mark, another character set's letter). sqlplus skips spaces
@@ -882,6 +938,16 @@ pub(super) fn scan(
     let mut pending_stop: Option<(u64, String)> = None;
     let mut after_stop = 0u64;
     let mut defined: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The line before was a SQL*Plus command ended by `-`: this line is
+    // the rest of it (checked: `REM a -` takes the next line, a `HOST`
+    // line there never runs). Read as a command still, a refusal at worst;
+    // the line after it is read at the command level whatever this one
+    // looks like (`PROMPT a -` then `SELECT`: the next line is a command).
+    let mut continued = false;
+    // This line is at the command level only because a value substituted
+    // into the statement before may have ended it: a line that is not a
+    // command is the statement's next line, never refused for that.
+    let mut forced = false;
     let note = |found: &mut ScriptFindings, kind: Kind, written: String, number: u64| {
         let finding = || Finding {
             line: number,
@@ -978,7 +1044,26 @@ pub(super) fn scan(
             if mode != Mode::Command {
                 continue;
             }
-            if let Some((kind, written)) = classify(piece) {
+            let classified = classify(piece);
+            if classified.is_none()
+                && !piece.is_empty()
+                && !continued
+                && !forced
+                && found.never.is_none()
+            {
+                let words: Vec<String> = piece
+                    .split(|c: char| c.is_whitespace() || c == ';' || c == '(')
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_uppercase)
+                    .collect();
+                if !starts_statement(piece, &words) {
+                    found.never = Some(Finding {
+                        line: number,
+                        command: format!("{}\u{0}{UNKNOWN_START}", piece.trim_end()),
+                    });
+                }
+            }
+            if let Some((kind, written)) = classified {
                 match kind {
                     Kind::Stop if stops && pending_stop.is_none() => {
                         pending_stop = Some((number, written));
@@ -1035,8 +1120,20 @@ pub(super) fn scan(
                 ),
             });
         }
+        let was_continued = continued;
+        continued = mode == Mode::Command
+            && whole.ends_with('-')
+            && !whole.starts_with("--")
+            && classify(whole).is_some();
+        // A statement a substitution may have ended goes on until a line
+        // that would end it anyway.
+        forced = forced && !(whole.is_empty() || whole.ends_with(';') || ends_block);
         mode = match mode {
+            _ if was_continued && mode == Mode::Command => Mode::Command,
             Mode::Command if whole.is_empty() || whole.starts_with('#') => Mode::Command,
+            Mode::Command if whole.starts_with("/*") && !whole[2..].contains("*/") => Mode::Comment,
+            Mode::Comment if whole.contains("*/") => Mode::Command,
+            Mode::Comment => Mode::Comment,
             Mode::Command if classify(whole).is_some() || ends_block => Mode::Command,
             Mode::Command if plsql_start(&words) => Mode::PlSql(number),
             Mode::Command
@@ -1059,6 +1156,7 @@ pub(super) fn scan(
         // value): the next line is read as a command, a refusal at worst.
         if matches!(mode, Mode::Sql(_)) && !used.is_empty() {
             mode = Mode::Command;
+            forced = true;
         }
     }
     if let Some((line, command)) = pending_stop.filter(|_| after_stop > 0) {
@@ -1276,6 +1374,11 @@ pub struct DataPumpImport {
     pub content: PumpContent,
     #[serde(default)]
     pub table_exists: TableExists,
+    /// The file's triggers left out: one written `ON shop.orders` names its
+    /// table's schema, which the remap does not rewrite, and would be made
+    /// on the source's table (seen against the server).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_triggers: bool,
 }
 
 impl DataPumpImport {
@@ -1371,9 +1474,9 @@ pub fn job_name(export: bool) -> String {
 
 /// The block shared by export and import: the job opened by `open`,
 /// defined by `steps`, started. An error before the start adds the job's
-/// own reasons to the error and removes the job (one never started stays in
-/// the schema as its master table, state `DEFINING`: seen when the server
-/// refused an option). Then the block follows the job to its end and
+/// own reasons to the error and removes the job and its master table
+/// (`STOP_JOB` without `keep_master` 0 left a job never started in the
+/// schema, state `DEFINING`: seen against the server). Then the block follows the job to its end and
 /// writes its errors (`KERNO-ERROR …`) and its last state (`KERNO-STATE
 /// COMPLETED`), read back as the session's notices.
 fn pump_block(open: &str, steps: &[String]) -> String {
@@ -1401,7 +1504,7 @@ BEGIN
         END IF;
       EXCEPTION WHEN OTHERS THEN NULL;
       END;
-      BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(h); EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(h, 1, 0); EXCEPTION WHEN OTHERS THEN NULL; END;
       RAISE_APPLICATION_ERROR(-20001, msg);
     END;
   END;
@@ -1455,8 +1558,10 @@ fn filter_steps(schema: &str, tables: &[String], content: PumpContent) -> Result
     Ok(steps)
 }
 
-/// The dump file (`reuse`: an export replaces one of that name or not; an
-/// import reads it) and its log, always replaced.
+/// The log, always replaced, then the dump file (`reuse`: an export
+/// replaces one of that name or not; an import reads it). The log first:
+/// a dump file refused (one that exists) leaves the log of this job, never
+/// an earlier job's read back as this one's (checked against the server).
 fn file_steps(directory: &str, file: &str, reuse: Option<bool>) -> Vec<String> {
     let reuse = match reuse {
         Some(true) => ", reusefile => 1",
@@ -1465,14 +1570,14 @@ fn file_steps(directory: &str, file: &str, reuse: Option<bool>) -> Vec<String> {
     };
     vec![
         format!(
-            "SYS.DBMS_DATAPUMP.ADD_FILE(h, {}, {}{reuse});",
-            literal(file),
-            literal(directory)
-        ),
-        format!(
             "SYS.DBMS_DATAPUMP.ADD_FILE(h, {}, {}, filetype => \
              SYS.DBMS_DATAPUMP.KU$_FILE_TYPE_LOG_FILE, reusefile => 1);",
             literal(&log_file(file)),
+            literal(directory)
+        ),
+        format!(
+            "SYS.DBMS_DATAPUMP.ADD_FILE(h, {}, {}{reuse});",
+            literal(file),
             literal(directory)
         ),
     ]
@@ -1534,13 +1639,31 @@ pub fn import_block(options: &DataPumpImport, job: &str) -> Result<String> {
     // exported by an administrator holds the schema's user, its grants and
     // quotas, which would be applied to the target. The target schema is
     // one that exists.
+    // One filter of a kind per job: the paths left out in one list.
+    let mut excluded: Vec<&str> = Vec::new();
     if options.tables.is_empty() {
-        steps.push(
-            "SYS.DBMS_DATAPUMP.METADATA_FILTER(h, 'EXCLUDE_PATH_EXPR', \
-             'IN (''USER'', ''SYSTEM_GRANT'', ''ROLE_GRANT'', ''DEFAULT_ROLE'', \
-             ''TABLESPACE_QUOTA'', ''PASSWORD_HISTORY'', ''PROXY'')');"
-                .into(),
-        );
+        excluded.extend([
+            "USER",
+            "SYSTEM_GRANT",
+            "ROLE_GRANT",
+            "DEFAULT_ROLE",
+            "TABLESPACE_QUOTA",
+            "PASSWORD_HISTORY",
+            "PROXY",
+        ]);
+    }
+    if options.skip_triggers {
+        excluded.push("TRIGGER");
+    }
+    if !excluded.is_empty() {
+        let list = excluded
+            .iter()
+            .map(|path| format!("''{path}''"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        steps.push(format!(
+            "SYS.DBMS_DATAPUMP.METADATA_FILTER(h, 'EXCLUDE_PATH_EXPR', 'IN ({list})');"
+        ));
     }
     if target != schema {
         steps.push(format!(
@@ -1612,18 +1735,23 @@ pub async fn directories(session: &Arc<dyn Session>) -> Result<Vec<PumpDirectory
 }
 
 /// The job's log read back whole, through the user's `READ` on the
-/// directory.
+/// directory: nothing while the file is not there or empty. `TO_CLOB` is
+/// never asked for an empty file: it fails there (ORA-22994) and leaves the
+/// file open, and a session holds ten at most (ORA-22290 after ten seconds
+/// of a job's start, seen against the server).
 pub fn log_sql(directory: &str, file: &str) -> String {
     format!(
-        "SELECT TO_CLOB(BFILENAME({}, {}), NLS_CHARSET_ID('AL32UTF8'), 'text/plain') FROM SYS.DUAL",
+        "SELECT CASE WHEN SYS.DBMS_LOB.FILEEXISTS(f) = 1 AND SYS.DBMS_LOB.GETLENGTH(f) > 0 \
+         THEN TO_CLOB(f, NLS_CHARSET_ID('AL32UTF8'), 'text/plain') END \
+         FROM (SELECT BFILENAME({}, {}) AS f FROM SYS.DUAL)",
         literal(directory),
         literal(&log_file(file))
     )
 }
 
-/// Stops this user's job `job` at once and drops its master table: what
-/// was written so far stays (the dump file's part, an import's rows and
-/// objects).
+/// Stops this user's job `job` at once and drops its master table: an
+/// export's dump file goes with it (its log stays), an import's rows and
+/// objects so far stay.
 pub fn stop_sql(job: &str) -> String {
     format!(
         "DECLARE h NUMBER; BEGIN h := SYS.DBMS_DATAPUMP.ATTACH({}, USER); \
@@ -1636,10 +1764,9 @@ pub fn stop_sql(job: &str) -> String {
 pub fn stopped_words(export: bool, directory: &str, file: &str) -> String {
     if export {
         format!(
-            "Export stopped. The job and its master table are gone; the part of “{file}” \
-             written so far stays in the directory {directory} on the server, with its log: \
-             it cannot be imported, delete it there or export again with “Replace a file of \
-             that name”."
+            "Export stopped. The job and its master table are gone, and the server deleted \
+             the part of “{file}” it had written; its log stays in the directory {directory} \
+             on the server."
         )
     } else {
         "Import stopped. The job and its master table are gone; the objects and rows \
@@ -1678,6 +1805,7 @@ const PUMP_POLL: Duration = Duration::from_secs(1);
 async fn read_log(
     watch: &Arc<dyn Session>,
     sql: &str,
+    job: &str,
     last: bool,
     shown: &mut usize,
     on_line: &(impl Fn(String) + Send),
@@ -1694,6 +1822,12 @@ async fn read_log(
         .and_then(|result| result.rows().into_iter().next())
         .and_then(|row| row.into_iter().next().flatten())
         .unwrap_or_default();
+    // An earlier job's log of the same name, until this job rewrites it
+    // (its first line names it: `Starting "USER"."JOB":`). A job refused
+    // before it started never does.
+    if !text.contains(&format!("\"{job}\"")) {
+        return Ok(());
+    }
     let lines: Vec<&str> = text.split('\n').collect();
     let complete = if last {
         lines.len()
@@ -1714,7 +1848,8 @@ async fn read_log(
 /// table is made in its user's schema) and reads the job's log on `watch`
 /// every second, passing each new line to `on_line`. `cancel` set stops the
 /// job from `watch` ([`stop_sql`]) and ends with [`Error::Cancelled`] once
-/// `work` saw it end.
+/// `work` saw it end; a job that ended before it could be stopped ends as
+/// it ended.
 pub async fn run_data_pump(
     work: Arc<dyn Session>,
     watch: Arc<dyn Session>,
@@ -1745,15 +1880,19 @@ pub async fn run_data_pump(
                 })?;
             }
             _ = tick.tick() => {
+                // Until the job is there to stop (ORA-31626 while the block
+                // has not opened it yet: tried again at the next tick). One
+                // that ended before it could be stopped ends as it ended.
                 if cancel.load(Ordering::Relaxed) && !stopped {
-                    stopped = true;
-                    crate::exec::collect(watch.clone(), stop_sql(&run.job)).await?;
+                    stopped = crate::exec::collect(watch.clone(), stop_sql(&run.job))
+                        .await
+                        .is_ok();
                 }
-                unread = read_log(&watch, &log, false, &mut shown, &on_line).await.err();
+                unread = read_log(&watch, &log, &run.job, false, &mut shown, &on_line).await.err();
             }
         }
     };
-    unread = read_log(&watch, &log, true, &mut shown, &on_line)
+    unread = read_log(&watch, &log, &run.job, true, &mut shown, &on_line)
         .await
         .err()
         .or(unread.filter(|_| shown == 0));
@@ -1777,7 +1916,21 @@ pub async fn run_data_pump(
     Ok(outcome)
 }
 
-/// A failed Data Pump job in Kerno's words first, then the server's.
+/// The whole of what the server said of a failed job: its first error and
+/// the ones under it (Data Pump's reason is there: ORA-39001 first, then
+/// ORA-31641 "unable to create dump file").
+pub fn pump_error_text(error: &Error) -> String {
+    match error.db() {
+        Some(db) => match &db.detail {
+            Some(detail) => format!("{}\n{detail}", db.message),
+            None => db.message.clone(),
+        },
+        None => error.to_string(),
+    }
+}
+
+/// A failed Data Pump job in Kerno's words first, then the server's
+/// ([`pump_error_text`]).
 pub fn pump_failure_words(raw: &str, export: bool) -> String {
     let what = if export { "export" } else { "import" };
     let feature = raw
@@ -1917,6 +2070,7 @@ mod tests {
                 StdinPart::Text(text) => format!("text:{text}"),
                 StdinPart::Secret(text) => format!("secret:{}", text.expose()),
                 StdinPart::Closing(text) => format!("closing:{text}"),
+                StdinPart::AwaitLine(line) => format!("await:{line}"),
                 StdinPart::File {
                     path,
                     range,
@@ -1953,12 +2107,14 @@ mod tests {
         assert_eq!(
             fed(&command),
             [
-                "text:SET DEFINE OFF\nWHENEVER SQLERROR EXIT FAILURE ROLLBACK\n\
-                 WHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
+                "text:SET DEFINE OFF\nSET EXITCOMMIT OFF\nWHENEVER SQLERROR EXIT FAILURE \
+                 ROLLBACK\nWHENEVER OSERROR EXIT FAILURE ROLLBACK\n"
                     .to_string(),
                 format!("secret:CONNECT kerno/\"{PASSWORD}\"@\"{descriptor}\"\n"),
                 "file:/s/load.sql:0..:true".into(),
-                "closing:\n.\nEXIT SUCCESS COMMIT\n".into(),
+                "closing:\n.\nPROMPT KERNO-END-OF-SCRIPT\n".into(),
+                "await:KERNO-END-OF-SCRIPT".into(),
+                "closing:EXIT SUCCESS COMMIT\n".into(),
             ]
         );
         let shown = command.display();
@@ -1994,7 +2150,7 @@ mod tests {
         // What the dialog shows of the login.
         let login = shown_login(&params(), &SqlplusScript::default());
         assert!(login.iter().all(|line| !line.contains(PASSWORD)));
-        assert!(login[3].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
+        assert!(login[4].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
     }
 
     /// Each option's part: a role after the descriptor, substitution and
@@ -2397,6 +2553,74 @@ mod tests {
         );
     }
 
+    /// The review of D-177 (sqlcmd ran commands glued to their argument,
+    /// K88): each form below checked against SQL*Plus 23.26.4 in
+    /// `kerno-oracle`, which ran every client command of the first list
+    /// (and `-R 3` refused each). What a line at the command level may begin
+    /// with is a list: a command Kerno knows, a statement, a block, a
+    /// comment. Mutations: `first_word` splitting at spaces only
+    /// (`HO/bin/echo` missed), the `SET` words split at spaces only
+    /// (`SET DEF"ON"` let through), a continued line's next line read as a
+    /// statement (`CONNECT` after `PROMPT a -` and `SELECT` missed), the
+    /// list of line starts left out (`FOO bar` let through).
+    #[test]
+    fn glued_and_continued_commands_are_read_as_sqlplus_reads_them() {
+        for text in [
+            "HO/bin/echo x\n",
+            "ho\"echo\" x\n",
+            "!echo x\n",
+            "@/tmp/x.sql\n",
+            "@\"/tmp/x.sql\"\n",
+            "@@x.sql\n",
+            "STA/tmp/x.sql\n",
+            "SPO/tmp/x.txt\n",
+            "\t \tHOST echo x\n",
+            "HO-\nST echo x\n",
+            "STORE SET x.sql\n",
+            "SAV x.sql\n",
+            "GET x.sql\n",
+            "ED\n",
+            // The line after `PROMPT a -` and its rest is a command.
+            "PROMPT a -\nSELECT\nHOST echo x\n",
+        ] {
+            assert!(client(text).is_some(), "{text:?}");
+        }
+        for text in [
+            "SET DEF\"ON\"\n",
+            "set def'on'\n",
+            "SET SQLT'!'\n",
+            "SET SQLPRE '%'\n",
+            "SET CMDS ON\n",
+            "set exitcommit on\n",
+            "set pause on\n",
+            "set sqlcase upper\n",
+            "PROMPT a -\nSELECT\nCONNECT x/y\n",
+            "FOO bar\n",
+            "HOecho x\n",
+        ] {
+            assert!(never(text, false).is_some(), "{text:?}");
+        }
+        // With substitution, a value inside a line's first word.
+        assert!(never("define x = 'OST ls'\nH&x\n", true).is_some());
+        // Lines sqlplus does not read as commands: a comment's, a REM's
+        // continued, a statement's after a substitution.
+        for (text, substitution) in [
+            (
+                "/* first line\nThis script loads it.\n*/\nselect 1 from dual;\n",
+                false,
+            ),
+            ("REM note -\nmore of the note\n", false),
+            ("COLUMN n FORMAT 999 -\nHEADING 'N'\n", false),
+            ("define x = 1\nselect &x\nfrom dual\nwhere 1 = 1;\n", true),
+            ("set pause off\nset sqlcase mixed\nset define off\n", false),
+            ("(select 1 from dual);\n", false),
+        ] {
+            assert_eq!(never(text, substitution), None, "{text:?}");
+        }
+        // A HOST line inside a comment never runs (checked): not reported.
+        assert_eq!(client("/* a\nHOST echo x\n*/\n"), None);
+    }
+
     /// With substitution on, every `&name` needs a DEFINE before it, and a
     /// value never begins a line; off, `&` is a character.
     #[test]
@@ -2463,12 +2687,16 @@ mod tests {
             "SYS.DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_LIST', '''SHOP''');",
             "SYS.DBMS_DATAPUMP.SET_PARAMETER(h, 'COMPRESSION', 'METADATA_ONLY');",
             "SYS.DBMS_DATAPUMP.START_JOB(h);",
-            "BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(h); EXCEPTION WHEN OTHERS THEN NULL; END;",
+            "BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(h, 1, 0); EXCEPTION WHEN OTHERS THEN NULL; END;",
             "SYS.DBMS_OUTPUT.PUT_LINE('KERNO-STATE ' || state);",
         ] {
             assert!(block.contains(part), "{part}\n{block}");
         }
         assert!(!block.contains("INCLUDE_ROWS") && !block.contains("NAME_LIST"));
+        assert!(
+            block.find("'shop.log'") < block.find("'shop.dmp'"),
+            "the log first"
+        );
         let mut tables = export();
         tables.tables = vec!["CUSTOMERS".into(), "ORDERS".into()];
         tables.content = PumpContent::MetadataOnly;
@@ -2521,6 +2749,27 @@ mod tests {
         };
         assert_eq!(own.target(), "SHOP");
         assert!(!import_block(&own, "J").unwrap().contains("REMAP_SCHEMA"));
+        // Triggers left out: in the one list of the schema's import, alone
+        // in a table import's.
+        let skipped = DataPumpImport {
+            skip_triggers: true,
+            ..own.clone()
+        };
+        assert!(
+            import_block(&skipped, "J")
+                .unwrap()
+                .contains("''PROXY'', ''TRIGGER'')');")
+        );
+        let tables = DataPumpImport {
+            tables: vec!["ORDERS".into()],
+            ..skipped
+        };
+        assert!(
+            import_block(&tables, "J")
+                .unwrap()
+                .contains("'EXCLUDE_PATH_EXPR', 'IN (''TRIGGER'')');")
+        );
+        assert!(!import_block(&own, "J").unwrap().contains("TRIGGER"));
     }
 
     /// Names, files and versions Data Pump would read as its own syntax are

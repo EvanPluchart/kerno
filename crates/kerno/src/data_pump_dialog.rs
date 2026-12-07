@@ -382,7 +382,12 @@ impl DataPumpDialog {
                         } else {
                             ""
                         }
-                    ),
+                    ) + if target != Self::text(&self.schema, cx) && !self.import.skip_triggers {
+                        " Code that names its own schema keeps naming it: a trigger written \
+                         ON the source schema's table is made on that table, not on the copy's."
+                    } else {
+                        ""
+                    },
                     if exists.destroys() {
                         "Import and replace"
                     } else {
@@ -485,7 +490,7 @@ impl DataPumpDialog {
                     ),
                     Err(error) => (
                         HistoryStatus::Error,
-                        oracle::pump_failure_words(&describe(&error).to_string(), export),
+                        oracle::pump_failure_words(&oracle::pump_error_text(&error), export),
                     ),
                 };
                 this.step = Step::Finished {
@@ -956,13 +961,24 @@ impl Render for DataPumpDialog {
                     ),
                     cx,
                 ));
+                options.push(Self::check(
+                    "data-pump-skip-triggers",
+                    "Leave out triggers",
+                    i.skip_triggers,
+                    |this| this.import.skip_triggers = !this.import.skip_triggers,
+                    cx,
+                ));
                 options.push(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             "The schema it goes into must exist: an import never creates or \
-                             changes a user or its rights. Object types get new identifiers.",
+                             changes a user or its rights. Object types get new identifiers. \
+                             Into another schema, code that names its own schema keeps naming \
+                             it: a trigger written ON shop.orders is made on the source's \
+                             table, a view reads the source's. Leave triggers out, or check \
+                             them after.",
                         )
                         .into_any_element(),
                 );

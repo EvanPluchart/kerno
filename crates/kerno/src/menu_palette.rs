@@ -775,6 +775,8 @@ fn every_entry_of_the_schema_tree_is_in_the_palette() {
             ToolEntry::CopyTables,
             ToolEntry::Extensions,
             ToolEntry::CompareSchemas,
+            ToolEntry::DataPumpExport,
+            ToolEntry::DataPumpImport,
         ]
         .map(|entry| (entry.label(), tool_entry(true, &entry))),
     );

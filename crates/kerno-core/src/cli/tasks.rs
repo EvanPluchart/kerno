@@ -757,7 +757,7 @@ impl Job<'_> {
             ),
             Err(error) => (
                 HistoryStatus::Error,
-                tools::oracle::pump_failure_words(&error.to_string(), export),
+                tools::oracle::pump_failure_words(&tools::oracle::pump_error_text(&error), export),
             ),
         };
         Ok(Ended { status, said, log })

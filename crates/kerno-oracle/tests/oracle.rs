@@ -17,6 +17,8 @@ mod compare;
 mod edits;
 #[path = "oracle/tls.rs"]
 mod tls;
+#[path = "oracle/tools.rs"]
+mod tools;
 #[path = "oracle/users.rs"]
 mod users;
 
@@ -807,7 +809,12 @@ async fn a_query_that_failed_while_fetching_runs_again() {
         let error = failure(&session, lob).await;
         assert_eq!(code(&error), first, "{error}");
     }
-    assert_eq!(one(&session, "SELECT 'still here' FROM dual").await.as_deref(), Some("still here"));
+    assert_eq!(
+        one(&session, "SELECT 'still here' FROM dual")
+            .await
+            .as_deref(),
+        Some("still here")
+    );
 }
 
 /// `DBMS_OUTPUT` comes back as notices, in order; a PL/SQL `CREATE` with

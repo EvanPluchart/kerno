@@ -1320,6 +1320,11 @@ pub enum StdinPart {
     /// own before reading them (the script's own `EXIT` at its end) ended
     /// well; the parts before them are what it must have read.
     Closing(String),
+    /// Writes nothing: the parts after it wait until the tool printed this
+    /// line, with no line before it that stopped the run (the command's
+    /// watch). Not required, as [`StdinPart::Closing`] (sqlplus's commit
+    /// sent once it read the whole script, D-177).
+    AwaitLine(String),
 }
 
 /// A script to check before it runs, see [`check_script`].
@@ -3381,7 +3386,7 @@ pub async fn run(
     // closing words.
     let required = stdin_parts
         .iter()
-        .rposition(|part| !matches!(part, StdinPart::Closing(_)))
+        .rposition(|part| !matches!(part, StdinPart::Closing(_) | StdinPart::AwaitLine(_)))
         .map_or(0, |at| at + 1)
         + usize::from(command.stdin.is_some());
     input.extend(stdin_parts);
@@ -3411,24 +3416,46 @@ pub async fn run(
         .iter()
         .map(|part| match part {
             StdinPart::File { path, .. } => Some(path.clone()),
-            StdinPart::Text(_) | StdinPart::Secret(_) | StdinPart::Closing(_) => None,
+            StdinPart::Text(_)
+            | StdinPart::Secret(_)
+            | StdinPart::Closing(_)
+            | StdinPart::AwaitLine(_) => None,
         })
         .collect();
+    let awaited = input.iter().find_map(|part| match part {
+        StdinPart::AwaitLine(line) => Some(line.clone()),
+        _ => None,
+    });
+    let gate = Arc::new(tokio::sync::Notify::new());
     let fed = Arc::new(AtomicUsize::new(0));
     let feeding = (!input.is_empty())
         .then_some(input)
         .zip(child.stdin.take())
-        .map(|(input, pipe)| tokio::spawn(feed(input, pipe, command.sent.clone(), fed.clone())));
+        .map(|(input, pipe)| {
+            tokio::spawn(feed(
+                input,
+                pipe,
+                command.sent.clone(),
+                fed.clone(),
+                gate.clone(),
+            ))
+        });
     let mut feeding = Feeding(feeding);
 
     // A line the command's watch stops on ends the run (D-177).
     let stop: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let watch = command.watch;
     let watched = |line: String| {
+        let mut stop = stop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(words) = watch.and_then(|watch| watch(&line)) {
-            let mut stop = stop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             stop.get_or_insert(words);
         }
+        // The awaited line opens the rest of the input, unless a line
+        // before it stopped the run.
+        if stop.is_none() && awaited.as_deref() == Some(line.trim_end()) {
+            gate.notify_one();
+        }
+        drop(stop);
         on_line(line);
     };
     let mut stdout = child.stdout.take().map(BufReader::new);
@@ -3479,6 +3506,9 @@ pub async fn run(
                 // that had all it needed (K79). A grandchild holding the
                 // input open is not waited for longer than this.
                 if let Some(mut task) = feeding.0.take() {
+                    // A feed waiting for a line the tool never printed
+                    // writes on into the closed pipe, and ends.
+                    gate.notify_one();
                     let ended = tokio::time::timeout(FEED_AFTER_EXIT, &mut task).await;
                     task.abort();
                     // A feed that failed as the child ended: its error wins.
@@ -3557,8 +3587,9 @@ async fn feed(
     mut pipe: tokio::process::ChildStdin,
     sent: Arc<AtomicU64>,
     fed: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
 ) -> std::result::Result<(), (Error, tokio::process::ChildStdin)> {
-    match feed_parts(input, &mut pipe, sent, fed).await {
+    match feed_parts(input, &mut pipe, sent, fed, gate).await {
         Ok(()) => Ok(()),
         Err(error) => Err((error, pipe)),
     }
@@ -3570,11 +3601,22 @@ async fn feed_parts(
     pipe: &mut tokio::process::ChildStdin,
     sent: Arc<AtomicU64>,
     fed: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     use tokio::io::AsyncSeekExt as _;
     let mut chunk = vec![0; 256 * 1024];
     for part in input {
         let (path, range, counted) = match part {
+            StdinPart::AwaitLine(_) => {
+                // What was written must reach the tool before it can print
+                // the line.
+                if pipe.flush().await.is_err() {
+                    return Ok(());
+                }
+                gate.notified().await;
+                fed.fetch_add(1, Ordering::Release);
+                continue;
+            }
             StdinPart::Text(text) | StdinPart::Closing(text) => {
                 if pipe.write_all(text.as_bytes()).await.is_err() {
                     return Ok(());
@@ -7456,6 +7498,58 @@ mod tests {
             .await
             .unwrap();
         assert!(status.success());
+    }
+
+    /// D-177: the parts after an awaited line are written once the child
+    /// printed it, never when a line before it stopped the run (sqlplus's
+    /// commit after a unit with compilation errors). Mutations: the gate
+    /// opened whatever stopped the run ("after" printed), never opened
+    /// (the run hangs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_closing_words_wait_for_the_line_and_for_no_stop() {
+        let echo = || {
+            let mut command = shell("while read line; do echo \"$line\"; done");
+            command.stdin_parts = vec![
+                StdinPart::Text("first\n".into()),
+                StdinPart::Closing("MARK\n".into()),
+                StdinPart::AwaitLine("MARK".into()),
+                StdinPart::Closing("after\n".into()),
+            ];
+            command
+        };
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(
+                echo(),
+                move |line| sink.lock().unwrap().push(line),
+                Arc::new(AtomicBool::new(false)),
+            ),
+        )
+        .await
+        .expect("the gate opens")
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(*lines.lock().unwrap(), ["first", "MARK", "after"]);
+
+        let mut stopped = echo();
+        stopped.watch = Some(|line| (line == "first").then(|| "stopped".to_string()));
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let error = run(
+            stopped,
+            move |line| sink.lock().unwrap().push(line),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Error::Config("stopped".into()).to_string()
+        );
+        assert!(!lines.lock().unwrap().iter().any(|line| line == "after"));
     }
 
     /// K79, what the Linux runner saw once: the child ended well while its
