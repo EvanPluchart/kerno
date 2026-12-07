@@ -9160,4 +9160,4 @@ takes a Redis command); a key name of 10 MiB in the tree (held, drawn whole: rar
 90/90; `kerno-core` unit 934/934 (2 ignored); `kerno-redis` unit 9, `redis` 17, `lying_table` 3, `read_sweep` 1;
 `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean; `cargo deny check`: bans,
 licences and sources ok, advisories fail on `serde_json` < 1.0.157 (RUSTSEC-2026-0649, -0650, published that
-day; the lockfile is unchanged since D-180: `cargo update -p serde_json` is the fix, left to the merge).
+day; the lockfile is unchanged since D-180: fixed on main by `cargo update -p serde_json`, 1.0.157, which the merge brings).
