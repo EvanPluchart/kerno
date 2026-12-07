@@ -936,3 +936,55 @@ async fn a_cancelled_xlsx_export_leaves_no_file() {
         assert_eq!(scalar(&session, "SELECT 2").await, "2");
     }
 }
+
+/// D-186: a TIMESTAMP is an instant, read and written in the session's time
+/// zone: copied from a session at +05:30 (a connection's `time_zone` or
+/// init SQL) to one at -03:00, it keeps its instant, as a DATETIME keeps
+/// its wall-clock time. Mutation: the copy's sessions left in their own
+/// zones.
+#[tokio::test]
+async fn a_timestamp_keeps_its_instant_between_sessions_of_other_zones() {
+    use kerno_core::transfer::{self, TableTransfer, TransferPlan};
+    for engine in engines() {
+        let session = common::session(engine).await;
+        let (a, b) = ("kerno_test_f_tz_a", "kerno_test_f_tz_b");
+        let cleanup = [a, b].map(|database| format!("DROP DATABASE IF EXISTS {database}"));
+        let body = {
+            let session = session.clone();
+            async move {
+                for sql in [
+                    format!("CREATE DATABASE {a}"),
+                    format!("CREATE DATABASE {b}"),
+                    "SET time_zone = '+00:00'".into(),
+                    format!(
+                        "CREATE TABLE {a}.t (id int PRIMARY KEY, ts timestamp(6) NULL, \
+                         dt datetime(6))"
+                    ),
+                    format!(
+                        "INSERT INTO {a}.t VALUES (1, '2024-01-01 12:00:00.25', \
+                         '2024-01-01 12:00:00.25')"
+                    ),
+                ] {
+                    exec_ok(&session, &sql).await;
+                }
+                let source = TableRef::new(a, "t");
+                let structure = session.table_structure(&source).await.unwrap();
+                let table = TableTransfer::new(engine, engine, source, &structure);
+                let (from, to) = (common::session(engine).await, common::session(engine).await);
+                exec_ok(&from, "SET time_zone = '+05:30'").await;
+                exec_ok(&to, "SET time_zone = '-03:00'").await;
+                let plan = TransferPlan::new(vec![table], b);
+                let report = transfer::run(from.clone(), to.clone(), plan, |_| {}, Arc::default())
+                    .await
+                    .unwrap();
+                assert!(report.succeeded(), "{report:?}");
+                from.close().await;
+                to.close().await;
+                let copied = rows(&session, &format!("SELECT ts, dt FROM {b}.t")).await;
+                let at = Some("2024-01-01 12:00:00.250000".to_string());
+                assert_eq!(copied, [vec![at.clone(), at]], "{engine:?}");
+            }
+        };
+        cleaning_up(&session, &cleanup, body).await;
+    }
+}

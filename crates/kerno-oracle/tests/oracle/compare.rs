@@ -505,3 +505,122 @@ async fn the_rows_of_two_oracle_tables_are_compared_and_synced() {
     );
     system.close().await;
 }
+
+const TZ_A: &str = "KERNO_TEST_F_TZ_A";
+const TZ_B: &str = "KERNO_TEST_F_TZ_B";
+
+/// `ALTER SESSION SET TIME_ZONE` on `session`, as a connection's init SQL.
+async fn in_zone(session: &Arc<dyn Session>, zone: &str) {
+    let sql = format!("ALTER SESSION SET TIME_ZONE = '{zone}'");
+    kerno_core::exec::collect(session.clone(), sql.as_str())
+        .await
+        .unwrap();
+}
+
+/// D-186: a `TIMESTAMP WITH LOCAL TIME ZONE` is an instant, shown in the
+/// session's time zone: two sessions in other zones (a connection's init
+/// SQL) see the same instants, so the data compare finds only the row that
+/// differs, and its script, run in a third zone, writes the source's
+/// instant; a copy keeps it. Mutation: Oracle's sessions left in their own
+/// zones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_time_zone_keeps_its_instant_between_sessions_of_other_zones() {
+    use kerno_core::transfer::{self, TableTransfer, TransferPlan};
+    if !ready() {
+        return;
+    }
+    let _users = users(&[TZ_A, TZ_B]);
+    let system = open_as("system").await;
+    let columns = "(ID NUMBER(10) PRIMARY KEY, LTZ TIMESTAMP(6) WITH LOCAL TIME ZONE, \
+                   TZ TIMESTAMP(6) WITH TIME ZONE)";
+    let row = |table: &str, minute: &str| {
+        format!(
+            "INSERT INTO {table} VALUES (1, TIMESTAMP '2024-01-01 12:{minute}:00.25 +00:00', \
+             TIMESTAMP '2024-01-01 12:00:00.25 +00:00')"
+        )
+    };
+    in_zone(&system, "+00:00").await;
+    run_all(
+        &system,
+        &[
+            format!("CREATE TABLE {TZ_A}.T {columns}"),
+            format!("CREATE TABLE {TZ_A}.D {columns}"),
+            format!("CREATE TABLE {TZ_B}.D {columns}"),
+            row(&format!("{TZ_A}.T"), "00"),
+            row(&format!("{TZ_A}.D"), "00"),
+            row(&format!("{TZ_B}.D"), "01"),
+            "COMMIT".into(),
+        ],
+    )
+    .await;
+
+    // The compare, a side at +05:30 and the other at -03:00.
+    let (source, target) = (TableRef::new(TZ_A, "D"), TableRef::new(TZ_B, "D"));
+    let a = system.table_structure(&source).await.unwrap();
+    let b = system.table_structure(&target).await.unwrap();
+    let shape = Shape::of(&a, &b).unwrap();
+    let request = Request {
+        source,
+        target,
+        key: shape.keys[0].clone(),
+        columns: shape
+            .shared
+            .iter()
+            .map(|column| column.name.clone())
+            .collect(),
+    };
+    let plan = data_compare::Plan::new(&request, &a, &b).unwrap();
+    let compared = || async {
+        let sessions = [open_as("system").await, open_as("system").await];
+        in_zone(&sessions[0], "+05:30").await;
+        in_zone(&sessions[1], "-03:00").await;
+        let outcome = data_compare::run(
+            sessions.clone(),
+            &plan,
+            Limits::default(),
+            |_| {},
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        for session in sessions {
+            session.close().await;
+        }
+        outcome
+    };
+    let found = compared().await;
+    assert_eq!(summary(&plan, &found), ["≠ 1 LTZ"]);
+    let script = data_compare::script(&plan, &found, system.dialect(), true).unwrap();
+    let runner = open_as("system").await;
+    in_zone(&runner, "+09:00").await;
+    run_script(&runner, &script).await;
+    runner.close().await;
+    let again = compared().await;
+    assert!(summary(&plan, &again).is_empty(), "{script}");
+
+    // The copy, from a session at +05:30 to one at -03:00.
+    let source = TableRef::new(TZ_A, "T");
+    let structure = system.table_structure(&source).await.unwrap();
+    let table = TableTransfer::new(ORA, ORA, source, &structure);
+    let (from, to) = (open_as("system").await, open_as("system").await);
+    in_zone(&from, "+05:30").await;
+    in_zone(&to, "-03:00").await;
+    let report = transfer::run(
+        from.clone(),
+        to.clone(),
+        TransferPlan::new(vec![table], TZ_B),
+        |_| {},
+        Arc::default(),
+    )
+    .await
+    .unwrap();
+    assert!(report.succeeded(), "{report:?}");
+    from.close().await;
+    to.close().await;
+    let same = format!(
+        "SELECT COUNT(*) FROM {TZ_A}.T s JOIN {TZ_B}.T d ON d.ID = s.ID AND d.LTZ = s.LTZ \
+         AND d.TZ = s.TZ"
+    );
+    assert_eq!(one(&system, &same).await.as_deref(), Some("1"));
+    system.close().await;
+}

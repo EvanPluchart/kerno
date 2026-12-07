@@ -330,7 +330,7 @@ fn mysql_to_postgres(column: &ColumnInfo) -> Result<Mapped, Unmapped> {
         TypeKind::Time => mapped(format!("time({})", precision(0))),
         TypeKind::DateTime if name == "timestamp" => noted(
             format!("timestamp({})", precision(0)),
-            "the wall-clock time in the source session's time zone",
+            "its time in UTC (a TIMESTAMP is an instant)",
         ),
         TypeKind::DateTime => mapped(format!("timestamp({})", precision(0))),
         TypeKind::Uuid => mapped("uuid"),
@@ -644,7 +644,7 @@ fn to_sql_server(from: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> 
         ),
         TypeKind::DateTime if name == "timestamp" && !postgres => noted(
             format!("datetime2({precision})"),
-            "the wall-clock time in the source session's time zone",
+            "its time in UTC (a TIMESTAMP is an instant)",
         ),
         TypeKind::DateTime => mapped(format!("datetime2({precision})")),
         TypeKind::DateTimeTz => noted(
@@ -1379,6 +1379,17 @@ pub async fn run(
         return Err(Error::Config(
             "a transaction is already open in the target session".into(),
         ));
+    }
+    // D-186: MySQL reads and writes a TIMESTAMP in the session's time zone,
+    // which a connection's `time_zone` or init SQL sets: the copy's own
+    // sessions are put in UTC, so that an instant moves as itself between
+    // connections of other zones, and leaves for another engine as its time
+    // in UTC, as every other zoned value does. (Oracle's local time zone and
+    // the other engines' zoned types hold under any session zone: tested.)
+    for session in [&source, &target] {
+        if matches!(session.engine(), Engine::MySql | Engine::MariaDb) {
+            run_sql(session, "SET time_zone = '+00:00'").await?;
+        }
     }
     let existing: Vec<String> = target
         .objects(&plan.target_schema)
@@ -3368,7 +3379,7 @@ mod tests {
                 "UTC",
             ),
             (Postgres, "numeric", TypeKind::Decimal, "10 after it"),
-            (MySql, "timestamp", TypeKind::DateTime, "wall-clock"),
+            (MySql, "timestamp", TypeKind::DateTime, "time in UTC"),
         ] {
             let note = map_type(from, SqlServer, &column("c", data_type, kind))
                 .unwrap()

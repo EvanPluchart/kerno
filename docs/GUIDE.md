@@ -247,7 +247,7 @@ and the batch with it is not written (the batches before it stay).
 | `varchar(n)` | `varchar(n)` | `nvarchar(2n)`, over 4000 `nvarchar(max)` | SQL Server counts an emoji as two |
 | `char(n)`, `text` | `char(n)`, the `text` types | `nchar(n)`, `nvarchar(max)` (`nvarchar(450)` in a key) | |
 | `bytea` | `binary(n)`, `varbinary(n)`, blobs | `varbinary(max)`, `binary(n)`, `varbinary(n)` | |
-| `date`, `time(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime2(n)` | MySQL's `TIMESTAMP` as the source session's wall clock |
+| `date`, `time(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime(n)`, `timestamp(n)` | `date`, `time(n)`, `datetime2(n)` | MySQL's `TIMESTAMP` as its time in UTC (between two MySQL or MariaDB connections, as its instant, whatever their sessions' time zones) |
 | `timestamptz(n)` | | `datetimeoffset(n)` at +00:00 | |
 | `uuid` | MariaDB `uuid` | `uniqueidentifier` | |
 | `json`, `jsonb` | `json` | `nvarchar(max)` | SQL Server before 2025 has no JSON type |

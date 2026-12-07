@@ -539,7 +539,7 @@ pub(super) fn to_oracle(from: Engine, column: &ColumnInfo) -> Result<Mapped, Unm
             "smalldatetime" => mapped("TIMESTAMP(0)"),
             "timestamp" if from != Engine::Postgres => noted(
                 format!("TIMESTAMP({})", precision(0)),
-                "the wall-clock time in the source session's time zone",
+                "its time in UTC (a TIMESTAMP is an instant)",
             ),
             _ => mapped(format!(
                 "TIMESTAMP({})",
