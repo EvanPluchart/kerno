@@ -9067,12 +9067,14 @@ choice is left open below.
 3. **PING and OERR were read as harmless.** PING reaches any host and port from this computer; restricted mode
    refuses both (SP2-0738): client commands now, asked like HOST.
 4. **A Data Pump job was left running unsaid.** Escape, the backdrop or the close button closed the dialog while
-   its job ran on the server; now `may_close` refuses with a notification while it runs, and a dialog dropped
-   anyway (its window closed) stops the job. A run that failed otherwise (its session lost) asks the server
-   (`job_left`, at most 15 s) and says what is left: a job still executing with the statement that stops it,
-   one its session left before it started (UNDEFINED, which `ATTACH` answers ORA-31626) with the `DROP TABLE`
-   of its master table. The dialog and `kerno task run` both say it. Server test: SYSTEM ends Kerno's two
-   sessions once the export executes.
+   its job ran on the server; now `may_close` refuses with a notification while it runs (the footer's Close is
+   not drawn then), and a dialog dropped anyway (its window closed) sets its cancel so the run stops the job:
+   that last path is not proved by a test, and quitting the app may end the runtime before `STOP_JOB` is sent.
+   A run that failed otherwise (its session lost) asks the server (`job_left`, at most 15 s) and says what is
+   left: a job still executing with the statement that stops it (proved on the server), one its session left
+   before it started (UNDEFINED, which `ATTACH` answers ORA-31626: seen) with the `DROP TABLE` of its master
+   table (the words unit-tested; the drop itself not run on the server). The dialog and `kerno task run` both
+   say it. Server test: SYSTEM ends Kerno's two sessions once the export executes.
 5. **The DBeaver import opened folders of another computer.** `@dbeaver-tns-path@` was read (`tnsnames.ora`)
    and stated (`ewallet.pem`, `cwallet.sso`) while the preview was drawn, before `local_path` judged it, and
    `oracle.net.wallet_location` was kept as the wallet option unjudged; on Windows a `\\host\share` folder
