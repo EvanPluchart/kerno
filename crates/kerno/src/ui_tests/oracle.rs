@@ -245,7 +245,7 @@ fn an_oracle_connection_is_made_tested_and_opened(cx: &mut TestAppContext) {
         cx,
         "require and verify-ca are verify-full here"
     ));
-    assert!(paints(&app, cx, "is added to the public authorities"));
+    assert!(paints(&app, cx, "added to the public authorities"));
     assert!(paints(&app, cx, "Stop needs the ALTER SYSTEM privilege"));
     app.click_label(cx, "disable");
     app.click_label(cx, "General");
