@@ -5375,6 +5375,71 @@ fn the_console_keeps_a_bounded_reply(cx: &mut TestAppContext) {
     assert_eq!(copied.lines().count(), 1 + KEPT_ITEMS);
 }
 
+/// D-181, the coordinator's review of the bound: a reply wrapped in RESP3
+/// attributes (`|`) is cut as any other, its attributes and its reply
+/// counted; an error line of 10 MiB answering a command is kept to its
+/// first 2,048 bytes, in the block and in the history. Seen failing before
+/// the fix: the attribute passed whole (`other => other`), and the error was
+/// kept and recorded whole.
+#[gpui_kit::test]
+fn a_wrapped_reply_and_a_long_error_are_bounded(cx: &mut TestAppContext) {
+    use crate::redis::console::KEPT_ITEMS;
+    use kerno_core::keyvalue::ERROR_TEXT;
+    let fake = Fake::start(|command| {
+        let key = command.get(1).map(Vec::as_slice);
+        match (command[0].to_ascii_uppercase().as_slice(), key) {
+            (b"HGETALL", Some(b"kerno_test:wrapped")) => Some(
+                [
+                    b"|1\r\n+note\r\n+wrapped\r\n".to_vec(),
+                    resp_array((0..1_000_000).map(|_| resp_bulk(b"v"))),
+                ]
+                .concat(),
+            ),
+            (b"STRLEN", Some(b"kerno_test:error")) => {
+                Some([b"-ERR ".to_vec(), vec![b'x'; 10 << 20], b"\r\n".to_vec()].concat())
+            }
+            _ => None,
+        }
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let tab = open_console(&app, cx, 0);
+    app.step(cx, |_, cx| {
+        tab.update(cx, |tab, _| tab.continue_on_error = true)
+    });
+    run_lines(
+        &app,
+        cx,
+        &tab,
+        &["HGETALL kerno_test:wrapped", "STRLEN kerno_test:error"],
+    );
+    let done = outcomes(cx, &tab);
+    let held = |value: &RespValue| match value {
+        RespValue::Attribute { data, .. } => data.items().map_or(0, <[RespValue]>::len),
+        RespValue::Array(items) => items.len(),
+        other => panic!("{other:?}"),
+    };
+    match &done[0].1 {
+        Outcome::Reply(value) => assert!(held(value) < KEPT_ITEMS, "{}", held(value)),
+        other => panic!("{other:?}"),
+    }
+    assert!(cx.update(|cx| tab.read(cx).blocks[0].cut.is_some()));
+    match &done[1].1 {
+        Outcome::Failed { message, .. } => {
+            assert!(message.len() < ERROR_TEXT + 200, "{} bytes", message.len());
+            assert!(message.contains("more bytes"), "{}", &message[..100]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let (storage, id) = (app.storage.clone(), id_of(&app, cx));
+    app.wait_until(cx, "the history", |_, _| {
+        storage.history(Some(&id), "", 10).unwrap().len() >= 2
+    });
+    for entry in storage.history(Some(&id), "", 10).unwrap() {
+        let error = entry.error.unwrap_or_default();
+        assert!(error.len() < ERROR_TEXT + 200, "{} bytes", error.len());
+    }
+}
+
 /// D-181: 10,000 lines queued in a console's `MULTI` are kept in the
 /// console, not sent; `EXEC` asks once with all of them (the confirmation
 /// says how many lines lie below), and the yes sends them in one
@@ -5411,4 +5476,133 @@ fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext)
         Outcome::Reply(RespValue::Array(replies)) => assert_eq!(replies.len(), 10_000),
         other => panic!("{other:?}"),
     }
+}
+
+/// D-181 (D-180's "not done"): on a read-only connection nothing the user
+/// can reach sends a write. On a fake server whose every command is
+/// recorded: three writes pasted into the console and run (refused, each
+/// said); then every command of a Redis connection's palette dispatched and
+/// every default shortcut of the app pressed, once with the console focused
+/// and once with a key tab focused, each followed by Escape (a dialog it
+/// opened is declined). Left out: quitting, the read-only switch itself (the
+/// user's own way to write), and the commands that open the system's file
+/// panels. The server received no command on Kerno's list of writers. Held:
+/// nothing to fix.
+#[gpui_kit::test]
+fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAppContext) {
+    let fake = Fake::start(|command| {
+        let verb = String::from_utf8_lossy(&command[0]).to_ascii_uppercase();
+        Some(match verb.as_str() {
+            "TYPE" => b"+string\r\n".to_vec(),
+            "PTTL" => resp_int(-1),
+            "OBJECT" | "MEMORY" => b"_\r\n".to_vec(),
+            "STRLEN" => resp_int(4),
+            "GETRANGE" | "GET" => resp_bulk(b"read"),
+            "SCAN" => [
+                b"*2\r\n".to_vec(),
+                resp_bulk(b"0"),
+                resp_array([resp_bulk(b"kerno_test:key")]),
+            ]
+            .concat(),
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let tab = open_console(&app, cx, 0);
+    app.step(cx, |_, cx| {
+        tab.update(cx, |tab, _| tab.continue_on_error = true)
+    });
+    let focus_console = |app: &Fixture, cx: &mut TestAppContext| {
+        app.step(cx, |window, cx| {
+            let editor = tab.read(cx).editor().clone();
+            let focus = editor.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        })
+    };
+    // Paste, then Run all.
+    focus_console(&app, cx);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+        "SET kerno_test:pasted 1\nDEL kerno_test:key\nFLUSHALL".into(),
+    ));
+    app.press(cx, &["secondary-v"]);
+    app.step(cx, |window, cx| {
+        tab.update(cx, |tab, cx| tab.run_all(window, cx))
+    });
+    wait_run(&app, cx, &tab, "the pasted lines");
+    let done = outcomes(cx, &tab);
+    assert_eq!(done.len(), 3, "{done:?}");
+    for (line, outcome) in &done {
+        assert!(
+            matches!(outcome, Outcome::Refused(why) if why.ends_with(READ_ONLY)),
+            "{line}: {outcome:?}"
+        );
+    }
+    let key = open_key(&app, cx, 0, b"kerno_test:key");
+    let focus_key = |app: &Fixture, cx: &mut TestAppContext| {
+        app.step(cx, |window, cx| {
+            let focus = key.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        })
+    };
+    let left_out = |id: &str| {
+        matches!(
+            id,
+            "quit"
+                | "toggle_read_only"
+                | "open_sql_file"
+                | "open_sql_file_on_connection"
+                | "save_file"
+                | "save_file_as"
+                | "import_connections"
+                | "import_from_dbeaver"
+                | "export_connections"
+                | "import_csv"
+                | "import_csv_into_object"
+                | "export_data"
+                | "export_object"
+                | "export_from_query"
+                | "reveal_tab_file"
+                | "close_tab"
+                | "close_all_tabs"
+                | "close_other_tabs"
+                | "close_tabs_to_the_left"
+                | "close_tabs_to_the_right"
+        )
+    };
+    let palette: Vec<&'static crate::actions::Command> =
+        (crate::workspace::palette_groups_for("", &[], true).into_iter())
+            .flat_map(|(_, commands)| commands)
+            .filter(|command| !left_out(command.id))
+            .collect();
+    let keys: Vec<&'static str> = (crate::actions::COMMANDS.iter())
+        .filter(|command| !left_out(command.id))
+        .flat_map(|command| command.keys.iter().copied())
+        .collect();
+    let surfaces: [&dyn Fn(&Fixture, &mut TestAppContext); 2] = [&focus_console, &focus_key];
+    for focus in surfaces {
+        for command in &palette {
+            focus(&app, cx);
+            app.step(cx, |window, cx| {
+                window.dispatch_action((command.action)(), cx)
+            });
+            app.press(cx, &["escape"]);
+            app.press(cx, &["escape"]);
+        }
+        for key in &keys {
+            focus(&app, cx);
+            app.press(cx, &[key]);
+            app.press(cx, &["escape"]);
+            app.press(cx, &["escape"]);
+        }
+    }
+    let writes: Vec<String> = (fake.received.lock().unwrap().iter())
+        .filter(|command| kerno_core::keyvalue::is_known_writer(command))
+        .map(|command| kerno_core::keyvalue::cli_line(command))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+    println!(
+        "{} palette commands and {} shortcuts, twice each",
+        palette.len(),
+        keys.len()
+    );
 }

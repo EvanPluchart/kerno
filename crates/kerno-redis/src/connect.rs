@@ -322,7 +322,11 @@ fn tls_text(error: &std::io::Error) -> String {
 /// A server error as text: its details, then its code in brackets, as
 /// `error::explain` reads them.
 pub(crate) fn server_text(error: &redis::ServerError) -> String {
-    format!("{} [{}]", error.details().unwrap_or_default(), error.code())
+    format!(
+        "{} [{}]",
+        RespValue::error_text(error.details().unwrap_or_default()),
+        RespValue::error_text(error.code())
+    )
 }
 
 /// A failure of the crate's setup (the login, `SELECT`, or a server that is
@@ -338,7 +342,11 @@ fn connect_error(error: &redis::RedisError, target: &Target) -> Error {
         if code == "NOAUTH" && target.params.password.is_none() {
             return Error::PasswordRequired;
         }
-        return Error::Connect(format!("{} [{code}]", error.detail().unwrap_or_default()));
+        return Error::Connect(format!(
+            "{} [{}]",
+            RespValue::error_text(error.detail().unwrap_or_default()),
+            RespValue::error_text(code)
+        ));
     }
     if error.is_connection_dropped() || error.is_unrecoverable_error() && error.is_io_error() {
         return Error::Connect(format!("{address} {REDIS_CLOSED_AT_LOGIN} ({error})"));
@@ -360,6 +368,9 @@ pub(crate) fn command_error(error: &redis::RedisError) -> Error {
 
 /// A server error answering a command, in Kerno's form.
 pub(crate) fn db_error(code: &str, detail: &str) -> DbError {
+    // A hostile server's error line may be megabytes (D-181).
+    let (code, detail) = (&RespValue::error_text(code), &RespValue::error_text(detail));
+    let (code, detail) = (code.as_str(), detail.as_str());
     if code == "NOPERM" {
         // "User kerno_readonly has no permissions to run the 'client|unblock' command"
         let user = detail

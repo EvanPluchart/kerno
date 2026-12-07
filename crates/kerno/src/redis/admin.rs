@@ -868,6 +868,54 @@ mod tests {
         assert!(slow_log(&bulk("nope"), Log::Slowlog).is_err());
     }
 
+    /// D-181: `AUTH` inside a transaction or a script, as a slow log can show
+    /// it (a fake server's replies: the real servers write `(redacted)` for
+    /// `AUTH`'s arguments and refuse `AUTH` inside a script): the transaction's
+    /// own `AUTH`, a script body that calls it, a function called with one,
+    /// and the redacted form, each without the password. Held: nothing to
+    /// fix.
+    #[test]
+    fn a_password_inside_a_transaction_or_a_script_is_masked_in_the_slow_log() {
+        let reply = RespValue::Array(
+            [
+                &["MULTI"][..],
+                &["AUTH", "kerno", "kerno_test_in_multi"],
+                &["AUTH", "(redacted)", "(redacted)"],
+                &["EXEC"],
+                &[
+                    "EVAL",
+                    "return redis.call('AUTH', 'kerno', 'kerno_test_in_eval')",
+                    "0",
+                ],
+                &["EVAL_RO", "redis.call('auth','kerno_test_in_eval_ro')", "0"],
+                &[
+                    "SCRIPT",
+                    "LOAD",
+                    "return redis.pcall('AUTH','kerno_test_in_load')",
+                ],
+                &["FCALL", "login", "0", "AUTH", "kerno_test_in_fcall"],
+                &["EVALSHA", "0123", "0", "AUTH", "kerno_test_in_evalsha"],
+            ]
+            .iter()
+            .enumerate()
+            .map(|(at, words)| {
+                entry(vec![
+                    RespValue::Int(at as i64),
+                    RespValue::Int(1796137722),
+                    RespValue::Int(20000),
+                    logged(words),
+                    bulk("127.0.0.1:1"),
+                    bulk(""),
+                ])
+            })
+            .collect(),
+        );
+        let table = slow_log(&reply, Log::Slowlog).unwrap();
+        let shown = format!("{table:?}");
+        assert!(!shown.contains("kerno_test_in"), "{shown}");
+        assert_eq!(table.rows.len(), 9);
+    }
+
     /// `CONFIG GET *`, map or flat: sorted, every secret parameter masked
     /// (the console's list, fail closed), an empty one left empty. The real
     /// servers only set `requirepass` (the UI test); the others are here.

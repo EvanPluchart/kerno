@@ -762,8 +762,8 @@ fn exec_outcome(reply: RespValue) -> Result<Guarded> {
         RespValue::Array(replies) => match <[RespValue; 1]>::try_from(replies) {
             Ok([RespValue::Error { code, message }]) => {
                 Err(Error::Db(Box::new(kerno_core::error::DbError {
-                    message,
-                    code,
+                    message: RespValue::error_text(&message),
+                    code: code.map(|code| RespValue::error_text(&code)),
                     ..Default::default()
                 })))
             }

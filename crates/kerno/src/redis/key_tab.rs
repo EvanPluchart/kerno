@@ -910,7 +910,9 @@ async fn bridge_read(
             if kind == "none" {
                 return Ok(None);
             }
-            let kind = KeyKind::from_type(kind);
+            // The server's words, bounded: a hostile type or encoding can be
+            // megabytes (D-181).
+            let kind = KeyKind::from_type(&RespValue::error_text(kind));
             let length = match &kind {
                 KeyKind::String => Some(&b"STRLEN"[..]),
                 KeyKind::Hash => Some(&b"HLEN"[..]),
@@ -929,7 +931,10 @@ async fn bridge_read(
             Header {
                 kind,
                 ttl_ms: facts.get(1).and_then(int).filter(|ms| *ms >= 0),
-                encoding: facts.get(2).and_then(|v| v.text()).map(str::to_string),
+                encoding: facts
+                    .get(2)
+                    .and_then(|v| v.text())
+                    .map(RespValue::error_text),
                 memory: facts.get(3).and_then(int),
                 length,
                 read: Instant::now(),
@@ -1086,7 +1091,7 @@ async fn bridge_read(
                 // changed is said as any read's.
                 Some(RespValue::Error { code, message }) => {
                     return Err(Error::Db(Box::new(kerno_core::error::DbError {
-                        message: message.clone(),
+                        message: RespValue::error_text(message),
                         code: code.clone(),
                         ..Default::default()
                     })));
@@ -1141,6 +1146,21 @@ async fn other_read(
         )));
     }
     let reply = reader.run(db, command).await?;
+    // What `MEMORY USAGE` said is the server's word: the document itself is
+    // checked too (D-181), and a time series' page as any page.
+    match (word, &reply) {
+        ("ReJSON-RL", RespValue::Bulk(bytes)) if bytes.len() as i64 > DOCUMENT_LIMIT => {
+            return Ok(Err(format!(
+                "A JSON document of {}: not read whole, which this preview never does above {}.",
+                byte_size(bytes.len() as u64),
+                byte_size(DOCUMENT_LIMIT as u64)
+            )));
+        }
+        ("TSDB-TYPE", _) => {
+            page_items("TS.RANGE", &reply, PAGE as usize)?;
+        }
+        _ => {}
+    }
     Ok(Ok(match word {
         "ReJSON-RL" => {
             let text = text_of(&bulk(&reply));

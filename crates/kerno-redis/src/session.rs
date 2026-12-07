@@ -430,7 +430,8 @@ impl KeyValue for RedisSession {
                 };
                 Some(KeyInfo {
                     name: KeyName(name),
-                    kind: KeyKind::from_type(kind),
+                    // Bounded: a hostile type name can be megabytes (D-181).
+                    kind: KeyKind::from_type(&RespValue::error_text(kind)),
                     ttl_ms,
                 })
             })

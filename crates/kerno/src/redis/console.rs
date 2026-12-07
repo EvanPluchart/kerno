@@ -1754,41 +1754,53 @@ pub fn kept(value: RespValue) -> (RespValue, Option<String>) {
     (value, Some(said))
 }
 
-/// The items below `value` (each element, entry, member, at every depth)
-/// and the bytes of its strings.
+/// The items below `value` (each element, entry, member, attribute, at
+/// every depth) and the bytes of its texts (strings, statuses, errors, big
+/// numbers, a push's kind). Every kind of reply is named, none by a
+/// catch-all: a kind added later must say its size here (D-181).
 fn size(value: &RespValue) -> (usize, usize) {
     let mut total = (0, 0);
-    let add = |total: &mut (usize, usize), child: &RespValue| {
+    let add = |total: &mut (usize, usize), child: &RespValue, counted: usize| {
         let (items, bytes) = size(child);
-        total.0 += 1 + items;
+        total.0 += counted + items;
         total.1 += bytes;
     };
-    match value {
-        RespValue::Array(items) | RespValue::Set(items) | RespValue::Push { data: items, .. } => {
-            items.iter().for_each(|item| add(&mut total, item))
+    let pairs = |total: &mut (usize, usize), pairs: &[(RespValue, RespValue)]| {
+        for (key, value) in pairs {
+            add(total, key, 1);
+            add(total, value, 0);
         }
-        RespValue::Map(pairs)
-        | RespValue::Attribute {
-            attributes: pairs, ..
-        } => {
-            for (key, value) in pairs {
-                add(&mut total, value);
-                total.1 += size(key).1;
-            }
+    };
+    match value {
+        RespValue::Array(items) | RespValue::Set(items) => {
+            items.iter().for_each(|item| add(&mut total, item, 1))
+        }
+        RespValue::Push { kind, data } => {
+            total.1 += kind.len();
+            data.iter().for_each(|item| add(&mut total, item, 1))
+        }
+        RespValue::Map(entries) => pairs(&mut total, entries),
+        RespValue::Attribute { data, attributes } => {
+            pairs(&mut total, attributes);
+            add(&mut total, data, 0);
         }
         RespValue::Bulk(bytes) => total.1 = bytes.len(),
-        RespValue::Simple(text) | RespValue::Verbatim { text, .. } => total.1 = text.len(),
-        _ => {}
-    }
-    if let RespValue::Attribute { data, .. } = value {
-        let (items, bytes) = size(data);
-        total.0 += items;
-        total.1 += bytes;
+        RespValue::Simple(text) | RespValue::BigNumber(text) => total.1 = text.len(),
+        RespValue::Verbatim { format, text } => total.1 = format.len() + text.len(),
+        RespValue::Error { code, message } => {
+            total.1 = code.as_ref().map_or(0, String::len) + message.len()
+        }
+        RespValue::Nil
+        | RespValue::Int(_)
+        | RespValue::Okay
+        | RespValue::Double(_)
+        | RespValue::Boolean(_) => {}
     }
     total
 }
 
-/// `value` with what is past `left` (items, bytes) left out.
+/// `value` with what is past `left` (items, bytes) left out: every kind
+/// named, as in [`size`].
 fn cut(value: RespValue, left: &mut (usize, usize)) -> RespValue {
     let keep = |items: Vec<RespValue>, left: &mut (usize, usize)| {
         let mut kept = Vec::new();
@@ -1801,24 +1813,32 @@ fn cut(value: RespValue, left: &mut (usize, usize)) -> RespValue {
         }
         kept
     };
+    let keep_pairs = |pairs: Vec<(RespValue, RespValue)>, left: &mut (usize, usize)| {
+        let mut kept = Vec::new();
+        for (key, value) in pairs {
+            if left.0 == 0 {
+                break;
+            }
+            left.0 -= 1;
+            let key = cut(key, left);
+            kept.push((key, cut(value, left)));
+        }
+        kept
+    };
     match value {
         RespValue::Array(items) => RespValue::Array(keep(items, left)),
         RespValue::Set(items) => RespValue::Set(keep(items, left)),
         RespValue::Push { kind, data } => RespValue::Push {
-            kind,
+            kind: cut_text(kind, left),
             data: keep(data, left),
         },
-        RespValue::Map(pairs) => {
-            let mut kept = Vec::new();
-            for (key, value) in pairs {
-                if left.0 == 0 {
-                    break;
-                }
-                left.0 -= 1;
-                let key = cut(key, left);
-                kept.push((key, cut(value, left)));
+        RespValue::Map(pairs) => RespValue::Map(keep_pairs(pairs, left)),
+        RespValue::Attribute { data, attributes } => {
+            let attributes = keep_pairs(attributes, left);
+            RespValue::Attribute {
+                data: Box::new(cut(*data, left)),
+                attributes,
             }
-            RespValue::Map(kept)
         }
         RespValue::Bulk(mut bytes) => {
             bytes.truncate(left.1);
@@ -1826,11 +1846,20 @@ fn cut(value: RespValue, left: &mut (usize, usize)) -> RespValue {
             RespValue::Bulk(bytes)
         }
         RespValue::Verbatim { format, text } => RespValue::Verbatim {
-            format,
+            format: cut_text(format, left),
             text: cut_text(text, left),
         },
         RespValue::Simple(text) => RespValue::Simple(cut_text(text, left)),
-        other => other,
+        RespValue::BigNumber(digits) => RespValue::BigNumber(cut_text(digits, left)),
+        RespValue::Error { code, message } => RespValue::Error {
+            code: code.map(|code| cut_text(code, left)),
+            message: cut_text(message, left),
+        },
+        RespValue::Nil => RespValue::Nil,
+        RespValue::Int(number) => RespValue::Int(number),
+        RespValue::Okay => RespValue::Okay,
+        RespValue::Double(number) => RespValue::Double(number),
+        RespValue::Boolean(yes) => RespValue::Boolean(yes),
     }
 }
 
@@ -2562,6 +2591,34 @@ mod tests {
 
     fn bulk(text: &str) -> RespValue {
         RespValue::Bulk(text.as_bytes().to_vec())
+    }
+
+    /// D-181, the coordinator's review: an attribute nested in a map, its
+    /// reply a huge array and its own attributes huge, is cut as any other
+    /// kind; what is kept stays within both bounds. Seen failing with the
+    /// attribute passed whole (`other => other`).
+    #[test]
+    fn an_attribute_nested_in_a_map_is_cut() {
+        let many = || (0..KEPT_ITEMS).map(|_| bulk("v")).collect::<Vec<_>>();
+        let pairs = (0..KEPT_ITEMS).map(|_| (bulk("k"), bulk("v"))).collect();
+        let reply = RespValue::Map(vec![(
+            bulk("outer"),
+            RespValue::Attribute {
+                data: Box::new(RespValue::Array(many())),
+                attributes: pairs,
+            },
+        )]);
+        let (kept, said) = kept(reply);
+        assert!(said.is_some());
+        let (items, bytes) = size(&kept);
+        assert!(items <= KEPT_ITEMS, "{items} items kept");
+        assert!(bytes <= KEPT_BYTES, "{bytes} bytes kept");
+        let big = RespValue::Attribute {
+            data: Box::new(RespValue::Bulk(vec![b'x'; KEPT_BYTES * 2])),
+            attributes: Vec::new(),
+        };
+        let (kept, _) = super::kept(RespValue::Map(vec![(bulk("outer"), big)]));
+        assert!(size(&kept).1 <= KEPT_BYTES);
     }
 
     /// Every RESP3 kind has its type and count; a map's key is its prefix;

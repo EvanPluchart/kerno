@@ -144,6 +144,10 @@ pub struct ScanPage {
     pub refused: Vec<KeyName>,
 }
 
+/// The most bytes of a server's error text Kerno keeps
+/// ([`RespValue::error_text`]).
+pub const ERROR_TEXT: usize = 2048;
+
 /// A reply, every RESP3 kind kept as the server sent it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RespValue {
@@ -258,6 +262,21 @@ impl RespValue {
             Self::Attribute { .. } => "a reply with attributes".into(),
             Self::Error { .. } => "an error".into(),
         }
+    }
+
+    /// A server's error text as Kerno keeps it (D-181): whole up to
+    /// [`ERROR_TEXT`] bytes, else cut on a character's boundary with what
+    /// was left out said. A hostile server's error line can be megabytes,
+    /// and an error's text reaches the screen, the history and a log.
+    pub fn error_text(text: &str) -> String {
+        if text.len() <= ERROR_TEXT {
+            return text.to_string();
+        }
+        let mut end = ERROR_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}… ({} more bytes)", &text[..end], text.len() - end)
     }
 
     /// The value of `key` in a map (RESP3) or a flat array of pairs (RESP2).
@@ -1571,6 +1590,15 @@ mod tests {
             "an array of 1 item"
         );
         assert_eq!(RespValue::Map(Vec::new()).shape(), "a map of 0 entries");
+        // A server's error text: whole when short, cut on a character.
+        assert_eq!(RespValue::error_text("WRONGTYPE no"), "WRONGTYPE no");
+        let long = "é".repeat(ERROR_TEXT);
+        let kept = RespValue::error_text(&long);
+        assert!(kept.len() <= ERROR_TEXT + 40, "{}", kept.len());
+        assert!(
+            kept.ends_with(&format!("… ({} more bytes)", ERROR_TEXT)),
+            "{kept}"
+        );
     }
 
     /// The seed's odd key and every byte value, quoted for `redis-cli` and
