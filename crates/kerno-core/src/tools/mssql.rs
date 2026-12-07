@@ -680,8 +680,16 @@ pub struct FileMove {
 }
 
 /// The `RESTORE DATABASE` statement of `options`; `set` is the set to take
-/// when the options name none (the last one the file holds).
-pub fn server_restore_sql(options: &ServerRestoreOptions, last_set: u32) -> Result<String> {
+/// when the options name none (the last one the file holds). `exists`: the
+/// database is on the server, read just before the statement is shown and
+/// sent. `REPLACE` is written only then (D-186): on a name that does not
+/// exist it would only lift the server's check against overwriting files
+/// that are not the database's own.
+pub fn server_restore_sql(
+    options: &ServerRestoreOptions,
+    last_set: u32,
+    exists: bool,
+) -> Result<String> {
     check_server_path(&options.path)?;
     if options.database.trim().is_empty() {
         return Err(Error::Config("name the database to restore into".into()));
@@ -695,7 +703,7 @@ pub fn server_restore_sql(options: &ServerRestoreOptions, last_set: u32) -> Resu
             literal(&file.to)
         ));
     }
-    if options.replace {
+    if options.replace && exists {
         with.push("REPLACE".into());
     }
     if options.checksum {
@@ -981,18 +989,25 @@ pub async fn restore_plan(
         plan.data_folder = row.first().cloned().flatten().unwrap_or_default();
         plan.log_folder = row.get(1).cloned().flatten().unwrap_or_default();
     }
-    let exists = crate::exec::collect(
+    plan.exists = database_exists(session, database).await?;
+    Ok(plan)
+}
+
+/// Whether `database` is on the server now (`DB_ID`): read again right
+/// before a restore is shown and asked, so that its `REPLACE` follows the
+/// server, not what the file's plan read earlier (D-186).
+pub async fn database_exists(session: &Arc<dyn Session>, database: &str) -> Result<bool> {
+    let read = crate::exec::collect(
         session.clone(),
         format!("SELECT CAST(DB_ID({}) AS varchar(10))", literal(database)),
     )
     .await?;
-    plan.exists = exists
+    Ok(read
         .results
         .first()
         .and_then(|r| r.rows().into_iter().next())
         .and_then(|row| row.into_iter().next().flatten())
-        .is_some();
-    Ok(plan)
+        .is_some())
 }
 
 /// How often a running backup or restore's progress is read.
@@ -1720,10 +1735,19 @@ mod tests {
             ],
         };
         assert_eq!(
-            server_restore_sql(&restore, 3).unwrap(),
+            server_restore_sql(&restore, 3, true).unwrap(),
             "RESTORE DATABASE [shop_copy] FROM DISK = N'/b/shop.bak' WITH FILE = 3, MOVE \
              N'shop' TO N'/d/shop_copy.mdf', MOVE N'shop_log' TO N'/l/shop_copy_log.ldf', \
              REPLACE, CHECKSUM, RECOVERY, STATS = 5"
+        );
+        // D-186: "Replace" ticked on a name the server does not hold writes
+        // no REPLACE (it would only lift the check against overwriting other
+        // databases' files). Mutation: `options.replace` alone (REPLACE written).
+        assert_eq!(
+            server_restore_sql(&restore, 3, false).unwrap(),
+            "RESTORE DATABASE [shop_copy] FROM DISK = N'/b/shop.bak' WITH FILE = 3, MOVE \
+             N'shop' TO N'/d/shop_copy.mdf', MOVE N'shop_log' TO N'/l/shop_copy_log.ldf', \
+             CHECKSUM, RECOVERY, STATS = 5"
         );
         assert_eq!(
             header_sql("/b/it's.bak").unwrap(),

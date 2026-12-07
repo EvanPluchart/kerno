@@ -2461,6 +2461,56 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
                     "{name}: {refused:?}"
                 );
             }
+            // D-186: copy only and added, it runs without --write on a local
+            // connection (the server then fails to open the path: past the
+            // gate), and is a write on production: --write asked, then the
+            // environment's refusal. Mutation: `server_file_on_production`
+            // always false (production ran it without --write).
+            let mut task = backup.clone();
+            task["name"] = "Back up shop, copy only".into();
+            task["settings"]["settings"]["path"] = "/kerno_test_missing/shop.bak".into();
+            json["tasks"] = Value::Array(vec![task]);
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            let local = home.run(&["task", "run", "Back up shop, copy only"]);
+            assert!(
+                local.code != 0
+                    && !local.stderr.contains("add --write")
+                    && local.stderr.contains("backs up"),
+                "{local:?}"
+            );
+            // The same task on a production connection of its own (an
+            // import never replaces a saved connection).
+            let production = "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40099";
+            let connection = &mut json["connections"][0];
+            connection["id"] = production.into();
+            connection["name"] = "Production SQL Server".into();
+            connection["environment"] = "production".into();
+            json["tasks"][0]["connection_id"] = production.into();
+            json["tasks"][0]["name"] = "Back up shop on production".into();
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            save_secrets(
+                &FileSecretStore::new(&home.paths().data_dir),
+                production,
+                &Secrets {
+                    password: Some(Secret::new(DB_PASSWORD)),
+                    ..Secrets::default()
+                },
+            )
+            .unwrap();
+            let asked = home.run(&["task", "run", "Back up shop on production"]);
+            assert!(
+                asked.code != 0
+                    && asked.stderr.contains("add --write")
+                    && asked.stderr.contains("on a production connection"),
+                "{asked:?}"
+            );
+            let refused = home.run(&["task", "run", "Back up shop on production", "--write"]);
+            assert!(
+                refused.code != 0 && refused.stderr.contains("asks for a confirmation"),
+                "{refused:?}"
+            );
         }
     }
 }

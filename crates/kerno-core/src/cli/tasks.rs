@@ -124,7 +124,10 @@ pub fn summaries(kerno: &Kerno, tasks: &[SavedTask]) -> Vec<TaskSummary> {
                 connection_id: task.connection_id.clone(),
                 engine: saved.map(|saved| saved.config.engine),
                 database: task.settings.database().map(str::to_string),
-                writes: task.settings.writes(),
+                writes: task.settings.writes()
+                    || saved.is_some_and(|saved| {
+                        server_file_on_production(kerno, &task.settings, &saved.config.environment)
+                    }),
                 last_run_at_ms: task.last_run_at_ms,
                 last_run: task.last_run_at_ms.and_then(local_minute),
                 last_status: task.last_status.map(HistoryStatus::as_str),
@@ -343,6 +346,18 @@ fn locks(settings: &TaskSettings, family: ClientFamily) -> bool {
             && matches!(&options.engine, EngineBackup::MySql(my) if my.method == DumpMethod::LockAllTables))
 }
 
+/// Whether `settings` is a SQL Server backup on the server, run on a
+/// connection whose environment asks twice before a write (production): a
+/// file on the server's disk is a write there even copy only and added
+/// (D-186; the window asks it twice). Elsewhere such a backup runs as a
+/// backup does.
+fn server_file_on_production(kerno: &Kerno, settings: &TaskSettings, environment: &str) -> bool {
+    let environment = crate::environment::environment(&kerno.environments, environment);
+    matches!(settings, TaskSettings::ServerBackup(_))
+        && (environment.rules.confirm_writes_twice
+            || environment.id == crate::environment::PRODUCTION)
+}
+
 /// `kerno task run`.
 pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Result<(), Failure> {
     let task = find_task(&kerno.tasks()?, &args.name)?;
@@ -373,7 +388,8 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
     let family = ClientFamily::of(engine).ok_or_else(|| {
         Failure::Failed(format!("No task runs on a {} connection.", engine.label()))
     })?;
-    let writes = settings.writes() || locks(&settings, family);
+    let server_file = server_file_on_production(kerno, &settings, &saved.config.environment);
+    let writes = settings.writes() || locks(&settings, family) || server_file;
     if writes && !args.write && !args.dry_run {
         return Err(Failure::Failed(format!(
             "The task “{}” {}: add --write to run it (refused all the same on a read-only \
@@ -381,6 +397,8 @@ pub fn run(kerno: &Kerno, drivers: &[Arc<dyn Driver>], args: TaskRunArgs) -> Res
             task.name,
             if settings.writes() {
                 "writes to the database"
+            } else if server_file {
+                "writes a file on the server's disk, on a production connection"
             } else {
                 "holds the server's read lock, which blocks every write while it runs"
             }
@@ -569,7 +587,10 @@ impl Job<'_> {
                     }
                 ));
                 (
-                    tools::mssql::server_restore_sql(&options, set.position).map_err(failed)?,
+                    // `plan.exists` was read on the server just now, at
+                    // this run: REPLACE only over a database it holds.
+                    tools::mssql::server_restore_sql(&options, set.position, plan.exists)
+                        .map_err(failed)?,
                     format!("Restored {} into {}.", options.path, options.database),
                 )
             }

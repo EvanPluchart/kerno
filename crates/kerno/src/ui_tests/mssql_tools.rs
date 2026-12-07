@@ -203,6 +203,8 @@ const RESTORED_DB: &str = "kerno_test_ui_restored";
 /// The database backed up: a small one of the test's own (the fixture's is
 /// close to 1 GB).
 const SOURCE_DB: &str = "kerno_test_ui_srvsrc";
+/// Created behind an open restore dialog (D-186).
+const LATE_DB: &str = "kerno_test_f_ui_late";
 
 impl Fixture {
     fn server_dialog(
@@ -259,7 +261,11 @@ fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
     in_container(&["mkdir", "-p", SERVER_FOLDER]);
     let _scratch = Scratch::new(
         Engine::SqlServer,
-        &[&drop_database(RESTORED_DB), &drop_database(SOURCE_DB)],
+        &[
+            &drop_database(RESTORED_DB),
+            &drop_database(SOURCE_DB),
+            &drop_database(LATE_DB),
+        ],
         &[&format!("CREATE DATABASE [{SOURCE_DB}]")],
     );
     on_database(
@@ -350,5 +356,93 @@ fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
         ),
         "1"
     );
+    app.click(cx, "server-backup-close");
+
+    // D-186: whether the database exists is read again at the confirmation.
+    // "Replace" ticked over the copy, then the copy dropped behind the
+    // dialog: the statement asked and sent has no REPLACE and makes a new
+    // database. Mutation: Start asking without reading again (REPLACE shown).
+    let restore_into = |app: &Fixture, cx: &mut TestAppContext, database: &str| {
+        let dialog = app.server_dialog(cx, SOURCE_DB, ServerMode::Restore);
+        app.click(cx, "server-backup-path");
+        app.type_text(cx, &path);
+        app.click(cx, "server-restore-target");
+        app.press(cx, &["secondary-a", "backspace"]);
+        app.type_text(cx, database);
+        app.click(cx, "server-restore-read");
+        app.wait_until(cx, "the file's sets", |_, cx| {
+            cx.update(|cx| matches!(dialog.read(cx).plan(), Some(Ok(_))))
+        });
+        dialog
+    };
+    let again = restore_into(&app, cx, RESTORED_DB);
+    app.click(cx, "server-restore-replace");
+    assert!(app.server_statement(cx, &again).contains(", REPLACE,"));
+    on_server(Engine::SqlServer, &drop_database(RESTORED_DB));
+    app.click(cx, "server-backup-start");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
+    let shown: Vec<String> = app.step(cx, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .map(|text| text.text().to_string())
+            .filter(|text| text.starts_with("RESTORE DATABASE"))
+            .collect()
+    });
+    assert!(
+        !shown.is_empty() && shown.iter().all(|text| !text.contains("REPLACE")),
+        "{shown:?}"
+    );
+    assert!(paints(&app, cx, "A new database"));
+    app.click(cx, "sql-confirm");
+    app.wait_until(cx, "the server to finish", |_, cx| {
+        cx.update(|cx| again.read(cx).finished()).is_some()
+    });
+    let (success, text) = cx.update(|cx| again.read(cx).finished()).unwrap();
+    assert!(success, "{text}");
+    app.click(cx, "server-backup-close");
+
+    // The other way: read as new, created behind the dialog: Start asks
+    // nothing and says to tick "Replace". Mutation: the same.
+    let late = restore_into(&app, cx, LATE_DB);
+    assert!(!app.has(cx, "server-restore-replace"));
+    on_server(Engine::SqlServer, &format!("CREATE DATABASE [{LATE_DB}]"));
+    app.click(cx, "server-backup-start");
+    app.wait_until(cx, "the database read again", |_, cx| {
+        cx.update(|cx| matches!(late.read(cx).plan(), Some(Ok(plan)) if plan.exists))
+    });
+    assert!(!app.has(cx, "sql-preview"));
+    assert!(
+        app.server_statement(cx, &late)
+            .contains("exists: tick “Replace the existing database”")
+    );
     in_container(&["rm", "-rf", SERVER_FOLDER]);
+}
+
+/// D-186: a server backup writes a file on the server's disk, so on a
+/// production connection even a copy-only one added to its file asks
+/// twice; the dialog says the file grows with each backup added. Nothing
+/// is run (the fixture's database is large). Mutation: the backup's
+/// `writes` back to D-176's `!copy_only || replace_sets` (asked once).
+#[gpui_kit::test]
+fn a_copy_only_server_backup_asks_twice_on_production(cx: &mut TestAppContext) {
+    if !testing::available(Engine::SqlServer) {
+        return;
+    }
+    let mut config = testing::config(Engine::SqlServer);
+    config.environment = kerno_core::environment::PRODUCTION.into();
+    let app = connected_as(cx, config);
+    let backup = app.server_dialog(cx, "kerno", ServerMode::Backup);
+    assert!(paints(&app, cx, "makes it grow on the server's disk"));
+    app.click(cx, "server-backup-path");
+    app.press(cx, &["secondary-a", "backspace"]);
+    app.type_text(cx, "/kerno_test_missing/never.bak");
+    assert!(
+        app.server_statement(cx, &backup)
+            .contains("WITH COPY_ONLY, NO_COMPRESSION, CHECKSUM, NOINIT")
+    );
+    app.click(cx, "server-backup-start");
+    assert!(app.has(cx, "sql-preview") && app.has(cx, "sql-production"));
+    app.tap(cx, "sql-confirm");
+    assert!(app.has(cx, "sql-preview"), "armed only");
+    assert!(cx.update(|cx| backup.read(cx).finished()).is_none());
 }
