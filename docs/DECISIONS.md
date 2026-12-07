@@ -9163,7 +9163,8 @@ takes a Redis command); a key name of 10 MiB in the tree (held, drawn whole: rar
 - *The UI thread with 10,000 queued lines:* the console draws its newest 200 lines' blocks, the earlier ones said
   and offered; a frame went from 350 ms to 22 ms (debug). `ten_thousand_queued_lines_ask_once_and_are_sent_once`.
 - *A key name of 10 MiB:* drawn cut past 1,024 bytes, the bytes left out said, in the tree, a tab's title, the
-  dialogs and notifications; a confirmation's line past 4,096 bytes; copied and sent whole.
+  dialogs, notifications and the console's completion; a console line and a confirmation's line past 4,096 bytes;
+  copied and sent whole.
   `a_key_name_of_ten_mebibytes_is_drawn_cut`.
 - *A `BF.INFO` of a hostile size:* more than 64 fields refused in words; each field, value and time-series sample
   drawn up to 1,024 bytes. `a_module_read_of_a_hostile_size_is_refused_or_cut`.
@@ -9195,8 +9196,9 @@ line run, 10,002 here, 350 ms a frame (33 ms building the elements, the rest lay
 after the run too, for as long as the tab was shown. Decided: the console draws its newest 200 blocks
 (`BLOCKS_SHOWN`); above them a button says how many earlier lines are not drawn and shows 200 more (the pattern of a
 reply's "Show 100 more"). The blocks are kept as before. After: a frame 22 ms with the ask open, 10 to 17 ms after
-the run; queued and asked 1.4 s (the confirmation's 10,002 lines and the 10,000 history inserts, which the test's
-executor runs on its one thread; the app runs them on the background executor). The loop stays on the UI thread:
+the run; queued and asked 1.4 s, of which the loop is 117 ms (the rest, not measured part by part, holds the
+confirmation of 10,002 lines and the 10,000 history inserts, which the test's executor runs on its one thread and
+the app on the background executor). The loop stays on the UI thread:
 linear and 117 ms in debug, it is not worth a second thread. The test bounds a count, not a time (blocks painted
 at most 200 with 10,001 queued; at most 400 after one "show more"): a time bound would flake on this shared
 machine. Seen failing with every block drawn (10,000 painted).
@@ -9204,18 +9206,24 @@ machine. Seen failing with every block drawn (10,000 painted).
 **2. A key name of 10 MiB.** `redis::label` draws at most 1,024 bytes of a name (`NAME_SHOWN`), a character cut in
 two left out whole, then "… (N bytes not shown)": the tree's rows (groups and keys), a key tab's title (and so the
 tab bar and the close and quit questions that list titles), the value viewer's header, a stream group's name, every
-dialog and notification that says a name (`edit::shown`), the console's `RENAME` ask. The console's own line above
-its reply and each command of a confirmation are cut past 4,096 bytes (`LINE_SHOWN`). This narrows D-179's "what is
-run can all be read" for a line of more than 4 KiB: the check that what is shown reads back as what is sent still
-runs on the whole lines; only what is drawn is cut, and says so. What stays whole: what is sent, "Copy name", "Copy
-name for redis-cli", the filter's match (on the whole name, nothing drawn), and the name field of the rename and
-duplicate forms (an editor, where the user edits the whole name: a 10 MiB name there is the kit's editor's to hold).
-A tree row is truncated to the sidebar's width, as any long row (by reading: `.truncate()`), so the count said may
-be out of sight there (a tab's title too, in the tab bar); the dialogs and the notifications show it. Test
+dialog and notification that says a name (`edit::shown`), the console's `RENAME` ask, the key names the console's
+completion offers (it inserts them whole); the tab bar's tooltip is the title. The history list was already bounded:
+a line of it is cut at 160 characters with "…" (`library::one_line`), without the count. The console's own line
+above its reply and each command of a confirmation are cut past 4,096 bytes (`LINE_SHOWN`). This narrows D-179's
+"what is run can all be read" for a line of more than 4 KiB: the check that what is shown reads back as what is sent
+still runs on the whole lines; only what is drawn is cut, and says so. What stays whole: what is sent, "Copy name",
+"Copy name for redis-cli", the filter's match (on the whole name, nothing drawn), and the name field of the rename
+and duplicate forms (an editor, where the user edits the whole name: a 10 MiB name there is the kit's editor's to
+hold). A tree row is truncated to the sidebar's width, as any long row (by reading: `.truncate()`), so the count
+said may be out of sight there (a tab's title too, in the tab bar); the dialogs and the notifications show it. Test
 `a_key_name_of_ten_mebibytes_is_drawn_cut` (a fake whose scan gives one name of 10 MiB and 11 bytes): the tree's
-label ends with the count and is under 2 KiB, no painted text reaches 8 KiB (the tree, the key tab, the delete's
-confirmation), "Copy name" copies every byte, the declined delete sends nothing. Seen failing with `label` returning
-the whole name.
+label ends with the count, is under 2 KiB and is painted (the row records its label for the tests since this
+change); the key tab's title (as Kerno hands it to the tab bar) ends with its count; no text the window paints and
+records for the tests reaches 8 KiB, with the tree, the key tab, the delete's confirmation, then a console line
+naming the key shown; "Copy name" copies every byte; the declined delete sends nothing; the console's completion
+offers the name cut and inserts it whole; the console's `GET` sends it whole. Seen failing with `label` returning
+the whole name, with the confirmation's lines drawn whole (`LINE_SHOWN` out of `ask`), and with the console's line
+drawn whole. The completion's cut was not mutated.
 
 **3. Module reads of a hostile size.** The key tab reads `JSON.GET` (bounded since D-181), `TS.RANGE` (a page of
 1,000, bounded), `VCARD` (an integer) and `BF.INFO`. `BF.INFO` answers five fields: a reply of more than 64
@@ -9234,3 +9242,9 @@ test failed.
 
 **6. The reply read whole.** `redis` 1.8.3 (its pinned source read): no maximum reply size, no streaming read; a
 reply passes through memory once. The guide says what Kerno bounds (what it keeps and draws) and what it cannot.
+
+**Checks run** (2026-12-07 and 08): the app's Redis tests (`redis` filter: unit and `ui_tests::redis`) 93/93, no
+`SKIPPED` line; `kerno-core` unit 934/934 (2 ignored); `kerno-redis` unit 9, `redis` 17, `lying_table` 3,
+`read_sweep` 1, twice each (both servers up); `cargo fmt --check` clean; `cargo clippy --workspace --all-targets
+-D warnings` clean; `cargo deny check`: advisories, bans, licences and sources ok. The commits were split by hunk;
+each was not built alone.

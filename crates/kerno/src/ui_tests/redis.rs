@@ -5697,8 +5697,11 @@ fn longest_painted(app: &Fixture, cx: &mut TestAppContext) -> usize {
 /// cut with the bytes left out said, in the tree, the key tab's title and
 /// the delete confirmation (its explanation and its command), and no text
 /// painted is longer than a few kilobytes; "Copy name" copies it whole, and
-/// a declined delete sends nothing. Seen failing with `label` returning the
-/// whole name (the tree's label 10 MiB long).
+/// a declined delete sends nothing; the console's completion offers it cut
+/// and inserts it whole, and a console line naming it is sent whole and
+/// drawn cut. Seen failing with `label` returning the whole name (the
+/// tree's label 10 MiB long), with the confirmation's lines drawn whole, and
+/// with the console's line drawn whole.
 #[gpui_kit::test]
 fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
     const LONG: usize = 10 * 1024 * 1024;
@@ -5739,6 +5742,7 @@ fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
     // The row is drawn, by that label.
     let path = ["db0", "kerno_test:", label.as_str()];
     app.tree_row(cx, &path);
+    assert!(paints(&app, cx, &row_said));
     assert!(longest_painted(&app, cx) < 8192);
     // A key's action, as its menu entry or its key runs it.
     let on_key = |app: &Fixture, cx: &mut TestAppContext, action| {
@@ -5771,6 +5775,25 @@ fn a_key_name_of_ten_mebibytes_is_drawn_cut(cx: &mut TestAppContext) {
     assert!(longest_painted(&app, cx) < 8192);
     app.click(cx, "sql-cancel");
     assert!(fake.sent("UNLINK").is_empty() && fake.sent("DEL").is_empty());
+    // The console: its completion offers the name cut and inserts it whole;
+    // a line naming it is drawn cut above its reply.
+    let tab = open_console(&app, cx, 0);
+    let offered = cx.update(|cx| tab.read(cx).completions_for("GET kerno_test:", cx).1);
+    let (shown, _, insert) = offered.first().expect("the key offered");
+    assert!(
+        shown.len() < 2048 && shown.contains("bytes not shown"),
+        "{}",
+        shown.len()
+    );
+    assert_eq!(cli_split(&format!("GET {insert}")).unwrap()[1], name);
+    let line = format!("GET {}", String::from_utf8(name.clone()).unwrap());
+    run_lines(&app, cx, &tab, &[line.as_str()]);
+    assert_eq!(
+        fake.sent("GET").last().map(|get| get[1].len()),
+        Some(name.len())
+    );
+    assert!(paints(&app, cx, "bytes not shown"));
+    assert!(longest_painted(&app, cx) < 8192);
 }
 
 /// Redis 8.12.0's own `COMMAND` reply: a fake that classifies the module

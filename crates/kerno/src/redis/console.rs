@@ -1427,7 +1427,13 @@ impl ConsoleTab {
         names.truncate(100);
         names
             .into_iter()
-            .map(|name| (name.clone(), "key".to_string(), name))
+            .map(|name| {
+                (
+                    super::cut_text(&name, super::NAME_SHOWN),
+                    "key".to_string(),
+                    name,
+                )
+            })
             .collect()
     }
 
@@ -2218,6 +2224,8 @@ impl ConsoleTab {
     fn render_block(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = cx.theme().clone();
         let block = &self.blocks[index];
+        // A line of a hostile length is drawn cut, the rest said (D-184).
+        let line = super::cut_text(&block.line, super::LINE_SHOWN);
         let mono = theme.mono_font_family.clone();
         let facts = {
             let mut facts = Vec::new();
@@ -2305,11 +2313,8 @@ impl ConsoleTab {
                             .truncate()
                             .font_family(mono.clone())
                             .text_sm()
-                            .child(SharedString::from(format!(
-                                "> {}",
-                                super::cut_text(&block.line, super::LINE_SHOWN)
-                            )))
-                            .test_text(block.line.clone()),
+                            .child(SharedString::from(format!("> {line}")))
+                            .test_text(line),
                     )
                     .child(
                         div()
