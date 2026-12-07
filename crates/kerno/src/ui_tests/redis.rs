@@ -964,7 +964,11 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                             .zip(&line)
                             .all(|(a, w)| a.eq_ignore_ascii_case(w))
                 }
-                Sent::Admin(..) | Sent::Confirmed(..) | Sent::Written(..) | Sent::Lock(..) => false,
+                Sent::Admin(..)
+                | Sent::Confirmed(..)
+                | Sent::Written(..)
+                | Sent::Lock(..)
+                | Sent::Said(_) => false,
             });
             assert!(reached, "{name}: no {view:?} was sent");
         }
@@ -1011,10 +1015,12 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                 // A console's command sent once the user said yes (R3,
                 // D-171): only what the table makes ask on a read-only
                 // connection.
+                // Or, on a read-write one, a command that changes nothing
+                // (D-180's `CONFIG GET`, run by another test).
                 Sent::Confirmed(_, args) => {
                     let class = table.classify(&args, true);
                     assert!(
-                        matches!(class, CommandClass::Dangerous(_)),
+                        matches!(class, CommandClass::Dangerous(_)) || table.changes_nothing(&args),
                         "{name}: {} is {class:?}",
                         kerno_core::keyvalue::cli_line(&args)
                     );
@@ -1022,6 +1028,7 @@ fn the_preview_sends_nothing_but_reads(cx: &mut TestAppContext) {
                 Sent::Admin(_, read) => {
                     assert!(crate::redis::allowed_admin(&read), "{name}: {read:?}")
                 }
+                Sent::Said(_) => {}
             }
         }
     }
@@ -1502,7 +1509,7 @@ fn sent_with(server: &str, needle: &[u8]) -> bool {
                     .iter()
                     .any(|arg| arg.windows(needle.len()).any(|w| w == needle))
         }
-        Sent::Admin(..) => false,
+        Sent::Admin(..) | Sent::Said(_) => false,
     })
 }
 
@@ -4253,71 +4260,87 @@ fn a_key_copied_as_commands_comes_back_the_same(cx: &mut TestAppContext) {
     }
 }
 
-/// A slow server of the test's own (D-179, D-167's "not tried"): a RESP
-/// listener on 127.0.0.1 port 0 that answers Kerno's connect, its tree's
-/// reads and a `GET` that takes 2 s. What it received, and how many of its
-/// connections were closed.
-struct Slow {
+// A server of the test's own (D-179, D-181) ----------------------------------------------
+
+/// What a [`Fake`] answers a command it was given an answer for; `None`
+/// leaves it to the connect's answers (`+OK` for the rest).
+type Answer = dyn Fn(&[Vec<u8>]) -> Option<Vec<u8>> + Send + Sync;
+
+/// Valkey 9.2.1's own `COMMAND` reply, as the classifier's tests read it:
+/// the fake classifies every command as the real server does.
+const VALKEY_TABLE: &[u8] =
+    include_bytes!("../../../../tests/fixtures/redis/command.valkey-9.2.1.resp3");
+
+/// A server of the test's own (D-179's slow server, D-181's hostile one): a
+/// RESP listener on 127.0.0.1 port 0 that answers Kerno's connect as Valkey
+/// 9.2.1 (its saved command table), its tree's first reads (database 0 holds
+/// one key), then each command as its `answer` says. What it received, and
+/// how many of its connections were closed.
+struct Fake {
     port: u16,
     received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
     closed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl Slow {
-    fn start() -> Self {
+fn resp_bulk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", bytes.len()).into_bytes();
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn resp_array(items: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = items.into_iter().collect();
+    let mut out = format!("*{}\r\n", items.len()).into_bytes();
+    for item in items {
+        out.extend(item);
+    }
+    out
+}
+
+fn resp_int(number: i64) -> Vec<u8> {
+    format!(":{number}\r\n").into_bytes()
+}
+
+impl Fake {
+    fn start(answer: impl Fn(&[Vec<u8>]) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
         use std::io::{BufRead as _, Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>> = Arc::default();
         let closed: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-        // One entry of `COMMAND`: a read, with read-only key specs when it
-        // has a key.
-        let entry = |name: &str, keys: bool| {
-            let (specs, first) = match keys {
-                true => ("*1\r\n%1\r\n+flags\r\n*2\r\n+RO\r\n+access\r\n", 1),
-                false => ("*0\r\n", 0),
-            };
-            format!(
-                "*10\r\n${}\r\n{name}\r\n:-1\r\n*1\r\n+readonly\r\n:{first}\r\n:{first}\r\n\
-                 :{first}\r\n*1\r\n+@read\r\n*0\r\n{specs}*0\r\n",
-                name.len()
-            )
-        };
-        let table = format!(
-            "*5\r\n{}{}{}{}{}",
-            entry("get", true),
-            entry("scan", false),
-            entry("type", true),
-            entry("pttl", true),
-            entry("dbsize", false)
-        );
-        let answer = move |command: &[Vec<u8>]| -> String {
+        // The table's own count, from its header (`*274\r\n`).
+        let count: usize = std::str::from_utf8(
+            &VALKEY_TABLE[1..VALKEY_TABLE.iter().position(|b| *b == b'\r').unwrap()],
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+        let answer: Arc<Answer> = Arc::new(move |command: &[Vec<u8>]| {
+            if let Some(reply) = answer(command) {
+                return Some(reply);
+            }
             let word = |at: usize| {
                 command
                     .get(at)
                     .map(|w| String::from_utf8_lossy(w).to_ascii_uppercase())
             };
-            match (word(0).as_deref(), word(1).as_deref()) {
+            Some(match (word(0).as_deref(), word(1).as_deref()) {
                 (Some("HELLO"), _) => {
-                    "%3\r\n+server\r\n+redis\r\n+version\r\n+8.0.0\r\n+mode\r\n+standalone\r\n"
-                        .into()
+                    b"%3\r\n+server\r\n+valkey\r\n+version\r\n+9.2.1\r\n+mode\r\n+standalone\r\n"
+                        .to_vec()
                 }
-                (Some("CLIENT"), Some("ID")) => ":7\r\n".into(),
-                (Some("COMMAND"), Some("COUNT")) => ":5\r\n".into(),
-                (Some("COMMAND"), Some("DOCS")) => "%0\r\n".into(),
-                (Some("COMMAND"), None) => table.clone(),
-                (Some("INFO"), _) => "$12\r\n# Keyspace\r\n\r\n".into(),
-                (Some("CONFIG"), Some("GET")) => "%1\r\n$9\r\ndatabases\r\n$2\r\n16\r\n".into(),
-                (Some("SCAN"), _) => "*2\r\n$1\r\n0\r\n*0\r\n".into(),
-                (Some("DBSIZE"), _) => ":0\r\n".into(),
-                (Some("GET"), _) => {
-                    std::thread::sleep(Duration::from_secs(2));
-                    "$4\r\nslow\r\n".into()
-                }
-                _ => "+OK\r\n".into(),
-            }
-        };
-        let answer = Arc::new(answer);
+                (Some("CLIENT"), Some("ID")) => resp_int(7),
+                (Some("COMMAND"), Some("COUNT")) => resp_int(count as i64),
+                (Some("COMMAND"), Some("DOCS")) => b"%0\r\n".to_vec(),
+                (Some("COMMAND"), None) => VALKEY_TABLE.to_vec(),
+                (Some("INFO"), _) => resp_bulk(b"# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n"),
+                (Some("CONFIG"), Some("GET")) => b"%1\r\n$9\r\ndatabases\r\n$2\r\n16\r\n".to_vec(),
+                (Some("DBSIZE"), _) => resp_int(1),
+                (Some("SCAN"), _) => b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec(),
+                _ => b"+OK\r\n".to_vec(),
+            })
+        });
         let (kept, ended) = (received.clone(), closed.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -4347,8 +4370,8 @@ impl Slow {
                             command.push(arg);
                         }
                         kept.lock().unwrap().push(command.clone());
-                        let reply = answer(&command);
-                        if writer.write_all(reply.as_bytes()).is_err() {
+                        let reply = answer(&command).unwrap_or_default();
+                        if writer.write_all(&reply).is_err() {
                             ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             return;
                         }
@@ -4362,6 +4385,34 @@ impl Slow {
             closed,
         }
     }
+
+    /// The commands it received whose first word is `word`.
+    fn sent(&self, word: &str) -> Vec<Vec<Vec<u8>>> {
+        (self.received.lock().unwrap().iter())
+            .filter(|c| {
+                c.first()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Kerno's connection to it, as `kerno`, read-only or not.
+    fn config(&self, read_only: bool) -> ConnectionConfig {
+        ConnectionConfig {
+            name: "fake".into(),
+            read_only,
+            host: "127.0.0.1".into(),
+            port: self.port,
+            user: "kerno".into(),
+            database: Some("0".into()),
+            tls: TlsConfig {
+                mode: TlsMode::Disable,
+                ..TlsConfig::default()
+            },
+            ..ConnectionConfig::new(Engine::Redis)
+        }
+    }
 }
 
 /// The K90 review (D-179, D-167's "not tried"): against a server that takes
@@ -4371,20 +4422,13 @@ impl Slow {
 /// the console's connection. Held.
 #[gpui_kit::test]
 fn a_slow_server_never_holds_the_window(cx: &mut TestAppContext) {
-    let slow = Slow::start();
-    let config = ConnectionConfig {
-        name: "slow".into(),
-        read_only: true,
-        host: "127.0.0.1".into(),
-        port: slow.port,
-        user: "kerno".into(),
-        database: Some("0".into()),
-        tls: TlsConfig {
-            mode: TlsMode::Disable,
-            ..TlsConfig::default()
-        },
-        ..ConnectionConfig::new(Engine::Redis)
-    };
+    let slow = Fake::start(|command| {
+        command[0].eq_ignore_ascii_case(b"GET").then(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            resp_bulk(b"slow")
+        })
+    });
+    let config = slow.config(true);
     let app = connected_redis(cx, config, "any");
     let tab = open_console(&app, cx, 0);
     let gets = || {
@@ -4866,5 +4910,505 @@ fn reads_scripts_and_server_side_effects_ask_as_what_they_are(cx: &mut TestAppCo
             }
             assert!(!sent_with(server, b"kerno_test_nowhere"), "{name}");
         }
+    }
+}
+
+/// The scan of database 0 once it stopped: its error, its pages, its keys.
+fn scan_end(app: &Fixture, cx: &mut TestAppContext, what: &str) -> (Option<String>, u64, usize) {
+    app.wait_until(cx, what, |app, cx| {
+        with_tree(app, cx, |tree| {
+            let scan = &tree.database(0).expect("database 0").scan;
+            scan.pages > 0 && scan.running.is_none() || scan.error.is_some()
+        })
+    });
+    with_tree(app, cx, |tree| {
+        let db = tree.database(0).expect("database 0");
+        (db.scan.error.clone(), db.scan.pages, db.seen())
+    })
+}
+
+/// A fake whose `SCAN` answers `reply`, the rest as a quiet server.
+fn scanning(reply: impl Fn(&[Vec<u8>]) -> Vec<u8> + Send + Sync + 'static) -> Fake {
+    Fake::start(move |command| {
+        command[0]
+            .eq_ignore_ascii_case(b"SCAN")
+            .then(|| reply(command))
+    })
+}
+
+/// A `SCAN` reply: its cursor and its names.
+fn scan_reply(cursor: &[u8], names: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    [
+        b"*2\r\n".to_vec(),
+        resp_bulk(cursor),
+        resp_array(names.into_iter().map(|n| resp_bulk(&n))),
+    ]
+    .concat()
+}
+
+/// D-181, the hostile server's scans, through the app's tree: pages that
+/// stay empty while the cursor moves on for ever stop after
+/// [`crate::redis::tree::PAGES_PER_LOAD`] pages, said, "Load more" offered;
+/// Stop ends them sooner; a page of 200,000 names (about 10 MiB) is refused
+/// before any key's type is asked; a cursor that is not a number and a reply
+/// of the wrong shape stop the scan in words, never with the reply's bytes.
+#[gpui_kit::test]
+fn a_hostile_scan_stops_in_words(cx: &mut TestAppContext) {
+    use crate::redis::tree::PAGES_PER_LOAD;
+    // Empty pages, the cursor always moving on.
+    let empty = |pause: u64| {
+        scanning(move |command| {
+            std::thread::sleep(Duration::from_millis(pause));
+            let cursor: u64 = String::from_utf8_lossy(&command[1]).parse().unwrap_or(0);
+            scan_reply((cursor + 1).to_string().as_bytes(), [])
+        })
+    };
+    let fake = empty(0);
+    let app = connected_redis(cx, fake.config(true), "any");
+    let (error, pages, _) = scan_end(&app, cx, "the bounded load");
+    assert_eq!(error, None);
+    assert_eq!(pages, PAGES_PER_LOAD);
+    assert_eq!(fake.sent("SCAN").len() as u64, PAGES_PER_LOAD);
+    let rows = labels(&app, cx);
+    assert!(rows.iter().any(|row| row == "Load more"), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("pages without finding")),
+        "{rows:?}"
+    );
+    // Load more reads on, as far again.
+    let id = id_of(&app, cx);
+    let navigator = navigator_of(&app, cx);
+    app.step(cx, |_, cx| {
+        navigator.update(cx, |navigator, cx| navigator.redis_load_more(&id, 0, cx))
+    });
+    scan_end(&app, cx, "the second load");
+    assert_eq!(fake.sent("SCAN").len() as u64, 2 * PAGES_PER_LOAD);
+
+    // Stop, while slow empty pages come: the load ends at the page in
+    // flight.
+    let fake = empty(20);
+    let app = connected_redis(cx, fake.config(true), "any");
+    let id = id_of(&app, cx);
+    let navigator = navigator_of(&app, cx);
+    app.step(cx, |_, cx| {
+        navigator.update(cx, |navigator, _| {
+            navigator
+                .redis_tree_mut(&id)
+                .expect("a key browser")
+                .stop(0)
+        })
+    });
+    let (_, pages, _) = scan_end(&app, cx, "the stop");
+    assert!(pages < 10, "{pages}");
+
+    // One page of 200,000 names of 50 bytes: refused, no TYPE asked.
+    let fake = scanning(|_| {
+        scan_reply(
+            b"7",
+            (0..200_000).map(|at| format!("kerno_test:{at:039}").into_bytes()),
+        )
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let (error, _, seen) = scan_end(&app, cx, "the large page");
+    let error = error.expect("refused");
+    assert!(error.contains("200,000"), "{error}");
+    assert!(error.len() < 600, "{error}");
+    assert_eq!(seen, 0);
+    assert!(fake.sent("TYPE").is_empty());
+
+    // A cursor that is not a number; replies of the wrong shape.
+    for (reply, said) in [
+        (scan_reply(b"next", []), "not a number"),
+        (resp_int(5), "the integer 5"),
+        (
+            resp_bulk(&vec![b'x'; 10 << 20]),
+            "a string of 10,485,760 bytes",
+        ),
+    ] {
+        let fake = scanning(move |_| reply.clone());
+        let app = connected_redis(cx, fake.config(true), "any");
+        let (error, _, _) = scan_end(&app, cx, said);
+        let error = error.expect("stopped");
+        assert!(error.contains(said), "{error}");
+        assert!(error.len() < 600, "{said}: {} bytes", error.len());
+    }
+}
+
+/// The key tab of `name` in database 0, opened as the tree opens it, once
+/// its read ended (failed or not).
+fn open_key_as_is(app: &Fixture, cx: &mut TestAppContext, name: &[u8]) -> (Entity<KeyTab>, State) {
+    let target = Target {
+        connection: id_of(app, cx),
+        database: Some("0".into()),
+        schema: None,
+    };
+    let name = name.to_vec();
+    let tab = app.step(cx, |window, cx| {
+        app.workspace.update(cx, |workspace, cx| {
+            workspace.open_redis_key(target, name, window, cx)
+        })
+    });
+    let state = read_end(app, cx, &tab);
+    (tab, state)
+}
+
+fn read_end(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>) -> State {
+    app.wait_until(cx, "the read", |_, cx| {
+        let state = cx.update(|cx| tab.read(cx).state.clone());
+        matches!(state, State::Ready | State::Gone | State::Failed(_))
+    });
+    cx.update(|cx| tab.read(cx).state.clone())
+}
+
+/// The number `command`'s argument `at` says.
+fn arg_number(command: &[Vec<u8>], at: usize) -> i64 {
+    String::from_utf8_lossy(&command[at]).parse().unwrap()
+}
+
+/// D-181's memory proofs and hostile replies, through the key tab, on a
+/// fake server that says how large its keys are and serves what is asked:
+/// a 512 MB string is read 64 KiB at a time (never `GET`, never a larger
+/// range, its whole-value edit not offered); a 1,000,000-field hash and a
+/// 10,000,000-item list hold one page of 1,000 in the tab, the last page
+/// of the list read by its index. A page larger than asked, a cursor that
+/// is not a number, a reply of the wrong shape, and a key whose type changes
+/// after `TYPE` or between two pages fail in words. Seen failing: with the
+/// page checks taken out (5,000 items held, a cursor read as 0 ending the
+/// paging silently) and with `WRONGTYPE` said raw.
+#[gpui_kit::test]
+fn the_key_tab_holds_a_page_whatever_the_server_says(cx: &mut TestAppContext) {
+    use crate::redis::key_tab::STRING_PAGE;
+    // The hash between two pages becomes a string: its second HSCAN fails.
+    let fake = Fake::start(|command| {
+        let word = |at: usize| {
+            (command.get(at))
+                .map(|word| String::from_utf8_lossy(word).into_owned())
+                .unwrap_or_default()
+        };
+        let (verb, key) = (word(0).to_ascii_uppercase(), word(1));
+        let wrongtype =
+            b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_vec();
+        let kind = |key: &str| match key {
+            "kerno_test:string" => "string",
+            "kerno_test:hash" | "kerno_test:hash:changes" | "kerno_test:hash:cursor" => "hash",
+            "kerno_test:list" | "kerno_test:list:large-page" | "kerno_test:list:shape" => "list",
+            "kerno_test:was-hash" => "hash",
+            _ => "none",
+        };
+        Some(match (verb.as_str(), key.as_str()) {
+            ("TYPE", key) => format!("+{}\r\n", kind(key)).into_bytes(),
+            ("PTTL", _) => resp_int(-1),
+            ("OBJECT", _) | ("MEMORY", _) => b"_\r\n".to_vec(),
+            ("STRLEN", _) => resp_int(512 << 20),
+            ("GETRANGE", _) => {
+                let (from, to) = (arg_number(command, 2), arg_number(command, 3));
+                assert!(
+                    to - from < STRING_PAGE as i64,
+                    "a range of {}",
+                    to - from + 1
+                );
+                resp_bulk(&vec![b'x'; (to - from + 1) as usize])
+            }
+            ("HLEN", "kerno_test:was-hash") => wrongtype,
+            ("HLEN", _) => resp_int(1_000_000),
+            ("HSCAN", "kerno_test:hash:cursor") => {
+                [b"*2\r\n".to_vec(), resp_bulk(b"next"), resp_array([])].concat()
+            }
+            ("HSCAN", "kerno_test:hash:changes") if arg_number(command, 2) > 0 => wrongtype,
+            ("HSCAN", _) => {
+                let cursor = arg_number(command, 2);
+                let fields = (cursor..cursor + 1000)
+                    .flat_map(|at| [resp_bulk(format!("field:{at}").as_bytes()), resp_bulk(b"v")]);
+                let next = (cursor + 1000).to_string();
+                [
+                    b"*2\r\n".to_vec(),
+                    resp_bulk(next.as_bytes()),
+                    resp_array(fields),
+                ]
+                .concat()
+            }
+            ("LLEN", _) => resp_int(10_000_000),
+            ("LRANGE", "kerno_test:list:large-page") => {
+                resp_array((0..5000).map(|_| resp_bulk(b"v")))
+            }
+            ("LRANGE", "kerno_test:list:shape") => resp_int(3),
+            ("LRANGE", _) => {
+                let (from, to) = (arg_number(command, 2), arg_number(command, 3));
+                assert!(to - from < 1000, "a range of {}", to - from + 1);
+                resp_array((from..=to).map(|at| resp_bulk(at.to_string().as_bytes())))
+            }
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, fake.config(false), "any");
+
+    // 512 MB: one page of 64 KiB, no GET, no edit of the whole value.
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:string");
+    assert_eq!(state, State::Ready);
+    match body(cx, &tab) {
+        Body::String { bytes, offset } => {
+            assert_eq!((bytes.len() as u64, offset), (STRING_PAGE, 0))
+        }
+        other => panic!("{other:?}"),
+    }
+    go(&app, cx, &tab, Move::Last);
+    match body(cx, &tab) {
+        Body::String { bytes, offset } => {
+            assert_eq!(offset, (512 << 20) - STRING_PAGE);
+            assert_eq!(bytes.len() as u64, STRING_PAGE);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(fake.sent("GET").is_empty());
+    assert!(
+        cx.update(|cx| tab.read(cx).why_not(Edit::Value, cx))
+            .is_some()
+    );
+
+    // A million fields: a page of 1,000 at a time.
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:hash");
+    assert_eq!(state, State::Ready);
+    assert_eq!(pairs(&body(cx, &tab)).len(), 1000);
+    go(&app, cx, &tab, Move::Next);
+    go(&app, cx, &tab, Move::Next);
+    assert_eq!(pairs(&body(cx, &tab)).len(), 1000);
+    assert_eq!(pairs(&body(cx, &tab))[0].0, b"field:2000");
+
+    // Ten million items: the last page by its index.
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:list");
+    assert_eq!(state, State::Ready);
+    go(&app, cx, &tab, Move::Last);
+    let shown = items(&body(cx, &tab));
+    assert_eq!(shown.len(), 1000);
+    assert_eq!(shown[0], b"9999000");
+    let ranges = fake.sent("LRANGE");
+    assert!(
+        ranges
+            .iter()
+            .all(|range| arg_number(range, 3) - arg_number(range, 2) < 1000)
+    );
+
+    // What fails, and in which words.
+    for (key, said) in [
+        (&b"kerno_test:list:large-page"[..], "5,000 items"),
+        (b"kerno_test:list:shape", "the integer 3"),
+        (b"kerno_test:hash:cursor", "not a number"),
+        (b"kerno_test:was-hash", "changed type"),
+    ] {
+        let (_, state) = open_key_as_is(&app, cx, key);
+        match state {
+            State::Failed(why) => assert!(why.contains(said), "{why}"),
+            other => panic!("{key:?}: {other:?}"),
+        }
+    }
+    let (tab, state) = open_key_as_is(&app, cx, b"kerno_test:hash:changes");
+    assert_eq!(state, State::Ready);
+    app.step(cx, |window, cx| {
+        tab.update(cx, |tab, cx| tab.go(Move::Next, window, cx))
+    });
+    match read_end(&app, cx, &tab) {
+        State::Failed(why) => assert!(why.contains("changed type"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// D-181: an edit refused by a server in another role or state, through
+/// the key tab's edit path (`WATCH`, the guard's reads, `MULTI`, the
+/// command, `EXEC`) on a fake server that answers as Redis does: a cluster's
+/// `MOVED` and `ASK` at `WATCH`, a loading or busy server's `LOADING` and
+/// `BUSY` at the guard's first read (`WATCH` passes both); a replica's `READONLY` when the write is
+/// queued, `EXEC` then answering `EXECABORT`. Each is said in the plain words
+/// of D-179 (the queued command's own error, not `EXECABORT`'s), nothing is
+/// run (no `EXEC` after a refused `WATCH`), and each key was asked once.
+/// Seen failing before the fix: the replica's refusal said as "EXECABORT
+/// Transaction discarded because of previous errors".
+#[gpui_kit::test]
+fn an_edit_refused_by_the_server_s_role_is_said_in_words(cx: &mut TestAppContext) {
+    // The keys WATCH reached: a loading or busy server lets WATCH through
+    // (its `loading` and `allow_busy` flags) and refuses the guard's TYPE.
+    let watched: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let fake = Fake::start(move |command| {
+        let verb = String::from_utf8_lossy(&command[0]).to_ascii_uppercase();
+        let key = command
+            .get(1)
+            .map(|k| String::from_utf8_lossy(k).into_owned());
+        let at_watch = |key: &str| -> Option<&'static str> {
+            Some(match key {
+                "kerno_test:moved" => "-MOVED 3999 127.0.0.1:7001\r\n",
+                "kerno_test:ask" => "-ASK 3999 127.0.0.1:7002\r\n",
+                _ => return None,
+            })
+        };
+        Some(match (verb.as_str(), key.as_deref()) {
+            ("WATCH", Some(key)) => match at_watch(key) {
+                Some(error) => error.as_bytes().to_vec(),
+                None => {
+                    watched.lock().unwrap().push(key.to_string());
+                    b"+OK\r\n".to_vec()
+                }
+            },
+            ("TYPE", Some(key)) if watched.lock().unwrap().iter().any(|k| k == key) => match key {
+                "kerno_test:loading" => {
+                    b"-LOADING Redis is loading the dataset in memory\r\n".to_vec()
+                }
+                "kerno_test:busy" => b"-BUSY Redis is busy running a script.\r\n".to_vec(),
+                _ => b"+string\r\n".to_vec(),
+            },
+            ("TYPE", _) => b"+string\r\n".to_vec(),
+            ("PTTL", _) => resp_int(-1),
+            ("OBJECT", _) | ("MEMORY", _) => b"_\r\n".to_vec(),
+            ("STRLEN", _) => resp_int(4),
+            ("GETRANGE", _) | ("GET", _) => resp_bulk(b"read"),
+            ("SET", _) => b"-READONLY You can't write against a read only replica.\r\n".to_vec(),
+            ("EXEC", _) => {
+                b"-EXECABORT Transaction discarded because of previous errors.\r\n".to_vec()
+            }
+            _ => return None,
+        })
+    });
+    let app = connected_redis(cx, fake.config(false), "any");
+    for (key, said) in [
+        ("kerno_test:moved", "another node (127.0.0.1:7001)"),
+        ("kerno_test:ask", "another node (127.0.0.1:7002)"),
+        ("kerno_test:loading", "still loading its data"),
+        ("kerno_test:busy", "busy running a script"),
+        ("kerno_test:readonly", "read-only replica"),
+    ] {
+        let tab = open_key(&app, cx, 0, key.as_bytes());
+        let form = start_edit(&app, cx, &tab, Edit::Value).expect("a form");
+        review(
+            &app,
+            cx,
+            form,
+            &[(0, "mine")],
+            &format!("SET {key} mine KEEPTTL"),
+        );
+        let before = notification_count(&app, cx);
+        app.click(cx, "sql-confirm");
+        app.wait_until(cx, said, |app, cx| notification_count(app, cx) > before);
+        // The notification's words, as the edit said them (other tests'
+        // edits beside these say theirs).
+        let words: Vec<String> = (crate::redis::record::all().into_iter())
+            .filter_map(|sent| match sent {
+                crate::redis::record::Sent::Said(words) => Some(words),
+                _ => None,
+            })
+            .collect();
+        assert!(words.iter().any(|w| w.contains(said)), "{key}: {words:?}");
+        assert!(
+            !words.iter().any(|w| w.contains("EXECABORT")),
+            "{key}: {words:?}"
+        );
+        let sets = fake.sent("SET").len();
+        let watched = (fake.sent("WATCH").iter())
+            .filter(|watch| watch[1] == key.as_bytes())
+            .count();
+        assert_eq!(watched, 1, "{key}");
+        let expected = usize::from(key == "kerno_test:readonly");
+        assert_eq!(
+            sets, expected,
+            "{key}: queued once, and only on the replica"
+        );
+    }
+    assert_eq!(
+        fake.sent("EXEC").len(),
+        1,
+        "only the replica's transaction reached EXEC"
+    );
+}
+
+/// D-181: the console keeps at most [`crate::redis::console::KEPT_ITEMS`]
+/// items and [`crate::redis::console::KEPT_BYTES`] bytes of a reply, says
+/// when it cut one and what to do, and copies what it kept; a reply under
+/// the bound is kept whole. On a fake server: a list of 1,000,000 items and a
+/// string of 24 MiB. Seen failing with the bound taken out (the million
+/// items kept and copied).
+#[gpui_kit::test]
+fn the_console_keeps_a_bounded_reply(cx: &mut TestAppContext) {
+    use crate::redis::console::{KEPT_BYTES, KEPT_ITEMS};
+    let fake = Fake::start(|command| {
+        let key = command.get(1).map(Vec::as_slice);
+        match (command[0].to_ascii_uppercase().as_slice(), key) {
+            (b"LRANGE", Some(b"kerno_test:million")) => {
+                Some(resp_array((0..1_000_000).map(|_| resp_bulk(b"v"))))
+            }
+            (b"LRANGE", _) => Some(resp_array((0..1000).map(|_| resp_bulk(b"v")))),
+            (b"GET", _) => Some(resp_bulk(&vec![b'x'; 24 << 20])),
+            _ => None,
+        }
+    });
+    let app = connected_redis(cx, fake.config(true), "any");
+    let tab = open_console(&app, cx, 0);
+    run_lines(
+        &app,
+        cx,
+        &tab,
+        &[
+            "LRANGE kerno_test:million 0 -1",
+            "GET kerno_test:large",
+            "LRANGE kerno_test:small 0 -1",
+        ],
+    );
+    let done = outcomes(cx, &tab);
+    match &done[0].1 {
+        Outcome::Reply(RespValue::Array(items)) => assert_eq!(items.len(), KEPT_ITEMS),
+        other => panic!("{other:?}"),
+    }
+    match &done[1].1 {
+        Outcome::Reply(RespValue::Bulk(bytes)) => assert_eq!(bytes.len(), KEPT_BYTES),
+        other => panic!("{other:?}"),
+    }
+    match &done[2].1 {
+        Outcome::Reply(RespValue::Array(items)) => assert_eq!(items.len(), 1000),
+        other => panic!("{other:?}"),
+    }
+    let cut =
+        |at: usize, cx: &mut TestAppContext| cx.update(|cx| tab.read(cx).blocks[at].cut.clone());
+    let said = cut(0, cx).expect("the list said cut");
+    assert!(said.contains("1,000,000 items"), "{said}");
+    assert!(said.contains("narrow the command"), "{said}");
+    assert!(paints(&app, cx, &said));
+    assert!(cut(1, cx).expect("the string said cut").contains("24 MB"));
+    assert_eq!(cut(2, cx), None);
+    let copied = cx.update(|cx| tab.read(cx).copy_text(0, &[], CopyAs::Text).unwrap());
+    // Its summary line, then each item kept.
+    assert_eq!(copied.lines().count(), 1 + KEPT_ITEMS);
+}
+
+/// D-181: 10,000 lines queued in a console's `MULTI` are kept in the
+/// console, not sent; `EXEC` asks once with all of them (the confirmation
+/// says how many lines lie below), and the yes sends them in one
+/// transaction, each once. On a fake server, read-write; the time each step
+/// takes is printed. Held: nothing to fix.
+#[gpui_kit::test]
+fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext) {
+    let fake = Fake::start(|command| {
+        command[0]
+            .eq_ignore_ascii_case(b"EXEC")
+            .then(|| resp_array((0..10_000).map(|_| b"+OK\r\n".to_vec())))
+    });
+    let app = connected_redis(cx, fake.config(false), "any");
+    let tab = open_console(&app, cx, 0);
+    let lines: Vec<String> = std::iter::once("MULTI".to_string())
+        .chain((0..10_000).map(|at| format!("SET kerno_test:queued:{at} v")))
+        .chain(std::iter::once("EXEC".to_string()))
+        .collect();
+    let started = std::time::Instant::now();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    start_lines(&app, cx, &tab, &refs);
+    app.wait_until(cx, "the ask", |app, cx| app.has(cx, "sql-confirm"));
+    println!("queued and asked in {:?}", started.elapsed());
+    assert!(fake.sent("SET").is_empty(), "nothing sent before the yes");
+    assert!(paints(&app, cx, "more lines below"));
+    let started = std::time::Instant::now();
+    app.click(cx, "sql-confirm");
+    wait_run(&app, cx, &tab, "the transaction");
+    println!("sent and answered in {:?}", started.elapsed());
+    assert_eq!(fake.sent("SET").len(), 10_000);
+    assert_eq!(fake.sent("MULTI").len(), 1);
+    assert_eq!(fake.sent("EXEC").len(), 1);
+    match &outcomes(cx, &tab).last().unwrap().1 {
+        Outcome::Reply(RespValue::Array(replies)) => assert_eq!(replies.len(), 10_000),
+        other => panic!("{other:?}"),
     }
 }

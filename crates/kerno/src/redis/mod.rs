@@ -921,6 +921,8 @@ pub mod record {
         /// The server's lock around a guarded edit (D-180): `WATCH`,
         /// `UNWATCH`, `MULTI`, `EXEC`.
         Lock(String, Vec<Vec<u8>>),
+        /// What a failed edit said, its notification's words (D-181).
+        Said(String),
     }
 
     #[cfg(test)]
@@ -960,6 +962,15 @@ pub mod record {
             .push(Sent::Lock(server.to_string(), args.to_vec()));
         #[cfg(not(test))]
         let _ = (server, args);
+    }
+
+    pub(super) fn said(text: &str) {
+        #[cfg(test)]
+        SENT.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Sent::Said(text.to_string()));
+        #[cfg(not(test))]
+        let _ = text;
     }
 
     pub(super) fn admin(server: &str, read: &AdminRead) {

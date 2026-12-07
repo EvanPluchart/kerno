@@ -102,7 +102,9 @@ fn number(reply: Option<&RespValue>) -> Option<i64> {
 }
 
 fn unexpected(what: &str, reply: &RespValue) -> Error {
-    Error::Protocol(format!("{what} answered {reply:?}"))
+    // Its shape, never its bytes: a hostile server's reply may be megabytes
+    // (D-181).
+    Error::Protocol(format!("{what} answered {}", reply.shape()))
 }
 
 /// Reads the list of `pane` (one of the Redis panes), on the database the

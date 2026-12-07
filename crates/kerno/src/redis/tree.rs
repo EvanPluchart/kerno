@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use kerno_core::keyvalue::{KeyInfo, KeyKind, KeyName, RespValue};
 
+use super::PAGE;
 use crate::navigator::model::Item;
 
 /// Separates the segments of a row's local id (as the SQL tree's).
@@ -22,6 +23,12 @@ const SEP: char = '\u{1f}';
 /// The number of databases listed when the server does not say (`CONFIG
 /// GET databases` needs `@admin`): the servers' default.
 pub const DEFAULT_DATABASES: u32 = 16;
+
+/// The pages one "Load more" reads at most (D-181): a filter that matches
+/// few keys of a large database reads many empty pages, legitimately, and a
+/// broken or hostile server can answer empty pages for ever; past these, it
+/// pauses and says so, and Load more reads on.
+pub const PAGES_PER_LOAD: u64 = 256;
 
 /// What the user asked the keys of a database to match.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,6 +100,9 @@ pub struct Scan {
     pub running: Option<Running>,
     /// Why the last page failed.
     pub error: Option<String>,
+    /// The last "Load more" read [`PAGES_PER_LOAD`] pages without finding
+    /// what it looked for, and paused.
+    pub paused: bool,
     /// Pages read.
     pub pages: u64,
     /// Given when the scan starts: a late page of an older scan is dropped.
@@ -303,6 +313,7 @@ impl RedisTree {
             return None;
         }
         scan.error = None;
+        scan.paused = false;
         scan.running = Some(Running {
             found: 0,
             pages: 0,
@@ -376,8 +387,10 @@ impl RedisTree {
         };
         running.found += found;
         running.pages += 1;
-        let more = !scan.done && !running.stop && running.found < wanted;
+        let looking = !scan.done && !running.stop && running.found < wanted;
+        let more = looking && running.pages < PAGES_PER_LOAD;
         if !more {
+            scan.paused = looking;
             scan.running = None;
         }
         more
@@ -493,6 +506,14 @@ impl RedisTree {
                 "{said}; {} more that this user may not read (NOPERM), not listed",
                 thousands(refused as u64)
             ),
+        };
+        let said = match scan.paused {
+            true => format!(
+                "{said}. Kerno paused after {PAGES_PER_LOAD} pages without finding {} new keys: \
+                 Load more reads on",
+                thousands(u64::from(PAGE))
+            ),
+            false => said,
         };
         rows.push(line(&id, "seen", &said));
         if let Some(error) = &scan.error {
@@ -903,6 +924,31 @@ mod tests {
         assert_eq!(tree.database(2).unwrap().seen(), 0);
         tree.failed(2, newer, "the server closed the connection".into());
         assert!(tree.database(2).unwrap().scan.error.is_some());
+    }
+
+    /// D-181 (a hostile server): empty pages whose cursor always moves on
+    /// end a "Load more" after [`PAGES_PER_LOAD`] pages, said, with Load more
+    /// offered; the next one reads as far again. Seen failing with the bound
+    /// taken out (page 256 asked for page 257).
+    #[test]
+    fn a_load_more_pauses_after_its_pages() {
+        let mut tree = tree();
+        let generation = tree.restart(2);
+        tree.begin(2);
+        for page in 1..PAGES_PER_LOAD {
+            assert!(tree.page(2, generation, page, vec![], 1000), "{page}");
+        }
+        assert!(!tree.page(2, generation, PAGES_PER_LOAD, vec![], 1000));
+        tree.set_open("rdb:2", true);
+        let rows = outline(&tree.items());
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("paused after 256 pages")),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"  Load more".to_string()), "{rows:?}");
+        assert!(tree.begin(2).is_some());
+        assert!(!tree.database(2).unwrap().scan.paused);
     }
 
     /// D-180 (a hostile server): a scan answered with the very cursor Kerno
