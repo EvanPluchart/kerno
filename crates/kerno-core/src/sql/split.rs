@@ -562,6 +562,39 @@ fn go_line(source: &str, token: &Token) -> Option<(usize, usize)> {
     (rest.is_empty() || rest.starts_with("--")).then_some((line_start, line_end))
 }
 
+/// Whether `definition`, one object's text as its server keeps it, holds a
+/// batch line inside its code (D-182): a T-SQL `GO` line with code after it
+/// (a module is one batch, so `GO` there is a name: `SELECT 1\nGO\n…`), or
+/// an Oracle `/` line followed by anything but the next statement `GET_DDL`
+/// writes (`CREATE`, `ALTER`, `GRANT`, reserved words, never an operand): `/`
+/// there is a division. Split as written, what follows the line would run as
+/// statements of their own.
+pub fn breaks_inside(definition: &str, rules: LexRules) -> bool {
+    let tokens = lex(definition, rules);
+    let code_after = |line_end: usize| {
+        tokens
+            .iter()
+            .find(|token| token.range.start >= line_end && !token.kind.is_trivia())
+    };
+    tokens.iter().enumerate().any(|(index, token)| {
+        if rules.go_batches
+            && let Some((_, line_end)) = go_line(definition, token)
+        {
+            return code_after(line_end).is_some();
+        }
+        if rules.plsql_blocks
+            && let Some((_, line_end)) = slash_line(definition, &tokens, index)
+        {
+            return code_after(line_end).is_some_and(|next| {
+                !["CREATE", "ALTER", "GRANT"]
+                    .iter()
+                    .any(|word| is_word(definition, next, word))
+            });
+        }
+        false
+    })
+}
+
 fn is_word(source: &str, token: &Token, word: &str) -> bool {
     token.kind == TokenKind::Word && source[token.range.clone()].eq_ignore_ascii_case(word)
 }
@@ -697,6 +730,38 @@ mod tests {
         );
         // Elsewhere GO is a word.
         assert_eq!(pg("select 1\nGO\nselect 2"), vec!["select 1\nGO\nselect 2"]);
+    }
+
+    /// D-182: a batch line inside a definition's code is found; one in a
+    /// string or a comment, at the end, or before the next statement of
+    /// `GET_DDL` (a type's body after its spec, as 23ai writes it) is not.
+    #[test]
+    fn a_batch_line_inside_a_definition_is_found() {
+        let ms = |text: &str| breaks_inside(text, LexRules::MSSQL);
+        assert!(ms("CREATE PROCEDURE p AS SELECT 1\nGO\nDROP TABLE victim"));
+        assert!(ms(
+            "CREATE PROCEDURE p AS SELECT 1\n  go 2 -- n\nDELETE FROM victim"
+        ));
+        assert!(!ms("CREATE PROCEDURE p AS SELECT 'a\nGO\nb' /*\nGO\n*/ x"));
+        assert!(!ms("CREATE PROCEDURE p AS SELECT 1\nGO\n-- the end\n"));
+        let ora = |text: &str| breaks_inside(text, LexRules::ORACLE);
+        assert!(ora(
+            "CREATE PROCEDURE p AS x NUMBER; BEGIN x := 10\n/\n2; DELETE FROM victim; END;\n/"
+        ));
+        assert!(ora("CREATE VIEW v AS SELECT 10\n/\n2 x FROM dual;"));
+        assert!(!ora("CREATE PROCEDURE p AS BEGIN NULL; END;\n/\n"));
+        assert!(!ora(
+            "CREATE PROCEDURE p AS s VARCHAR2(9) := q'[a\n/\nb]'; BEGIN NULL; END;\n/"
+        ));
+        assert!(!ora(
+            "CREATE OR REPLACE TYPE t AS OBJECT (a NUMBER)\n/\nCREATE OR REPLACE TYPE BODY t \
+             AS END;\n/"
+        ));
+        assert!(!ora(
+            "CREATE TRIGGER t BEFORE INSERT ON x BEGIN NULL; END;\n/\nALTER TRIGGER t ENABLE;"
+        ));
+        // Each rule only for its own engine.
+        assert!(!breaks_inside("SELECT 10\n/\n2\nGO\nx", LexRules::POSTGRES));
     }
 
     #[test]
