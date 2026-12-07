@@ -4275,11 +4275,14 @@ const VALKEY_TABLE: &[u8] =
 /// RESP listener on 127.0.0.1 port 0 that answers Kerno's connect as Valkey
 /// 9.2.1 (its saved command table), its tree's first reads (database 0 holds
 /// one key), then each command as its `answer` says. What it received, and
-/// how many of its connections were closed.
+/// how many of its connections were closed. It holds the servers' shared
+/// lock while it lives: what it is sent goes in the process's recorder,
+/// labelled Valkey, which a test run alone reads.
 struct Fake {
     port: u16,
     received: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
     closed: Arc<std::sync::atomic::AtomicUsize>,
+    _servers: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 fn resp_bulk(bytes: &[u8]) -> Vec<u8> {
@@ -4383,6 +4386,7 @@ impl Fake {
             port,
             received,
             closed,
+            _servers: shared(),
         }
     }
 
@@ -5482,12 +5486,18 @@ fn ten_thousand_queued_lines_ask_once_and_are_sent_once(cx: &mut TestAppContext)
 /// can reach sends a write. On a fake server whose every command is
 /// recorded: three writes pasted into the console and run (refused, each
 /// said); then every command of a Redis connection's palette dispatched and
-/// every default shortcut of the app pressed, once with the console focused
-/// and once with a key tab focused, each followed by Escape (a dialog it
-/// opened is declined). Left out: quitting, the read-only switch itself (the
-/// user's own way to write), and the commands that open the system's file
-/// panels. The server received no command on Kerno's list of writers. Held:
-/// nothing to fix.
+/// every default shortcut of the app pressed, once with the console active
+/// and focused and once with a key tab, each followed by Enter (a dialog's
+/// default) and Escape twice. Left out: quitting, the read-only switch
+/// itself (the user's own way to write), deleting or disconnecting the
+/// connection (the rest would run on nothing), and the commands that open
+/// the system's file panels or reveal a file. The server received no
+/// command on Kerno's list of writers, and the sweep ran the console's
+/// lines again, each refused. Seen failing: with the read-only door open
+/// the paste asks instead of refusing; with the tabs not made active the
+/// sweep ran nothing (it was then checking nothing). With every read-only
+/// check open, the sweep still sends no write: a write waits for a yes,
+/// and Enter on the confirmation declines. Held: nothing to fix.
 #[gpui_kit::test]
 fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAppContext) {
     let fake = Fake::start(|command| {
@@ -5512,7 +5522,18 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
     app.step(cx, |_, cx| {
         tab.update(cx, |tab, _| tab.continue_on_error = true)
     });
+    // The tab made active by its entity: a command may have opened another
+    // console or split this one, and a run goes to the active console.
+    let activate = |app: &Fixture, cx: &mut TestAppContext, id: gpui_kit::EntityId| {
+        app.step(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let index = workspace.index_of(id).expect("the tab is open");
+                workspace.activate_tab(index, window, cx)
+            })
+        });
+    };
     let focus_console = |app: &Fixture, cx: &mut TestAppContext| {
+        activate(app, cx, tab.entity_id());
         app.step(cx, |window, cx| {
             let editor = tab.read(cx).editor().clone();
             let focus = editor.read(cx).focus_handle(cx);
@@ -5539,6 +5560,7 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
     }
     let key = open_key(&app, cx, 0, b"kerno_test:key");
     let focus_key = |app: &Fixture, cx: &mut TestAppContext| {
+        activate(app, cx, key.entity_id());
         app.step(cx, |window, cx| {
             let focus = key.read(cx).focus_handle(cx);
             focus.focus(window, cx);
@@ -5549,6 +5571,12 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
             id,
             "quit"
                 | "toggle_read_only"
+                | "delete_connection"
+                | "disconnect_all"
+                | "disconnect_folder"
+                | "disconnect_other_connections"
+                | "disconnect_tab_connection"
+                | "open_keymap_file"
                 | "open_sql_file"
                 | "open_sql_file_on_connection"
                 | "save_file"
@@ -5585,12 +5613,14 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
             app.step(cx, |window, cx| {
                 window.dispatch_action((command.action)(), cx)
             });
+            app.press(cx, &["enter"]);
             app.press(cx, &["escape"]);
             app.press(cx, &["escape"]);
         }
         for key in &keys {
             focus(&app, cx);
             app.press(cx, &[key]);
+            app.press(cx, &["enter"]);
             app.press(cx, &["escape"]);
             app.press(cx, &["escape"]);
         }
@@ -5605,4 +5635,18 @@ fn a_read_only_connection_sends_no_write_from_any_key_or_command(cx: &mut TestAp
         palette.len(),
         keys.len()
     );
+    let verbs: std::collections::BTreeSet<String> = (fake.received.lock().unwrap().iter())
+        .map(|command| String::from_utf8_lossy(&command[0]).to_ascii_uppercase())
+        .collect();
+    println!("the server received: {verbs:?}");
+    // The sweep reached the console's runs (Run all, Run statement and
+    // their keys ran its pasted lines again), each refused.
+    let done = outcomes(cx, &tab);
+    assert!(done.len() > 3, "the sweep ran nothing: {done:?}");
+    for (line, outcome) in &done {
+        assert!(
+            matches!(outcome, Outcome::Refused(_)),
+            "{line}: {outcome:?}"
+        );
+    }
 }
