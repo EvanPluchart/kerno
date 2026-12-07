@@ -2267,6 +2267,9 @@ fn fitted(
 ) -> Result<String, String> {
     let refuse = |why: String| Err(format!("column `{}`: {why}", target.name));
     let oracle = from == Engine::Oracle || to == Engine::Oracle;
+    // The checks of D-182 hold where `fitted` runs: SQL Server or Oracle on
+    // a side.
+    let sides = oracle || from == Engine::SqlServer || to == Engine::SqlServer;
     let temporal = |kind: TypeKind| {
         matches!(
             kind,
@@ -2333,7 +2336,7 @@ fn fitted(
     }
     // Every target drops a fraction going into a whole number: SQL Server
     // cuts 1.5 to 1, PostgreSQL rounds it to 2, without a word (D-182).
-    if target.kind == TypeKind::Integer {
+    if sides && target.kind == TypeKind::Integer {
         let fraction = text.trim().split_once('.').map_or("", |(_, f)| f);
         if fraction.chars().any(|digit| digit != '0') {
             return refuse(format!(
@@ -2403,7 +2406,7 @@ fn fitted(
         // PostgreSQL and MySQL round digits past a scale too: refused from
         // Oracle, whose NUMBER may hold more, and from SQL Server into an
         // existing column of a smaller scale (D-182).
-        TypeKind::Decimal => {
+        TypeKind::Decimal if sides => {
             let (name, args, _) = split_type(&target.data_type);
             let scale = match (name.as_str(), args.as_slice()) {
                 // ponytail: PostgreSQL's money keeps its locale's digits,
