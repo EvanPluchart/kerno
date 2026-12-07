@@ -455,9 +455,10 @@ pub(super) fn sqlplus_command(
     // then the end, sent once sqlplus printed that it read the whole script
     // and nothing before stopped the run. A script that ends with its own
     // EXIT never reads these.
+    let mark = end_mark()?;
     stdin_parts.extend([
-        StdinPart::Closing(format!("\n.\nPROMPT {END_MARK}\n")),
-        StdinPart::AwaitLine(END_MARK.into()),
+        StdinPart::Closing(format!("\n.\nPROMPT {mark}\n")),
+        StdinPart::AwaitLine(mark),
         StdinPart::Closing("EXIT SUCCESS COMMIT\n".into()),
     ]);
     Ok(ToolCommand {
@@ -528,9 +529,27 @@ fn lines(lines: &[&str]) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// The line sqlplus prints once it read the whole script (see the module's
-/// documentation).
+/// How the line sqlplus prints once it read the whole script begins (see
+/// the module's documentation); [`end_mark`] adds a random part.
 pub const END_MARK: &str = "KERNO-END-OF-SCRIPT";
+
+/// The end line of one run: [`END_MARK`] and 128 random bits from the
+/// system's source, new at each run, so that a script cannot print it
+/// before its end and have Kerno send its `EXIT SUCCESS COMMIT` there. A
+/// script that printed the fixed mark did: through the real sqlplus, a row
+/// inserted after a unit with compilation errors was committed (D-187).
+/// Without a random value, no run.
+fn end_mark() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        Error::Config(format!(
+            "this computer gave no random value for the script's end mark ({error}): the run \
+             was not started"
+        ))
+    })?;
+    let random: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    Ok(format!("{END_MARK}-{random}"))
+}
 
 /// What Kerno writes on `sqlplus`'s standard input before the script, as
 /// shown to the user: the password as `•••`.
@@ -558,7 +577,9 @@ pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String
         lines.push("SET DEFINE ON".into());
     }
     lines.push("<the script>".into());
-    lines.push(format!("PROMPT {END_MARK}"));
+    lines.push(format!(
+        "PROMPT {END_MARK}-<a random value, new at each run>"
+    ));
     lines.push("EXIT SUCCESS COMMIT (once sqlplus printed that line)".into());
     lines
 }
@@ -1915,6 +1936,16 @@ pub async fn job_left(watch: &Arc<dyn Session>, job: &str) -> Option<String> {
 /// that runs is stopped, its table going with it.
 pub fn left_words(job: &str, state: &str) -> String {
     let state = state.trim().to_ascii_uppercase();
+    if state == "DEFINING" {
+        // Its session lost before it started: the server removes it, its
+        // table with it, after about half a minute (seen on 23.26, D-187).
+        return format!(
+            "The job {job} never started and is still on the server (defining): the server \
+             removes it within a minute. To remove it now (its master table goes with it), run \
+             “{}”.",
+            stop_sql(job)
+        );
+    }
     if matches!(state.as_str(), "UNDEFINED" | "NOT RUNNING" | "") {
         format!(
             "The job {job} never ran to its end and its master table, {job}, is left in your \
@@ -2285,6 +2316,10 @@ mod tests {
                           (TRANSPORT_CONNECT_TIMEOUT=15)(ADDRESS=(PROTOCOL=TCP)\
                           (HOST=db.example.com)(PORT=51521))(CONNECT_DATA=\
                           (SERVICE_NAME=FREEPDB1)))";
+        let mark = match &command.stdin_parts[5] {
+            StdinPart::AwaitLine(mark) => mark.clone(),
+            part => panic!("{part:?}"),
+        };
         assert_eq!(
             fed(&command),
             [
@@ -2294,8 +2329,8 @@ mod tests {
                 format!("secret:CONNECT kerno/\"{PASSWORD}\"@\"{descriptor}\"\n"),
                 format!("text:{}", lines(AFTER_LOGIN)),
                 "file:/s/load.sql:0..:true".into(),
-                "closing:\n.\nPROMPT KERNO-END-OF-SCRIPT\n".into(),
-                "await:KERNO-END-OF-SCRIPT".into(),
+                format!("closing:\n.\nPROMPT {mark}\n"),
+                format!("await:{mark}"),
                 "closing:EXIT SUCCESS COMMIT\n".into(),
             ]
         );
@@ -2334,6 +2369,42 @@ mod tests {
         assert!(login.iter().all(|line| !line.contains(PASSWORD)));
         assert!(login[5].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
         assert_eq!(login[6..6 + AFTER_LOGIN.len()], *AFTER_LOGIN);
+    }
+
+    /// D-187: the line that opens the closing `EXIT SUCCESS COMMIT` is
+    /// new at each run, with 128 random bits a script cannot know: one
+    /// that prints the fixed mark itself (`PROMPT KERNO-END-OF-SCRIPT`) no
+    /// longer opens it (the server test
+    /// `a_script_that_prints_the_end_mark_commits_nothing` shows what that
+    /// committed). Mutation: `end_mark` giving `END_MARK` (the same mark
+    /// twice, and the fixed one).
+    #[test]
+    fn each_run_ends_on_a_mark_of_its_own() {
+        let mark = |command: &ToolCommand| {
+            let awaited = command.stdin_parts.iter().find_map(|part| match part {
+                StdinPart::AwaitLine(line) => Some(line.clone()),
+                _ => None,
+            });
+            awaited.expect("an awaited line")
+        };
+        let (one, two) = (
+            sqlplus(&params(), &script()).unwrap(),
+            sqlplus(&params(), &script()).unwrap(),
+        );
+        let (first, second) = (mark(&one), mark(&two));
+        assert_ne!(first, second);
+        for mark in [&first, &second] {
+            let random = mark
+                .strip_prefix("KERNO-END-OF-SCRIPT-")
+                .unwrap_or_else(|| panic!("{mark}"));
+            assert_eq!(random.len(), 32, "{mark}");
+            assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{mark}");
+        }
+        // What sqlplus is asked to print is the line awaited.
+        assert!(
+            one.stdin_parts
+                .contains(&StdinPart::Closing(format!("\n.\nPROMPT {first}\n")))
+        );
     }
 
     /// D-185: after the login every setting the scan reads the script by is
@@ -3086,6 +3157,9 @@ mod tests {
             "{running}"
         );
         assert!(running.contains(&stop_sql("KERNO_EXP_1")), "{running}");
+        let defining = left_words("KERNO_EXP_1", "DEFINING");
+        assert!(defining.contains("never started"), "{defining}");
+        assert!(defining.contains(&stop_sql("KERNO_EXP_1")), "{defining}");
         for state in ["UNDEFINED", "NOT RUNNING", ""] {
             let left = left_words("KERNO_EXP_1", state);
             assert!(left.contains("DROP TABLE KERNO_EXP_1 PURGE"), "{left}");
