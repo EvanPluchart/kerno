@@ -1531,10 +1531,19 @@ pub fn script(
         of(Difference::OnlyInTarget),
     );
     if inserts.is_empty() && updates.is_empty() && removals.is_empty() {
-        note(
-            &mut out,
-            "Nothing to change: the rows compared are the same on both sides.",
-        );
+        // D-186: differences found but none kept (a row past the bytes the
+        // compare keeps) are no sameness.
+        let text = if outcome.complete {
+            "Nothing to change: the rows compared are the same on both sides.".to_string()
+        } else {
+            format!(
+                "The {} differences found were not kept: their rows are larger than what the \
+                 compare holds in memory, so this script changes nothing. Compare fewer columns \
+                 to get them.",
+                outcome.counts.differences()
+            )
+        };
+        note(&mut out, &text);
         return Ok(out.join("\n") + "\n");
     }
     if !outcome.complete {

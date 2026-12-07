@@ -604,3 +604,149 @@ async fn keys_are_matched_by_their_characters_whatever_the_collation() {
     })
     .await;
 }
+
+const LOB_A: &str = "kerno_test_f_lob_a";
+const LOB_B: &str = "kerno_test_f_lob_b";
+
+/// `body`'s value and the most this process's resident memory grew while
+/// it ran, in MiB (sampled every 100 ms).
+async fn peak_growth_mib<T>(body: impl Future<Output = T>) -> (T, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let before = testing::resident_kb();
+    let peak = Arc::new(AtomicU64::new(before));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = std::thread::spawn({
+        let (peak, done) = (peak.clone(), done.clone());
+        move || {
+            while !done.load(Ordering::Acquire) {
+                peak.fetch_max(testing::resident_kb(), Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    let value = body.await;
+    done.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    (
+        value,
+        peak.load(Ordering::Acquire).saturating_sub(before) / 1024,
+    )
+}
+
+/// D-186: a value of 64 MiB (`varbinary(max)`). The copy to another SQL
+/// Server database refuses it in words: its INSERT would be 256 MiB of
+/// UTF-16 text, past the server's batch size, which closed the connection
+/// ("No more packets in the wire"); the row of 32 MiB before it is in that
+/// refused batch (batches are written at 16 MiB of text), the first row is
+/// written. The compare reads it whole: the same on both sides, then
+/// differing in its last byte, which it finds and does not keep (past its
+/// 64 MiB of kept rows; the script says so). The memory each costs is
+/// printed (`--nocapture`) and bounded. Mutation: the batch-size check off
+/// (the connection closed, a raw message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_of_64_mib_is_copied_and_compared_within_a_bound() {
+    use kerno_core::transfer::{self, TableStatus, TableTransfer, TransferPlan};
+    if !testing::available(MS) {
+        return;
+    }
+    in_scratch(&[LOB_A, LOB_B], async {
+        let (source, target) = (open_on(LOB_A).await, open_on(LOB_B).await);
+        let big = |byte: &str, size: u32| {
+            format!("CAST(REPLICATE(CAST('{byte}' AS varchar(max)), {size}) AS varbinary(max))")
+        };
+        run(
+            &source,
+            "CREATE TABLE dbo.big (id int NOT NULL PRIMARY KEY, v varbinary(max) NULL)",
+        )
+        .await;
+        run(
+            &source,
+            &format!(
+                "INSERT INTO dbo.big VALUES (1, 0x01), (2, {}), (3, {})",
+                big("b", 32 << 20),
+                big("a", 64 << 20)
+            ),
+        )
+        .await;
+        let at = TableRef::new("dbo", "big");
+        // The target's table made by the server itself.
+        let made = format!(
+            "SELECT * INTO dbo.big FROM {LOB_A}.dbo.big; \
+             ALTER TABLE dbo.big ADD PRIMARY KEY (id)"
+        );
+        run(&target, &made).await;
+        let a = source.table_structure(&at).await.unwrap();
+        let b = target.table_structure(&at).await.unwrap();
+        let shape = Shape::of(&a, &b).unwrap();
+        let request = Request {
+            source: at.clone(),
+            target: at.clone(),
+            key: shape.keys[0].clone(),
+            columns: vec!["v".into()],
+        };
+        let plan = data_compare::Plan::new(&request, &a, &b).unwrap();
+        let cancel = AtomicBool::new(false);
+        let compare = || {
+            data_compare::run(
+                [source.clone(), target.clone()],
+                &plan,
+                Limits::default(),
+                |_| {},
+                &cancel,
+            )
+        };
+        run(
+            &target,
+            "UPDATE dbo.big SET v = SUBSTRING(v, 1, 67108863) + 0x62 WHERE id = 3",
+        )
+        .await;
+        let (differing, compare_mib) = peak_growth_mib(compare()).await;
+        let differing = differing.unwrap();
+        assert_eq!(differing.counts.differences(), 1);
+        assert!(differing.rows.is_empty() && !differing.complete);
+        let script = data_compare::script(&plan, &differing, target.dialect(), true).unwrap();
+        assert!(
+            script.contains("The 1 differences found were not kept"),
+            "{script}"
+        );
+        run(
+            &target,
+            &format!(
+                "UPDATE dbo.big SET v = (SELECT v FROM {LOB_A}.dbo.big WHERE id = 3) WHERE id = 3"
+            ),
+        )
+        .await;
+        let same = compare().await.unwrap();
+        assert!(same.rows.is_empty() && same.complete);
+
+        // The copy, into a schema of its own.
+        run(&target, "CREATE SCHEMA copied").await;
+        let structure = source.table_structure(&at).await.unwrap();
+        let table = TableTransfer::new(MS, MS, at, &structure);
+        let (report, copy_mib) = peak_growth_mib(transfer::run(
+            source.clone(),
+            target.clone(),
+            TransferPlan::new(vec![table], "copied"),
+            |_| {},
+            Arc::default(),
+        ))
+        .await;
+        let report = report.unwrap();
+        let outcome = &report.tables[0];
+        let refused = matches!(
+            &outcome.status,
+            TableStatus::Failed { error, .. } if error.contains("too large to send to SQL Server")
+        );
+        assert!(refused && outcome.written == 1, "{report:?}");
+        // The target session is still usable.
+        run(&target, "SELECT COUNT(*) FROM copied.big").await;
+        eprintln!("64 MiB value: compare grew {compare_mib} MiB, copy grew {copy_mib} MiB");
+        assert!(
+            copy_mib < 1024 && compare_mib < 1024,
+            "{copy_mib} {compare_mib}"
+        );
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}

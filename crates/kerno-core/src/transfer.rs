@@ -49,6 +49,35 @@ const SQL_SERVER_ROWS: usize = 1_000;
 /// Oracle takes one row a `VALUES`).
 const ORACLE_ROWS: usize = 1_000;
 
+/// Bytes of literals a batch gathers before it is written, short of its
+/// rows (D-186): what a copy holds at once, whatever its values' size.
+const BATCH_TEXT: usize = 16 * 1024 * 1024;
+
+/// The most SQL text SQL Server takes in one batch, in UTF-16 code units:
+/// 65,536 network packets of 4,096 bytes (D-186). Past it the server
+/// closes the connection ("No more packets in the wire").
+const SQL_SERVER_BATCH_UNITS: usize = 65_536 * 4_096 / 2;
+
+/// Why the row written as `tuple`, after an `INSERT` head of `head` bytes,
+/// cannot go to SQL Server: one `INSERT` of it alone would pass the
+/// server's batch size. A value of 64 MiB of bytes is 128 Mi hexadecimal
+/// characters, which is past it.
+fn past_sql_server_batch(head: usize, tuple: &str) -> Option<String> {
+    // UTF-8 bytes never count fewer than UTF-16 units: counted only then.
+    if head + tuple.len() <= SQL_SERVER_BATCH_UNITS {
+        return None;
+    }
+    let units = head + tuple.encode_utf16().count();
+    (units > SQL_SERVER_BATCH_UNITS).then(|| {
+        format!(
+            "a row is too large to send to SQL Server: its INSERT is {} MiB of SQL text, and \
+             SQL Server takes at most 256 MiB in one batch (a value of bytes takes twice its \
+             size, written in hexadecimal). Copy this table another way, such as a backup.",
+            units * 2 / (1024 * 1024)
+        )
+    })
+}
+
 /// The most of one LOB the Oracle driver reads into a cell (its
 /// `CELL_LIMIT`): past it the value is cut.
 pub(crate) const ORACLE_CELL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -1833,6 +1862,10 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         );
         let mut binary: Vec<bool> = Vec::new();
         let mut rows: Vec<String> = Vec::with_capacity(plan.batch_rows);
+        // The bytes of `rows` (D-186): a batch is written once it holds
+        // `BATCH_TEXT`, short of `batch_rows`, so that large values do not
+        // pile up a batch's worth in memory.
+        let mut text = 0;
         while let Some(event) = execution.next().await {
             if self.cancel.load(Ordering::Acquire) {
                 return Some((TableStatus::Cancelled, true));
@@ -1848,12 +1881,29 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                     for row in 0..batch.row_count() {
                         outcome.read += 1;
                         let sides = (source_dialect, dialect);
-                        match tuple(&batch, row, &binary, &columns, sides, fits, emptied) {
-                            Ok(tuple) => rows.push(tuple),
-                            // Refused before it is written: the batches
-                            // before it stay, as after a failed batch.
-                            Err(error) => return Some((failed(error), false)),
+                        let tuple =
+                            match tuple(&batch, row, &binary, &columns, sides, fits, emptied) {
+                                Ok(tuple) => tuple,
+                                // Refused before it is written: the batches
+                                // before it stay, as after a failed batch.
+                                Err(error) => return Some((failed(error), false)),
+                            };
+                        if to == Engine::SqlServer
+                            && let Some(why) = past_sql_server_batch(head.len(), &tuple)
+                        {
+                            return Some((failed(why), false));
                         }
+                        if !rows.is_empty()
+                            && text + tuple.len() > BATCH_TEXT
+                            && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
+                        {
+                            return Some(ended);
+                        }
+                        if rows.is_empty() {
+                            text = 0;
+                        }
+                        text += tuple.len();
+                        rows.push(tuple);
                         if rows.len() >= plan.batch_rows
                             && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
                         {
