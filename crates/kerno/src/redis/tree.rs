@@ -9,7 +9,7 @@
 //! not know. Key names are bytes: a row's id holds them in hex, its label
 //! shows them escaped when they are not printable UTF-8.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 use kerno_core::keyvalue::{KeyInfo, KeyKind, KeyName, RespValue};
@@ -83,19 +83,20 @@ struct Group {
     count: usize,
 }
 
-/// A database's `SCAN` as far as it got.
+/// A database's `SCAN` as far as it got: the pages merged by name, a key
+/// seen twice kept once, a late page of an older scan dropped. The tree
+/// groups its keys by prefix; the Keys tab lists them (K90 R7).
 #[derive(Debug, Default)]
 pub struct Scan {
     /// The next page's cursor.
     pub cursor: u64,
     /// The server said the scan is over (cursor 0 after a page).
     pub done: bool,
-    /// Every key seen, by name.
-    keys: HashMap<Vec<u8>, Key>,
+    /// Every key seen, by name: in bytewise order.
+    keys: BTreeMap<Vec<u8>, Key>,
     /// Keys the scan listed whose type this user may not read (`NOPERM`):
     /// counted where the scan's progress is said, never shown as keys.
     refused: HashSet<Vec<u8>>,
-    root: Group,
     /// A "Load more" in flight: its pages until it found enough.
     pub running: Option<Running>,
     /// Why the last page failed.
@@ -107,6 +108,145 @@ pub struct Scan {
     pub pages: u64,
     /// Given when the scan starts: a late page of an older scan is dropped.
     pub generation: u64,
+}
+
+impl Scan {
+    /// A scan not read yet, given its generation.
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            ..Self::default()
+        }
+    }
+
+    /// Starts a "Load more": its generation, `None` when one runs already
+    /// or the scan is over.
+    pub fn begin(&mut self) -> Option<u64> {
+        if self.running.is_some() || self.done {
+            return None;
+        }
+        self.error = None;
+        self.paused = false;
+        self.running = Some(Running {
+            found: 0,
+            pages: 0,
+            stop: false,
+        });
+        Some(self.generation)
+    }
+
+    /// Asks the "Load more" to stop after the page in flight.
+    pub fn stop(&mut self) -> bool {
+        match self.running.as_mut() {
+            Some(running) => {
+                running.stop = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A page of the scan `generation` arrived: its keys merged by name.
+    /// Returns whether to read the next page (the "Load more" has not found
+    /// `wanted` new keys yet, was not stopped, and the scan goes on), and
+    /// the names it added.
+    pub fn page(
+        &mut self,
+        generation: u64,
+        next: u64,
+        keys: Vec<KeyInfo>,
+        wanted: usize,
+    ) -> (bool, Vec<Vec<u8>>) {
+        if self.generation != generation {
+            return (false, Vec::new());
+        }
+        let read = Instant::now();
+        let mut added = Vec::new();
+        for key in keys {
+            let entry = Key {
+                kind: key.kind,
+                ttl_ms: key.ttl_ms,
+                read,
+            };
+            if self.keys.insert(key.name.0.clone(), entry).is_none() {
+                added.push(key.name.0);
+            }
+        }
+        // The cursor sent, answered again: a server that does so would keep
+        // Kerno reading the same page for ever (D-180's hostile server).
+        let stuck = next != 0 && next == self.cursor;
+        self.cursor = next;
+        self.pages += 1;
+        self.done = next == 0;
+        if stuck {
+            self.running = None;
+            self.error = Some(format!(
+                "The server answered the scan with the cursor Kerno sent ({next}): reading on would \
+                 read the same page for ever, so Kerno stopped. The keys found so far are listed."
+            ));
+            return (false, added);
+        }
+        let Some(running) = &mut self.running else {
+            return (false, added);
+        };
+        running.found += added.len();
+        running.pages += 1;
+        let looking = !self.done && !running.stop && running.found < wanted;
+        let more = looking && running.pages < PAGES_PER_LOAD;
+        if !more {
+            self.paused = looking;
+            self.running = None;
+        }
+        (more, added)
+    }
+
+    /// Keys of a page of the scan `generation` that this user may not
+    /// read: before [`Scan::page`] of the same page.
+    pub fn refused(&mut self, generation: u64, names: Vec<KeyName>) {
+        if self.generation == generation {
+            self.refused.extend(names.into_iter().map(|name| name.0));
+        }
+    }
+
+    /// How many keys this user may not read the scan listed.
+    pub fn refused_count(&self) -> usize {
+        self.refused.len()
+    }
+
+    /// A page of the scan `generation` failed.
+    pub fn failed(&mut self, generation: u64, why: String) {
+        if self.generation == generation {
+            self.running = None;
+            self.error = Some(why);
+        }
+    }
+
+    /// The key `name`, when it was seen.
+    pub fn key(&self, name: &[u8]) -> Option<&Key> {
+        self.keys.get(name)
+    }
+
+    /// Every key seen, in bytewise order of their names.
+    pub fn keys(&self) -> impl Iterator<Item = (&[u8], &Key)> {
+        self.keys.iter().map(|(name, key)| (name.as_slice(), key))
+    }
+
+    /// Keys seen so far.
+    pub fn seen(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The key `name` known now, without a scan: written from the app (a
+    /// new key, a copy, a rename's new name), or read again. Whether it was
+    /// not listed before.
+    pub fn insert(&mut self, name: Vec<u8>, key: Key) -> bool {
+        self.keys.insert(name, key).is_none()
+    }
+
+    /// The key `name` gone (deleted, renamed away): whether it was listed.
+    pub fn forget(&mut self, name: &[u8]) -> bool {
+        self.keys.remove(name).is_some()
+    }
 }
 
 /// A "Load more" while it reads pages.
@@ -128,6 +268,8 @@ pub struct Database {
     /// no keys there (an empty database).
     pub keys: Option<u64>,
     pub scan: Scan,
+    /// The keys seen, grouped by prefix.
+    root: Group,
     pub filter: Option<KeyFilter>,
 }
 
@@ -137,6 +279,7 @@ impl Database {
             index,
             keys,
             scan: Scan::default(),
+            root: Group::default(),
             filter: None,
         }
     }
@@ -153,13 +296,13 @@ impl Database {
 
     /// Keys seen so far.
     pub fn seen(&self) -> usize {
-        self.scan.keys.len()
+        self.scan.seen()
     }
 
-    /// The names of the keys seen so far, in no order: what a console
-    /// completes key names from, never a scan of its own (D-171).
+    /// The names of the keys seen so far: what a console completes key
+    /// names from, never a scan of its own (D-171).
     pub fn names(&self) -> impl Iterator<Item = &[u8]> {
-        self.scan.keys.keys().map(Vec::as_slice)
+        self.scan.keys().map(|(name, _)| name)
     }
 }
 
@@ -256,10 +399,10 @@ impl RedisTree {
         let separator = self.separator.clone();
         for db in &mut self.databases {
             let mut root = Group::default();
-            for name in db.scan.keys.keys() {
+            for (name, _) in db.scan.keys() {
                 insert(&mut root, name, &separator);
             }
-            db.scan.root = root;
+            db.root = root;
         }
         self.open.retain(|id| !id.contains(SEP));
     }
@@ -297,10 +440,8 @@ impl RedisTree {
         let prefix = format!("{}{SEP}", database_id(db));
         self.open.retain(|id| !id.starts_with(&prefix));
         if let Some(database) = self.database_mut(db) {
-            database.scan = Scan {
-                generation,
-                ..Scan::default()
-            };
+            database.scan = Scan::new(generation);
+            database.root = Group::default();
         }
         generation
     }
@@ -308,37 +449,16 @@ impl RedisTree {
     /// Starts a "Load more" on `db`: its scan's generation, `None` when one
     /// runs already or the scan is over.
     pub fn begin(&mut self, db: u32) -> Option<u64> {
-        let scan = &mut self.database_mut(db)?.scan;
-        if scan.running.is_some() || scan.done {
-            return None;
-        }
-        scan.error = None;
-        scan.paused = false;
-        scan.running = Some(Running {
-            found: 0,
-            pages: 0,
-            stop: false,
-        });
-        Some(scan.generation)
+        self.database_mut(db)?.scan.begin()
     }
 
     /// Asks the "Load more" of `db` to stop after the page in flight.
     pub fn stop(&mut self, db: u32) -> bool {
-        match self
-            .database_mut(db)
-            .and_then(|db| db.scan.running.as_mut())
-        {
-            Some(running) => {
-                running.stop = true;
-                true
-            }
-            None => false,
-        }
+        self.database_mut(db).is_some_and(|db| db.scan.stop())
     }
 
-    /// A page of `db`'s scan `generation` arrived: its keys merged by name.
-    /// Returns whether to read the next page: the "Load more" has not found
-    /// `wanted` new keys yet, was not stopped, and the scan goes on.
+    /// A page of `db`'s scan `generation` arrived: its keys merged by name
+    /// ([`Scan::page`]) and grouped. Returns whether to read the next page.
     pub fn page(
         &mut self,
         db: u32,
@@ -351,47 +471,9 @@ impl RedisTree {
         let Some(database) = self.database_mut(db) else {
             return false;
         };
-        let scan = &mut database.scan;
-        if scan.generation != generation {
-            return false;
-        }
-        let read = Instant::now();
-        let mut found = 0;
-        for key in keys {
-            let entry = Key {
-                kind: key.kind,
-                ttl_ms: key.ttl_ms,
-                read,
-            };
-            if scan.keys.insert(key.name.0.clone(), entry).is_none() {
-                insert(&mut scan.root, &key.name.0, &separator);
-                found += 1;
-            }
-        }
-        // The cursor sent, answered again: a server that does so would keep
-        // Kerno reading the same page for ever (D-180's hostile server).
-        let stuck = next != 0 && next == scan.cursor;
-        scan.cursor = next;
-        scan.pages += 1;
-        scan.done = next == 0;
-        if stuck {
-            scan.running = None;
-            scan.error = Some(format!(
-                "The server answered the scan with the cursor Kerno sent ({next}): reading on would \
-                 read the same page for ever, so Kerno stopped. The keys found so far are listed."
-            ));
-            return false;
-        }
-        let Some(running) = &mut scan.running else {
-            return false;
-        };
-        running.found += found;
-        running.pages += 1;
-        let looking = !scan.done && !running.stop && running.found < wanted;
-        let more = looking && running.pages < PAGES_PER_LOAD;
-        if !more {
-            scan.paused = looking;
-            scan.running = None;
+        let (more, added) = database.scan.page(generation, next, keys, wanted);
+        for name in &added {
+            insert(&mut database.root, name, &separator);
         }
         more
     }
@@ -399,29 +481,21 @@ impl RedisTree {
     /// Keys of a page of `db`'s scan `generation` that this user may not
     /// read: before [`RedisTree::page`] of the same page.
     pub fn refused(&mut self, db: u32, generation: u64, names: Vec<KeyName>) {
-        if let Some(database) = self.database_mut(db)
-            && database.scan.generation == generation
-        {
-            database
-                .scan
-                .refused
-                .extend(names.into_iter().map(|name| name.0));
+        if let Some(database) = self.database_mut(db) {
+            database.scan.refused(generation, names);
         }
     }
 
     /// A page of `db`'s scan `generation` failed.
     pub fn failed(&mut self, db: u32, generation: u64, why: String) {
-        if let Some(database) = self.database_mut(db)
-            && database.scan.generation == generation
-        {
-            database.scan.running = None;
-            database.scan.error = Some(why);
+        if let Some(database) = self.database_mut(db) {
+            database.scan.failed(generation, why);
         }
     }
 
     /// The key `name` of `db`, when it was seen.
     pub fn key(&self, db: u32, name: &[u8]) -> Option<&Key> {
-        self.database(db)?.scan.keys.get(name)
+        self.database(db)?.scan.key(name)
     }
 
     /// The keys seen below `prefix` in `db` ("seen so far").
@@ -436,7 +510,7 @@ impl RedisTree {
         if steps.concat() != prefix {
             return None;
         }
-        let mut group = &self.database(db)?.scan.root;
+        let mut group = &self.database(db)?.root;
         for step in steps {
             group = group.groups.get(step)?;
         }
@@ -482,7 +556,7 @@ impl RedisTree {
         if let Some(filter) = &db.filter {
             rows.push(line(&id, "filter", &filter.shown()));
         }
-        rows.extend(self.group_rows(db.index, &db.scan.root, &[]));
+        rows.extend(self.group_rows(db.index, &db.root, &[]));
         if !self.filter.is_empty() {
             return rows;
         }
@@ -500,7 +574,7 @@ impl RedisTree {
             (None, false, 0) if scan.pages == 0 && scan.error.is_none() => "Reading keys…".into(),
             (None, false, _) => format!("{} keys seen so far", thousands(seen as u64)),
         };
-        let said = match scan.refused.len() {
+        let said = match scan.refused_count() {
             0 => said,
             refused => format!(
                 "{said}; {} more that this user may not read (NOPERM), not listed",

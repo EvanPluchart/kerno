@@ -638,7 +638,10 @@ async fn keys_are_bytes_both_ways_and_a_scan_gives_type_and_ttl() {
         let pattern = b"kerno_test:*".to_vec();
         let mut cursor = 0;
         loop {
-            let page = kv.scan(3, cursor, Some(&pattern), 1000).await.unwrap();
+            let page = kv
+                .scan(3, cursor, Some(&pattern), None, 1000)
+                .await
+                .unwrap();
             found.extend(page.keys);
             cursor = page.cursor;
             if cursor == 0 {
@@ -674,11 +677,14 @@ async fn keys_are_bytes_both_ways_and_a_scan_gives_type_and_ttl() {
             }
             escaped.push(*byte);
         }
-        let page = kv.scan(3, 0, Some(&escaped), 10_000).await.unwrap();
+        let page = kv.scan(3, 0, Some(&escaped), None, 10_000).await.unwrap();
         let mut names: Vec<KeyName> = page.keys.into_iter().map(|key| key.name).collect();
         let mut cursor = page.cursor;
         while cursor != 0 {
-            let page = kv.scan(3, cursor, Some(&escaped), 10_000).await.unwrap();
+            let page = kv
+                .scan(3, cursor, Some(&escaped), None, 10_000)
+                .await
+                .unwrap();
             names.extend(page.keys.into_iter().map(|key| key.name));
             cursor = page.cursor;
         }
@@ -699,6 +705,68 @@ async fn keys_are_bytes_both_ways_and_a_scan_gives_type_and_ttl() {
             matches!(&answers[1], RespValue::Error { code: Some(code), .. } if code == "WRONGTYPE"),
             "{answers:?}"
         );
+    }
+}
+
+/// K90 R7: `SCAN … TYPE` asks the server for one type, with `MATCH` and
+/// without: a hash and a string of the scratch database, only the hash
+/// found when `hash` is asked, only the string when `string` is. Seen
+/// failing with the driver's `TYPE` argument left out (the string listed
+/// under `hash`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_asks_the_server_for_one_type() {
+    let _server = shared().await;
+    for target in targets() {
+        let hash = format!("kerno_test:r7:type:hash:{}", target.name).into_bytes();
+        let string = format!("kerno_test:r7:type:string:{}", target.name).into_bytes();
+        let _scratch = Scratch::new(&target, &[&hash, &string]);
+        let session = connect(&target.params).await;
+        let kv = kv(&session);
+        kv.run(
+            3,
+            &[b"HSET".to_vec(), hash.clone(), b"f".to_vec(), b"v".to_vec()],
+            true,
+        )
+        .await
+        .unwrap();
+        kv.run(3, &[b"SET".to_vec(), string.clone(), b"v".to_vec()], true)
+            .await
+            .unwrap();
+        let pattern = b"kerno_test:r7:type:*".to_vec();
+        for pattern in [Some(pattern.as_slice()), None] {
+            for (kind, wanted, other) in [
+                (&b"hash"[..], &hash, &string),
+                (&b"string"[..], &string, &hash),
+            ] {
+                let (mut found, mut cursor) = (Vec::new(), 0);
+                loop {
+                    let page = kv.scan(3, cursor, pattern, Some(kind), 1000).await.unwrap();
+                    found.extend(page.keys);
+                    cursor = page.cursor;
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+                let said = format!(
+                    "{}: TYPE {} MATCH {:?}",
+                    target.name,
+                    String::from_utf8_lossy(kind),
+                    pattern.map(String::from_utf8_lossy)
+                );
+                assert!(
+                    found.iter().any(|key| &key.name.0 == wanted),
+                    "{said}: not found"
+                );
+                assert!(
+                    !found.iter().any(|key| &key.name.0 == other),
+                    "{said}: another type listed"
+                );
+                let kinds: std::collections::HashSet<&KeyKind> =
+                    found.iter().map(|key| &key.kind).collect();
+                assert_eq!(kinds.len(), 1, "{said}: {kinds:?}");
+            }
+        }
+        session.close().await;
     }
 }
 
@@ -748,7 +816,7 @@ async fn a_key_the_user_may_not_read_is_said_not_dropped() {
         let (mut names, mut refused, mut cursor) = (Vec::new(), Vec::new(), 0);
         loop {
             let page = kv(&session)
-                .scan(3, cursor, Some(b"kerno_test:k90*"), 1000)
+                .scan(3, cursor, Some(b"kerno_test:k90*"), None, 1000)
                 .await
                 .unwrap();
             names.extend(page.keys.into_iter().map(|key| key.name));

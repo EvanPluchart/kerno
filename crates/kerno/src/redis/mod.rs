@@ -16,6 +16,7 @@ pub mod console;
 pub mod edit;
 mod filter_dialog;
 pub mod key_tab;
+pub mod keys_tab;
 pub mod tree;
 
 use std::future::Future;
@@ -593,28 +594,29 @@ impl Reader {
         }
     }
 
-    /// One `SCAN` page with each key's `TYPE` and `PTTL`. The scan's
-    /// commands are checked as any other (the driver sends them through
-    /// its own classifier too).
+    /// One `SCAN` page with each key's `TYPE` and `PTTL`, of one type
+    /// (`kind`, one of [`SCAN_TYPES`]) when asked. The scan's commands are
+    /// checked as any other (the driver sends them through its own
+    /// classifier too); a type word of any other shape is never sent.
     pub fn scan(
         &self,
         db: u32,
         cursor: u64,
         pattern: Option<Vec<u8>>,
+        kind: Option<&'static str>,
         count: u32,
     ) -> impl Future<Output = Result<ScanPage>> + Send + 'static {
         let session = self.session.clone();
         async move {
             let kv = Self::kv(&session)?;
-            let mut args = vec![b"SCAN".to_vec(), cursor.to_string().into_bytes()];
-            if let Some(pattern) = &pattern {
-                args.extend([b"MATCH".to_vec(), pattern.clone()]);
-            }
-            args.extend([b"COUNT".to_vec(), count.to_string().into_bytes()]);
+            let args = scan_args(cursor, pattern.as_deref(), kind, count).ok_or_else(|| {
+                Error::Unsupported("Kerno asks the server only for the types it knows".into())
+            })?;
             Self::check(kv, &args)?;
             Self::check(kv, &[b"TYPE".to_vec(), b"k".to_vec()])?;
             Self::check(kv, &[b"PTTL".to_vec(), b"k".to_vec()])?;
-            kv.scan(db, cursor, pattern.as_deref(), count).await
+            let kind = kind.map(str::as_bytes);
+            kv.scan(db, cursor, pattern.as_deref(), kind, count).await
         }
     }
 
@@ -945,6 +947,33 @@ impl ConsoleDoor {
     }
 }
 
+/// The type words a scan may ask the server for (`SCAN … TYPE`, K90 R7):
+/// the core types, as `TYPE` answers them. A module's type is filtered from
+/// what was read instead ("Other").
+pub const SCAN_TYPES: [&str; 6] = ["string", "hash", "list", "set", "zset", "stream"];
+
+/// The `SCAN` a page sends: `SCAN cursor [MATCH pattern] COUNT count [TYPE
+/// kind]`; `None` for a type word not in [`SCAN_TYPES`].
+pub fn scan_args(
+    cursor: u64,
+    pattern: Option<&[u8]>,
+    kind: Option<&str>,
+    count: u32,
+) -> Option<Vec<Vec<u8>>> {
+    let mut args = vec![b"SCAN".to_vec(), cursor.to_string().into_bytes()];
+    if let Some(pattern) = pattern {
+        args.extend([b"MATCH".to_vec(), pattern.to_vec()]);
+    }
+    args.extend([b"COUNT".to_vec(), count.to_string().into_bytes()]);
+    if let Some(kind) = kind {
+        if !SCAN_TYPES.contains(&kind) {
+            return None;
+        }
+        args.extend([b"TYPE".to_vec(), kind.as_bytes().to_vec()]);
+    }
+    Some(args)
+}
+
 /// `text` as a `SCAN MATCH` pattern that finds exactly that text: the glob
 /// characters `* ? [ ] \` escaped. A key name typed in the filter is a
 /// name, not a pattern, unless the user asks for one.
@@ -1061,6 +1090,42 @@ mod tests {
             b"kerno_test:star\\*\\[x\\]\\?\\\\".to_vec()
         );
         assert_eq!(literal_pattern(b"cache:"), b"cache:".to_vec());
+    }
+
+    /// K90 R7: a scan asks the server for one type as an exact shape, the
+    /// type word one of the core types and the last two arguments; any
+    /// other word (a module's, upper case, two words, a word with a line
+    /// break) is never sent. Seen failing with the check of `SCAN_TYPES`
+    /// taken out (`TYPE hash\r\nFLUSHALL` built).
+    #[test]
+    fn a_scan_asks_for_one_type_as_an_exact_shape() {
+        let words = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|w| w.as_bytes().to_vec()).collect()
+        };
+        assert_eq!(
+            scan_args(0, None, None, PAGE),
+            Some(words(&["SCAN", "0", "COUNT", "1000"]))
+        );
+        assert_eq!(
+            scan_args(7, Some(b"*kerno:*"), Some("hash"), PAGE),
+            Some(words(&[
+                "SCAN", "7", "MATCH", "*kerno:*", "COUNT", "1000", "TYPE", "hash"
+            ]))
+        );
+        for kind in SCAN_TYPES {
+            let args = scan_args(0, None, Some(kind), PAGE).unwrap();
+            assert_eq!(args[args.len() - 2..], words(&["TYPE", kind]), "{kind}");
+        }
+        for refused in [
+            "ReJSON-RL",
+            "HASH",
+            "hash string",
+            "hash\r\nFLUSHALL",
+            "",
+            "sorted set",
+        ] {
+            assert_eq!(scan_args(0, None, Some(refused), PAGE), None, "{refused:?}");
+        }
     }
 
     /// The one door (K90 review): no file of the app but this one reaches a

@@ -24,7 +24,7 @@ use crate::redis::tree::{KeyFilter, RedisTree};
 /// the tests of R2 and R3 ran on sessions forced read-only and keep their
 /// promise so (D-173 lifted the forced flag); [`writable`] makes one that
 /// writes.
-fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
+pub(super) fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
     ConnectionConfig {
         name: target.name.into(),
         read_only: true,
@@ -41,7 +41,23 @@ fn redis_config(target: &RedisTarget, user: &str) -> ConnectionConfig {
 }
 
 /// The app with `config` saved with `password`, connected, its tree read.
-fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: &str) -> Fixture {
+pub(super) fn connected_redis(
+    cx: &mut TestAppContext,
+    config: ConnectionConfig,
+    password: &str,
+) -> Fixture {
+    connected_redis_by_hand(cx, config, password, false)
+}
+
+/// [`connected_redis`]; with `keys`, the Keys tab a connect by hand opens
+/// (K90 R7) is let open, else the connect is no longer marked by hand once
+/// started, so the tests written before it see the app as it was.
+pub(super) fn connected_redis_by_hand(
+    cx: &mut TestAppContext,
+    config: ConnectionConfig,
+    password: &str,
+    keys: bool,
+) -> Fixture {
     let storage = memory_storage();
     let id = storage.save_connection(None, &config).unwrap();
     let app = open(cx, storage);
@@ -54,6 +70,12 @@ fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: 
     app.step(cx, |window, cx| {
         window.double_click(("connection", 0usize), cx)
     });
+    if !keys {
+        cx.update(|cx| {
+            app.connections
+                .update(cx, |connections, _| connections.take_by_hand(&id))
+        });
+    }
     app.wait_until(cx, "the connection", |app, cx| {
         assert!(
             !matches!(app.status(cx, 0), Status::Failed { .. }),
@@ -70,18 +92,18 @@ fn connected_redis(cx: &mut TestAppContext, config: ConnectionConfig, password: 
 }
 
 /// `config` with Read-only off.
-fn writable(config: ConnectionConfig) -> ConnectionConfig {
+pub(super) fn writable(config: ConnectionConfig) -> ConnectionConfig {
     ConnectionConfig {
         read_only: false,
         ..config
     }
 }
 
-fn id_of(app: &Fixture, cx: &mut TestAppContext) -> String {
+pub(super) fn id_of(app: &Fixture, cx: &mut TestAppContext) -> String {
     cx.update(|cx| app.connections.read(cx).saved()[0].id.clone())
 }
 
-fn navigator_of(app: &Fixture, cx: &mut TestAppContext) -> Entity<Navigator> {
+pub(super) fn navigator_of(app: &Fixture, cx: &mut TestAppContext) -> Entity<Navigator> {
     cx.update(|cx| app.workspace.read(cx).navigator(cx))
 }
 
@@ -165,9 +187,9 @@ fn on_redis(target: &RedisTarget, db: u32, commands: Vec<Vec<&[u8]>>) -> Vec<Res
 }
 
 /// Removes the scratch keys `names` when dropped: also when the test fails.
-struct Scratch<'a> {
-    target: &'a RedisTarget,
-    names: Vec<&'static [u8]>,
+pub(super) struct Scratch<'a> {
+    pub(super) target: &'a RedisTarget,
+    pub(super) names: Vec<&'static [u8]>,
 }
 
 impl Drop for Scratch<'_> {
@@ -195,7 +217,7 @@ fn open_key(app: &Fixture, cx: &mut TestAppContext, db: u32, name: &[u8]) -> Ent
     tab
 }
 
-fn wait_key(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>, what: &str) {
+pub(super) fn wait_key(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>, what: &str) {
     app.wait_until(cx, what, |_, cx| {
         let state = cx.update(|cx| tab.read(cx).state.clone());
         assert!(!matches!(state, State::Failed(_)), "{what}: {state:?}");
@@ -210,7 +232,7 @@ fn go(app: &Fixture, cx: &mut TestAppContext, tab: &Entity<KeyTab>, to: Move) {
     wait_key(app, cx, tab, "the page");
 }
 
-fn body(cx: &mut TestAppContext, tab: &Entity<KeyTab>) -> Body {
+pub(super) fn body(cx: &mut TestAppContext, tab: &Entity<KeyTab>) -> Body {
     cx.update(|cx| tab.read(cx).body.clone())
 }
 
@@ -1433,7 +1455,7 @@ fn the_sql_pickers_never_offer_a_redis_connection(cx: &mut TestAppContext) {
 /// for its busy threshold (5 s): that test runs alone, the others together.
 static SERVERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+pub(super) fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
     SERVERS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1513,7 +1535,7 @@ fn sent_with(server: &str, needle: &[u8]) -> bool {
     })
 }
 
-fn server_of(target: &RedisTarget) -> &'static str {
+pub(super) fn server_of(target: &RedisTarget) -> &'static str {
     match target.name {
         "kerno-redis" => "Valkey",
         _ => "Redis",
@@ -2364,7 +2386,7 @@ fn written_with(server: &str, needle: &[u8]) -> Vec<Vec<Vec<u8>>> {
 }
 
 /// Whether `key` of the scratch database exists, asked past the app.
-fn exists(target: &RedisTarget, key: &[u8]) -> bool {
+pub(super) fn exists(target: &RedisTarget, key: &[u8]) -> bool {
     on_redis(target, REDIS_SCRATCH_DB, vec![vec![b"EXISTS", key]]) == [RespValue::Int(1)]
 }
 
@@ -2717,7 +2739,7 @@ fn start_edit(
 
 /// Fills `form` (field, text), reviews it, and checks the confirmation
 /// shows `line`, the exact command; nothing is sent yet.
-fn review(
+pub(super) fn review(
     app: &Fixture,
     cx: &mut TestAppContext,
     form: Entity<EditForm>,
@@ -2762,7 +2784,7 @@ fn row_of(cx: &mut TestAppContext, tab: &Entity<KeyTab>, first: &[u8]) -> usize 
 }
 
 /// A command run past the app in the scratch database.
-fn on_scratch(target: &RedisTarget, words: &[&[u8]]) -> RespValue {
+pub(super) fn on_scratch(target: &RedisTarget, words: &[&[u8]]) -> RespValue {
     on_redis(target, REDIS_SCRATCH_DB, vec![words.to_vec()]).remove(0)
 }
 

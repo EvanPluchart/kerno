@@ -330,6 +330,10 @@ pub struct Connections {
     /// in `saved` for this run, never written to storage or the secret
     /// store until the user saves them.
     unsaved: HashSet<String>,
+    /// Connections the user is opening by hand (Connect, a double click,
+    /// Save and connect; K90 R7): a Redis one opens its Keys tab once
+    /// connected. Never an automatic reconnect or the restore at start.
+    by_hand: HashSet<String>,
     /// This list, for the sessions it opens to read their login's rights.
     this: Option<WeakEntity<Self>>,
 }
@@ -362,6 +366,7 @@ impl Connections {
             tns_env: kerno_core::tnsnames::TnsEnv::default(),
             writing: None,
             unsaved: HashSet::new(),
+            by_hand: HashSet::new(),
             this: None,
         }
     }
@@ -604,7 +609,9 @@ impl Connections {
                         // an open one is closed by the window, which asks
                         // about what its tabs hold first.
                         match this.status(&id) {
-                            Status::Disconnected | Status::Failed { .. } => this.connect(&id, cx),
+                            Status::Disconnected | Status::Failed { .. } => {
+                                this.connect_by_hand(&id, cx)
+                            }
                             _ => cx.emit(ConnectionsEvent::ReconnectRequested { id }),
                         }
                     }
@@ -1097,6 +1104,23 @@ impl Connections {
     }
 
     // Connecting ---------------------------------------------------------------
+
+    /// Connects what the user asked to open by hand (K90 R7): marked, so
+    /// the window knows once it is connected.
+    pub fn connect_by_hand(&mut self, id: &str, cx: &mut Context<Self>) {
+        if matches!(
+            self.status(id),
+            Status::Disconnected | Status::Failed { .. }
+        ) {
+            self.by_hand.insert(id.to_string());
+        }
+        self.connect(id, cx);
+    }
+
+    /// Whether `id` was being opened by hand; the mark goes.
+    pub fn take_by_hand(&mut self, id: &str) -> bool {
+        self.by_hand.remove(id)
+    }
 
     /// Starts connecting. Progress arrives as [`ConnectionsEvent`]s.
     pub fn connect(&mut self, id: &str, cx: &mut Context<Self>) {

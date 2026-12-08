@@ -178,6 +178,9 @@ pub struct Settings {
     /// What separates the prefixes of a Redis key in the key browser's
     /// groups (K90, D-164): `:` by default.
     pub redis_separator: String,
+    /// The width of a Redis Keys tab's list, in points (K90 R7,
+    /// [`REDIS_KEYS_WIDTHS`]): the same in every Keys tab.
+    pub redis_keys_width: f32,
 }
 
 /// How the open tabs are laid out above (or beside) the tab on screen.
@@ -232,6 +235,8 @@ pub fn page_size(typed: &str) -> Option<u32> {
 }
 /// The widths the value panel may have, in points.
 pub const VALUE_PANEL_WIDTHS: std::ops::RangeInclusive<f32> = 240.0..=900.0;
+/// The widths a Redis Keys tab's list may have, in points (K90 R7).
+pub const REDIS_KEYS_WIDTHS: std::ops::RangeInclusive<f32> = 240.0..=640.0;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -287,6 +292,7 @@ impl Default for Settings {
             ai_panel_width: 400.0,
             secret_store: StoreChoice::default(),
             redis_separator: ":".to_string(),
+            redis_keys_width: 360.0,
         }
     }
 }
@@ -336,6 +342,11 @@ impl Settings {
             self.ai_panel_width,
             &crate::ai_view::WIDTHS,
             default.ai_panel_width,
+        );
+        self.redis_keys_width = clamp(
+            self.redis_keys_width,
+            &REDIS_KEYS_WIDTHS,
+            default.redis_keys_width,
         );
         self.format = self.format.sanitized();
         if !matches!(self.tab_size, 2 | 4) {
@@ -521,6 +532,7 @@ mod tests {
             ai_panel_width: 333.0,
             secret_store: StoreChoice::Keychain,
             redis_separator: "/".to_string(),
+            redis_keys_width: 420.0,
         };
         changed.save(&storage).unwrap();
         assert_eq!(Settings::load(&storage), changed);
@@ -715,11 +727,12 @@ mod tests {
         storage
             .set_setting(
                 KEY,
-                &serde_json::json!({"ui_font_size": 90, "grid_font_size": 1, "tab_size": 3, "null_text": " ", "ai_panel_width": 50}),
+                &serde_json::json!({"ui_font_size": 90, "grid_font_size": 1, "tab_size": 3, "null_text": " ", "ai_panel_width": 50, "redis_keys_width": 9000}),
             )
             .unwrap();
         let loaded = Settings::load(&storage);
         assert_eq!(loaded.ai_panel_width, 320.0);
+        assert_eq!(loaded.redis_keys_width, 640.0);
         assert_eq!(loaded.ui_font_size, 18.0);
         assert_eq!(loaded.grid_font_size, 11.0);
         assert_eq!(loaded.tab_size, 2);

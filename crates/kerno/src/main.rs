@@ -561,6 +561,8 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("New Query Tab", NewQueryTab),
                 // A Redis connection's (D-171); elsewhere it says so.
                 command("new_redis_console"),
+                // A Redis database's keys (K90 R7).
+                command("browse_redis_keys"),
                 MenuItem::action("New Connection…", NewConnection),
                 separator(),
                 MenuItem::action("Open SQL File…", OpenSqlFile),
@@ -760,6 +762,7 @@ fn menus() -> Vec<Menu> {
                 command("find_in_results"),
                 command("find_next_in_results"),
                 command("find_previous_in_results"),
+                command("search_redis_keys"),
                 separator(),
                 command("toggle_selection_stats"),
                 command("toggle_value_panel"),

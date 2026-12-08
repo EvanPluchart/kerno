@@ -208,6 +208,16 @@ impl KeyTab {
         &self.target
     }
 
+    /// Shows another key of the same database (the Keys tab's value pane,
+    /// K90 R7): the read before is dropped, the new one sent.
+    pub fn open_key(&mut self, name: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        self.name = name;
+        self.header = None;
+        self.body = Body::Nothing;
+        self.state = State::Waiting;
+        self.refresh(window, cx);
+    }
+
     /// The key's name, as its bytes.
     pub fn name(&self) -> &[u8] {
         &self.name
@@ -1240,9 +1250,11 @@ enum Then {
 }
 
 /// The reply of a write, handed to the tab.
-fn after(view: WeakEntity<KeyTab>, then: Then) -> After {
+fn after(view: WeakEntity<KeyTab>, then: Then, command: Vec<Vec<u8>>) -> After {
     Rc::new(move |reply, window, cx| {
-        let _ = view.update(cx, |this, cx| this.written(reply, then.clone(), window, cx));
+        let _ = view.update(cx, |this, cx| {
+            this.written(reply, then.clone(), &command, window, cx)
+        });
     })
 }
 
@@ -1407,7 +1419,8 @@ impl KeyTab {
                         Then::Rename(_) => Then::Rename(plan.command[2].clone()),
                         then => then.clone(),
                     };
-                    edit::ask_and_write(plan, &at, window, cx, after(view.clone(), then))
+                    let after = after(view.clone(), then, plan.command.clone());
+                    edit::ask_and_write(plan, &at, window, cx, after)
                 },
             ))
         };
@@ -1416,7 +1429,8 @@ impl KeyTab {
                       window: &mut Window,
                       cx: &mut App|
          -> Option<Entity<EditForm>> {
-            edit::ask_and_write(plan, &at, window, cx, after(view.clone(), then));
+            let after = after(view.clone(), then, plan.command.clone());
+            edit::ask_and_write(plan, &at, window, cx, after);
             None
         };
         let row = |row: usize| self.row_bytes(row);
@@ -1682,6 +1696,7 @@ impl KeyTab {
         &mut self,
         reply: kerno_core::Result<RespValue>,
         then: Then,
+        command: &[Vec<u8>],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1703,17 +1718,23 @@ impl KeyTab {
                 let mut guard = edit::guard(&self.name, self.kind(), Vec::new());
                 guard.keys.push(to.clone());
                 let plan = edit::rename_over(&self.name, &to).guarded(guard);
-                let after = after(cx.entity().downgrade(), Then::Renamed(to));
+                let after = after(
+                    cx.entity().downgrade(),
+                    Then::Renamed(to),
+                    plan.command.clone(),
+                );
                 edit::ask_and_write(plan, &self.place(), window, cx, after);
                 return;
             }
             Then::Rename(to) | Then::Renamed(to) => self.name = to,
             _ => {}
         }
+        // The tree, and the Keys tabs of the database (K90 R7), follow.
         if key_level {
             let (connection, db) = (self.target.connection.clone(), self.db);
+            let change = super::keys_tab::change_of(command, &value);
             let _ = self.navigator.update(cx, |navigator, cx| {
-                navigator.redis_refresh(&connection, db, cx)
+                navigator.redis_key_changed(&connection, db, change, cx)
             });
         }
         self.refresh(window, cx);

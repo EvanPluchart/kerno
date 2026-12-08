@@ -347,6 +347,7 @@ impl KeyValue for RedisSession {
         db: u32,
         cursor: u64,
         pattern: Option<&[u8]>,
+        kind: Option<&[u8]>,
         count: u32,
     ) -> Result<ScanPage> {
         let mut args = vec![b"SCAN".to_vec(), cursor.to_string().into_bytes()];
@@ -356,6 +357,10 @@ impl KeyValue for RedisSession {
         }
         args.push(b"COUNT".to_vec());
         args.push(count.to_string().into_bytes());
+        if let Some(kind) = kind {
+            args.push(b"TYPE".to_vec());
+            args.push(kind.to_vec());
+        }
         let page = self.run(db, &args, false).await?;
         // What a broken or hostile server answers is said by its shape, never
         // by its bytes (D-181).

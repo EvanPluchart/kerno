@@ -1394,14 +1394,17 @@ pub trait KeyValue: Send + Sync {
         confirmed: bool,
     ) -> Result<Vec<RespValue>>;
 
-    /// One page of `SCAN cursor [MATCH pattern] COUNT count` with each
-    /// key's `TYPE` and `PTTL`: two round trips. `pattern` is a glob as the
-    /// server reads it (escape `* ? [ ] \` to find a name as written).
+    /// One page of `SCAN cursor [MATCH pattern] COUNT count [TYPE kind]`
+    /// with each key's `TYPE` and `PTTL`: two round trips. `pattern` is a
+    /// glob as the server reads it (escape `* ? [ ] \` to find a name as
+    /// written); `kind` a type word as `TYPE` answers it (`hash`), which the
+    /// server filters by (K90 R7).
     async fn scan(
         &self,
         db: u32,
         cursor: u64,
         pattern: Option<&[u8]>,
+        kind: Option<&[u8]>,
         count: u32,
     ) -> Result<ScanPage>;
 

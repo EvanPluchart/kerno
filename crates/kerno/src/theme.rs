@@ -183,6 +183,28 @@ pub const MARK_EDGE: Pair = (0x4D6B00, 0xC8F03C);
 /// dark grid.
 pub const GRID_MATCH_FILL: Pair = (0xDFE4D1, 0x3C4721);
 
+/// The type badges of a Redis Keys tab (K90 R7): `(type, fill, text)`, one
+/// hue per core type and one for a module's (`other`); the text reads on
+/// its fill at 4.5:1 or more in both themes.
+pub const KEY_BADGES: [(&str, Pair, Pair); 7] = [
+    ("string", (0xE3EEFA, 0x172A3D), (0x1D5A96, 0x8CC2F5)),
+    ("hash", (0xEEE7FA, 0x261E3D), (0x5B34A8, 0xC2AEF5)),
+    ("list", (0xDDF2F0, 0x0F2E2C), (0x0A615C, 0x6FD6CB)),
+    ("set", (0xFCEBDD, 0x3A2512), (0x9A4508, 0xF5B47E)),
+    ("zset", (0xF9E4EF, 0x3A1A2C), (0x962966, 0xF2A3CC)),
+    ("stream", (0xE0F1E7, 0x13301F), (0x17653D, 0x7DD3A6)),
+    ("other", (0xF4EDD6, 0x33290C), (0x6E4E00, 0xE8CB6E)),
+];
+
+/// The badge colours (fill, text) of a key of type `word` (as `TYPE`
+/// answers it); a module's type takes `other`'s.
+pub fn key_badge(word: &str) -> (Pair, Pair) {
+    let (_, fill, text) = (KEY_BADGES.iter())
+        .find(|(kind, ..)| *kind == word)
+        .unwrap_or(&KEY_BADGES[6]);
+    (*fill, *text)
+}
+
 /// The colour of `pair` in the current theme.
 pub fn pick(pair: Pair, cx: &App) -> Hsla {
     rgb(if cx.theme().is_dark() { pair.1 } else { pair.0 }).into()
@@ -1322,6 +1344,23 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// K90 R7: every type badge of the Keys tab reads at 4.5:1 or more,
+    /// light and dark, and no two core types share a fill. Seen failing
+    /// with the dark hash text set to its fill's hue at half the light
+    /// (0x4A3A7A).
+    #[test]
+    fn key_badges_meet_wcag() {
+        let mut fills = std::collections::HashSet::new();
+        for (kind, fill, text) in KEY_BADGES {
+            for (mode, fill, text) in [("light", fill.0, text.0), ("dark", fill.1, text.1)] {
+                let ratio = super::contrast(text, fill);
+                assert!(ratio >= 4.5, "{kind} ({mode}): {ratio:.2}:1");
+                assert!(fills.insert((mode, fill)), "{kind} ({mode}) shares a fill");
+            }
+        }
+        assert_eq!(key_badge("ReJSON-RL"), key_badge("other"));
     }
 
     /// The marks of the editor's occurrences and of a grid's find (J6, J7):

@@ -95,6 +95,11 @@ pub enum TabSnapshot {
         /// Its text, its passwords masked.
         text: String,
     },
+    /// The Keys tab of a Redis or Valkey database (K90 R7).
+    RedisKeys {
+        /// The connection and the database number.
+        target: Target,
+    },
 }
 
 impl TabSnapshot {
@@ -128,7 +133,8 @@ impl TabSnapshot {
             | Self::Structure { ref target, .. }
             | Self::Admin { ref target }
             | Self::Diagram { ref target, .. }
-            | Self::RedisConsole { ref target, .. } => known(&target.connection).then_some(self),
+            | Self::RedisConsole { ref target, .. }
+            | Self::RedisKeys { ref target } => known(&target.connection).then_some(self),
         }
     }
 }

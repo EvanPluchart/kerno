@@ -328,14 +328,14 @@ async fn a_hostile_scan_and_a_replica_s_refusal_are_said_in_words() {
     };
     let session = RedisDriver.connect(&params).await.expect("connect");
     let kv = session.key_value().unwrap();
-    let page = kv.scan(0, 0, None, 1000).await.expect("a quiet page");
+    let page = kv.scan(0, 0, None, None, 1000).await.expect("a quiet page");
     assert_eq!(page.keys.len(), 2);
     for (pattern, said) in [
         ("kerno_test:large*", "an array of 20,000 items"),
         ("kerno_test:shape*", "the integer 5"),
         ("kerno_test:cursor*", "not a number"),
     ] {
-        match kv.scan(0, 0, Some(pattern.as_bytes()), 1000).await {
+        match kv.scan(0, 0, Some(pattern.as_bytes()), None, 1000).await {
             Err(Error::Protocol(why)) => {
                 assert!(why.contains(said), "{pattern}: {why}");
                 assert!(why.len() < 300, "{pattern}: {why}");

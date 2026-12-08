@@ -166,9 +166,16 @@ pub enum NavigatorEvent {
     /// Open a command console on a Redis database (K90 R3, D-171):
     /// `target`'s database is its number.
     NewConsole { target: Target },
-    /// Keys of a Redis database were written from the tree (K90 R4,
-    /// D-173): the key tabs of that database read themselves again.
-    RedisChanged { target: Target },
+    /// Keys of a Redis database were written from the tree or a key tab
+    /// (K90 R4, D-173): the key tabs of that database read themselves
+    /// again, its Keys tabs follow `change` (K90 R7).
+    RedisChanged {
+        target: Target,
+        change: Option<crate::redis::keys_tab::KeyChange>,
+    },
+    /// Open the Keys tab of a Redis database (K90 R7, D-192): `target`'s
+    /// database is its number.
+    OpenKeys { target: Target },
 }
 
 /// The databases of a connection being browsed: the root of its tree.
@@ -455,7 +462,7 @@ impl Navigator {
         match self.connections.read(cx).status(id) {
             Status::Disconnected | Status::Failed { .. } => self
                 .connections
-                .update(cx, |connections, cx| connections.connect(id, cx)),
+                .update(cx, |connections, cx| connections.connect_by_hand(id, cx)),
             Status::Connected { .. } if !self.browse.contains_key(id) => {
                 self.load_databases(id, cx)
             }
