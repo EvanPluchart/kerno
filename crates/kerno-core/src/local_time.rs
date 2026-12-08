@@ -11,8 +11,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use chrono::{
-    DateTime, Datelike as _, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _,
-    Timelike as _,
+    DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _, Timelike as _,
 };
 
 /// A time with its offset, as a value writes it.
@@ -411,6 +410,7 @@ pub fn unix_time(text: &str) -> Option<Zoned> {
 /// with daylight saving whatever the computer's.
 #[cfg(any(test, feature = "test-support"))]
 pub fn europe_paris() -> Zone {
+    use chrono::Datelike as _;
     Zone::new("Europe/Paris", |utc| {
         let year = utc.year();
         let last_sunday = |month: u32| {
@@ -427,6 +427,8 @@ pub fn europe_paris() -> Zone {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Datelike as _;
+
     use super::*;
 
     fn today() -> NaiveDate {
