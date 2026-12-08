@@ -9538,18 +9538,85 @@ never run.
 - *The log file.* Every run writes `<file stem>.log` with `reusefile`: an import of `x.dmp` overwrites the log
   of the export that made it. Options: (a) keep it (DBeaver's and `impdp`'s default); (b) `<stem>-import.log`
   for imports; (c) a timestamp in every log's name. Recommended: (b), one line, both logs kept.
+  → D-187: (b), named before the run; a log of that name there is said and replaced (as Data Pump does).
 - *The log read back.* The whole log is read with `TO_CLOB` every second, unbounded; a long import's log grows
   to megabytes. Options: read from the last offset (`DBMS_LOB.SUBSTR` past what was read), or cap the
   shown log at its last 1 MiB. Recommended: the offset.
+  → D-187: read from the last offset, 64 KB a read, followed at its end; 400 lines shown, the rest counted.
 - *The end mark.* Read in the code, not tried on the server: a script that prints `KERNO-END-OF-SCRIPT`
   itself (`PROMPT KERNO-END-OF-SCRIPT`) releases `EXIT SUCCESS COMMIT` before Kerno's own mark is seen, so
   that run loses the gate's check that sqlplus reached the script's end at the command level. sqlplus reads
   its input in order and `EXITCOMMIT` is off, so no harm was shown; the check is simply not made. Recommended:
   a random mark per run (one line).
+  → D-187: a random mark per run; the hole was real (a row committed after a failed compile), now tested.
 - *Triggers on a remapped import.* The CLI's announce line does not say that triggers fire when
   `skip_triggers` is off; the dialog's confirmation does.
+  → D-187: the CLI says the dialog's sentence (and what TABLE_EXISTS_ACTION does) before it runs.
 
 **For D-182's areas (named, not changed):** `tnsnames::read_file` has no bound on a special file
 (`/dev/zero`) given as the top file.
 
 Commits: 943b7c52 (1, 2, 3), 103ff2ef (2's substitution measure), efd82411 (4), 9e49b84f (5), 2606eac3 (6).
+
+## D-187 — What D-185 left on Oracle's client tools, decided and proved (2026-12-08)
+
+D-185's four open questions decided as it recommended, and its unproved paths tried on `kerno-oracle`
+(SQL\*Plus 23.26.4, Oracle Free 23ai). Each fix has a test seen failing under the mutation its comment names.
+
+1. **An import's own log.** An import writes `<file stem>-import.log`, an export `<file stem>.log` as before:
+   the import of `x.dmp` no longer replaces the log of the export that made it. Tried on the server: Data
+   Pump replaces a log of that name whatever `REUSEFILE` says (1, 0 and NULL all replaced it; none appended,
+   none refused), so Kerno keeps that and says it: the dialog names the log under the file field and in the
+   confirmation, and both it and `kerno task run` ask the server first (`DBMS_LOB.FILEEXISTS`, at most 15 s)
+   and add "A file of that name is there: Data Pump replaces it." Server test: after the round trip the
+   export's log holds no import job, `x-import.log` holds the import's.
+2. **The log read from where the last read stopped.** Each second one PL/SQL block reads the log as a BFILE
+   (`DBMS_LOB.SUBSTR` on a BFILE in SQL needs it open, ORA-22289: seen; `FILEOPEN`, `READ`, `FILECLOSE`, the
+   bytes printed in hex through `DBMS_OUTPUT`), from the offset Kerno kept, at most 64 KB a read; a log that
+   grows faster is followed at its end and the bytes passed over are said as a line. A log of that name from
+   an earlier job (its head does not name this job) is never read as this one's. The dialog keeps the newest
+   400 lines and says how many came before. Counted, not timed: a unit test of a 500 MiB log fetches at most
+   11 × 64 KB; a 40,000-line slow log is passed whole, each line once. Server test on a real file of 20,000
+   lines: two reads of 64 KB, twelve more reads of the unchanged file fetch nothing (and leave no file open),
+   1,000 lines appended cost their 16,000 bytes.
+3. **The end mark, random per run.** The hole was real: on the old code a script that printed
+   `KERNO-END-OF-SCRIPT` itself, then created a procedure with compilation errors, then inserted a row, ended
+   with the row committed (seen: count 1), because the early mark released `EXIT SUCCESS COMMIT`. Each run now
+   ends on `KERNO-END-OF-SCRIPT-<32 hex digits from getrandom>`; the same script fails on the compile and
+   commits nothing. What else the gate reads from the output only stops a run: a script that prints an
+   `SP2-0000:` look-alike (`PROMPT SP2-…`) ends as a failure with nothing committed (tested): fail-closed.
+4. **The CLI says what an import will do.** `kerno task run` of an import says the dialog's own sentence
+   (`tools::oracle::import_words`, shared): what a table that exists becomes, that its rows are lost when it
+   is replaced or emptied, and, when triggers are kept and the schema remapped, that a trigger written ON the
+   source schema's table is made on that table. An import still needs `--write`. CLI test with `--dry-run`.
+
+**Proved, not changed before:**
+- *A dialog dropped mid-job stops its job.* UI test: the export of ANALYTICS running, the dialog closed and
+  released: the job and its master table are gone from the server within a minute and its log never says
+  "successfully completed" (mutation: `Drop` sets no cancel, the export runs to its end).
+- *Quitting mid-job.* What the other engines do: a client tool (pg_dump, mysqldump, sqlcmd, sqlplus) is a child
+  started with `kill_on_drop`, and its dialog's `Drop` sets its cancel; nothing asks at quit. GPUI gives
+  `on_app_quit` handlers a 200 ms window, so Kerno does not count on sending `STOP_JOB` there (not measured).
+  Now Quit (the menu bar, Cmd+Q, the window's close) asks while a Data Pump job runs: **Stop it and quit**
+  (Kerno stops the job, quits once it stopped, at most 30 s, else stays and says so), **Keep it running and
+  quit** (the dialog, when dropped, then sends no stop), **Cancel**. UI tests through the app-wide quit
+  handler: Cancel keeps the app and the job; Stop it and quit ends the job (gone, log not completed) and quits;
+  Keep: the dialog dropped, the job still executing five seconds later, and still after SYSTEM killed every
+  session of Kerno's (by `sid,serial#`). Not provable headless: the process's end itself (`cx.quit()` does
+  nothing in tests), imitated by ending Kerno's sessions on the server.
+- *What a failed run says is left.* A job whose session dies before `START_JOB` stays DEFINING about thirty
+  seconds, then the server removes it; Kerno now says so, and the stop it gives removes it at once (server
+  test). A job left NOT RUNNING (stopped keeping its master table) is removed by the `DROP TABLE … PURGE` Kerno
+  gives, name quoted as Kerno writes it (server test).
+
+**Found drawing the screens (main session), fixed here:** the Data Pump confirmation named the connection by
+its id in its production title, band and sentence (now its name; UI test); Oracle's Execute script said its
+file is "run by the mysql client" (now sqlplus; the match has an arm per engine) and a PostgreSQL archive or a
+folder given to Oracle or SQL Server was refused in MySQL's or pg_dump's words (now each engine's; unit test).
+
+**Choices the owner may undo:** a log of the import's name already there is replaced, not refused (Data Pump's
+behaviour, said before the run); a fast log is followed at its end, its middle not shown; Stop it and quit waits
+30 s; after Keep it running, a quit then cancelled at the tabs' question leaves the dialog marked to keep its
+job.
+
+Commits: 79a6a069 (3, the jobs left), 15c142dd (1, 2, 4, quit, drop, the drawn defects).
