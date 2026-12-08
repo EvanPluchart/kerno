@@ -3106,3 +3106,25 @@ The owner's capture of the second test build: with a mouse plugged in the kit sh
 the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it covered the end of each row's hint
 ("400 seen", "3 keys"). Every row now keeps 16 px (the scrollbar's width) at its right. Checks: fmt, clippy on
 `kerno`, `navigator::`, `ui_tests::sidebar_tree`, `ui_tests::redis` (100 passed). Not drawn again in a capture.
+
+## 2026-12-08 — A Keys tab per Redis database (the owner's request, K90 R7, D-192)
+
+- The owner, trying Redis by hand, wanted something easier than the tree. The shape he chose: one tab per database
+  ("db0 · Keys"), a search and type chips over the list of keys on the left, the chosen key's value on the right.
+  `crates/kerno/src/redis/keys_tab.rs` holds it; the right pane is the key tab itself, as a child view.
+- The search goes to the server as `SCAN … MATCH`, the chips as `SCAN … TYPE` (a new optional argument of the
+  key-value trait's `scan`, checked by the door against the six core types); Other is picked from what was read,
+  and the count line says so. The arrows read only the key they stop on (150 ms). Every write of the app tells the
+  open Keys tabs, and the list follows without a scan.
+- Opened from a database's double click or Enter, Browse keys (database and connection menus), the palette and
+  the File menu, and by a connect made by hand with no tab of the connection open. Restored after a restart; the
+  split's width is a setting.
+- Found while drawing the captures and fixed: a restored tab never read (it stayed marked as read while hidden);
+  the value of a key a new filter left out stayed on the right; the JSON view carried from one key to the next;
+  the state buttons stretched across the pane; "Choose a key" shown over an empty database; the chosen row lost its
+  colour under the pointer; the tree's "1 keys".
+- Tests: 9 unit tests of the list model, the door's exact `TYPE` shape, the badges' contrast, the driver's
+  `SCAN … TYPE` on both servers, 10 UI tests in `ui_tests/redis_keys.rs` on both servers; each seen failing under
+  its mutation. Captures `m14-redis-keys-*` (7 screens, light and dark).
+- Not built, as decided: a prefix-grouped view in the tab, several keys at once, bulk delete, a memory chart,
+  Cluster and Sentinel.

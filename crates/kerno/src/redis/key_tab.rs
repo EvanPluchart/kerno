@@ -215,6 +215,8 @@ impl KeyTab {
         self.header = None;
         self.body = Body::Nothing;
         self.state = State::Waiting;
+        // As a new tab: the view chosen for the key before is not this one's.
+        self.view = View::Text;
         self.refresh(window, cx);
     }
 

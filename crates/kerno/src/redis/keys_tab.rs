@@ -315,7 +315,8 @@ pub fn glob(pattern: &[u8], name: &[u8]) -> bool {
     tokens[t..].iter().all(|token| matches!(token, Token::Star))
 }
 
-fn keys(count: usize) -> String {
+/// "1 key", "1,001 keys".
+pub fn keys(count: usize) -> String {
     match count {
         1 => "1 key".into(),
         count => format!("{} keys", thousands(count as u64)),
@@ -371,7 +372,9 @@ impl KeyList {
         if search == self.search {
             return None;
         }
+        let kind = self.selected_kind();
         self.search = search;
+        self.forget_hidden(kind);
         Some(self.restart())
     }
 
@@ -379,8 +382,26 @@ impl KeyList {
         if chip == self.chip {
             return None;
         }
+        let kind = self.selected_kind();
         self.chip = chip;
+        self.forget_hidden(kind);
         Some(self.restart())
+    }
+
+    fn selected_kind(&self) -> Option<KeyKind> {
+        let name = self.selected.as_deref()?;
+        self.key(name).map(|key| key.kind.clone())
+    }
+
+    /// The chosen key, of type `kind`, is no longer chosen once the new
+    /// search or chip leaves it out: its value is not shown beside a list
+    /// without it.
+    fn forget_hidden(&mut self, kind: Option<KeyKind>) {
+        if let (Some(name), Some(kind)) = (&self.selected, kind)
+            && !self.shows(name, &kind)
+        {
+            self.selected = None;
+        }
     }
 
     /// The `MATCH` the scan sends.
@@ -881,8 +902,17 @@ impl KeysTab {
 
     pub fn set_chip(&mut self, chip: Chip, cx: &mut Context<Self>) {
         if self.list.set_chip(chip).is_some() {
+            self.forget_value();
             self.scanning = None;
             self.load_more(cx);
+        }
+    }
+
+    /// The value pane empties when the chosen key left the list.
+    fn forget_value(&mut self) {
+        if self.list.selected.is_none() {
+            self.stepping = None;
+            self.value = None;
         }
     }
 
@@ -894,6 +924,7 @@ impl KeysTab {
             pattern: self.pattern,
         };
         if self.list.set_search(Some(search)).is_some() {
+            self.forget_value();
             self.scanning = None;
             self.load_more(cx);
         }
@@ -1394,8 +1425,9 @@ impl Render for KeysTab {
                                 .gap_2()
                                 .text_sm()
                                 .cursor_pointer()
+                                // The chosen row keeps its colour under the pointer.
                                 .when(chosen, |row| row.bg(active))
-                                .hover(|row| row.bg(hover))
+                                .when(!chosen, |row| row.hover(|row| row.bg(hover)))
                                 .child(
                                     div().flex_none().w(px(64.)).child(
                                         div()
@@ -1454,6 +1486,7 @@ impl Render for KeysTab {
         } else if let Some(error) = scan.error.clone().filter(|_| scan.pages == 0) {
             v_flex()
                 .flex_1()
+                .items_start()
                 .gap_2()
                 .p_2()
                 .child(
@@ -1484,6 +1517,7 @@ impl Render for KeysTab {
             };
             v_flex()
                 .flex_1()
+                .items_start()
                 .gap_2()
                 .p_2()
                 .child(said("redis-keys-no-match", said_back))
@@ -1499,6 +1533,7 @@ impl Render for KeysTab {
         } else if done {
             v_flex()
                 .flex_1()
+                .items_start()
                 .gap_2()
                 .p_2()
                 .child(said("redis-keys-empty", format!("db{db} has no key")))
@@ -1598,18 +1633,24 @@ impl Render for KeysTab {
             None => {
                 let hint =
                     "↑ ↓ move through the keys · Enter opens one in its own tab · / searches";
-                div().id("redis-keys-value").size_full().child(
-                    v_flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .child(said(
-                            "redis-keys-choose",
-                            "Choose a key to see its value".into(),
-                        ))
-                        .child(div().text_xs().text_color(muted).child(hint)),
-                )
+                // Said only when there is a key to choose.
+                div()
+                    .id("redis-keys-value")
+                    .size_full()
+                    .when(rows > 0, |pane| {
+                        pane.child(
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
+                                .child(said(
+                                    "redis-keys-choose",
+                                    "Choose a key to see its value".into(),
+                                ))
+                                .child(div().text_xs().text_color(muted).child(hint)),
+                        )
+                    })
             }
         };
 
@@ -1799,6 +1840,33 @@ mod tests {
         list
     }
 
+    /// A search or a chip that leaves the chosen key out forgets it; one
+    /// that keeps it keeps it. Seen failing with `forget_hidden` doing
+    /// nothing (the hash still chosen under the String chip).
+    #[test]
+    fn a_filter_that_leaves_the_chosen_key_out_forgets_it() {
+        let mut list = listed(&[b"user:1", b"user:2"]);
+        list.selected = Some(b"user:1".to_vec());
+        list.set_chip(Chip::Kind("hash"));
+        assert_eq!(list.selected.as_deref(), Some(&b"user:1"[..]));
+        let mut list = listed(&[b"user:1", b"user:2"]);
+        list.selected = Some(b"user:1".to_vec());
+        list.set_chip(Chip::Kind("string"));
+        assert_eq!(list.selected, None);
+        let mut list = listed(&[b"user:1", b"user:2"]);
+        list.selected = Some(b"user:1".to_vec());
+        let search = |text: &str| KeyFilter {
+            text: text.into(),
+            pattern: false,
+        };
+        list.set_search(Some(search("user:")));
+        assert_eq!(list.selected.as_deref(), Some(&b"user:1"[..]));
+        let mut list = listed(&[b"user:1", b"user:2"]);
+        list.selected = Some(b"user:1".to_vec());
+        list.set_search(Some(search("cache:")));
+        assert_eq!(list.selected, None);
+    }
+
     /// A delete, a rename, a copy, a new key and an expiry made anywhere in
     /// the app change the list without a scan; a chosen key deleted gives
     /// its place to the next row, the one before at the end, none when it
@@ -1863,7 +1931,8 @@ mod tests {
     }
 
     /// Up and Down move from the chosen row and stop at the ends; with none
-    /// chosen, the first row.
+    /// chosen, the first row. Seen failing with `.min(last)` taken out (Down
+    /// on the last row chose nothing).
     #[test]
     fn the_arrows_step_through_the_rows() {
         let mut list = listed(&[b"a", b"b", b"c"]);
@@ -2012,7 +2081,8 @@ mod tests {
         assert!(!glob(&search.pattern(), b"xaZb"));
     }
 
-    /// Module types are badged by their short name.
+    /// Module types are badged by their short name. Seen failing with the
+    /// `ReJSON-RL` arm taken out ("REJSON-RL").
     #[test]
     fn a_badge_names_the_type() {
         assert_eq!(badge(&KeyKind::ZSet), "ZSET");

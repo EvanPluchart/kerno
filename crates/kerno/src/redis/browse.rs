@@ -679,7 +679,7 @@ impl Navigator {
                 let empty = database.is_none_or(|database| database.is_empty());
                 let hint = database.and_then(|database| database.keys).map_or_else(
                     || "empty".to_string(),
-                    |keys| format!("{} keys", thousands(keys)),
+                    |keys| super::keys_tab::keys(keys as usize),
                 );
                 Self::clicks(view, base, index).child(node(
                     Glyph::Database,

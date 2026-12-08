@@ -10031,3 +10031,65 @@ glyph and D-183's tooltip saying why there was none; it is D-019's MySQL decisio
 - **Fallback**, as D-019's: delete an engine's file and give its arm of `engine_logo` the kit's `Database` glyph.
 - **Owed:** the captures of `docs/screenshots/final/` that show one of the three engines still show the
   cylinder; they are redrawn with the next series.
+
+## D-192 — A Keys tab per Redis database, its keys beside the chosen value (the owner, 2026-12-08; K90 R7)
+
+The owner tried Redis by hand and was "not a fan" of browsing it through the sidebar's tree; he wanted "a more
+graphical interface, easier to navigate". Shown three shapes, he chose one tab per database: a search and type
+chips over the list of keys on the left, the chosen key's value on the right, "one click to go from a key to the
+next". The tree stays as it is: this tab is the easy way in, not a replacement. RedisInsight's code was not read
+(not open source); nothing in the tab comes from another client.
+
+**Kept as planned**
+
+- `crates/kerno/src/redis/keys_tab.rs`, a tab kind beside the key tab and the console (`OpenTab::RedisKeys`,
+  `TabSnapshot::RedisKeys`), titled "db0 · Keys", with the engine's logo, the connection's marks and the key tab's
+  status bar.
+- Opened by a double click or Enter on a database (the chevron and Left/Right still expand it), Browse keys first
+  in a database's menu and in a connection's (its default database), the palette's and the File menu's Browse Keys
+  (`browse_redis_keys`), and once by a connect made by hand (Connect, double click, Save and connect) when no tab of
+  that connection is open: the connection manager marks such a connect (`take_by_hand`); a reconnect by itself or
+  the restore at start does not open one.
+- The search sent to the server as `SCAN … MATCH` (`literal_pattern` as written, the glob with Pattern), 300 ms
+  after typing stops or on Enter; a new search or chip drops the scan before it (a generation, as the tree's).
+- Type chips sent as `SCAN … TYPE`: `KeyValue::scan` takes an optional type, `kerno-redis` sends it, and the door
+  builds it only from the six core types (`scan_args`), so no text a user typed can ride on it.
+- The tree's scan model split from its prefix grouping (`tree::Scan`: pages merged by name, a key seen twice
+  shown once, generations, refusals, the 256-page bound) and used by both; the tree's tests stay green.
+- A virtual list (`uniform_list`) in bytewise order; a badge per type with its colours in `theme.rs`, light and
+  dark, text at WCAG AA on its fill (`theme::tests::key_badges_meet_wcag`); the TTL ticking.
+- The count line ("1,000 of 100,029 keys read", "N found so far", "Scan complete: N keys", "No key matches"), Load
+  more, Stop, the pause line, an error with Retry.
+- The right pane is a `KeyTab` entity reused for each chosen key (`KeyTab::open_key` drops the read before); the
+  arrows choose after 150 ms of rest, so fast arrows send one read; Enter or a double click opens the key in its
+  own tab; the row's menu is the tree's key menu, greyed with the tree's reasons, with F2 and Delete.
+- Writes as everywhere: shown, asked, production twice. After a write from this tab, the key tab or the tree,
+  the change is read from the command sent and the server's reply (`keys_tab::change_of`: a refused `RENAMENX`
+  changes nothing, an `UNLINK` of a missing key is gone all the same) and given to the tree and to every open Keys
+  tab of the database; the list follows without a scan and a deleted chosen key gives its place to the next row
+  (the one before at the end).
+- Toolbar New key…, Refresh, New console, the same on a right-click on the tab's empty space.
+- The split is the kit's `h_resizable`; its width one setting for every Keys tab (`redis_keys_width`, 240 to
+  640 points, 360 by default); the value pane keeps 320 points.
+- ⌘F (`search_redis_keys`, in the Keys tab's key context) and `/` focus the search; Down goes to the list; Esc
+  clears the search, then gives the keyboard to the list; Tab moves on (`focus_next`); every control has its
+  accessible name and tooltip.
+
+**Changed, and why**
+
+- **Other** cannot be asked of the server as one type: its chip shows once a module's type was read and picks
+  from the keys read, and the count line says so. The plan allowed it.
+- **A restored tab reads when it is drawn.** A Keys tab restored as the active one was never activated, so it
+  never read; its render now asks for the read once it is hidden no longer. (The key tab's own restore was left
+  as it was.)
+- **A filter that leaves the chosen key out forgets it**, and the value pane empties: a value beside a list that
+  no longer holds its key read as a fault in the captures.
+- **The key tab's view goes back to Text for each key**: the JSON view chosen for one string carried to the next.
+- **The tree says "1 key"**, not "1 keys" (the same `keys` helper as the tab's).
+
+**Not built** (decided with the plan): a prefix-grouped view inside the tab (the tree has it), choosing several
+keys at once, bulk delete, a chart of memory by prefix, Cluster and Sentinel.
+
+**Not proved**: the Tab order through the chips and the value pane (only the search and the list are tested); a
+narrow window, never drawn; the tab driven by hand in the real app (no window was opened: the owner was using the
+Mac).

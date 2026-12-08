@@ -700,6 +700,34 @@ accent, or an accented letter written as a letter and its accent, is shown with 
 (`user:\xe2\x80\x8b1`), so two keys never look the same. Letters of another script that look like Latin ones
 (a Cyrillic `а`) are letters, and shown as such.
 
+**The Keys tab** is the easy way into a database's keys (the owner's choice, D-192): double click or Enter on a
+database in the tree, **Browse keys** in a database's menu (or in a connection's, for its default database), or the
+palette's and the File menu's **Browse Keys**. Connecting a Redis connection yourself, with no tab of it open,
+opens its default database's Keys tab ("db0 · Keys"). One tab per database: opening it again shows it. It comes
+back after a restart.
+
+On the left, the keys. The search field (⌘F or `/`) finds what you type in key names on the server (`SCAN …
+MATCH`), as written, 300 ms after you stop typing or on Enter; **Pattern** reads it as Redis's glob. The chips All,
+String, Hash, List, Set, ZSet and Stream ask the server for one type (`SCAN … TYPE`); **Other** shows once a
+module's type was read and picks from the keys read, which the count line says. The list holds the keys read so
+far, sorted by name, each with its type and the time left before it expires. The line under it says what was read
+("1,000 of 100,029 keys read", "Scan complete: 223 found", "No key matches"), with **Load more** (the next 1,000
+keys found, at most 256 pages at a time, as in the tree) and **Stop** while it reads.
+
+On the right, the chosen key, as in its own tab: its header, the paged value, Edit, Copy and the row menus. A click
+or Up and Down choose a key; the arrows read only the key they stop on (after 150 ms). Double click or Enter opens
+the key in its own tab. A key's right-click: Open in a tab, Copy name, Copy name for redis-cli, Copy value, Refresh,
+Rename…, Set or remove the expiry…, Duplicate…, Delete (F2 and Delete do the same), each greyed with its reason on a
+read-only connection. Above the list: **New key…**, **Refresh** and **New console**, also offered by a right-click
+on the tab's empty space. Every write is shown and asked first, as everywhere; once a key is made, renamed,
+duplicated or deleted anywhere in Kerno, the list follows without reading the database again, and a deleted chosen
+key gives its place to the next one. Drag the line between the two panes to change the list's width (one width for
+every Keys tab, kept in the settings). Down in the search field goes to the list; Esc clears the search, then gives
+the keyboard to the list; Tab moves on.
+
+Not in the Keys tab: the prefix groups (the tree has them), choosing several keys at once, deleting several, a
+chart of memory by prefix.
+
 **The tree.** Under the connection, its databases: as many as the server has (`CONFIG GET databases`; 16 when
 your user may not run `CONFIG`), each with its number of keys from `INFO keyspace`; empty ones are muted and
 closed; your connection's database is marked "default" and opens by itself. Under a database, its keys grouped
@@ -722,9 +750,9 @@ Key names are bytes: a name that is not printable text is shown escaped (`odd\nn
 bytes. A name longer than 1,024 bytes is drawn cut, with the bytes left out said (in the tree, a tab's title, a
 dialog, a notification); it is sent and copied whole. A key's menu: Open, Copy name, Copy name for redis-cli (quoted
 so that `redis-cli` reads the same bytes back), Copy value (a string up to 1 MiB), Refresh, then Rename…, Set or
-remove the expiry…, Duplicate… and Delete (F2 and Delete do the same on a key's row). A database's: Refresh, Filter
-keys…, Load more keys, Copy name, New console, New key…; a group's: Refresh, Load more keys, Copy prefix, New key
-here… (its name starts with the prefix).
+remove the expiry…, Duplicate… and Delete (F2 and Delete do the same on a key's row). A database's: Browse keys,
+Refresh, Filter keys…, Load more keys, Copy name, New console, New key…; a connection's starts with Browse keys; a
+group's: Refresh, Load more keys, Copy prefix, New key here… (its name starts with the prefix).
 
 **A key's tab** (double click or Enter) shows its type, length, encoding (`OBJECT ENCODING`), memory
 (`MEMORY USAGE`) and TTL, counting down; once it expires, or if the key was deleted, the tab says so. The value
