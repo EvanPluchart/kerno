@@ -131,8 +131,7 @@ work as on the other engines, with these differences:
 SQL Server is in the engine picker with a **Preview** tag: connecting, browsing, querying, plans, editing data
 and tables, the administration tab, copying tables and comparing databases, Execute script through `sqlcmd` and
 the server's own backup and restore. What Kerno does not do with SQL Server is listed at the end of this part, and
-said in the app where you would look for it. Kerno shows a plain database cylinder where other engines have
-their logo (its tooltip says why): Microsoft allows its logo only under a licence.
+said in the app where you would look for it.
 
 **Connecting.** Host, port (1433), an optional **Instance** (a named instance: `host\INSTANCE` typed in Host is
 split into the two fields), user, password, database (**List…** shows the server's). With an instance and port
@@ -352,8 +351,7 @@ so), BACPAC (above; the backup dialog says why), `bcp` runs, Tools ▸ entries f
 
 Oracle is in the engine picker with a **Preview** tag: connecting, browsing, querying with PL/SQL, Stop, plans,
 editing data and tables, the administration tab, copying tables and comparing schemas. What Kerno does not do
-with Oracle is listed at the end of this part. Kerno shows a plain database cylinder where other engines have
-their logo (its tooltip says why): Oracle allows its logo only with its written authorisation.
+with Oracle is listed at the end of this part.
 
 **Connecting.** Host, port (1521), user, password, and a **Service name** (a pluggable database's, such as
 `FREEPDB1` or `ORCLPDB1`) or a **SID** (the choice above the field). **Role** connects `AS SYSDBA` or `AS
@@ -654,8 +652,7 @@ they speak the same protocol, and Kerno reads which one answers (the status bar 
 8.12.0"). It browses keys, reads values, edits keys, runs commands in a console and shows the server's
 administration. **Every write is shown as the command it sends and asked first**, as SQL edits are: Redis has no
 undo, so there are no pending edits, and production asks a second time. A read-only connection sends no write at
-all. Kerno shows a plain database cylinder where other engines have their logo (its tooltip says why): nothing in
-Redis's trademark policy allows its logo on a compatible tool.
+all.
 
 **Connecting.** Host, port (6379 by default), user and password. Leave the user empty for the server's
 `default` user (a server with only `requirepass` takes the password alone). The database is a number, 0 by

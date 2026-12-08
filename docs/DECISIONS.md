@@ -9855,3 +9855,27 @@ for the ODBC one; no attack was run on it). An adversarial review of this by an 
 owed before SQL Server's tag goes.
 
 **Choice the owner may undo:** with the Go `sqlcmd`, a script with client commands is never run.
+
+## D-191 — SQL Server, Oracle and Redis show their logos (the owner, 2026-12-08)
+
+The owner tried the three engines by hand and asked for their logos, "as for MySQL, MariaDB and PostgreSQL". Told
+again what Y8 and M13's "Logos" table had found (Microsoft: logos only under an express licence; Oracle: only
+with written authorisation; Redis: a policy that allows the name and says nothing of the logo; SQL Server and
+Oracle gone from Simple Icons), his answer: DBeaver shows these logos, Kerno can do the same, and a logo is taken
+away if its vendor asks. This undoes Y8 (his yes of 2026-11-29 to a neutral glyph), D-158's, D-163's and D-164's
+glyph and D-183's tooltip saying why there was none; it is D-019's MySQL decision made for three more engines.
+
+- **Files.** `crates/kerno/assets/engines/sqlserver.svg` (Simple Icons 12.4.0, the last tag with it),
+  `oracle.svg` (Simple Icons 13.21.0; absent from 14.0.0), `redis.svg` (Simple Icons 16.40.0), byte for byte,
+  with their checksums and the vendors' trademark notices in `THIRD_PARTY_NOTICES.md`.
+- **Drawing.** Single-colour marks, each in the one colour Simple Icons records for its brand (`#CC2927`,
+  `#F80000`, `#FF4438`) rather than in the text colour as MariaDB's and SQLite's: Oracle's "O" in the text colour
+  reads as a plain ring. No colour is invented.
+- **Valkey** has no file: Redis and Valkey are one engine in Kerno (D-162), shown with Redis's mark; Valkey's own
+  logo would need the app to know which of the two a connection talks to before it connects. Not done, said to
+  the owner.
+- **Removed.** `engine_logo::neutral_glyph`, `engine_logo::no_logo`, the card's tooltip and its test
+  (`an_engine_without_its_logo_says_why_on_its_card`): nothing draws a cylinder for an engine any more.
+- **Fallback**, as D-019's: delete an engine's file and give its arm of `engine_logo` the kit's `Database` glyph.
+- **Owed:** the captures of `docs/screenshots/final/` that show one of the three engines still show the
+  cylinder; they are redrawn with the next series.

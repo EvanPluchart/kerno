@@ -46,27 +46,23 @@ not alter them.
 | `mysql.svg` | MySQL logo (dolphin and wordmark), official colours | https://www.mysql.com/common/logos/mysql-logo.svg (the artwork of https://www.mysql.com/about/legal/logos.html) | `974bf440a8a42e7783d3896cf9b326f3d73bc7305a27febf45cef0e91b53e595` |
 | `mariadb.svg` | MariaDB sea lion, single colour | Simple Icons 15.22.0, `icons/mariadb.svg` (https://simpleicons.org, artwork files released under CC0-1.0) | `477435746bb2024048c7b71529f615fb70d7e679618f37bac49f78fd07e67dfe` |
 | `sqlite.svg` | SQLite feather, single colour | Simple Icons 15.22.0, `icons/sqlite.svg` (https://raw.githubusercontent.com/simple-icons/simple-icons/15.22.0/icons/sqlite.svg, artwork files released under CC0-1.0) | `71d4153bc9661dfe6b92dad70f737ec2b6c7c839311e502b4ca66fe664fe12b6` |
+| `sqlserver.svg` | Microsoft SQL Server mark, single colour | Simple Icons 12.4.0, `icons/microsoftsqlserver.svg` (https://raw.githubusercontent.com/simple-icons/simple-icons/12.4.0/icons/microsoftsqlserver.svg; Simple Icons dropped the mark in 13.0.0; artwork files released under CC0-1.0) | `a6c3517a8bce0273d95f51d530d3b28231a60fe27a6423b8cd5eb74484aad9be` |
+| `oracle.svg` | Oracle "O", single colour | Simple Icons 13.21.0, `icons/oracle.svg` (https://raw.githubusercontent.com/simple-icons/simple-icons/13.21.0/icons/oracle.svg; absent from Simple Icons 14.0.0; artwork files released under CC0-1.0) | `d355bd1561de9aea08928e662bdce5b4834f0dcb6096aa0b04b4eed23fc1fcb9` |
+| `redis.svg` | Redis mark, single colour | Simple Icons 16.40.0, `icons/redis.svg` (https://raw.githubusercontent.com/simple-icons/simple-icons/16.40.0/icons/redis.svg, artwork files released under CC0-1.0) | `428b86deb14c8bdacdcdf75987fe454f367bcd078a7e4ae3f84de29aa5bdf136` |
 
-**SQL Server has no logo** (M13 Y8, D-158): Microsoft allows its logos and product icons only under an express
-licence, and Simple Icons dropped the mark in 13.0.0. Kerno draws a neutral database cylinder (the UI kit's own
-Lucide `database` icon, ISC) in the theme's text colour wherever a logo would be, with the name "SQL Server"
-where engines are named; nothing that looks like Microsoft's mark. SQL Server is a trademark of the Microsoft
-group of companies, named here only to say which server Kerno connects to.
-
-**Oracle has no logo** (M13 Y8, D-163, the owner's yes of 2026-11-29): Oracle allows its logo only with its
-written authorisation, and Simple Icons has none. Kerno draws the same neutral cylinder, with the name "Oracle"
-where engines are named; nothing that looks like Oracle's mark. Oracle is a registered trademark of Oracle and/or
-its affiliates, named here only to say which server Kerno connects to.
-
-**Redis has no logo either** (M13 "Logos", D-164): Redis's trademark policy allows the name to say that a tool
-works with Redis but says nothing that allows its logo, and its brand page could not be read to settle it. The
-same neutral cylinder stands for Redis and Valkey alike, with the names "Redis" and "Redis and Valkey" on the
-engine's card. Redis is a registered trademark of Redis Ltd.; Valkey is a trademark of the Linux Foundation;
-both are named here only to say which servers Kerno connects to.
+**SQL Server, Oracle and Redis: decided by the owner on 2026-12-08** (D-191, as MySQL on 2026-11-12). Microsoft
+allows its logos and product icons only under an express licence, Oracle allows its logo only with its written
+authorisation, and Redis's trademark policy allows the name to say that a tool works with Redis but says nothing
+that allows its logo. Until 2026-12-08 Kerno drew a neutral cylinder for the three. The owner's decision, knowing
+these policies: show each engine's mark as DBeaver and the other database clients do in their pickers, to say
+which server a connection talks to, and take it away if its vendor asks; the fallback is removing that engine's
+file and its arm in `crates/kerno/src/engine_logo.rs`. Valkey has no file of its own: in Kerno Redis and Valkey
+are one engine, shown with Redis's mark and named "Redis and Valkey" on the engine's card.
 
 The PostgreSQL and MySQL logos keep their official colours. The MariaDB and SQLite marks are single-colour and
 are drawn in one flat colour, dark on light surfaces and light on dark ones, as the vendors' own black and
-reversed variants are.
+reversed variants are. The SQL Server, Oracle and Redis marks are single-colour too, each drawn in the one colour
+Simple Icons records for its brand (`#CC2927`, `#F80000`, `#FF4438`).
 
 Trademark notices:
 
@@ -78,6 +74,13 @@ Trademark notices:
 - MariaDB is a registered trademark of MariaDB plc or its affiliates. Logo page: https://mariadb.com/about-us/logos/
 - SQLite is a registered trademark of Hipp, Wyrick & Company, Inc. The SQLite source code itself is in the
   public domain (https://www.sqlite.org/copyright.html); Kerno embeds it through `libsqlite3-sys`.
+- Microsoft and SQL Server are trademarks of the Microsoft group of companies. Trademark guidelines:
+  https://www.microsoft.com/en-us/legal/intellectualproperty/trademarks
+- Oracle is a registered trademark of Oracle and/or its affiliates. Logo policy:
+  https://www.oracle.com/legal/logos.html
+- Redis is a registered trademark of Redis Ltd. Any rights therein are reserved to Redis Ltd. Trademark policy:
+  https://redis.io/legal/trademark-policy/
+- Valkey is a trademark of LF Projects, LLC.
 
 ## UI framework
 

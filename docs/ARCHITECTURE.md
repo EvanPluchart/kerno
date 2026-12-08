@@ -404,10 +404,9 @@ for a second driver; the PostgreSQL crate is the model for an engine with schema
 5. **Engine logo.** Put the vendor's unmodified SVG in `crates/kerno/assets/engines/<engine>.svg`, register it
    in `crates/kerno/src/engine_logo.rs` (path constant and the `include_bytes!` arm), and record its source URL
    and the vendor's trademark notice in `THIRD_PARTY_NOTICES.md`. Follow the vendor's usage guidelines and
-   never use the logo as part of Kerno's own branding (CLAUDE.md §1). A vendor that allows no logo (SQL Server,
-   Oracle)
-   gets `engine_logo::neutral_glyph` and the reason in the notices; an engine offered before all of its parts
-   are there is marked by `engine_logo::is_preview`.
+   never use the logo as part of Kerno's own branding (CLAUDE.md §1). Where the vendor's policy does not plainly
+   allow it (MySQL, SQL Server, Oracle, Redis), the logo is the owner's decision, written in the notices; an
+   engine offered before all of its parts are there is marked by `engine_logo::is_preview`.
 6. **Notices and docs.** If logic is ported from DBeaver, say so in a comment naming the source file and list it
    in `THIRD_PARTY_NOTICES.md`. Add the engine's rows to [FEATURES.md](FEATURES.md) as it passes tests.
    Check `cargo deny check` for new dependency licences.

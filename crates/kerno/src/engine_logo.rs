@@ -16,7 +16,7 @@ use gpui_kit::{
     AnyElement, App, AssetSource, DevicePixels, ElementId, FontWeight, Global, Hsla,
     ImageCacheError, ImageSource, Img, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Pixels, RenderImage, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, SvgSize, TestSupportExt as _, div, img, px, size, svg,
+    Styled as _, SvgSize, TestSupportExt as _, div, img, px, rgb, size, svg,
 };
 use kerno_core::Engine;
 use kerno_core::config::ConnectionConfig;
@@ -25,6 +25,9 @@ const POSTGRESQL: &str = "engines/postgresql.svg";
 const MYSQL: &str = "engines/mysql.svg";
 const MARIADB: &str = "engines/mariadb.svg";
 const SQLITE: &str = "engines/sqlite.svg";
+const SQLSERVER: &str = "engines/sqlserver.svg";
+const ORACLE: &str = "engines/oracle.svg";
+const REDIS: &str = "engines/redis.svg";
 
 // The glyphs of the schema tree, the query toolbar, the main toolbar and the
 // side list of Settings, from the same Lucide set as the UI kit's; and the
@@ -113,6 +116,9 @@ impl AssetSource for Assets {
             MYSQL => Some(include_bytes!("../assets/engines/mysql.svg")),
             MARIADB => Some(include_bytes!("../assets/engines/mariadb.svg")),
             SQLITE => Some(include_bytes!("../assets/engines/sqlite.svg")),
+            SQLSERVER => Some(include_bytes!("../assets/engines/sqlserver.svg")),
+            ORACLE => Some(include_bytes!("../assets/engines/oracle.svg")),
+            REDIS => Some(include_bytes!("../assets/engines/redis.svg")),
             // Kerno's own mark and lockups, under `brand/`.
             _ => crate::brand::FILES
                 .iter()
@@ -188,30 +194,17 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
         Engine::MySql => svg_image(MYSQL, size, size).into_any_element(),
         // A single-colour mark, drawn in one flat colour as the vendor's
         // own black and reversed variants are: dark on light, light on dark.
-        Engine::MariaDb => mark(MARIADB, size, cx),
+        Engine::MariaDb => mark(MARIADB, size, cx.theme().foreground),
         // Single-colour too (Simple Icons), drawn the same way.
-        Engine::Sqlite => mark(SQLITE, size, cx),
-        // No logo: Microsoft allows none (M13 Y8, D-158). The neutral glyph
-        // of every engine without one, a plain cylinder in the text colour.
-        Engine::SqlServer => neutral_glyph(size, cx),
-        // Oracle allows none either (Y8, D-163); the same glyph.
-        Engine::Oracle => neutral_glyph(size, cx),
-        // R2 (K90, D-164): Redis's trademark policy says nothing that allows
-        // its logo on a compatible tool (M13 "Logos", not verified): the
-        // same glyph, for Redis and Valkey alike.
-        Engine::Redis => neutral_glyph(size, cx),
+        Engine::Sqlite => mark(SQLITE, size, cx.theme().foreground),
+        // The three below (the owner's word of 2026-12-08, D-191, as D-019
+        // for MySQL): the vendors' marks as Simple Icons held them, each in
+        // the one colour Simple Icons records for its brand. Redis's stands
+        // for Valkey too: one engine in Kerno.
+        Engine::SqlServer => mark(SQLSERVER, size, rgb(0xCC2927).into()),
+        Engine::Oracle => mark(ORACLE, size, rgb(0xF80000).into()),
+        Engine::Redis => mark(REDIS, size, rgb(0xFF4438).into()),
     }
-}
-
-/// The drawing shown in place of a logo the vendor does not allow (M13
-/// "Logos"): the kit's plain database cylinder, never a look-alike of the
-/// vendor's mark. The engine's name goes beside it where engines are named.
-pub fn neutral_glyph(size: Pixels, cx: &App) -> AnyElement {
-    svg()
-        .path(IconName::Database.path())
-        .size(size)
-        .text_color(cx.theme().foreground)
-        .into_any_element()
 }
 
 /// Whether `engine` is offered as a preview: part of what a user expects
@@ -220,31 +213,12 @@ pub fn is_preview(engine: Engine) -> bool {
     matches!(engine, Engine::SqlServer | Engine::Oracle | Engine::Redis)
 }
 
-/// Why `engine` shows [`neutral_glyph`] and not its logo, said on the engine
-/// picker's card (D-183); `None` for an engine drawn with its own logo.
-pub fn no_logo(engine: Engine) -> Option<&'static str> {
-    match engine {
-        Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Sqlite => None,
-        Engine::SqlServer => Some(
-            "No SQL Server logo: Microsoft allows its logo only under a licence, so Kerno shows a \
-             plain cylinder.",
-        ),
-        Engine::Oracle => Some(
-            "No Oracle logo: Oracle allows its logo only with its written authorisation, so Kerno \
-             shows a plain cylinder.",
-        ),
-        Engine::Redis => Some(
-            "No Redis or Valkey logo: nothing in Redis's trademark policy allows its logo on a \
-             compatible tool, so Kerno shows a plain cylinder.",
-        ),
-    }
-}
-
-fn mark(path: &'static str, size: Pixels, cx: &App) -> AnyElement {
+/// A single-colour mark, drawn in `color`.
+fn mark(path: &'static str, size: Pixels, color: Hsla) -> AnyElement {
     svg()
         .path(path)
         .size(size)
-        .text_color(cx.theme().foreground)
+        .text_color(color)
         .into_any_element()
 }
 
@@ -310,7 +284,7 @@ mod tests {
 
     #[test]
     fn every_engine_has_its_logo_and_the_kit_icons_still_load() {
-        for path in [POSTGRESQL, MYSQL, MARIADB] {
+        for path in [POSTGRESQL, MYSQL, MARIADB, SQLITE, SQLSERVER, ORACLE, REDIS] {
             let bytes = Assets.load(path).unwrap().expect(path);
             assert!(bytes.windows(4).any(|window| window == b"<svg"), "{path}");
         }

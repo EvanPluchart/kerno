@@ -1495,22 +1495,10 @@ impl ConnectionDialog {
                                 this.pick_engine(engine, window, cx)
                             }))
                             .child(
-                                // The engine's own logo, with clear space around it;
-                                // where the vendor allows none, the glyph says why (D-183).
+                                // The engine's own logo, with clear space around it.
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "engine-glyph-{}",
-                                        engine_key(engine)
-                                    )))
-                                    .test_support()
                                     .flex_none()
                                     .p_1()
-                                    .when_some(crate::engine_logo::no_logo(engine), |this, why| {
-                                        this.aria_description(why).tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(why)
-                                                .build(window, cx)
-                                        })
-                                    })
                                     .child(engine_logo(engine, px(24.), cx)),
                             )
                             .child(

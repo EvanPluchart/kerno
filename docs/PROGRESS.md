@@ -3060,3 +3060,15 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   the Go one; its client commands are refused before anything runs, also when allowed (nothing else would stop
   a `!!`). Two mutations run. Release notes and known limits say it.
 - Owed: an adversarial review of D-188; the whole check; CI.
+
+## 2026-12-08 — SQL Server, Oracle and Redis show their logos (D-191)
+
+The owner, trying the three engines by hand, asked for their logos as for MySQL, MariaDB and PostgreSQL; told
+again why Y8 had chosen a neutral cylinder, he decided as for MySQL (D-019): show them, as DBeaver does, and take
+one away if its vendor asks. `sqlserver.svg`, `oracle.svg` and `redis.svg` from Simple Icons (12.4.0, 13.21.0,
+16.40.0), byte for byte, each drawn in its brand's one colour; Redis's stands for Valkey. The neutral glyph, its
+tooltip (D-183) and that tooltip's test are gone. Notices, guide, architecture and release notes say so.
+Captures drawn headless and looked at, light and dark: `m14-engines-held-*` (the picker, redrawn) and
+`m14-engines-tree-*` (the six engines in the tree at 16 px). Checks: fmt, clippy `-D warnings` on `kerno`,
+`engine_logo::` and `ui_tests::connection_feedback` (7 passed). Owed: the other captures that show one of the
+three engines still show the cylinder.
