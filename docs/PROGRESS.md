@@ -3099,3 +3099,10 @@ three engines still show the cylinder.
   `two_key_browsers_one_under_the_other_paint_every_row` and
   `a_key_browser_read_again_leaves_the_scroll_to_the_user` (UI, both servers); each seen failing under its
   mutation. Captures: `m14-redis-two-connections-{light,dark}.png`.
+
+## 2026-12-08 — The tree leaves room for its scrollbar
+
+The owner's capture of the second test build: with a mouse plugged in the kit shows the tree's scrollbar whenever
+the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it covered the end of each row's hint
+("400 seen", "3 keys"). Every row now keeps 16 px (the scrollbar's width) at its right. Checks: fmt, clippy on
+`kerno`, `navigator::`, `ui_tests::sidebar_tree`, `ui_tests::redis` (100 passed). Not drawn again in a capture.

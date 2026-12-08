@@ -4015,7 +4015,11 @@ impl Navigator {
                 .w_full()
                 .h(px(ROW_HEIGHT))
                 .py_0()
-                .pr_2()
+                // Room for the tree's scrollbar (16 px in the kit), which is
+                // drawn over the rows: with a mouse plugged in it shows
+                // whenever the pointer is on the tree, and it covered the
+                // end of each row's hint ("400 seen", "3 keys").
+                .pr(px(16.))
                 .pl(px(14.) * entry.depth() + px(8.))
                 .text_sm()
         };
