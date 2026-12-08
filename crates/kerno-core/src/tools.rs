@@ -694,13 +694,17 @@ pub fn probe_client(dir: &Path, family: ClientFamily) -> Option<ClientInstall> {
 /// Why an engine has no client tools in Kerno.
 pub const NO_CLIENT_TOOLS: &str = "SQLite has no client tools in Kerno: Kerno opens the file \
      itself, and backing up or restoring a database file is still to come";
-/// The same for SQL Server, whose tools Kerno does not run yet (K88, S5).
-pub const NO_SQL_SERVER_TOOLS: &str = "Kerno does not run SQL Server's client tools yet (sqlcmd, \
-     bcp, sqlpackage)";
+/// The same for SQL Server, of whose tools Kerno runs sqlcmd, on a script
+/// (D-176): what a client's backup or restore is asked for.
+pub const NO_SQL_SERVER_TOOLS: &str = "Kerno runs SQL Server's sqlcmd on a script only: a backup \
+     or a restore is the server's own (Tools ▸ Back up on the server), and bcp and sqlpackage \
+     are not run";
 
-/// The same for Oracle, whose tools Kerno does not run yet (K89, O5).
-pub const NO_ORACLE_TOOLS: &str = "Kerno does not run Oracle's client tools yet (sqlplus, SQLcl, \
-     Data Pump)";
+/// The same for Oracle, of whose tools Kerno runs sqlplus, on a script
+/// (D-177).
+pub const NO_ORACLE_TOOLS: &str = "Kerno runs Oracle's sqlplus on a script only: an export or an \
+     import is Data Pump's, run by the server (Tools ▸ Export on the server), and SQLcl, expdp \
+     and impdp are not run";
 
 /// The same for Redis: Kerno runs no redis-cli, and a key-value server has no
 /// dump of SQL to write or read (K90).

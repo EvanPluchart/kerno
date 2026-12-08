@@ -3036,3 +3036,16 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Found drawing the screens: the Data Pump confirmation named a connection by its id; Oracle's Execute script
   said "run by the mysql client"; archives and folders given to Oracle or SQL Server were refused in other
   engines' words. Fixed, each with its test.
+
+## 2026-12-08 — Main after the five waves: the whole check, and the words left stale
+
+- The whole check on main with every test server up (the SSH pair and the eight old PostgreSQL and MySQL
+  servers included), no agent building: fmt, clippy on the workspace, deny, `cargo test --workspace` with the
+  containers required: 2,982 passed, none failed, 3 ignored. A first run had 109 failures, every one "container
+  … is not reachable" (`kerno-ssh`, `kerno-pg91`, `kerno-mysql51`): those containers were stopped.
+- `tools::NO_SQL_SERVER_TOOLS` and `NO_ORACLE_TOOLS` said Kerno ran none of the two engines' client tools "yet":
+  they say what it runs (sqlcmd and sqlplus, on a script) and where a backup or an export is (the server's own).
+- M13's O6 row and wave row 5 say what is done; the Preview tags' removal stays held (D-183).
+- Not done, the owner's: the push and the check on GitHub's three systems, a pass by hand in the real app on each
+  engine, lifting the tags, the version and the release. No test runs the Go `sqlcmd` against a server (D-182's
+  condition for SQL Server's tag): it is not installed on this computer.
