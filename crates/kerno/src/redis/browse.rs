@@ -83,7 +83,7 @@ impl Navigator {
                         None
                     }
                 };
-                this.set_redis_loaded(&connection);
+                this.set_redis_loaded(&connection, cx);
                 if let Some(db) = first {
                     this.redis_load_more(&connection, db, cx);
                 }

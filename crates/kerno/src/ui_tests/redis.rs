@@ -5912,3 +5912,313 @@ fn quitting_with_a_confirmation_open_sends_nothing(cx: &mut TestAppContext) {
         assert!(writes().is_empty(), "{environment}: {:?}", writes());
     }
 }
+
+// The owner's tree of 2026-12-08: two key browsers one under the other -------
+
+/// One name for three connections, as Kerno gives `user@host` to each one
+/// made from a URL.
+const SAME_NAME: &str = "user@localhost";
+
+/// The owner's tree of 2026-12-08 (K90 follow-up), `None` when a server is
+/// down: a connection above, then a PostgreSQL one, Valkey and Redis 8, all
+/// three named alike, then one below. Those three are connected in `order`
+/// (indexes of the saved connections, 1 to 3), each key browser's db0 read.
+/// Gives the saved connections' ids.
+pub(super) fn two_redis_scene(
+    cx: &mut TestAppContext,
+    order: &[usize],
+) -> Option<(Fixture, Vec<String>)> {
+    let targets = testing::redis_targets();
+    if targets.len() < 2 || !testing::available(Engine::Postgres) {
+        return None;
+    }
+    let named = |name: &str, config: ConnectionConfig| ConnectionConfig {
+        name: name.into(),
+        ..config
+    };
+    let configs = [
+        named("above", testing::config(Engine::Postgres)),
+        named(SAME_NAME, testing::config(Engine::Postgres)),
+        named(SAME_NAME, redis_config(&targets[0], "kerno")),
+        named(SAME_NAME, redis_config(&targets[1], "kerno")),
+        named("below", testing::config(Engine::Postgres)),
+    ];
+    let storage = memory_storage();
+    let ids: Vec<String> = (configs.iter())
+        .map(|config| storage.save_connection(None, config).unwrap())
+        .collect();
+    let app = open(cx, storage);
+    let secrets = cx.update(|cx| AppState::get(cx).secrets.clone());
+    for id in &ids {
+        kerno_core::secrets::save_secrets(secrets.as_ref(), id, &testing::secrets()).unwrap();
+    }
+    for &index in order {
+        app.open_connection_row(cx, index);
+        app.wait_until(cx, "the connection", |app, cx| {
+            matches!(app.status(cx, index), Status::Connected { .. })
+        });
+    }
+    let navigator = navigator_of(&app, cx);
+    app.wait_until(cx, "the trees", |_, cx| {
+        cx.update(|cx| {
+            let navigator = navigator.read(cx);
+            order.iter().all(|&at| !navigator.settling(&ids[at]))
+                && [2, 3].iter().all(|&at| {
+                    (navigator.redis_tree(&ids[at])).is_some_and(|tree| {
+                        tree.database(0)
+                            .is_some_and(|db| db.scan.pages > 0 && db.scan.running.is_none())
+                    })
+                })
+        })
+    });
+    Some((app, ids))
+}
+
+/// Every row of the sidebar's tree: id, depth, label.
+fn entries(app: &Fixture, cx: &mut TestAppContext) -> Vec<(String, usize, String)> {
+    let navigator = navigator_of(app, cx);
+    cx.update(|cx| navigator.read(cx).entries(cx))
+}
+
+/// What a row of the sidebar's tree painted, scrolled into view.
+#[derive(Debug, Clone)]
+struct Painted {
+    bounds: Bounds<gpui_kit::Pixels>,
+    /// The test texts painted inside it.
+    texts: Vec<String>,
+    /// A "Load more" button is painted inside it.
+    load_more: bool,
+}
+
+/// Each row of the sidebar's tree as it paints once scrolled into view,
+/// page by page; `None` for a row painted nowhere in the tree's area.
+fn painted_rows(app: &Fixture, cx: &mut TestAppContext) -> Vec<Option<Painted>> {
+    use gpui_kit::base::test_support::texts;
+    let navigator = navigator_of(app, cx);
+    let count = entries(app, cx).len();
+    let mut rows: Vec<Option<Painted>> = vec![None; count];
+    let mut next = 0;
+    while next < count {
+        cx.update(|cx| navigator.update(cx, |navigator, cx| navigator.scroll_to_row(next, cx)));
+        app.step(cx, |_, _| ());
+        let frame = app.step(cx, |window, _| {
+            let area = window.find("navigator-tree").bounds();
+            // Whole, top to bottom, in the tree's area.
+            let inside = |bounds: &Bounds<gpui_kit::Pixels>| {
+                bounds.top() >= area.top() && bounds.bottom() <= area.bottom()
+            };
+            let texts: Vec<_> = (texts(window).into_iter())
+                .filter(|text| text.visible())
+                .collect();
+            let buttons: Vec<_> = (0..16usize)
+                .flat_map(|db| {
+                    window
+                        .within("navigator-tree")
+                        .find_all(("redis-load-more", db))
+                })
+                .filter(|button| button.visible())
+                .collect();
+            (0..count)
+                .filter_map(|index| {
+                    let row = window.within("navigator-tree").try_find(index)?;
+                    let bounds = row.bounds();
+                    if !row.visible() || !inside(&bounds) {
+                        return None;
+                    }
+                    let holds = |other: Bounds<gpui_kit::Pixels>| bounds.contains(&other.center());
+                    let painted = Painted {
+                        bounds,
+                        texts: (texts.iter())
+                            .filter(|text| holds(text.bounds()))
+                            .map(|text| text.text().to_string())
+                            .collect(),
+                        load_more: buttons.iter().any(|button| holds(button.bounds())),
+                    };
+                    Some((index, painted))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (index, painted) in frame {
+            rows[index] = Some(painted);
+        }
+        next = (next + 1..count)
+            .find(|&index| rows[index].is_none())
+            .unwrap_or(count);
+    }
+    rows
+}
+
+/// Checks that the sidebar's tree holds and paints the owner's tree whole:
+/// each connection's rows right under it, each key browser's 16 databases
+/// in order, and every row painted in its place once scrolled to, a key
+/// browser's with its words ("Load more" a button). `what` names the case.
+fn assert_whole(app: &Fixture, cx: &mut TestAppContext, ids: &[String], what: &str) {
+    use crate::navigator::model::{RowId, connection_row, parse_row};
+    use crate::redis::tree::{Row, parse};
+    let rows = entries(app, cx);
+    let outline: Vec<String> = (rows.iter())
+        .map(|(_, depth, label)| format!("{}{label}", "  ".repeat(*depth)))
+        .collect();
+    let tops: Vec<usize> = (ids.iter())
+        .map(|id| {
+            let row = connection_row(id);
+            (rows.iter().position(|(of, ..)| *of == row))
+                .unwrap_or_else(|| panic!("{what}: no row for {id} in {outline:#?}"))
+        })
+        .collect();
+    assert!(tops.is_sorted(), "{what}: {outline:#?}");
+    for (index, id) in ids.iter().enumerate() {
+        // Its rows, all of them its own, up to the next connection.
+        let end = tops.get(index + 1).copied().unwrap_or(rows.len());
+        let own = format!("{}\u{1e}", connection_row(id));
+        for (row, depth, label) in &rows[tops[index] + 1..end] {
+            assert!(
+                row.starts_with(&own) && *depth > 0,
+                "{what}: {label:?} under connection {index}: {outline:#?}"
+            );
+        }
+        if index == 2 || index == 3 {
+            let databases: Vec<&str> = (rows[tops[index] + 1..end].iter())
+                .filter(|(_, depth, _)| *depth == 1)
+                .map(|(.., label)| label.as_str())
+                .collect();
+            let expected: Vec<String> = (0..16).map(|db| format!("db{db}")).collect();
+            assert_eq!(databases, expected, "{what}: connection {index}");
+        }
+    }
+    let painted = painted_rows(app, cx);
+    for (index, (row, _, label)) in rows.iter().enumerate() {
+        let Some(painted) = &painted[index] else {
+            panic!("{what}: row {index} {label:?} painted nowhere; {outline:#?}");
+        };
+        let Some(RowId::Object { connection, local }) = parse_row(row) else {
+            continue;
+        };
+        if label.is_empty() || !ids[2..4].iter().any(|id| id == connection) {
+            continue;
+        }
+        match parse(local) {
+            Some(Row::More(_)) => assert!(
+                painted.load_more,
+                "{what}: row {index} {label:?} paints no button: {painted:?}"
+            ),
+            _ => assert!(
+                painted.texts.contains(label),
+                "{what}: row {index} {label:?} paints {painted:?}"
+            ),
+        }
+    }
+    // One under the other, each in a slot of the same height.
+    let slots: Vec<_> = painted.iter().flatten().map(|row| row.bounds).collect();
+    for pair in slots.windows(2) {
+        assert!(
+            pair[0].size.height == pair[1].size.height,
+            "{what}: rows of two heights: {pair:?}"
+        );
+    }
+}
+
+/// The owner's report of 2026-12-08 (K90 follow-up): two key browsers
+/// one under the other (Valkey and Redis 8), named as a third connection of
+/// another engine, between two other rows, opened in either order and
+/// closed and opened again: the tree holds each connection's rows under it
+/// and paints every row once scrolled to, the "Load more" under "… keys
+/// seen so far" included. Seen failing with the Load more row's id built
+/// by hand again (`line:more␟0`, which `tree::parse` cannot read): that row
+/// painted nothing, the empty gap he saw under the line.
+#[gpui_kit::test]
+fn two_key_browsers_one_under_the_other_paint_every_row(cx: &mut TestAppContext) {
+    let _servers = shared();
+    for order in [[1, 2, 3], [1, 3, 2]] {
+        let Some((app, ids)) = two_redis_scene(cx, &order) else {
+            return;
+        };
+        let what = format!("opened in the order {order:?}");
+        assert_whole(&app, cx, &ids, &what);
+        // Closed and opened again, as the owner's first one was.
+        let navigator = navigator_of(&app, cx);
+        for index in [2, 3] {
+            app.step(cx, |_, cx| {
+                let row = crate::navigator::model::connection_row(&ids[index]);
+                navigator.update(cx, |navigator, cx| navigator.set_open(&row, false, cx));
+            });
+            app.open_connection_row(cx, index);
+        }
+        assert_whole(&app, cx, &ids, &format!("{what}, closed and opened again"));
+    }
+}
+
+/// Whether the second key browser's connection row is painted whole in the
+/// sidebar's tree.
+fn second_shown(app: &Fixture, cx: &mut TestAppContext) -> bool {
+    app.step(cx, |window, _| {
+        let area = window.find("navigator-tree").bounds();
+        window
+            .within("navigator")
+            .try_find(("connection-name", 3usize))
+            .is_some_and(|name| {
+                let bounds = name.bounds();
+                name.visible() && bounds.top() >= area.top() && bounds.bottom() <= area.bottom()
+            })
+    })
+}
+
+/// The owner's report of 2026-12-08, the second connection gone: a key
+/// browser read again (Refresh, a reconnection) is put back where the user
+/// was (K77), and that put-back never ended for a Redis connection, so every
+/// change of the sidebar (each page of a scan among them) scrolled the tree
+/// back to where it was then. Scrolled down to the second key browser, the
+/// user saw it leave at the next page. Seen failing with
+/// `set_redis_loaded` not ending the put-back (the second connection's
+/// row scrolled away by a page of its own scan, the first still "settling").
+#[gpui_kit::test]
+fn a_key_browser_read_again_leaves_the_scroll_to_the_user(cx: &mut TestAppContext) {
+    let _servers = shared();
+    let Some((app, ids)) = two_redis_scene(cx, &[1, 2, 3]) else {
+        return;
+    };
+    let navigator = navigator_of(&app, cx);
+    let read = |cx: &mut TestAppContext, at: usize, pages: u64| {
+        cx.update(|cx| {
+            (navigator.read(cx).redis_tree(&ids[at])).is_some_and(|tree| {
+                (tree.database(0))
+                    .is_some_and(|db| db.scan.pages >= pages && db.scan.running.is_none())
+            })
+        })
+    };
+    let wheel = |cx: &mut TestAppContext, y: f32| {
+        let offset = gpui_kit::point(px(0.), px(y));
+        cx.update(|cx| navigator.read(cx).set_scroll_offset(offset, cx));
+        app.step(cx, |_, _| ());
+    };
+    // At the top of the tree, the first key browser is read again, as its
+    // Refresh does: the second is out of view.
+    wheel(cx, 0.);
+    app.step(cx, |_, cx| {
+        navigator.update(cx, |navigator, cx| navigator.reload(&ids[2], cx))
+    });
+    app.wait_until(cx, "the first read again", |_, cx| read(cx, 2, 1));
+    assert!(!second_shown(&app, cx), "the second below the view");
+    // The user scrolls down to the second one, as a wheel does: in the
+    // middle of the view, short of the list's end (where a row less while
+    // a page is read would pull the list back by one).
+    let second = entries(&app, cx)
+        .iter()
+        .position(|(id, ..)| *id == crate::navigator::model::connection_row(&ids[3]))
+        .expect("the second's row");
+    wheel(cx, 300. - (second as f32) * 24.);
+    assert!(second_shown(&app, cx), "scrolled to the second");
+    let scrolled = cx.update(|cx| navigator.read(cx).scroll_offset(cx));
+    // A page of its scan comes in: the sidebar changes.
+    app.step(cx, |_, cx| {
+        navigator.update(cx, |navigator, cx| {
+            navigator.redis_load_more(&ids[3], 0, cx)
+        })
+    });
+    app.wait_until(cx, "the second's next page", |_, cx| read(cx, 3, 2));
+    app.step(cx, |_, _| ());
+    let now = cx.update(|cx| navigator.read(cx).scroll_offset(cx));
+    assert_eq!(now, scrolled, "the tree scrolled by itself");
+    assert!(second_shown(&app, cx), "the second left the view");
+    assert!(!cx.update(|cx| navigator.read(cx).settling(&ids[2])));
+}

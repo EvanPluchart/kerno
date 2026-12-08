@@ -9855,3 +9855,30 @@ for the ODBC one; no attack was run on it). An adversarial review of this by an 
 owed before SQL Server's tag goes.
 
 **Choice the owner may undo:** with the Go `sqlcmd`, a script with client commands is never run.
+
+## D-190 — A Redis key browser read again is put back once, then left to the user (2026-12-08)
+
+The owner's report of 2026-12-08: with two key browsers open one under the other, an empty gap under "… keys
+seen so far" and the second connection gone from view.
+
+**Found.** (1) The gap is the "Load more" row, its id built by hand as `line:more␟<db>` where `tree::parse`
+reads `line:more␟rdb:<db>`: the row parsed to nothing and was drawn empty, on every Redis connection. Its id is
+made by the helper of the other lines now. (2) A key browser read again (Refresh, Reconnect, a lost connection
+back) gets K77's put-back (`Restore`: the selected row, the scroll), which a SQL tree ends as its nodes come back
+(`advance_restore`). The key browser never called it: the put-back never ended, the connection stayed
+"settling", and `sync` set the saved scroll again at every change of the sidebar, each page of a scan among them.
+A user who scrolled with the wheel (a click clears the put-back, a wheel does not) was thrown back there.
+
+**Decided.** Once a key browser's databases are listed, `set_redis_loaded` ends its put-back as a SQL tree's
+ends: the row selected and the scroll put back once, then dropped. A listing that fails keeps the put-back for
+the next try without the scroll, as K80 does for a SQL tree. The open databases and prefix groups of a key
+browser are not put back (it has no `Restore.open` of its own): the connection's database opens by itself as on
+a first connect.
+
+**Proved**: `every_row_shown_reads_back_from_its_id` (unit), `two_key_browsers_one_under_the_other_paint_every_row`
+and `a_key_browser_read_again_leaves_the_scroll_to_the_user` (UI, Valkey and Redis 8), each seen failing under
+its mutation. The failed-listing branch has no test of its own.
+
+**Not proved**: that the put-back is what took the second connection from the owner's view; the tree's rows
+were all there and reachable in every order tried. The other likely reading is the plain one: opening the first
+key browser pushed the second, named alike, below the window.
