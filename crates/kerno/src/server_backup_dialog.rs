@@ -107,7 +107,10 @@ enum Step {
 pub struct ServerBackupDialog {
     mode: ServerMode,
     connections: Entity<Connections>,
+    /// The connection's id, which its sessions are opened by.
     connection: String,
+    /// Its name, which the confirmation shows.
+    name: String,
     host: String,
     environment: String,
     role: Option<String>,
@@ -255,6 +258,7 @@ impl ServerBackupDialog {
             mode,
             connections,
             connection,
+            name: config.name.clone(),
             host: config.host.clone(),
             environment: config.environment.clone(),
             role: config.role(),
@@ -537,7 +541,7 @@ impl ServerBackupDialog {
                 statement: Statement::Fixed(sql),
                 action,
                 destructive,
-                connection: self.connection.clone(),
+                connection: self.name.clone(),
                 environment: self.environment.clone(),
                 role: self.role.clone(),
                 writes,

@@ -8796,9 +8796,8 @@ their test prints SKIPPED. No new dependency; `Cargo.lock` unchanged.
   `data_pump_failures_are_said_in_words` (the detail's repeat) fails on the old code by construction; it was not
   run as a mutation.
 - **Captures** (headless, light and dark, looked at): `docs/screenshots/final/m14-oracle-tools-pump-{export,
-  confirm,done,import,import-confirm}-*`. Execute script's wizard was not captured: the UI test runs
-  the container's `sqlplus` through a wrapper, and the command line the wizard shows would carry that wrapper's
-  path on this computer.
+  confirm,done,import,import-confirm}-*`. Execute script's wizard, taken later with a client folder under `/tmp`:
+  `docs/screenshots/final/m14-oracle-tools-script-*`.
 - **Not done.** SQLcl, `expdp` and `impdp` found, not run (the server's Data Pump needs no client); moving a dump
   file between the server and this computer; sqlplus over TCPS against the server (no `cwallet.sso` in the test
   wallet; unit-tested refusals only); a schedule (DBeaver Community has none).
@@ -9740,6 +9739,5 @@ installed-client test, `sqlpackage_where_it_is_installed` (sqlpackage, not sqlcm
 
 **Not done**: D-177's tools and a Windows server (not this review's); PostgreSQL's and SQL Server's zoned types
 under non-UTC sessions (by construction above); LOBs into MySQL past `max_allowed_packet` (the server's refusal);
-separate Oracle `PACKAGE_SPEC`/`PACKAGE_BODY` reads; the headless captures of the server backup dialog's new
-sentence (no capture harness is kept in the repository and the dialog needs a connected app; the sentence is
-checked painted by `ui_tests::mssql_tools::a_copy_only_server_backup_asks_twice_on_production`).
+separate Oracle `PACKAGE_SPEC`/`PACKAGE_BODY` reads. The server backup dialog's captures were taken later, headless,
+light and dark: `docs/screenshots/final/m14-mssql-tools-server-backup-{backup,production,restore-new}-*`.

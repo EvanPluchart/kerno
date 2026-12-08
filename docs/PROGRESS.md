@@ -2997,3 +2997,26 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Held, now tested: Oracle's local time zone across sessions, NUL in text (kept to MySQL, refused by PostgreSQL,
   respelled by SQL Server's data compare), the data compare's keys in `_CS_` against a target without case,
   `uniqueidentifier` key order, the Oracle package spec holding a fake body.
+
+## 2026-12-08 — The captures D-186 and D-177 left out, drawn headless
+
+- Drawn offscreen (Metal, 1280 × 860 at 2x), light and dark, each looked at, in `docs/screenshots/final/`:
+  `m14-mssql-tools-server-backup-backup-*` (the backup dialog on `kerno-mssql` with the sentence that each backup
+  added makes the file grow), `-production-*` (a copy-only backup on a production connection: the confirmation
+  armed once, "Click again to run this on Production"), `-restore-new-*` (a restore into `kerno_test_h_new`, a
+  database the server does not hold: no "Replace" box, no `REPLACE` in the statement).
+- `m14-oracle-tools-script-*`: Oracle's Execute script wizard on `kerno-oracle`, ready, before Run: the client is
+  a wrapper in `/tmp/kerno_test_h_client` (shown as `/private/tmp/...`), the file `/tmp/kerno_test_h_client/fix.sql`,
+  and the command line `NLS_LANG=… sqlplus -S -R 3 /nolog < …`. Nothing was run; no Oracle object was made.
+- `m14-engines-held-*`: the engine picker as it is now, the Preview tags on SQL Server, Oracle and Redis.
+- Seen in the pictures, not fixed here (pictures and docs only): the production confirmation of the server
+  backup names the connection by its id, not its name (`server_backup_dialog.rs` passes `self.connection`, the
+  id, as `Confirmation::connection`; `data_pump_dialog.rs` does the same); Oracle's script wizard says "Format:
+  SQL script, run by the mysql client".
+- The harness is not in the repository: the capture test, its temporary dev-dependency and how to use it are kept
+  beside the agents' rules, outside the tree. `Cargo.toml` and `Cargo.lock` unchanged.
+- Fixed with the merge: the server backup's confirmation is given the connection's name
+  (`a_copy_only_server_backup_asks_twice_on_production` asserts the sentence with the name is painted), and the
+  two `-production-*` pictures were drawn again. The Data Pump dialog's same defect and the script wizard's
+  "mysql client" go to D-187; the `m14-oracle-tools-script-*` pictures show that sentence until they are drawn
+  again after it.

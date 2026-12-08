@@ -426,6 +426,8 @@ fn sql_server_backs_up_and_restores_on_its_own_disk(cx: &mut TestAppContext) {
 /// twice; the dialog says the file grows with each backup added. Nothing
 /// is run (the fixture's database is large). Mutation: the backup's
 /// `writes` back to D-176's `!copy_only || replace_sets` (asked once).
+/// The confirmation names the connection by its name: it showed its id.
+/// Mutation: the id given as the confirmation's connection.
 #[gpui_kit::test]
 fn a_copy_only_server_backup_asks_twice_on_production(cx: &mut TestAppContext) {
     if !testing::available(Engine::SqlServer) {
@@ -433,6 +435,7 @@ fn a_copy_only_server_backup_asks_twice_on_production(cx: &mut TestAppContext) {
     }
     let mut config = testing::config(Engine::SqlServer);
     config.environment = kerno_core::environment::PRODUCTION.into();
+    let name = config.name.clone();
     let app = connected_as(cx, config);
     let backup = app.server_dialog(cx, "kerno", ServerMode::Backup);
     assert!(paints(&app, cx, "makes it grow on the server's disk"));
@@ -446,6 +449,7 @@ fn a_copy_only_server_backup_asks_twice_on_production(cx: &mut TestAppContext) {
     app.click(cx, "server-backup-start");
     assert!(app.has(cx, "sql-preview") && app.has(cx, "sql-production"));
     assert!(paints(&app, cx, "asked twice"));
+    assert!(paints(&app, cx, &format!("“{name}” is a")));
     app.tap(cx, "sql-confirm");
     assert!(app.has(cx, "sql-preview"), "armed only");
     assert!(paints(&app, cx, "Click again"));
