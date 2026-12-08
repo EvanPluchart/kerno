@@ -10119,3 +10119,22 @@ tooltip), D-192 (the Keys tab).
 
 **Captures.** `m14-engines-light.png` and `-dark.png` drawn again headless: the picker with the three logos and
 no tag. `m14-engines-held-*` (the picker with the tags) removed.
+
+## D-194 — The SQL Server test image is CU27 GDR2: Microsoft took CU28 back (2026-12-08)
+
+**What happened.** The first push of the day's work failed on GitHub's Linux runner before any test: `docker
+compose` could not pull `mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3ef…` ("manifest unknown"). The
+registry no longer has that digest, has no `2022-CU28-*` tag at all, and `2022-latest` now names CU27 GDR2. The
+image pinned since K88 (16.0.4325, CU28) was withdrawn by its vendor.
+
+**Decision.** Pin `2022-CU27-GDR2-ubuntu-22.04@sha256:11927f5e…` (16.0.4315.2): a tag of one build, not the
+rolling `2022-latest`, with its digest. Kerno uses nothing newer than SQL Server 2016 SP1, so the update level
+changes nothing it relies on.
+
+**Proof.** `kerno-mssql` recreated on the new image over its existing data volume (the server started, the
+fixture database was there); the `kerno-mssql` crate's tests and the `kerno` bin's `mssql` tests pass on it
+(78 and 26). The two plan files of `crates/kerno-mssql/tests/explain/` still say build 16.0.4325.4: they are
+recorded plans read by the parser's tests, not compared with the server.
+
+**What this teaches.** A digest is not forever at a vendor's registry. When a pull fails with "manifest unknown",
+look at the registry's tags before the code.

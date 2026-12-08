@@ -41,7 +41,7 @@ that cover it, is in [FEATURES.md](FEATURES.md).
 ## Supported servers
 
 PostgreSQL from 9.1 (tested on 9.1.24, 9.2.23, 9.6.24, 12.22 and 17, below), MySQL from 5.1 (tested on 5.1.73,
-5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server is tested on 2022 (16.0 CU28); Kerno
+5.5.62, 5.6.51, 5.7.44 and 8.4) and MariaDB (tested on 11). SQL Server is tested on 2022 (16.0 CU27 GDR2); Kerno
 uses nothing newer than 2016 SP1 ([SQL Server](#sql-server)). Oracle is tested on Oracle AI Database Free 23.26
 (23ai); its driver reads 12c and later, untested here ([Oracle](#oracle)). Redis and Valkey are tested on Redis
 8.12 and Valkey 9.2 and need Redis 7 or later (or any Valkey) ([Redis and Valkey](#redis-and-valkey)). There is

@@ -370,12 +370,14 @@ services:
   # the test certificates (mssql.conf), plain connections allowed.
   # ACCEPT_EULA=Y accepts Microsoft's SQL Server End-User Licensing Agreement
   # for the Developer edition (MSSQL_PID=Developer: development and test
-  # only); the owner accepted it on 2026-11-29. The image is 16.0.4325 (CU28).
+  # only); the owner accepted it on 2026-11-29. The image is CU27 GDR2, named by its
+  # own tag and digest: Microsoft took CU28 (16.0.4325, pinned here until 2026-12-08)
+  # back from its registry, tag and digest (D-194).
   # `sa` needs a password of SQL Server's complexity rule; the tests log in
   # as `kerno` / kerno_test_pw (a login without that rule, CHECK_POLICY=OFF).
   mssql:
     profiles: [mssql]
-    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+    image: mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd
     platform: linux/amd64
     container_name: kerno-mssql
     environment:
