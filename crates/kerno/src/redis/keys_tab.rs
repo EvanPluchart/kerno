@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::TestTextExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{self, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{
@@ -1500,6 +1500,8 @@ impl Render for KeysTab {
                 )
                 .child(
                     tool("redis-keys-retry", "Retry", "Read the keys again")
+                        // A bordered button: the state's way out, not a label.
+                        .with_variant(ButtonVariant::Default)
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
                 .into_any_element()
@@ -1527,6 +1529,8 @@ impl Render for KeysTab {
                         "Clear the search",
                         "Every key of the database again",
                     )
+                    // A bordered button: the state's way out, not a label.
+                    .with_variant(ButtonVariant::Default)
                     .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
                 .into_any_element()
@@ -1543,6 +1547,8 @@ impl Render for KeysTab {
                         "New key…",
                         "Make a key in this database (asked first)",
                     )
+                    // A bordered button: the state's way out, not a label.
+                    .with_variant(ButtonVariant::Default)
                     .when_some(read_only.clone(), |button, why| {
                         button.disabled(true).tooltip(SharedString::from(why))
                     })

@@ -2763,6 +2763,7 @@ structure or administration list); an entry is greyed where nothing focused take
 | Cmd+Alt+Z (macOS; Super+Alt+Z on Linux) | Revert the selected rows |
 | Cmd+Alt+Shift+U (macOS; Super+Alt+Shift+U on Linux) | View the ER diagram |
 | Ctrl+Alt+Shift+B | Server administration |
+| Cmd+F or / | Search the keys (a Redis Keys tab); Browse Keys, the palette's, opens a database's Keys tab |
 | Cmd+Q | Quit |
 
 These are the defaults in `crates/kerno/src/actions.rs` (the source of each, DBeaver, DataGrip or a macOS
