@@ -72,7 +72,8 @@ fn past_sql_server_batch(head: usize, tuple: &str) -> Option<String> {
         format!(
             "a row is too large to send to SQL Server: its INSERT is {} MiB of SQL text, and \
              SQL Server takes at most 256 MiB in one batch (a value of bytes takes twice its \
-             size, written in hexadecimal). Copy this table another way, such as a backup.",
+             size, written in hexadecimal). Copy this table another way: a backup and \
+             restore, or bcp.",
             units * 2 / (1024 * 1024)
         )
     })
@@ -1892,6 +1893,19 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                             && let Some(why) = past_sql_server_batch(head.len(), &tuple)
                         {
                             return Some((failed(why), false));
+                        }
+                        // D-186: a literal is the only place a raw NUL can
+                        // be (bytes are hexadecimal); PostgreSQL's driver
+                        // refused it by closing the connection.
+                        if to == Engine::Postgres && tuple.contains('\0') {
+                            return Some((
+                                failed(
+                                    "a text value holds the NUL character (U+0000), which \
+                                     PostgreSQL's text cannot hold: remove it in the source, or \
+                                     copy that column to a bytea column.",
+                                ),
+                                false,
+                            ));
                         }
                         if !rows.is_empty()
                             && text + tuple.len() > BATCH_TEXT

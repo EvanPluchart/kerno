@@ -1415,6 +1415,64 @@ fn a_float_sql_server_would_cut_is_refused_in_an_append() {
     });
 }
 
+/// D-186: a NUL in a text value (SQL Server holds one) reaches MySQL as it
+/// is; PostgreSQL's text cannot hold it, and the copy says so before it sends
+/// the batch, nothing written. Before, the copy said only "connection closed:
+/// error encoding message to server: string contains embedded null" (the
+/// mutation: the check removed).
+#[test]
+fn a_nul_in_text_reaches_mysql_and_is_refused_by_postgresql() {
+    let engines = [Engine::Postgres, Engine::MySql, Engine::SqlServer];
+    if !engines.iter().all(|engine| testing::available(*engine)) {
+        return;
+    }
+    let name = "kerno_test_f_nul";
+    let _source = mssql_scratch(
+        name,
+        &[
+            "CREATE TABLE dbo.t (id int PRIMARY KEY, v nvarchar(10))",
+            "INSERT INTO dbo.t VALUES (1, N'ok'), (2, N'a' + NCHAR(0) + N'b')",
+        ],
+    );
+    let _postgres = Scratch::new(
+        Engine::Postgres,
+        &["DROP SCHEMA IF EXISTS kerno_test_f_nul CASCADE"],
+        &["CREATE SCHEMA kerno_test_f_nul"],
+    );
+    let _mysql = Scratch::new(
+        Engine::MySql,
+        &["DROP DATABASE IF EXISTS kerno_test_f_nul"],
+        &["CREATE DATABASE kerno_test_f_nul"],
+    );
+    block_on(async move {
+        let sql_server = mssql_on(name).await;
+        let tables = [TableRef::new("dbo", "t")];
+        let mysql = session(Engine::MySql).await;
+        let plan = plan_for(&sql_server, &mysql, &tables, name).await;
+        let report = copy(&sql_server, &mysql, plan, Arc::default(), |_| {}).await;
+        assert!(report.succeeded(), "{}", report.text());
+        let held = rows(&mysql, "SELECT HEX(v) FROM kerno_test_f_nul.t WHERE id = 2").await;
+        assert_eq!(held, [[Some("610062".to_string())]]);
+
+        let postgres = session(Engine::Postgres).await;
+        let plan = plan_for(&sql_server, &postgres, &tables, name).await;
+        let report = copy(&sql_server, &postgres, plan, Arc::default(), |_| {}).await;
+        let outcome = &report.tables[0];
+        match &outcome.status {
+            TableStatus::Failed { error, .. } => {
+                assert!(error.contains("NUL character"), "{error}")
+            }
+            other => panic!("{other:?}: {}", report.text()),
+        }
+        assert_eq!(outcome.written, 0, "{}", report.text());
+        let left = rows(&postgres, "SELECT COUNT(*) FROM kerno_test_f_nul.t").await;
+        assert_eq!(left, [[Some("0".to_string())]]);
+        for session in [sql_server, mysql, postgres] {
+            session.close().await;
+        }
+    });
+}
+
 const MS_SOURCE: &str = "kerno_test_xfer_mssrc";
 
 /// The SQL Server source of [`sql_server_extremes_reach_every_engine`]:
