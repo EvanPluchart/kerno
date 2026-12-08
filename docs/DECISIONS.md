@@ -9927,7 +9927,8 @@ test, seen failing under the named mutation (a temporary switch in the code, tak
   form feed, U+0085, U+2028, a byte-order mark inside the file, a no-break space, a lone carriage return, `$(A)`
   or a comment before it, a NUL on the same line: not run (seen). Kerno refuses every one of these and a
   command on a last line without its line end; it refuses a file holding a NUL
-  (`what_stands_before_a_command_hides_nothing`). `readCommand` matches from the line's start to its first
+  (`what_stands_before_a_command_hides_nothing`; mutation: only spaces and tabs skipped before a command, the
+  vertical tab's case fails). `readCommand` matches from the line's start to its first
   control character, so nothing after a control character, a quote, a comment or a variable reference starts a
   command; commands are not read inside a multi-line string or comment, where Kerno reads every line.
 - `r` and `out` without a colon are T-SQL for it (seen by the main session). `:LIST` and `:XML` only print;
@@ -9964,11 +9965,18 @@ test, seen failing under the named mutation (a temporary switch in the code, tak
 version other than 1.11.0; a symlink swapped at the path (the copy reads what the path names at the check,
 once); an Entra ID connection (refused before).
 
-**Verdict on D-188.** With these fixes, Execute script may ship with the Go `sqlcmd` without `-X`: the
-environment and the configuration file no longer reach a script or the login, the bytes run are the bytes
-checked, and the check reads every line the Go one reads as a command, as proved here. Its one remaining
-dependence, the check alone against `!!` and `ED`, is the choice D-188 made, and this review found it holding.
+**Verdict on D-188.** With these fixes, Execute script may ship with the Go `sqlcmd` without `-X`, for
+go-sqlcmd 1.11.0: the environment and the configuration file no longer reach a script or the login, the bytes
+run are the bytes checked, and the check reads every line 1.11.0 reads as a command, as proved here. Its one
+remaining dependence, the check alone against `!!` and `ED`, is the choice D-188 made, and this review found it
+holding for that version.
 
-**Checks run** (2026-12-08): `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings` clean;
-`kerno-core` `tools::` 151/151; `kerno-mssql --test tools` 10/10 (the six Go tests ran, not skipped);
-`ui_tests::mssql_tools` 4/4. `cargo deny check` not run (no dependency changed).
+**Choices the owner may undo:** no script through either `sqlcmd` for a connection without a password, a SQL
+login with an empty password included; with the Go one, any `$(` in a script refused, in a comment too; a
+private copy of the script for both programs, its size again on the temporary folder's disk during the run.
+
+**Checks run** (2026-12-08, on this branch): `cargo fmt --check`; `cargo clippy --workspace --all-targets -D
+warnings` clean; `cargo deny --offline check` clean; `kerno-core` unit 977/977 (2 ignored; the TLS test of
+`kerno-redis` needs `tests/fixtures/generated`, linked for the run); `kerno-mssql` unit 31, compare 5, dialect
+10, introspect 5, mssql 17, tools 10 (the six Go tests ran, not skipped); `ui_tests::mssql_tools` 4/4;
+`tests/cli.rs` 34, `tests/mcp.rs` 19.

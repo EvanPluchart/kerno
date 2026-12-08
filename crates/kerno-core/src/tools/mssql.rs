@@ -381,7 +381,7 @@ pub(super) fn check_extra(words: &[String]) -> Result<()> {
                     word,
                     "sqlcmd's extra options here are -l, -t and -a with a number, and -e; the \
                      server, the login, the password, the database, the file, the TLS settings \
-                     and the protections Kerno sets (-X1, -b) are the run's own",
+                     and the protections Kerno sets (-X1 or -x, -b) are the run's own",
                 );
             }
         }
@@ -548,11 +548,15 @@ pub(super) fn scan(
             .find("$(")
             .filter(|_| variables_off && found.never.is_none())
         {
-            let variable: String = text[at..]
+            // `$(NAME)` as written, or what follows `$(` up to a space.
+            let mut variable: String = text[at..]
                 .chars()
                 .take_while(|c| !c.is_whitespace())
                 .take(40)
                 .collect();
+            if let Some(end) = variable.find(')') {
+                variable.truncate(end + 1);
+            }
             found.never = Some(Finding {
                 line: number,
                 command: variable,
@@ -2100,15 +2104,11 @@ mod tests {
             .unwrap()
         };
         for (text, line, variable) in [
-            ("SELECT '$(SQLCMDPASSWORD)';\n", 1, "$(SQLCMDPASSWORD)';"),
-            (":setvar Two 2\nINSERT t VALUES ($(Two))\n", 2, "$(Two))"),
+            ("SELECT '$(SQLCMDPASSWORD)';\n", 1, "$(SQLCMDPASSWORD)"),
+            (":setvar Two 2\nINSERT t VALUES ($(Two))\n", 2, "$(Two)"),
             ("SELECT 1\nGO $(N)\n", 2, "$(N)"),
             ("-- $(HOME)\n", 1, "$(HOME)"),
-            (
-                "EXIT(SELECT '$(SQLCMDPASSWORD)')\n",
-                1,
-                "$(SQLCMDPASSWORD)')",
-            ),
+            ("EXIT(SELECT '$(SQLCMDPASSWORD)')\n", 1, "$(SQLCMDPASSWORD)"),
         ] {
             let never = go_scan(text).never.expect(text);
             assert_eq!((never.line, never.command.as_str()), (line, variable));

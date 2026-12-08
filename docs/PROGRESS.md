@@ -3069,4 +3069,4 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   with a line break, the file swapped after the check (sqlcmd now reads a private copy), `:LIſTVAR`. A
   connection without a password is refused for both `sqlcmd`s.
 - Eleven new tests (six unit, five on the server), each seen failing under its mutation. Verdict: the Go
-  `sqlcmd` may ship as D-188 left it, with these fixes.
+  `sqlcmd` (1.11.0, the version run) may ship as D-188 left it, with these fixes.
