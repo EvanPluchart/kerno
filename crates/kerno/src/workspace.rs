@@ -6810,6 +6810,24 @@ impl Workspace {
         if self.quit_question.strong_count() > 0 {
             return;
         }
+        // A Data Pump job runs on the server without Kerno: asked first
+        // (D-187), then what the tabs hold.
+        let jobs = crate::data_pump_dialog::running(cx);
+        if !jobs.is_empty() {
+            let on_screen = Rc::new(());
+            self.quit_question = Rc::downgrade(&on_screen);
+            let workspace = cx.entity().downgrade();
+            let quit = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = workspace.update(cx, |this, cx| this.quit_tabs(window, cx));
+            });
+            crate::data_pump_dialog::ask_before_quit(jobs, on_screen, quit, window, cx);
+            return;
+        }
+        self.quit_tabs(window, cx);
+    }
+
+    /// [`Self::quit`] once no Data Pump job holds it.
+    fn quit_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let then: Then = Box::new(|this, _, cx| this.quit_now(cx));
         self.ask_then(
             "Quit Kerno".into(),

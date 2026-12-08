@@ -667,7 +667,7 @@ fn export_run(options: &DataPumpExport) -> PumpRun {
         block: oracle::export_block(options, &job).unwrap(),
         job,
         directory: options.directory.clone(),
-        file: options.file.clone(),
+        log: oracle::log_file(&options.file, true),
     }
 }
 
@@ -677,7 +677,7 @@ fn import_run(options: &DataPumpImport) -> PumpRun {
         block: oracle::import_block(options, &job).unwrap(),
         job,
         directory: options.directory.clone(),
-        file: options.file.clone(),
+        log: oracle::log_file(&options.file, false),
     }
 }
 
@@ -799,7 +799,8 @@ async fn a_schema_exported_and_imported_elsewhere_is_the_same() {
     );
 
     // The same file again without "replace": refused in words.
-    let (again, lines) = pump(OWNER, &export_run(&export), Arc::default()).await;
+    let refused = export_run(&export);
+    let (again, lines) = pump(OWNER, &refused, Arc::default()).await;
     let words = oracle::pump_failure_words(&oracle::pump_error_text(&again.unwrap_err()), true);
     assert!(
         words.starts_with("The server could not write the file"),
@@ -833,6 +834,24 @@ async fn a_schema_exported_and_imported_elsewhere_is_the_same() {
         ("COMPLETED", &[][..]),
         "{lines:#?}"
     );
+    // D-187: the import wrote a log of its own, not over the exports' (the
+    // refused one replaced the first one's: Data Pump replaces a log).
+    in_container(&[
+        "sh",
+        "-c",
+        &format!("test -e {FOLDER}/shop.log && ! grep -q KERNO_IMP_ {FOLDER}/shop.log"),
+    ]);
+    in_container(&["grep", "-q", &run.job, &format!("{FOLDER}/shop-import.log")]);
+    let session = open_as(OWNER).await;
+    assert_eq!(
+        oracle::file_there(&session, DIR, "shop-import.log").await,
+        Some(true)
+    );
+    assert_eq!(
+        oracle::file_there(&session, DIR, "none.log").await,
+        Some(false)
+    );
+    session.close().await;
     assert_eq!(
         seen(&format!(
             "SELECT TO_CHAR(COUNT(*)) FROM dba_triggers WHERE owner = '{COPY}' OR (table_owner \
@@ -1084,7 +1103,12 @@ const LEFT_DIR: &str = "KERNO_TEST_G_DIR";
 const LEFT_FOLDER: &str = "/tmp/kerno_test_g_dp";
 
 /// [`LEFT_OWNER`] and [`LEFT_DIR`], dropped at the end with the folder.
-fn left_scratch() -> (Scratch, FolderOf) {
+fn left_scratch() -> (Scratch, FolderOf, std::sync::MutexGuard<'static, ()>) {
+    // One test at a time: they share the user and the directory.
+    static ONE: Mutex<()> = Mutex::new(());
+    let turn = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     in_container(&["rm", "-rf", LEFT_FOLDER]);
     in_container(&["mkdir", "-p", LEFT_FOLDER]);
     in_container(&["chmod", "777", LEFT_FOLDER]);
@@ -1106,7 +1130,7 @@ fn left_scratch() -> (Scratch, FolderOf) {
             &format!("GRANT READ, WRITE ON DIRECTORY {LEFT_DIR} TO {LEFT_OWNER}"),
         ],
     );
-    (scratch, folder)
+    (scratch, folder, turn)
 }
 
 /// The statement in Kerno's words for a job left in `state`: what it tells
@@ -1211,6 +1235,86 @@ async fn the_drop_kerno_gives_for_a_job_left_removes_it() {
         Some("0")
     );
     assert_eq!(oracle::job_left(&session, &kept).await, None);
+    session.close().await;
+}
+
+/// D-187: a job's log is read on the server from where the last read
+/// stopped, at most `LOG_READ` bytes a read, through the block Kerno runs:
+/// a log of 20,000 lines (320 KB) costs its head and its end, the rest
+/// passed over and said; twelve reads more of an unchanged file cost
+/// nothing (and leave no file open: a session holds ten, ORA-22290); 1,000
+/// lines appended cost their own bytes. Counted in bytes the server sent.
+/// Mutation: the offset never sent (every read from the start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_s_log_is_read_from_where_the_last_read_stopped() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = left_scratch();
+    let job = "KERNO_EXP_LOGTEST";
+    let path = format!("{LEFT_FOLDER}/tail.log");
+    let lines = |from: u32, to: u32| {
+        format!(
+            "awk 'BEGIN {{ for (i = {from}; i < {to}; i++) printf \"line %010d\\n\", i }}' >> \
+             {path}"
+        )
+    };
+    in_container(&[
+        "sh",
+        "-c",
+        &format!(
+            "printf 'Starting \"{LEFT_OWNER}\".\"{job}\":\\n' > {path} && {} && chmod 666 {path}",
+            lines(0, 20_000)
+        ),
+    ]);
+    let head = format!("Starting \"{LEFT_OWNER}\".\"{job}\":\n").len() as u64;
+    let run = PumpRun {
+        block: String::new(),
+        job: job.into(),
+        directory: LEFT_DIR.into(),
+        log: "tail.log".into(),
+    };
+    let session = open_as(LEFT_OWNER).await;
+    let mut tail = oracle::LogTail::default();
+    let seen_lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen_lines.clone();
+    let on_line = move |line: String| sink.lock().unwrap().push(line);
+    let read = async |tail: &mut oracle::LogTail| {
+        oracle::read_log(&session, tail, &run, false, &on_line)
+            .await
+            .unwrap()
+    };
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, oracle::LOG_READ);
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, 2 * oracle::LOG_READ);
+    let length = head + 20_000 * 16;
+    assert_eq!(tail.offset, length);
+    for _ in 0..12 {
+        read(&mut tail).await;
+    }
+    assert_eq!(
+        tail.fetched,
+        2 * oracle::LOG_READ,
+        "nothing new, nothing sent"
+    );
+    in_container(&["sh", "-c", &lines(20_000, 21_000)]);
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, 2 * oracle::LOG_READ + 16_000);
+    assert_eq!(tail.offset, length + 16_000);
+    let said = seen_lines.lock().unwrap().clone();
+    assert_eq!(said[0], format!("Starting \"{LEFT_OWNER}\".\"{job}\":"));
+    assert_eq!(said[1], "line 0000000000");
+    assert!(
+        said.iter()
+            .any(|line| line.contains("bytes of the log passed over")),
+        "{:?}",
+        &said[..5]
+    );
+    assert_eq!(said.last().map(String::as_str), Some("line 0000020999"));
+    // Every line of the end, once.
+    let end: Vec<&String> = said.iter().rev().take(1_001).collect();
+    assert_eq!(end[1_000], "line 0000019999");
     session.close().await;
 }
 

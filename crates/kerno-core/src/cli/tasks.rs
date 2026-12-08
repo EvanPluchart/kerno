@@ -688,14 +688,11 @@ impl Job<'_> {
             }
             TaskSettings::DataPumpImport(options) => {
                 let job = tools::oracle::job_name(false);
+                // In the dialog's own words (D-187): what a table that
+                // exists becomes, and where a kept trigger is made.
                 say(&format!(
-                    "imports the schema “{}” from {} in the server's directory {} into “{}” of \
-                     “{name}”; a table that exists: {}",
-                    options.schema,
-                    options.file,
-                    options.directory,
-                    options.target(),
-                    options.table_exists.label().to_lowercase()
+                    "imports into “{name}”: {}",
+                    tools::oracle::import_words(options)
                 ));
                 (
                     false,
@@ -716,6 +713,11 @@ impl Job<'_> {
             _ => return Err(Failure::Failed("not a Data Pump task".into())),
         };
         let (job, block) = block;
+        // The job's log, named before the run, and whether one of that
+        // name is there to be replaced (D-187).
+        let log_name = tools::oracle::log_file(&file, export);
+        let there = tools::oracle::file_there(&open.session, &directory, &log_name).await;
+        say(&tools::oracle::log_words(&directory, &log_name, there));
         let run = Run {
             secrets: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -736,7 +738,7 @@ impl Job<'_> {
             block,
             job,
             directory: directory.clone(),
-            file: file.clone(),
+            log: log_name,
         };
         let outcome = run
             .watch(tools::oracle::run_data_pump(

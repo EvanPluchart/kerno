@@ -4554,7 +4554,12 @@ impl BackupDialog {
             (BackupFormat::Tar, _) => "Tar archive, restored by pg_restore",
             (BackupFormat::Sql, Engine::Postgres) => "SQL script, run by psql",
             (BackupFormat::Sql, Engine::SqlServer) => "SQL script, run by sqlcmd",
-            (BackupFormat::Sql, _) => "SQL script, run by the mysql client",
+            // D-187: Oracle's fell through to the mysql client.
+            (BackupFormat::Sql, Engine::Oracle) => "SQL script, run by sqlplus",
+            (BackupFormat::Sql, Engine::MySql | Engine::MariaDb) => {
+                "SQL script, run by the mysql client"
+            }
+            (BackupFormat::Sql, Engine::Sqlite | Engine::Redis) => "SQL script",
         };
         let from = input
             .archive_database

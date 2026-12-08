@@ -135,10 +135,16 @@ impl Fixture {
         })
     }
 
-    /// Starts, confirms, and waits for the end: `(success, text)`.
-    fn run_pump(&self, cx: &mut TestAppContext, dialog: &Entity<DataPumpDialog>) -> (bool, String) {
+    /// Starts, confirms, and waits for the end: `(success, text, what the
+    /// confirmation said)`.
+    fn run_pump(
+        &self,
+        cx: &mut TestAppContext,
+        dialog: &Entity<DataPumpDialog>,
+    ) -> (bool, String, String) {
         self.click(cx, "data-pump-start");
         self.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
+        let confirmation = painted(self, cx);
         self.click(cx, "sql-confirm");
         // D-185: not closed while its job runs on the server (Escape, the
         // backdrop and the close button all ask `may_close`).
@@ -165,14 +171,16 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(closes(self, cx));
-        finished
+        (finished.0, finished.1, confirmation)
     }
 
     fn fill_pump(&self, cx: &mut TestAppContext, dialog: &Entity<DataPumpDialog>, file: &str) {
         let dialog = dialog.clone();
         let file = file.to_string();
         self.step(cx, move |window, cx| {
-            dialog.update(cx, |dialog, cx| dialog.fill(USER, "", &file, window, cx))
+            dialog.update(cx, |dialog, cx| {
+                dialog.fill(USER, "", &file, DIR, window, cx)
+            })
         });
     }
 }
@@ -226,8 +234,15 @@ fn data_pump_exports_and_imports_from_the_dialog(cx: &mut TestAppContext) {
     ] {
         assert!(statement.contains(part), "{part}\n{statement}");
     }
-    let (success, text) = app.run_pump(cx, &export);
+    let (success, text, confirmation) = app.run_pump(cx, &export);
     assert!(success, "{text}");
+    // D-187: the log named before the run.
+    assert!(
+        confirmation.contains(&format!(
+            "The job writes its log, ui.log, in the directory {DIR}."
+        )),
+        "{confirmation}"
+    );
     let log = cx.update(|cx| export.read(cx).log_lines());
     assert!(
         log.iter()
@@ -277,8 +292,33 @@ fn data_pump_exports_and_imports_from_the_dialog(cx: &mut TestAppContext) {
         statement.contains("'TABLE_EXISTS_ACTION', 'REPLACE'"),
         "{statement}"
     );
-    let (success, text) = app.run_pump(cx, &import);
+    assert!(
+        super::shortcuts::text_of(&app, cx, "data-pump-log-name").contains("ui-import.log"),
+        "the import's own log, named under its file"
+    );
+    let (success, text, confirmation) = app.run_pump(cx, &import);
     assert!(success, "{text}");
+    // D-187: its own log, never the export's; the rows it replaces said.
+    for said in [
+        "The job writes its log, ui-import.log,",
+        "The rows those tables hold now are lost.",
+    ] {
+        assert!(confirmation.contains(said), "{said}\n{confirmation}");
+    }
+    assert!(!confirmation.contains("ui.log"), "{confirmation}");
+    // The export's log is the export's still.
+    assert!(in_container(&[
+        "grep",
+        "-q",
+        "KERNO_EXP_",
+        &format!("{FOLDER}/ui.log")
+    ]));
+    assert!(in_container(&[
+        "grep",
+        "-q",
+        "KERNO_IMP_",
+        &format!("{FOLDER}/ui-import.log")
+    ]));
     assert_eq!(
         as_system(&format!("SELECT TO_CHAR(COUNT(*)) FROM {USER}.t")).unwrap(),
         "3"
@@ -362,6 +402,12 @@ fn oracle_s_script_runs_in_sqlplus(cx: &mut TestAppContext) {
         "{state}"
     );
     assert!(!state.contains("kerno_test_pw"), "{state}");
+    // D-187 (found drawing the screens): the file's format names sqlplus,
+    // not the mysql client.
+    assert_eq!(
+        cx.update(|cx| dialog.read(cx).notes().1).as_deref(),
+        Some("SQL script, run by sqlplus")
+    );
     app.tap(cx, "restore-start");
     app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
     app.tap(cx, "sql-confirm");
@@ -389,4 +435,347 @@ fn oracle_s_script_runs_in_sqlplus(cx: &mut TestAppContext) {
     app.answer_open_prompt(cx, &host);
     let state = app.wait_backup(cx, &dialog, &["ready", "file", "not ready", "refused"]);
     assert_eq!(state, "refused: line 1: HO/bin/echo x");
+}
+
+/// Every text the window paints, one per line.
+fn painted(app: &Fixture, cx: &mut TestAppContext) -> String {
+    app.step(cx, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|text| text.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+// D-187: a job's dialog dropped, or Kerno quit, while the job runs ----------
+
+/// The user of these tests, its directory and folder: their own, the other
+/// tests run beside them.
+const LONG_USER: &str = "KERNO_TEST_G_UI";
+const LONG_DIR: &str = "KERNO_TEST_G_UIDIR";
+const LONG_FOLDER: &str = "/tmp/kerno_test_g_ui";
+
+/// A user that may export the fixture's ANALYTICS (a job long enough to be
+/// caught running) into a directory of its own; one such test at a time.
+struct LongJob {
+    _user: SystemScratch,
+    _directory: SystemScratch,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl LongJob {
+    fn new() -> Self {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = ONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(in_container(&[
+            "sh",
+            "-c",
+            &format!("rm -rf {LONG_FOLDER} && mkdir -p {LONG_FOLDER} && chmod 777 {LONG_FOLDER}"),
+        ]));
+        let user = scratch_user(
+            LONG_USER,
+            &[
+                "GRANT CREATE TABLE, DATAPUMP_EXP_FULL_DATABASE TO {user}",
+                "ALTER USER {user} DEFAULT TABLESPACE users QUOTA UNLIMITED ON users",
+            ],
+        );
+        let directory = SystemScratch::new(
+            &[&format!("DROP DIRECTORY {LONG_DIR}")],
+            &[
+                &format!("CREATE OR REPLACE DIRECTORY {LONG_DIR} AS '{LONG_FOLDER}'"),
+                &format!("GRANT READ, WRITE ON DIRECTORY {LONG_DIR} TO {LONG_USER}"),
+            ],
+        );
+        Self {
+            _user: user,
+            _directory: directory,
+            _turn: turn,
+        }
+    }
+}
+
+impl Drop for LongJob {
+    fn drop(&mut self) {
+        in_container(&["rm", "-rf", LONG_FOLDER]);
+    }
+}
+
+/// Stops the job `0` on the server when dropped, if it still runs: a test
+/// that leaves it running (Keep it running and quit), or fails, leaves
+/// nothing behind.
+struct StopJob(String);
+
+impl Drop for StopJob {
+    fn drop(&mut self) {
+        let _ = as_system(&format!(
+            "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.ATTACH('{}', '{LONG_USER}'); \
+             DBMS_DATAPUMP.STOP_JOB(h, 1, 0); END;",
+            self.0
+        ));
+        for _ in 0..300 {
+            if job_state(&self.0).is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("the job {} was still on the server", self.0);
+    }
+}
+
+/// The state of the scratch user's job `job` on the server; empty once it
+/// is gone.
+fn job_state(job: &str) -> String {
+    as_system(&format!(
+        "SELECT state FROM dba_datapump_jobs WHERE owner_name = '{LONG_USER}' AND job_name = \
+         '{job}'"
+    ))
+    .unwrap()
+}
+
+/// Whether the job's master table is in the user's schema.
+fn master_table(job: &str) -> bool {
+    as_system(&format!(
+        "SELECT TO_CHAR(COUNT(*)) FROM dba_tables WHERE owner = '{LONG_USER}' AND table_name = \
+         '{job}'"
+    ))
+    .unwrap()
+        != "0"
+}
+
+/// Lets the app run (its timers too) until `done`, at most `bound`.
+fn poll(
+    cx: &mut TestAppContext,
+    what: &str,
+    bound: Duration,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        if done(cx) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not within {bound:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The job's end: gone from the server with its master table, its log
+/// saying it did not complete (a job that ran to its end says
+/// "successfully completed": stopped is not that).
+fn stopped(cx: &mut TestAppContext, job: &str) {
+    poll(cx, "the job gone", Duration::from_secs(60), |_| {
+        job_state(job).is_empty() && !master_table(job)
+    });
+    assert!(in_container(&[
+        "test",
+        "-s",
+        &format!("{LONG_FOLDER}/long.log")
+    ]));
+    assert!(
+        !in_container(&[
+            "grep",
+            "-q",
+            "successfully completed",
+            &format!("{LONG_FOLDER}/long.log")
+        ]),
+        "the job ran to its end"
+    );
+}
+
+impl Fixture {
+    /// Connected as the scratch user, the export of ANALYTICS started and
+    /// its job running on the server: `(dialog, job)`.
+    fn long_export(&self, cx: &mut TestAppContext) -> (Entity<DataPumpDialog>, StopJob) {
+        let dialog = self
+            .pump_dialog(cx, PumpMode::Export)
+            .expect("the export dialog");
+        let filled = dialog.clone();
+        self.step(cx, move |window, cx| {
+            filled.update(cx, |dialog, cx| {
+                dialog.fill("ANALYTICS", "", "long.dmp", LONG_DIR, window, cx)
+            })
+        });
+        self.click(cx, "data-pump-start");
+        self.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
+        self.click(cx, "sql-confirm");
+        let job = cx.update(|cx| dialog.read(cx).job());
+        let guard = StopJob(job.clone());
+        poll(cx, "the job running", Duration::from_secs(120), |_| {
+            job_state(&job) == "EXECUTING"
+        });
+        (dialog, guard)
+    }
+}
+
+/// D-187: the dialog of a running job goes (its window closed, the app
+/// gone): the job is stopped on the server, its master table dropped, within
+/// a minute. Mutation: `Drop` sets no cancel (the export runs to its end).
+#[gpui_kit::test]
+fn a_data_pump_dialog_dropped_mid_job_stops_the_job(cx: &mut TestAppContext) {
+    if !testing::available(ORA) || !container_exec() {
+        return;
+    }
+    let _long = LongJob::new();
+    let (config, secrets) = as_user(LONG_USER, "kerno_test_pw");
+    let app = connected_with(cx, config, secrets);
+    let (dialog, job) = app.long_export(cx);
+    let gone = dialog.downgrade();
+    drop(dialog);
+    app.step(cx, |window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.close_all_dialogs(cx)
+    });
+    poll(cx, "the dialog dropped", Duration::from_secs(10), |_| {
+        gone.upgrade().is_none()
+    });
+    stopped(cx, &job.0);
+}
+
+/// D-187: Quit while a Data Pump job runs asks first, through the app-wide
+/// handler (the menu bar and Cmd+Q): Cancel keeps Kerno and the job; "Stop
+/// it and quit" stops the job on the server and quits once it ended.
+/// Mutations: the check left out of `Workspace::quit` (no question, Kerno
+/// quits at once), the stop left out of "Stop it and quit" (the export runs
+/// to its end).
+#[gpui_kit::test]
+fn quitting_while_a_data_pump_job_runs_asks_first(cx: &mut TestAppContext) {
+    if !testing::available(ORA) || !container_exec() {
+        return;
+    }
+    let _long = LongJob::new();
+    let (config, secrets) = as_user(LONG_USER, "kerno_test_pw");
+    let app = connected_with(cx, config, secrets);
+    let (window, workspace) = (app.window.into(), app.workspace.downgrade());
+    cx.update(|cx| crate::workspace::handle_quit(window, workspace, cx));
+    let (_dialog, job) = app.long_export(cx);
+    let quit_requested =
+        |cx: &mut TestAppContext| cx.update(|cx| app.workspace.read(cx).quit_requested());
+
+    app.dispatch(cx, actions::Quit);
+    assert!(app.has(cx, "pump-quit-question"));
+    let question = painted(&app, cx);
+    assert!(
+        question.contains(&format!(
+            "A Data Pump job is running on the server: {}",
+            job.0
+        )),
+        "{question}"
+    );
+    app.click(cx, "pump-quit-cancel");
+    assert!(!app.has(cx, "pump-quit-question"));
+    assert!(!quit_requested(cx));
+    assert_eq!(job_state(&job.0), "EXECUTING");
+
+    app.dispatch(cx, actions::Quit);
+    app.click(cx, "pump-quit-stop");
+    poll(cx, "the quit", Duration::from_secs(60), |cx| {
+        quit_requested(cx)
+    });
+    stopped(cx, &job.0);
+}
+
+/// D-187: "Keep it running and quit" quits and leaves the job to the
+/// server: its dialog gone and every session of Kerno's ended (killed by
+/// `sid,serial#`, as the end of the process would), the job still runs.
+/// Mutation: `Drop` ignores the choice (the job is stopped).
+#[gpui_kit::test]
+fn keep_it_running_and_quit_leaves_the_job_to_the_server(cx: &mut TestAppContext) {
+    if !testing::available(ORA) || !container_exec() {
+        return;
+    }
+    let _long = LongJob::new();
+    let (config, secrets) = as_user(LONG_USER, "kerno_test_pw");
+    let app = connected_with(cx, config, secrets);
+    let (window, workspace) = (app.window.into(), app.workspace.downgrade());
+    cx.update(|cx| crate::workspace::handle_quit(window, workspace, cx));
+    let (dialog, job) = app.long_export(cx);
+    let gone = dialog.downgrade();
+    drop(dialog);
+
+    app.dispatch(cx, actions::Quit);
+    app.click(cx, "pump-quit-keep");
+    assert!(cx.update(|cx| app.workspace.read(cx).quit_requested()));
+    app.step(cx, |window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.close_all_dialogs(cx)
+    });
+    poll(cx, "the dialog dropped", Duration::from_secs(10), |_| {
+        gone.upgrade().is_none()
+    });
+    // Its run, which reads the job once a second and stops it once told,
+    // was not told: the job runs on while Kerno's sessions are still there.
+    // The app runs on meanwhile: GPUI drops a released entity at its next
+    // turn, not when the last handle goes.
+    let waited = std::time::Instant::now();
+    poll(cx, "five seconds", Duration::from_secs(10), |_| {
+        waited.elapsed() > Duration::from_secs(5)
+    });
+    assert_eq!(
+        job_state(&job.0),
+        "EXECUTING",
+        "the dialog's drop stopped it"
+    );
+    // Kerno's own sessions end (not the job's processes, `oracle@…`): none
+    // runs anything any more (a killed one stays listed, `KILLED`, until its
+    // client reads the error; the app opens new idle ones).
+    as_system(&format!(
+        "BEGIN FOR s IN (SELECT sid, serial# AS serial FROM v$session WHERE username = \
+         '{LONG_USER}' AND program NOT LIKE 'oracle@%') LOOP BEGIN EXECUTE IMMEDIATE \
+         'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial || ''' IMMEDIATE'; \
+         EXCEPTION WHEN OTHERS THEN NULL; END; END LOOP; END;"
+    ))
+    .unwrap();
+    poll(cx, "Kerno's sessions gone", Duration::from_secs(30), |_| {
+        as_system(&format!(
+            "SELECT TO_CHAR(COUNT(*)) FROM v$session WHERE username = '{LONG_USER}' AND \
+             program NOT LIKE 'oracle@%' AND status = 'ACTIVE'"
+        ))
+        .unwrap()
+            == "0"
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(job_state(&job.0), "EXECUTING", "the job runs on");
+}
+
+/// D-187 (found drawing the screens): the confirmation of a Data Pump run
+/// on a production connection names the connection by its name, not by its
+/// id. Nothing runs: the confirmation is cancelled. Mutation: the id passed
+/// as the confirmation's connection.
+#[gpui_kit::test]
+fn a_data_pump_confirmation_names_its_connection(cx: &mut TestAppContext) {
+    if !testing::available(ORA) {
+        return;
+    }
+    let config = kerno_core::config::ConnectionConfig {
+        name: "Shop on Oracle".into(),
+        environment: kerno_core::environment::PRODUCTION.into(),
+        ..testing::config(ORA)
+    };
+    let secrets = kerno_core::config::Secrets {
+        password: Some(kerno_core::config::Secret::new(testing::DB_PASSWORD)),
+        ..Default::default()
+    };
+    let app = connected_with(cx, config, secrets);
+    let id = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let dialog = app
+        .pump_dialog(cx, PumpMode::Export)
+        .expect("the export dialog");
+    app.step(cx, move |window, cx| {
+        dialog.update(cx, |dialog, cx| {
+            dialog.fill("SHOP", "", "never.dmp", "KERNO_TEST_G_NONE", window, cx)
+        })
+    });
+    app.click(cx, "data-pump-start");
+    app.wait_until(cx, "the confirmation", |app, cx| app.has(cx, "sql-preview"));
+    assert!(app.shows_label(cx, "Production · Shop on Oracle"));
+    assert!(!app.shows_label(cx, &format!("Production · {id}")));
+    app.click(cx, "sql-cancel");
 }

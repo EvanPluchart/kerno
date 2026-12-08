@@ -1790,6 +1790,48 @@ fn oracle_is_listed_described_and_read_and_its_leaks_refused() {
     assert_eq!(sequence(), before, "the sequence did not move");
 }
 
+/// D-187: `kerno task run` of an Oracle Data Pump import says before it
+/// runs what the dialog's confirmation says: what a table that exists
+/// becomes (its rows lost when replaced), that a trigger written on the
+/// source schema's table is made on that table when triggers are kept, and
+/// the log the job writes (`<stem>-import.log`, never the export's). It
+/// still needs `--write`. A dry run stops after the block; nothing reaches
+/// the server's directory. Mutation: the CLI's old announce line (no
+/// trigger sentence).
+#[test]
+fn an_oracle_import_task_says_what_it_will_do_before_it_runs() {
+    let ora = Engine::Oracle;
+    if !testing::available(ora) {
+        return;
+    }
+    let home = Home::new();
+    let id = home.server(ora, "Oracle");
+    let dir = tempfile::tempdir().unwrap();
+    let import = serde_json::json!({"kind": "data_pump_import", "settings": {
+        "schema": "SHOP", "target_schema": "KERNO_TEST_G_CLI", "directory": "DATA_PUMP_DIR",
+        "file": "kerno_test_g_cli.dmp", "table_exists": "replace"}});
+    let file = tasks_file(dir.path(), &[("Import", &id, "oracle", import)]);
+    home.run(&["tasks", "import", file.to_str().unwrap()]).ok();
+    home.run(&["task", "run", "Import"])
+        .failed(1, "writes to the database: add --write");
+    let run = home
+        .run(&["task", "run", "Import", "--write", "--dry-run"])
+        .ok();
+    for said in [
+        "A table that exists: drop it and create it again from the file. The rows those tables \
+         hold now are lost.",
+        "a trigger written ON the source schema's table is made on that table, not on the copy's",
+        "The job writes its log, kerno_test_g_cli-import.log, in the directory DATA_PUMP_DIR.",
+    ] {
+        assert!(run.stderr.contains(said), "{said}\n{run:?}");
+    }
+    assert!(
+        run.stdout.contains("'TABLE_EXISTS_ACTION', 'REPLACE'")
+            && run.stdout.contains("'kerno_test_g_cli-import.log'"),
+        "{run:?}"
+    );
+}
+
 // Saved tasks (K91, D-165) --------------------------------------------------
 
 /// Runs `sql` on the test server of `engine`, in `database`.
