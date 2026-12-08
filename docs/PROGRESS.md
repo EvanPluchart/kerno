@@ -3072,3 +3072,13 @@ Captures drawn headless and looked at, light and dark: `m14-engines-held-*` (the
 `m14-engines-tree-*` (the six engines in the tree at 16 px). Checks: fmt, clippy `-D warnings` on `kerno`,
 `engine_logo::` and `ui_tests::connection_feedback` (7 passed). Owed: the other captures that show one of the
 three engines still show the cylinder.
+
+## 2026-12-08 — D-188 reviewed with the real Go sqlcmd (D-189)
+
+- Without `-X` the Go `sqlcmd` substituted any environment variable in a script, the password included: it now
+  runs with `-x`, and a script holding `$(` is refused for it. Five more breaks fixed, each seen with the
+  program: `on error ignore` without its colon, `~/.sqlcmd/sqlconfig`'s password over the connection's, a path
+  with a line break, the file swapped after the check (sqlcmd now reads a private copy), `:LIſTVAR`. A
+  connection without a password is refused for both `sqlcmd`s.
+- Eleven new tests (six unit, five on the server), each seen failing under its mutation. Verdict: the Go
+  `sqlcmd` (1.11.0, the version run) may ship as D-188 left it, with these fixes.

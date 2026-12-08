@@ -13,10 +13,15 @@
 //! included (go-sqlcmd 1.11.0: it then asks a terminal for it, and a run
 //! without one ends on "liner: function not supported in this terminal"), so
 //! it is run without `-X`, and what `-X1` kept from a script Kerno keeps
-//! from it (D-188): its client commands are refused before anything runs,
-//! with no opt-in ([`super::script_command`]), and no `SQLCMD…` variable of
-//! Kerno's own environment reaches it (its startup script is `SQLCMDINI`).
-//! The password is no scripting variable of the Go one.
+//! from it (D-188, D-189): its client commands are refused before anything
+//! runs, with no opt-in ([`super::script_command`]); no `SQLCMD…` variable of
+//! Kerno's own environment reaches it (its startup script is `SQLCMDINI`);
+//! `-x` turns its scripting variables off, since without `-X` a `$(NAME)` it
+//! does not know is read from its environment, `$(SQLCMDPASSWORD)` included
+//! (`Sqlcmd::resolveVariable`, seen: the password came back from the server),
+//! and a script holding `$(` is refused in words rather than sent as written;
+//! `SQLCMDUSER` is set to the login, or it would take the login and password
+//! of `~/.sqlcmd/sqlconfig`'s current context over Kerno's (seen).
 //! `sqlpackage` takes a password only on its command line (`/SourcePassword`,
 //! `/TargetPassword`, a connection string, or `/AccessToken`), where any local
 //! user reads it in the process list: [`bacpac_command`] refuses a connection
@@ -185,9 +190,9 @@ fn tls_args(params: &ConnectParams, go: bool, args: &mut Vec<String>) -> Result<
 /// `sqlcmd` with the server, the login and TLS of `params` and the flags of
 /// every run: `-X1` (no `!!`, no `ED`, no startup script, no environment
 /// variables in the script; not for the Go one, which would not read the
-/// password under it: see the module's words), `-b` (stop at the first
-/// error with its exit code), `-I` (quoted identifiers, as SSMS; the Go one
-/// has them always).
+/// password under it: see the module's words), for the Go one `-x` (no
+/// scripting variable, D-189), `-b` (stop at the first error with its exit
+/// code), `-I` (quoted identifiers, as SSMS; the Go one has them always).
 pub(super) fn sqlcmd_command(
     tool_path: &Path,
     params: &ConnectParams,
@@ -195,6 +200,33 @@ pub(super) fn sqlcmd_command(
 ) -> Result<ToolCommand> {
     let params = &crate::local_path::resolve_params(params)?;
     let go = version.is_some_and(|version| version.go);
+    // Without a password both ask a terminal Kerno does not give them: the
+    // ODBC one then takes the script's first line for the password (seen
+    // with 18.7: "Password:", then that line sent to the server), the Go
+    // one ends on liner's words (D-189).
+    let Some(password) = params
+        .password
+        .clone()
+        .filter(|password| !password.is_empty())
+    else {
+        return Err(Error::Unsupported(
+            "sqlcmd needs this connection's password, which Kerno gives it in its environment: \
+             without one it asks for it on a terminal, which a run started by Kerno does not \
+             have (Microsoft's ODBC sqlcmd would take the script's first line for it). Save the \
+             connection's password, or run the script from Kerno's editor"
+                .into(),
+        ));
+    };
+    // The Go one given no login takes the one of its own configuration
+    // (`~/.sqlcmd/sqlconfig`), password and all (D-189).
+    if go && params.user.is_empty() {
+        return Err(Error::Unsupported(
+            "the Go sqlcmd needs this connection's login: without one it would log in with the \
+             login and password of its own configuration (~/.sqlcmd/sqlconfig). Set the \
+             connection's user, or run the script from Kerno's editor"
+                .into(),
+        ));
+    }
     if params
         .options
         .get(AUTHENTICATION_OPTION)
@@ -227,19 +259,21 @@ pub(super) fn sqlcmd_command(
     let mut args = vec!["-S".to_string(), server, "-U".into(), params.user.clone()];
     let port_arg = 1;
     tls_args(params, go, &mut args)?;
-    if !go {
-        args.push("-X1".into());
-    }
+    args.push(if go { "-x" } else { "-X1" }.into());
     args.extend(["-b".into(), "-I".into()]);
+    // The Go one reads `~/.sqlcmd/sqlconfig`'s login and password over
+    // `SQLCMDPASSWORD` unless `SQLCMDUSER` is set (go-sqlcmd 1.11.0,
+    // `cmd/modern/main.go`, `initializeEnvVars`; seen).
+    let env = if go {
+        vec![("SQLCMDUSER".to_string(), params.user.clone())]
+    } else {
+        Vec::new()
+    };
     Ok(ToolCommand {
         program: tool_path.to_path_buf(),
         args,
-        env: Vec::new(),
-        password: params
-            .password
-            .clone()
-            .filter(|password| !password.is_empty())
-            .map(|password| ("SQLCMDPASSWORD", password)),
+        env,
+        password: Some(("SQLCMDPASSWORD", password)),
         stdin: None,
         stdin_parts: Vec::new(),
         sent: Default::default(),
@@ -290,20 +324,31 @@ pub(super) fn add_script(
                  ODBC sqlcmd with “Local client…”"
             )));
         }
-        // The Go one reads `-i` as a list, split on commas, quotes read as
-        // in a CSV line: a path holding either would run other files.
-        let path = input.display().to_string();
-        if path.contains([',', '"']) {
-            return Err(Error::Unsupported(format!(
-                "the Go sqlcmd reads “{path}” as a list of files (it splits on commas): rename \
-                 the file or its folder without “,” or “\"”, or choose Microsoft's ODBC sqlcmd \
-                 with “Local client…”"
-            )));
-        }
-        command.args.extend(["-i".into(), path]);
+        check_go_input(input)?;
+        command
+            .args
+            .extend(["-i".into(), input.display().to_string()]);
     } else {
         command.args.extend(["-f".into(), code_page.to_string()]);
         command.stdin = Some(input.to_path_buf());
+    }
+    Ok(())
+}
+
+/// Refuses a path the Go sqlcmd would not open as one file. It reads `-i` as
+/// a CSV line (pflag's string slice): split on commas, quotes read as a
+/// CSV's, and only the first record kept, so a path holding a line break
+/// opens what comes before it, another file than the one checked (seen with
+/// go-sqlcmd 1.11.0, D-189). A control character is refused whole.
+pub(super) fn check_go_input(input: &Path) -> Result<()> {
+    let path = input.display().to_string();
+    if path.contains([',', '"']) || path.chars().any(char::is_control) {
+        return Err(Error::Unsupported(format!(
+            "the Go sqlcmd reads “{}” as a list of files (it splits on commas and stops at a \
+             line break): rename the file or its folder without “,”, “\"” or a control \
+             character, or choose Microsoft's ODBC sqlcmd with “Local client…”",
+            path.escape_debug()
+        )));
     }
     Ok(())
 }
@@ -336,7 +381,7 @@ pub(super) fn check_extra(words: &[String]) -> Result<()> {
                     word,
                     "sqlcmd's extra options here are -l, -t and -a with a number, and -e; the \
                      server, the login, the password, the database, the file, the TLS settings \
-                     and the protections Kerno sets (-X1, -b) are the run's own",
+                     and the protections Kerno sets (-X1 or -x, -b) are the run's own",
                 );
             }
         }
@@ -367,6 +412,19 @@ fn command_of(line: &str) -> Option<(Command, String)> {
     // page) is skipped too, so a command it hides is still seen.
     let line =
         line.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || !c.is_ascii());
+    // The Go one matches its commands with `(?i)` expressions, which fold
+    // as Unicode does: `ſ` (U+017F) is an `s` and `K` (U+212A, Kelvin) a
+    // `k` there, the only letters outside ASCII that fold onto A–Z (checked
+    // with Go's `unicode.SimpleFold`); `:LIſTVAR` ran as `:LISTVAR` (D-189).
+    let folded: String = line
+        .chars()
+        .map(|c| match c {
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            c => c,
+        })
+        .collect();
+    let line = folded.as_str();
     if line.starts_with("!!") {
         return Some((Command::Client, "!!".into()));
     }
@@ -404,18 +462,24 @@ fn command_of(line: &str) -> Option<(Command, String)> {
         "go" | "reset" => Command::Allowed,
         "ed" => Command::Client,
         "exit" | "quit" => Command::Stop,
-        // The others are sqlcmd's only after a colon.
-        _ if !colon => return None,
-        "setvar" | "help" | "xml" => Command::Allowed,
+        // The Go one reads `ON ERROR` without its colon too (`:?ON ERROR`):
+        // `on error ignore` undid `-b` there (seen with 1.11.0, D-189; the
+        // ODBC 18.7 one sends the line to the server, which refuses it).
         "on" => {
             let what = rest[name.len()..].to_ascii_lowercase();
             let mut words = what.split_whitespace();
-            if words.next() == Some("error") && words.next() == Some("exit") {
-                Command::Allowed
-            } else {
-                return Some((Command::Never, line.trim_end().to_string()));
+            match (words.next(), words.next()) {
+                (Some("error"), Some("exit")) => Command::Allowed,
+                (Some("error"), _) => {
+                    return Some((Command::Never, line.trim_end().to_string()));
+                }
+                _ if colon => return Some((Command::Never, line.trim_end().to_string())),
+                _ => return None,
             }
         }
+        // The others are sqlcmd's only after a colon.
+        _ if !colon => return None,
+        "setvar" | "help" | "xml" => Command::Allowed,
         "connect" => Command::Never,
         "r" | "out" | "error" | "perftrace" | "serverlist" | "listvar" => Command::Client,
         _ => return None,
@@ -428,12 +492,15 @@ fn command_of(line: &str) -> Option<(Command, String)> {
 /// through ([`ScriptFindings::never`]). Every line is looked at, also inside
 /// a string or a comment: what sqlcmd does there is not followed, a refusal
 /// costs less than a command run unasked. A UTF-16 file is refused (its
-/// commands would be missed). Blocking.
+/// commands would be missed). With `variables_off` (the Go one, run with
+/// `-x`), a `$(` anywhere is never let through: it would reach the server as
+/// written. Blocking.
 pub(super) fn scan(
     mut reader: impl std::io::BufRead,
     path: &Path,
     commands: bool,
     stops: bool,
+    variables_off: bool,
     cancel: &AtomicBool,
 ) -> Result<ScriptFindings> {
     let mut found = ScriptFindings::default();
@@ -477,6 +544,24 @@ pub(super) fn scan(
         if pending_stop.is_some() && !text.trim().is_empty() {
             after_stop += 1;
         }
+        if let Some(at) = text
+            .find("$(")
+            .filter(|_| variables_off && found.never.is_none())
+        {
+            // `$(NAME)` as written, or what follows `$(` up to a space.
+            let mut variable: String = text[at..]
+                .chars()
+                .take_while(|c| !c.is_whitespace())
+                .take(40)
+                .collect();
+            if let Some(end) = variable.find(')') {
+                variable.truncate(end + 1);
+            }
+            found.never = Some(Finding {
+                line: number,
+                command: variable,
+            });
+        }
         // A carriage return alone is no line end for sqlcmd (checked with
         // 18.7), but reading one there costs only a refusal: every piece of
         // the line is read, none hides another.
@@ -510,6 +595,20 @@ pub(super) fn scan(
 
 /// Why a script cannot run, in words, for [`ScriptFindings::never`].
 pub fn never_text(path: &Path, found: &Finding) -> String {
+    if found.command.starts_with("$(") {
+        return format!(
+            "{}, line {}: “{}” is a sqlcmd scripting variable. Kerno runs the Go sqlcmd with \
+             its variables turned off: with them on, a script can read this computer's \
+             environment, the connection's password included, and send it to the server. The \
+             variable would reach the server as written, so the script is not run, and \
+             :setvar has no use here. Remove the variable, or choose Microsoft's ODBC sqlcmd \
+             with “Local client…”, which keeps the environment out and substitutes :setvar \
+             variables.",
+            path.display(),
+            found.line,
+            found.command
+        );
+    }
     let why = if found.command.to_ascii_lowercase().starts_with(":connect") {
         "logs in to another server, with what this run gives sqlcmd"
     } else {
@@ -1302,7 +1401,8 @@ mod tests {
         assert!(!format!("{command:?}").contains(PASSWORD));
         let (name, secret) = command.password.as_ref().unwrap();
         assert_eq!((*name, secret.expose()), ("SQLCMDPASSWORD", PASSWORD));
-        assert!(command.display().starts_with("SQLCMDPASSWORD=••• "));
+        // The Go one's `SQLCMDUSER=…` (the login, D-189) may come first.
+        assert!(command.display().contains("SQLCMDPASSWORD=••• "));
     }
 
     #[test]
@@ -1461,6 +1561,7 @@ mod tests {
                 "-U",
                 "ada",
                 "-Ndisable",
+                "-x",
                 "-b",
                 "-I",
                 "-d",
@@ -1470,6 +1571,7 @@ mod tests {
             ]
         );
         assert_eq!(command.stdin, None);
+        assert_eq!(command.env, [("SQLCMDUSER".to_string(), "ada".to_string())]);
         password_kept_out(&command);
         // The Go one has no `-X1` (it would not read the password): its
         // client commands are refused even when the user allows them.
@@ -1586,6 +1688,7 @@ mod tests {
             Path::new("/s.sql"),
             commands,
             true,
+            false,
             &AtomicBool::new(false),
         )
         .unwrap()
@@ -1655,6 +1758,7 @@ mod tests {
             Path::new("/u.sql"),
             true,
             true,
+            false,
             &AtomicBool::new(false),
         );
         assert!(utf16.unwrap_err().to_string().contains("UTF-16"));
@@ -1888,6 +1992,7 @@ mod tests {
             Path::new("/u.sql"),
             true,
             true,
+            false,
             &AtomicBool::new(false),
         )
         .unwrap_err()
@@ -1901,6 +2006,7 @@ mod tests {
             Path::new("/l.sql"),
             true,
             true,
+            false,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1969,6 +2075,214 @@ mod tests {
         assert!(found.never.is_some());
         let found = scanned("GO\r:EXIT\nSELECT 1\n", false);
         assert!(found.stop.is_some());
+    }
+
+    /// D-189: the Go sqlcmd reads any `$(NAME)` it does not know from its
+    /// environment, `SQLCMDPASSWORD` included: it runs with `-x` (the ODBC
+    /// one keeps `-X1`), and a script holding `$(` is never let through
+    /// for it, allowance or not, in words that name the way out. Mutations:
+    /// `-x` not given (the first assertion); the scan's variable check
+    /// switched off (a `$(` script passes).
+    #[test]
+    fn the_go_sqlcmd_reads_no_variable() {
+        let go_command = sqlcmd(&params(), &script(Some(go()))).unwrap();
+        assert!(go_command.args.contains(&"-x".to_string()));
+        assert!(!go_command.args.iter().any(|arg| arg.starts_with("-X")));
+        let odbc_command = sqlcmd(&params(), &script(Some(odbc()))).unwrap();
+        assert!(odbc_command.args.contains(&"-X1".to_string()));
+        assert!(!odbc_command.args.contains(&"-x".to_string()));
+
+        let go_scan = |text: &str| {
+            scan(
+                text.as_bytes(),
+                Path::new("/s.sql"),
+                false,
+                true,
+                true,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        for (text, line, variable) in [
+            ("SELECT '$(SQLCMDPASSWORD)';\n", 1, "$(SQLCMDPASSWORD)"),
+            (":setvar Two 2\nINSERT t VALUES ($(Two))\n", 2, "$(Two)"),
+            ("SELECT 1\nGO $(N)\n", 2, "$(N)"),
+            ("-- $(HOME)\n", 1, "$(HOME)"),
+            ("EXIT(SELECT '$(SQLCMDPASSWORD)')\n", 1, "$(SQLCMDPASSWORD)"),
+        ] {
+            let never = go_scan(text).never.expect(text);
+            assert_eq!((never.line, never.command.as_str()), (line, variable));
+        }
+        assert_eq!(go_scan("SELECT '$x', '$ (y)'\n"), ScriptFindings::default());
+        // The ODBC one substitutes them under `-X1`, the environment kept out.
+        assert_eq!(scanned(":setvar Two 2\nSELECT $(Two)\n", true).never, None);
+
+        let text = never_text(
+            Path::new("/s.sql"),
+            &Finding {
+                line: 3,
+                command: "$(SQLCMDPASSWORD)".into(),
+            },
+        );
+        assert!(
+            text.contains("line 3: “$(SQLCMDPASSWORD)” is a sqlcmd scripting variable")
+                && text.contains("the connection's password included")
+                && text.contains(":setvar has no use here")
+                && text.contains("ODBC sqlcmd with “Local client…”"),
+            "{text}"
+        );
+        // Through `check_script`, as `run` and the dialog read it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.sql");
+        std::fs::write(&file, "SELECT '$(SQLCMDPASSWORD)';\n").unwrap();
+        let mut options = ScriptOptions::new(Engine::SqlServer, "shop", &file);
+        options.tool_version = Some(go());
+        options.allow_client_commands = true;
+        let check = sqlcmd(&params(), &options).unwrap().script_check.unwrap();
+        let refused = super::super::check_script(&check, &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("scripting variable"), "{refused}");
+        options.tool_version = Some(odbc());
+        let check = sqlcmd(&params(), &options).unwrap().script_check.unwrap();
+        assert!(super::super::check_script(&check, &AtomicBool::new(false)).is_ok());
+    }
+
+    /// D-189: the Go sqlcmd reads `ON ERROR` without its colon (its
+    /// expression is `:?ON ERROR`): `on error ignore` undid `-b` there.
+    /// Refused for both programs (the ODBC one sends the line to the server,
+    /// which refuses it), with or without the allowance; `on error exit`
+    /// and T-SQL that starts with `ON` pass. Mutation: the `on` arm back
+    /// after the colon's gate (no finding for the first two).
+    #[test]
+    fn on_error_without_its_colon_is_never_run() {
+        for (text, line) in [
+            ("on error ignore\nSELECT 1/0;\nGO\n", 1),
+            ("SELECT 1\nGO\n  ON ERROR IGNORE\n", 3),
+            ("on error\n", 1),
+            ("ON ERROR = 1\n", 1),
+        ] {
+            let found = scanned(text, false);
+            assert_eq!(found.never.map(|never| never.line), Some(line), "{text}");
+        }
+        for text in [
+            "on error exit\n",
+            "SELECT * FROM a JOIN b\nON a.id = b.id\n",
+            "ON error_log.id = 1\n",
+            "ON errors\n",
+            "ONERROR ignore\n",
+        ] {
+            assert_eq!(scanned(text, false), ScriptFindings::default(), "{text}");
+        }
+    }
+
+    /// D-189: the Go sqlcmd's `(?i)` expressions fold as Unicode does, `ſ`
+    /// read as `s` and `K` (Kelvin) as `k`: `:LIſTVAR` ran as `:LISTVAR`.
+    /// Mutation: the fold taken out (no finding).
+    #[test]
+    fn a_command_spelt_with_a_letter_that_folds_is_seen() {
+        let found = scanned(":LI\u{17f}TVAR\n", true).command.unwrap();
+        assert_eq!(found.command, ":LIsTVAR");
+        assert!(
+            scanned(":on error ignore\u{212a}\n", false).never.is_some(),
+            "still refused"
+        );
+        assert_eq!(
+            scanned(":\u{17f}etvar a b\n", true),
+            ScriptFindings::default()
+        );
+    }
+
+    /// What may stand before a command, as the Go sqlcmd 1.11.0 reads it:
+    /// spaces and tabs only (`[ \t]*`), a UTF-8 byte-order mark at the start
+    /// of the file (it decodes past it), and a NUL on an earlier line does
+    /// not stop it (seen: `!!touch` ran after a line holding a NUL). Kerno
+    /// refuses each of these, and what the Go one does not run (a vertical
+    /// tab, a form feed, U+0085, U+2028, a byte-order mark inside the file,
+    /// a lone carriage return, a no-break space before it), and a command
+    /// on a last line without its line end.
+    #[test]
+    fn what_stands_before_a_command_hides_nothing() {
+        for text in [
+            "!!touch w\n",
+            "!!touch w",
+            " \t !!touch w\n",
+            ":!!touch w\n",
+            "\u{feff}!!touch w\n",
+            "\x0b!!touch w\n",
+            "\x0c!!touch w\n",
+            "\u{85}!!touch w\n",
+            "\u{2028}!!touch w\n",
+            "SELECT 1\n\u{feff}!!touch w\n",
+            "SELECT 2\r!!touch w\n",
+            "\r!!touch w\n",
+            "\u{a0}!!touch w\n",
+        ] {
+            let found = scanned(text, true);
+            assert!(found.command.is_some(), "{text:?}");
+        }
+        let nul = scan(
+            &b"SELECT 2\0\n!!touch w\n"[..],
+            Path::new("/n.sql"),
+            true,
+            true,
+            true,
+            &AtomicBool::new(false),
+        );
+        assert!(nul.unwrap_err().to_string().contains("NUL byte"));
+    }
+
+    /// D-189: the Go sqlcmd reads `-i` as one CSV record: a path holding a
+    /// line break opened what came before it (seen: another file ran). A
+    /// control character in the path is refused for it. Mutation: the
+    /// control-character test taken out (the path passes).
+    #[test]
+    fn a_go_script_path_with_a_line_break_is_refused() {
+        for path in ["/s/a.sql\nx", "/s/a.sql\rx", "/s/a\u{85}.sql"] {
+            let mut options = script(Some(go()));
+            options.input = path.into();
+            let refused = sqlcmd(&params(), &options).unwrap_err().to_string();
+            assert!(refused.contains("line break"), "{path:?}: {refused}");
+            options.tool_version = Some(odbc());
+            assert!(sqlcmd(&params(), &options).is_ok(), "{path:?}");
+        }
+    }
+
+    /// D-189: the login and the password are the connection's, for both
+    /// programs. The Go one is given `SQLCMDUSER` (or it takes the login
+    /// and password of `~/.sqlcmd/sqlconfig` over `SQLCMDPASSWORD`), and a
+    /// connection without a login is refused for it; a connection without a
+    /// password is refused for both (the ODBC one takes the script's first
+    /// line for it). Mutations: no `SQLCMDUSER`; each refusal taken out.
+    #[test]
+    fn the_login_and_password_are_the_connection_s() {
+        let command = sqlcmd(&params(), &script(Some(go()))).unwrap();
+        assert_eq!(command.env, [("SQLCMDUSER".to_string(), "ada".to_string())]);
+        assert!(
+            sqlcmd(&params(), &script(Some(odbc())))
+                .unwrap()
+                .env
+                .is_empty()
+        );
+        let mut nobody = params();
+        nobody.user = String::new();
+        let refused = sqlcmd(&nobody, &script(Some(go())))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("~/.sqlcmd/sqlconfig"), "{refused}");
+        for password in [None, Some(Secret::new(""))] {
+            let mut connection = params();
+            connection.password = password;
+            for version in [Some(go()), Some(odbc()), None] {
+                let refused = sqlcmd(&connection, &script(version))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    refused.contains("needs this connection's password"),
+                    "{refused}"
+                );
+            }
+        }
     }
 
     /// The extra arguments of sqlcmd are an allow-list: `-l`, `-t` and `-a`

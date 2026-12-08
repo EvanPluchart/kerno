@@ -294,7 +294,11 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
 - **Execute script** runs a file with `sqlcmd`, in the database chosen, stopping at the first failed statement
   (`-b`, its exit status reported), with quoted identifiers on (`-I`) and `sqlcmd`'s commands that act on this
   computer turned off (`-X1`: `!!` and `ED`). The password goes to `sqlcmd` in its environment
-  (`SQLCMDPASSWORD`), never on its command line, and the command shown has it as `•••`. **Code page** (the
+  (`SQLCMDPASSWORD`), never on its command line, and the command shown has it as `•••`; a connection without a
+  password is refused (`sqlcmd` would ask a terminal for it). The Go `sqlcmd` would not read the password under
+  `-X`: it runs with its scripting variables off instead (`-x`), with the login in `SQLCMDUSER` (or it would
+  take the one of its own `~/.sqlcmd/sqlconfig`), and Kerno's check alone keeps its client commands from
+  running: with it, a script holding one, or a `$(variable)`, is never run, whatever is ticked. **Code page** (the
   Settings group) is the file's: UTF-8 (65001) when empty; Windows 1250–1258, ISO 8859 and DOS 437 and 850 are
   taken too, and other code pages (UTF-16, UTF-7, the Asian double-byte pages) are refused, because in them a
   command could be spelt with bytes Kerno's check does not see; the Go `sqlcmd` reads UTF-8 only. Before the run
@@ -302,9 +306,11 @@ server…** beside the copy and the compare, then the dashboard, sessions, locks
   variables (`:r`, `:out`, `:error`, `:perftrace`, `:serverlist`, `:listvar`, `!!`, `ED`; also glued to what
   follows, `:r"file"`, `:out/file`, as `sqlcmd` reads them) needs "Run it anyway",
   as psql's and mysql's client commands do; `:exit` or `quit` before the end of the file, `:on error ignore`
-  (the run would go on past a failure and look done) and `:connect` (another server, with this login) are
-  refused whatever is ticked; so are a file with a NUL byte (UTF-16 without its mark) and, for the Go `sqlcmd`,
-  a path with a comma (it reads `-i` as a list). `GO`, `:setvar` and `$(variables)` the file sets work. Extra
+  with or without its colon (the run would go on past a failure and look done) and `:connect` (another server,
+  with this login) are refused whatever is ticked; so are a file with a NUL byte (UTF-16 without its mark) and,
+  for the Go `sqlcmd`, a path with a comma or a line break (it reads `-i` as a list). `sqlcmd` reads a private
+  copy of the file, the bytes Kerno checked. `GO` works; with Microsoft's ODBC `sqlcmd`, so do `:setvar` and
+  the `$(variables)` the file sets. Extra
   arguments are `-l`, `-t`, `-a` with a number and `-e`. TLS follows the connection: disable is `-No` (ODBC)
   or `-Ndisable` (Go), prefer and require `-Nm -C` (encrypted, any certificate), verify-ca and verify-full `-Nm`
   without `-C` (checked against this computer's certificate authorities, and the host name: through an SSH

@@ -9856,6 +9856,131 @@ owed before SQL Server's tag goes.
 
 **Choice the owner may undo:** with the Go `sqlcmd`, a script with client commands is never run.
 
+## D-189 — Review of D-188: what Kerno checks against what the Go sqlcmd reads (2026-12-08)
+
+An adversarial review of D-188 at 3996e278, by an agent that wrote none of it, with the Go `sqlcmd` itself
+(go-sqlcmd 1.11.0, Homebrew's, on macOS) against `kerno-mssql`, its source read at tag `v1.11.0`
+(`pkg/sqlcmd/batch.go`, `parse.go`, `commands.go`, `sqlcmd.go`, `variables.go`, `cmd/sqlcmd/sqlcmd.go`,
+`cmd/modern/main.go`), and the ODBC 18.7 one in the container where a comparison was needed. Every fix has its
+test, seen failing under the named mutation (a temporary switch in the code, taken out before the commit).
+
+**Broke, fixed.**
+
+- **A script read the whole environment, the password included.** D-188 said `$(SQLCMDPASSWORD)` is not one of
+  the Go one's variables; it is read anyway: `Sqlcmd::resolveVariable` falls back to `os.LookupEnv` for any
+  name it does not know unless `-X` is given, and `-X` is what Kerno had to drop. `SELECT '$(SQLCMDPASSWORD)'`
+  returned the password, `$(HOME)` the home folder, `GO $(N)` ran a batch `N` times from the environment,
+  `EXIT(SELECT '$(SQLCMDPASSWORD)')` too (seen). A cleared environment would not do: the password must be in it.
+  The Go one now runs with `-x` (`--disable-variable-substitution`): seen to stop every substitution, in SQL
+  text, strings, bracketed names, `GO`'s count and `EXIT`'s query, while the login still reads
+  `SQLCMDPASSWORD`. The guarantee is the tool's: `the_go_sqlcmd_gives_a_script_no_environment_variable` runs the
+  script with Kerno's check removed and finds no password. A script holding `$(` would then reach the server as
+  written, so the scan refuses it for the Go one, allowance or not, in words that name the ODBC `sqlcmd` as the
+  way out (`:setvar` has no use with the Go one now). Unit: `the_go_sqlcmd_reads_no_variable`. Mutations: `-x`
+  not given (the password and the home folder come back); the scan's `$(` finding switched off (the `$(Two)`
+  script wrote its first row, then the server refused `$(Two)`).
+- **`on error ignore` without its colon undid `-b`.** The Go one's expression is `:?ON ERROR`; `command_of`
+  knew `on` only after a colon. A file `on error ignore` / `SELECT 1/0;` / `GO` / `INSERT …` / `GO` went past
+  the failure, wrote the row and ended with status 0 (seen). The ODBC 18.7 one sends that line to the server
+  ("Incorrect syntax near the keyword 'on'", exit 1). Now `on error` with or without a colon is refused unless
+  `exit` follows, for both programs; `ON a.id = …`, `ON error_log.id`, `ON errors` pass. Tests:
+  `on_error_without_its_colon_is_never_run` and `on_error_ignore_without_its_colon_is_refused_for_the_go_sqlcmd`.
+  Mutation: the `on` arm back behind the colon's gate. The other colon-optional expressions (`EXIT`, `QUIT`,
+  `!!`, `ED`, `RESET`) were already read without a colon.
+- **`~/.sqlcmd/sqlconfig` replaced the connection's password.** Outside its modern sub-commands the Go one runs
+  `initializeEnvVars`: when that file exists and `SQLCMDUSER` is empty, it sets `SQLCMDUSER` and
+  `SQLCMDPASSWORD` from the current context. Kerno removes every inherited `SQLCMD…` variable, so the
+  configuration's password, another server's, was sent to the server Kerno named (seen: a connection with a
+  wrong password logged in with the configuration's). Kerno now sets `SQLCMDUSER` to the login for the Go one,
+  and refuses a connection without a login for it (an empty variable counts as unset). Tests:
+  `the_go_sqlcmd_logs_in_with_the_connection_s_password_only` (the wrapper gives the program a home of the
+  test's own), `the_login_and_password_are_the_connection_s`. Mutations: no `SQLCMDUSER` (the run logs in and
+  ends well); the empty-login refusal taken out.
+- **A script path with a line break opened another file.** pflag reads `-i` as one CSV record: `a.sql⏎x`
+  opened `a.sql` (seen: Kerno checked one file, the program ran the other, a `!!touch` included). A control
+  character in the Go one's path is refused, as a comma and a quote were (`mssql::check_go_input`). Tests:
+  `a_go_script_path_with_a_line_break_is_refused` (unit and server). Mutation: the control-character test taken
+  out (the witness file was made). A lone carriage return was seen read as part of the name.
+- **The file could change between the check and the run.** The Go one opens the path itself after Kerno's
+  check; a file put in its place in between ran unchecked (the test's wrapper moves a `!!touch` file over the
+  script after the check). The ODBC one had the same window (Kerno's feed opens the path again), with `-X1`
+  behind it but not against `:r` or `:out`. `tools::run` now copies a `sqlcmd` script into a folder of its own
+  under the temporary folder (0700, the file 0600, `private`), checks the copy, gives the copy to the tool
+  (`-i` or the feed) and removes it when the run ends; the refusals still name the user's file. Test:
+  `the_go_sqlcmd_reads_the_bytes_kerno_checked`. Mutation: the copy taken out (the witness file was made). Cost:
+  the script's size again on the temporary folder's disk while it runs. Not changed: psql's, mysql's and
+  sqlplus's scripts are still read again by path after their check (the same window, found by reading).
+- **A command spelt with a letter that folds.** The Go one's `(?i)` folds as Unicode does: `ſ` (U+017F) and
+  `K` (U+212A) are the only letters outside ASCII that fold onto A–Z (Go's `unicode.SimpleFold`, run).
+  `:LIſTVAR` ran as `:LISTVAR` (seen), a client command the scan missed. `command_of` folds the two first. Test:
+  `a_command_spelt_with_a_letter_that_folds_is_seen`. Mutation: the fold taken out.
+- **A connection without a password.** Both programs then ask a terminal Kerno does not give them. The Go one
+  ends on "liner: function not supported in this terminal" (exit 1, nothing run); the ODBC one prints
+  "Password:" and takes the script's first line for the password (seen in the container: a first line that
+  was the password logged in, ran nothing and exited 0; another failed the login). Refused before the run for
+  both, in words. Test: `the_login_and_password_are_the_connection_s`. Mutation: the refusal taken out.
+
+**Held** (tried, no change).
+
+- What may stand before a command for the Go one: only spaces and tabs, a UTF-8 byte-order mark at the start
+  of the file, and a NUL on an earlier line does not stop it (each seen running `!!touch`); a vertical tab, a
+  form feed, U+0085, U+2028, a byte-order mark inside the file, a no-break space, a lone carriage return, `$(A)`
+  or a comment before it, a NUL on the same line: not run (seen). Kerno refuses every one of these and a
+  command on a last line without its line end; it refuses a file holding a NUL
+  (`what_stands_before_a_command_hides_nothing`; mutation: only spaces and tabs skipped before a command, the
+  vertical tab's case fails). `readCommand` matches from the line's start to its first
+  control character, so nothing after a control character, a quote, a comment or a variable reference starts a
+  command; commands are not read inside a multi-line string or comment, where Kerno reads every line.
+- `r` and `out` without a colon are T-SQL for it (seen by the main session). `:LIST` and `:XML` only print;
+  `:HELP`, `:PERFTRACE` and `:SERVERLIST` are not the Go one's commands (sent to the server).
+- Decoding: the Go one reads a UTF-16 file with its byte-order mark (`BOMOverride`), which Kerno refuses, as a
+  UTF-16 file without one (its NUL bytes); invalid UTF-8 becomes U+FFFD there, which Kerno skips before a
+  command.
+- The arguments: a login starting with `-` is taken as `-U`'s value (`-Q`, `-iother.sql`, `-v`, `-xyz`: login
+  failed); `-h` and `-help` are rewritten by `preprocessHelpFlags` to `-?` and `--help` even as values, which
+  fails the login or the file (exit 1); `-X` as a login fails. A `-i` path starting with `-` is opened as a file;
+  spaces, `;`, `~` and globs are kept as written. `-l 30 -t 600 -a 4096 -e` after `-i` leave the file in place
+  (seen).
+- `-b`: a failed statement in the last batch without `GO`, `RAISERROR` of severity 16, and `EXIT()` after a
+  failure all end with status 1; `RAISERROR` of severity 10 is a message, not an error. `:setvar
+  SQLCMDERRORLEVEL 17` hides the failure's message but both programs still exit 1 (seen); the run then fails
+  without its words. `:on error ignore` with its colon was already refused.
+- The password: in no argument; no output line holds it once `-x` is given; `:listvar` (refused) does not list
+  it; the trace file is a flag only (`--trace-file`), and no variable turns it on.
+- `is_database_variable` removes every `SQLCMD…` name the Go one reads (`SQLCMDINI`, `SQLCMDEDITOR`,
+  `SQLCMDUSEAAD`, `SQLCMDCOLORSCHEME`, `SQLCMD_LANG`, `SQLCMDCLIENTID`…), any case on Windows (read: Go's and
+  Rust's environment calls are case-blind there).
+
+**Not changed, for the owner.**
+
+- Nothing in the Go one stands behind Kerno's check against `!!` and `ED`: its only switch, `-X`, also stops it
+  reading the password. The check is a superset of 1.11.0's expressions (read, and the spellings above run); a
+  later version could read a line differently. Option: accept only the Go versions a test has run (1.11.x),
+  refusing others in words; not done.
+- `GODEBUG` and the other Go runtime variables of Kerno's own environment reach the Go one (one could relax its
+  TLS checks); Kerno's environment is the user's. Not removed.
+
+**Not tried**: the Go `sqlcmd` on Linux and on Windows (read: the same code paths; on Windows `!!` runs through
+`COMSPEC`, refused anyway; with no console, `CREATE_NO_WINDOW`, its password question was not run); a Go
+version other than 1.11.0; a symlink swapped at the path (the copy reads what the path names at the check,
+once); an Entra ID connection (refused before).
+
+**Verdict on D-188.** With these fixes, Execute script may ship with the Go `sqlcmd` without `-X`, for
+go-sqlcmd 1.11.0: the environment and the configuration file no longer reach a script or the login, the bytes
+run are the bytes checked, and the check reads every line 1.11.0 reads as a command, as proved here. Its one
+remaining dependence, the check alone against `!!` and `ED`, is the choice D-188 made, and this review found it
+holding for that version.
+
+**Choices the owner may undo:** no script through either `sqlcmd` for a connection without a password, a SQL
+login with an empty password included; with the Go one, any `$(` in a script refused, in a comment too; a
+private copy of the script for both programs, its size again on the temporary folder's disk during the run.
+
+**Checks run** (2026-12-08, on this branch): `cargo fmt --check`; `cargo clippy --workspace --all-targets -D
+warnings` clean; `cargo deny --offline check` clean; `kerno-core` unit 977/977 (2 ignored; the TLS test of
+`kerno-redis` needs `tests/fixtures/generated`, linked for the run); `kerno-mssql` unit 31, compare 5, dialect
+10, introspect 5, mssql 17, tools 10 (the six Go tests ran, not skipped); `ui_tests::mssql_tools` 4/4;
+`tests/cli.rs` 34, `tests/mcp.rs` 19.
+
 ## D-191 — SQL Server, Oracle and Redis show their logos (the owner, 2026-12-08)
 
 The owner tried the three engines by hand and asked for their logos, "as for MySQL, MariaDB and PostgreSQL". Told
