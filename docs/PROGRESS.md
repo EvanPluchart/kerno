@@ -3138,3 +3138,19 @@ the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it cover
 - Checks: fmt, clippy `-D warnings` on the workspace, the `kerno` bin's `connection_feedback`, `engine_logo`,
   `ui_tests::mssql`, `ui_tests::oracle`, `ui_tests::redis` (133 passed).
 - Not tried, said in D-193 and the release notes: a SQL Server on Windows; a pass by hand on Linux or Windows.
+
+## 2026-12-08 — First push, and the SQL Server image Microsoft withdrew (D-194)
+
+- `main` pushed at the owner's word (`09200048`). GitHub: lint green; the Linux tests did not start (SQL Server's
+  pinned image gone from Microsoft's registry); the two macOS jobs were given no runner.
+- `docker-compose.yml` pins `2022-CU27-GDR2-ubuntu-22.04` by digest; `kerno-mssql` recreated on it, its tests
+  green locally (78 in the crate, 26 in the app).
+- The whole local check on the version's tree: fmt, clippy, deny green; 3,018 tests passed and one failed, a
+  SQL Server deadlock (error 1205) in `properties_databases_and_a_table_without_a_key` while another session
+  held the server; it passes run again.
+
+## 2026-12-08 — Version 2026.12.1 prepared
+
+- Version 2026.12.1 in `Cargo.toml`, the four READMEs and `docs/release-notes/v2026.12.1.md` (no longer a
+  draft: the Preview tags are gone, D-193; what was not tried is said there). The tag and the release follow
+  GitHub's check of this commit, at the owner's word of this day.
