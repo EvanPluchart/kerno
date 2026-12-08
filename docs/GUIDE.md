@@ -262,7 +262,11 @@ what its columns change: a fraction cut to their digits, SQL Server's `datetime`
 (to the minute) rounding. A value that is not plain ASCII going into a `varchar`, `char` or `text` column of a
 code page (a collation that is not UTF-8) is refused unless it comes from a column of the same collation: SQL
 Server would store `?` for a character the code page lacks. A text value a column cannot hold (`nchar(n)` filled
-with characters outside the BMP) is refused by SQL Server itself, which stops the batch. A SQL Server source is
+with characters outside the BMP) is refused by SQL Server itself, which stops the batch. A row whose `INSERT`
+would pass 268,435,456 bytes of SQL text (134,217,728 UTF-16 characters, SQL Server's largest batch at its
+4 KiB packets) is refused before it is sent, with its batch: a `varbinary` value of about 64 MiB or more (written
+in hexadecimal, two characters a byte), an `nvarchar(max)` of 128 Mi characters. Copy such a table with a backup
+and restore, or `bcp`. Batches are written at 16 MiB of values too, whatever their row count. A SQL Server source is
 only read, at its default isolation: while Kerno writes a batch to the target, the server waits holding a shared
 lock on the page it reached, so a writer of that page waits until the next batch is read (the rest of the table
 is free), and a change of the table's structure (`ALTER TABLE`, `TRUNCATE`, an index rebuild) waits for the whole

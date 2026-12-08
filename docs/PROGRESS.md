@@ -2911,3 +2911,19 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   copy and the server's backup and restore, the password only in `SQLCMDPASSWORD`.
 - Open for the owner (D-182): the copy-only server backup without `--write`, `REPLACE` on a new database, the
   source's read lock while a batch is written.
+
+## 2026-12-08 — D-182's open questions decided and built, and the attacks it left (D-186)
+
+- Decided and built: SQL Server's restore writes `REPLACE` only over a database the server holds, read again at
+  Start; every server backup is asked as a write (twice on production), says that its file grows, and on
+  production runs from `kerno task run` with `--write` (D-165's one exception); the locks a SQL Server source
+  holds during a copy measured (a writer of the paused page waits one batch, a structure change the whole read),
+  no change.
+- Broke and fixed: a MySQL `TIMESTAMP` copied between sessions of other time zones moved its instant (the copy's
+  MySQL sessions now in UTC); a case-sensitive SQL Server database's `ITEM` taken for `Item` in the schema compare;
+  a 64 MiB value sent to SQL Server closed the connection (refused in words now, batches stop at 16 MiB of text);
+  a data-compare script said "the same rows" when its differences were too large to keep; a pipe given as
+  `tnsnames.ora` held the read.
+- Held, now tested: Oracle's local time zone across sessions, NUL in text (kept to MySQL, refused by PostgreSQL,
+  respelled by SQL Server's data compare), the data compare's keys in `_CS_` against a target without case,
+  `uniqueidentifier` key order, the Oracle package spec holding a fake body.

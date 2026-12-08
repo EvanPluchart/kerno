@@ -442,7 +442,9 @@ fn a_copy_only_server_backup_asks_twice_on_production(cx: &mut TestAppContext) {
     );
     app.click(cx, "server-backup-start");
     assert!(app.has(cx, "sql-preview") && app.has(cx, "sql-production"));
+    assert!(paints(&app, cx, "asked twice"));
     app.tap(cx, "sql-confirm");
     assert!(app.has(cx, "sql-preview"), "armed only");
+    assert!(paints(&app, cx, "Click again"));
     assert!(cx.update(|cx| backup.read(cx).finished()).is_none());
 }
