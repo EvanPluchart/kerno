@@ -103,6 +103,9 @@ pub fn running(cx: &App) -> Vec<Entity<DataPumpDialog>> {
 /// How long "Stop it and quit" waits for the jobs to stop.
 const QUIT_STOP_LIMIT: Duration = Duration::from_secs(30);
 
+/// What quitting goes on with once the question is answered.
+type Quit = dyn Fn(&mut Window, &mut App);
+
 /// Quit while a Data Pump job runs (D-187): the job goes on on the server
 /// without Kerno, which would only stop it while it runs (GPUI gives the
 /// quit handlers 200 ms, too short for `STOP_JOB`). Asks: stop it and quit
@@ -113,7 +116,7 @@ const QUIT_STOP_LIMIT: Duration = Duration::from_secs(30);
 pub fn ask_before_quit(
     jobs: Vec<Entity<DataPumpDialog>>,
     on_screen: Rc<()>,
-    quit: Rc<dyn Fn(&mut Window, &mut App)>,
+    quit: Rc<Quit>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -201,7 +204,7 @@ pub fn ask_before_quit(
 fn stop_then_quit(
     jobs: Rc<Vec<Entity<DataPumpDialog>>>,
     on_screen: Rc<()>,
-    quit: Rc<dyn Fn(&mut Window, &mut App)>,
+    quit: Rc<Quit>,
     window: &mut Window,
     cx: &mut App,
 ) {
