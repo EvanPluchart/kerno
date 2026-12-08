@@ -1,6 +1,6 @@
 pkgbase = kerno-bin
 	pkgdesc = Native SQL client for PostgreSQL, MySQL, MariaDB and SQLite, written in Rust with GPUI
-	pkgver = 2026.11.7
+	pkgver = 2026.12.1
 	pkgrel = 1
 	url = https://github.com/EvanPluchart/kerno
 	arch = x86_64
@@ -18,9 +18,9 @@ pkgbase = kerno-bin
 	optdepends = mariadb-clients: mysqldump and mysql for MySQL and MariaDB backup and restore
 	provides = kerno
 	conflicts = kerno
-	source_x86_64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.11.7/kerno-2026.11.7-linux-x86_64.tar.gz
-	sha256sums_x86_64 = 4cd07988062daafc29a5070d691e6a81a0da7c8b71056e20847c52f91709d015
-	source_aarch64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.11.7/kerno-2026.11.7-linux-aarch64.tar.gz
-	sha256sums_aarch64 = 0873963f90c3e5641e35b6d5f60f29d8f3c92ef1a95bed546c24f03602124493
+	source_x86_64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.12.1/kerno-2026.12.1-linux-x86_64.tar.gz
+	sha256sums_x86_64 = f45148f153a7a428c47c69c0946664c76bbb9366e873c073fb1acd141e8806a0
+	source_aarch64 = https://github.com/EvanPluchart/kerno/releases/download/v2026.12.1/kerno-2026.12.1-linux-aarch64.tar.gz
+	sha256sums_aarch64 = c57a93b6155d00d603cd1da5d170056cea4256c0cdd0c8b7a2c9742718b0f267
 
 pkgname = kerno-bin

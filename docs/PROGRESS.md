@@ -3164,3 +3164,12 @@ the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it cover
   races the connect.
 - Local: fmt, clippy, `kerno-core`'s lib (977 passed), the `kerno` bin's `ui_tests::redis` (70 passed), Oracle's
   two cancel tests. The Windows fixes are proved by GitHub's runner only.
+
+## 2026-12-08 — 2026.12.1 published
+
+- GitHub's check of `54dbeee7`: lint, the macOS, Linux and Windows tests and the Windows packages green; its
+  dmg job was given no macOS runner (cancelled, not failed). The release build of the tag `v2026.12.1` built the
+  dmg at its second try for the same reason, the six Linux packages and the two Windows files; the nine files
+  match `SHA256SUMS`.
+- Published at the owner's word of this day (push, the Preview tags gone, the release). The Homebrew cask and
+  the AUR files take 2026.12.1 and its sums. The site (`gh-pages`) was not touched.

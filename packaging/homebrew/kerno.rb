@@ -1,6 +1,6 @@
 cask "kerno" do
-  version "2026.11.7"
-  sha256 "7587844620a226797d71676b0d797bc55b429c75ce1948fb9fa80d40fea3ed6e"
+  version "2026.12.1"
+  sha256 "1d0601dd6febb89e3449bbd4f37a8af6609f43a4b064bfdc8c27f3a08fc0f77b"
 
   url "https://github.com/EvanPluchart/kerno/releases/download/v#{version}/Kerno-#{version}-macos-arm64.dmg"
   name "Kerno"

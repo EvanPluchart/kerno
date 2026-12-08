@@ -35,7 +35,7 @@ history and Kerno's password file).
 In the tap's clone, with the new version in `v`:
 
 ```sh
-v=2026.11.7; sha=$(curl -fsSL "https://github.com/EvanPluchart/kerno/releases/download/v$v/SHA256SUMS" | awk -v f="Kerno-$v-macos-arm64.dmg" '$2 == f {print $1}')
+v=2026.12.1; sha=$(curl -fsSL "https://github.com/EvanPluchart/kerno/releases/download/v$v/SHA256SUMS" | awk -v f="Kerno-$v-macos-arm64.dmg" '$2 == f {print $1}')
 sed -i '' -e "s/^  version \".*\"/  version \"$v\"/" -e "s/^  sha256 \".*\"/  sha256 \"$sha\"/" Casks/kerno.rb
 ```
 

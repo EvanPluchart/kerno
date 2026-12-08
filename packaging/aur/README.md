@@ -44,7 +44,7 @@ Updates turns the check off.
 
    ```sh
    git add PKGBUILD .SRCINFO
-   git commit -m "kerno-bin 2026.11.7-1"
+   git commit -m "kerno-bin 2026.12.1-1"
    git push origin master
    ```
 
@@ -56,7 +56,7 @@ The page `https://aur.archlinux.org/packages/kerno-bin` appears at once; users i
 In the AUR clone, with the new version in `v`:
 
 ```sh
-v=2026.11.7; sed -i -e "s/^pkgver=.*/pkgver=$v/" -e "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+v=2026.12.1; sed -i -e "s/^pkgver=.*/pkgver=$v/" -e "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 updpkgsums && makepkg --printsrcinfo > .SRCINFO && makepkg -si
 ```
 
