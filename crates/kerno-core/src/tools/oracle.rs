@@ -455,9 +455,10 @@ pub(super) fn sqlplus_command(
     // then the end, sent once sqlplus printed that it read the whole script
     // and nothing before stopped the run. A script that ends with its own
     // EXIT never reads these.
+    let mark = end_mark()?;
     stdin_parts.extend([
-        StdinPart::Closing(format!("\n.\nPROMPT {END_MARK}\n")),
-        StdinPart::AwaitLine(END_MARK.into()),
+        StdinPart::Closing(format!("\n.\nPROMPT {mark}\n")),
+        StdinPart::AwaitLine(mark),
         StdinPart::Closing("EXIT SUCCESS COMMIT\n".into()),
     ]);
     Ok(ToolCommand {
@@ -528,9 +529,27 @@ fn lines(lines: &[&str]) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// The line sqlplus prints once it read the whole script (see the module's
-/// documentation).
+/// How the line sqlplus prints once it read the whole script begins (see
+/// the module's documentation); [`end_mark`] adds a random part.
 pub const END_MARK: &str = "KERNO-END-OF-SCRIPT";
+
+/// The end line of one run: [`END_MARK`] and 128 random bits from the
+/// system's source, new at each run, so that a script cannot print it
+/// before its end and have Kerno send its `EXIT SUCCESS COMMIT` there. A
+/// script that printed the fixed mark did: through the real sqlplus, a row
+/// inserted after a unit with compilation errors was committed (D-187).
+/// Without a random value, no run.
+fn end_mark() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        Error::Config(format!(
+            "this computer gave no random value for the script's end mark ({error}): the run \
+             was not started"
+        ))
+    })?;
+    let random: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    Ok(format!("{END_MARK}-{random}"))
+}
 
 /// What Kerno writes on `sqlplus`'s standard input before the script, as
 /// shown to the user: the password as `•••`.
@@ -558,7 +577,9 @@ pub fn shown_login(params: &ConnectParams, script: &SqlplusScript) -> Vec<String
         lines.push("SET DEFINE ON".into());
     }
     lines.push("<the script>".into());
-    lines.push(format!("PROMPT {END_MARK}"));
+    lines.push(format!(
+        "PROMPT {END_MARK}-<a random value, new at each run>"
+    ));
     lines.push("EXIT SUCCESS COMMIT (once sqlplus printed that line)".into());
     lines
 }
@@ -1544,7 +1565,7 @@ fn pump_file(file: &str) -> Result<&str> {
              “-” only, no folder (the file is in the directory object's folder)"
         )));
     }
-    if log_file(file) == file {
+    if log_file(file, true) == file {
         return Err(Error::Config(format!(
             "“{file}” would be the job's log file too: give the dump file another extension \
              (.dmp)"
@@ -1553,11 +1574,58 @@ fn pump_file(file: &str) -> Result<&str> {
     Ok(file)
 }
 
-/// The log file of the dump file `file`: its name with `.log`.
-pub fn log_file(file: &str) -> String {
+/// The log file of a job on the dump file `file`: its name with `.log` for
+/// an export, `-import.log` for an import, so that importing a file never
+/// replaces the log of the export that made it (D-187). Data Pump replaces
+/// a log of that name whatever `reusefile` says (checked on 23.26 with 1, 0
+/// and none: never appended, never refused).
+pub fn log_file(file: &str, export: bool) -> String {
     let file = file.trim();
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    format!("{stem}.log")
+    if export {
+        format!("{stem}.log")
+    } else {
+        format!("{stem}-import.log")
+    }
+}
+
+/// Where the job's log goes, said before the run: its name, and that a
+/// file of that name there is replaced (`there`: whether one is, when the
+/// server could be asked, [`file_there`]).
+pub fn log_words(directory: &str, log: &str, there: Option<bool>) -> String {
+    let replaced = match there {
+        Some(true) => " A file of that name is there: Data Pump replaces it.",
+        Some(false) => "",
+        None => " A file of that name there is replaced.",
+    };
+    format!("The job writes its log, {log}, in the directory {directory}.{replaced}")
+}
+
+/// Whether the file `file` is in the directory object `directory`, as the
+/// server sees it (`DBMS_LOB.FILEEXISTS`); `None` when it cannot say.
+pub async fn file_there(session: &Arc<dyn Session>, directory: &str, file: &str) -> Option<bool> {
+    let sql = format!(
+        "SELECT SYS.DBMS_LOB.FILEEXISTS(BFILENAME({}, {})) FROM SYS.DUAL",
+        literal(directory),
+        literal(file)
+    );
+    let asked = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::exec::collect(session.clone(), sql),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let value = asked
+        .results
+        .first()?
+        .rows()
+        .into_iter()
+        .next()?
+        .into_iter()
+        .next()
+        .flatten()?;
+    Some(value.trim() == "1")
 }
 
 /// `'text'`, a SQL string literal.
@@ -1676,6 +1744,7 @@ fn filter_steps(schema: &str, tables: &[String], content: PumpContent) -> Result
 /// a dump file refused (one that exists) leaves the log of this job, never
 /// an earlier job's read back as this one's (checked against the server).
 fn file_steps(directory: &str, file: &str, reuse: Option<bool>) -> Vec<String> {
+    let log = log_file(file, reuse.is_some());
     let reuse = match reuse {
         Some(true) => ", reusefile => 1",
         Some(false) => ", reusefile => 0",
@@ -1685,7 +1754,7 @@ fn file_steps(directory: &str, file: &str, reuse: Option<bool>) -> Vec<String> {
         format!(
             "SYS.DBMS_DATAPUMP.ADD_FILE(h, {}, {}, filetype => \
              SYS.DBMS_DATAPUMP.KU$_FILE_TYPE_LOG_FILE, reusefile => 1);",
-            literal(&log_file(file)),
+            literal(&log),
             literal(directory)
         ),
         format!(
@@ -1793,6 +1862,34 @@ pub fn import_block(options: &DataPumpImport, job: &str) -> Result<String> {
     Ok(pump_block(&open, &steps))
 }
 
+/// What an import does, said before it runs, in the same words in the
+/// dialog's confirmation and in `kerno task run` (D-187): where it reads,
+/// where it writes, what happens to a table that exists (its rows lost when
+/// the choice empties or replaces it), and, into another schema with the
+/// triggers kept, that a trigger written on the source's table is made on
+/// that table.
+pub fn import_words(options: &DataPumpImport) -> String {
+    let (schema, target) = (options.schema.trim(), options.target());
+    let exists = options.table_exists;
+    let mut words = format!(
+        "The server reads {} from its directory {} and writes the objects and rows of “{schema}” \
+         into “{target}”. A table that exists: {}.",
+        options.file.trim(),
+        options.directory.trim(),
+        exists.label().to_lowercase()
+    );
+    if exists.destroys() {
+        words.push_str(" The rows those tables hold now are lost.");
+    }
+    if target != schema && !options.skip_triggers {
+        words.push_str(
+            " Code that names its own schema keeps naming it: a trigger written ON the source \
+             schema's table is made on that table, not on the copy's.",
+        );
+    }
+    words
+}
+
 /// The directory objects this user sees, with the privileges granted on
 /// each to it, to `PUBLIC` or to one of its roles (`ALL_TAB_PRIVS`): name,
 /// folder on the server, privileges (`READ,WRITE`).
@@ -1847,19 +1944,154 @@ pub async fn directories(session: &Arc<dyn Session>) -> Result<Vec<PumpDirectory
         .collect())
 }
 
-/// The job's log read back whole, through the user's `READ` on the
-/// directory: nothing while the file is not there or empty. `TO_CLOB` is
-/// never asked for an empty file: it fails there (ORA-22994) and leaves the
-/// file open, and a session holds ten at most (ORA-22290 after ten seconds
-/// of a job's start, seen against the server).
-pub fn log_sql(directory: &str, file: &str) -> String {
-    format!(
-        "SELECT CASE WHEN SYS.DBMS_LOB.FILEEXISTS(f) = 1 AND SYS.DBMS_LOB.GETLENGTH(f) > 0 \
-         THEN TO_CLOB(f, NLS_CHARSET_ID('AL32UTF8'), 'text/plain') END \
-         FROM (SELECT BFILENAME({}, {}) AS f FROM SYS.DUAL)",
-        literal(directory),
-        literal(&log_file(file))
-    )
+/// Bytes of a job's log read at most at a time (D-187).
+pub const LOG_READ: u64 = 64_000;
+
+/// Bytes of the log in one `DBMS_OUTPUT` line: their hexadecimal, 32,000
+/// characters, stays under a line's 32,767.
+const LOG_PIECE: u64 = 16_000;
+
+/// Characters of a log line passed on at most (a longer one is cut).
+const LOG_LINE: usize = 2_000;
+
+/// A job's log read from where the last read stopped (D-187: it was read
+/// whole every second, unbounded). Each read takes at most [`LOG_READ`]
+/// bytes, through the user's `READ` on the directory; whole lines are
+/// passed on, and the partial line at the end is read again next time. A
+/// log that grows faster than that is followed at its end: the bytes passed
+/// over are said in a line of their own.
+#[derive(Debug, Default, Clone)]
+pub struct LogTail {
+    /// Bytes of the file passed on.
+    pub offset: u64,
+    /// Bytes the server sent, in all: what the reads cost.
+    pub fetched: u64,
+    /// The file's head named this job: an earlier job's log of the same
+    /// name is never read as this one's (the job rewrites it when it
+    /// starts, its first line naming it: `Starting "USER"."JOB":`).
+    ours: bool,
+}
+
+impl LogTail {
+    /// The block that reads the next part of the log `log` in `directory`:
+    /// it prints `KERNO-LOG-AT <offset> <length>` and the bytes read, in
+    /// hexadecimal, on `KERNO-LOG` lines; nothing while the file is not
+    /// there. `DBMS_LOB.SUBSTR` on a file not opened fails (ORA-22289,
+    /// checked), and a session holds ten open files at most (ORA-22290):
+    /// the block opens the file and closes it, also on an error.
+    pub fn block(&self, directory: &str, log: &str) -> String {
+        format!(
+            "DECLARE
+  f BFILE := BFILENAME({directory}, {log});
+  n INTEGER;
+  pos INTEGER := {offset};
+  upto INTEGER;
+  amount INTEGER;
+  piece RAW({LOG_PIECE});
+  opened BOOLEAN := FALSE;
+BEGIN
+  IF SYS.DBMS_LOB.FILEEXISTS(f) = 1 THEN
+    n := SYS.DBMS_LOB.GETLENGTH(f);
+    IF n < pos THEN pos := 0; END IF;
+    IF {follow} = 1 AND n - pos > {LOG_READ} THEN pos := n - {LOG_READ}; END IF;
+    SYS.DBMS_OUTPUT.PUT_LINE('KERNO-LOG-AT ' || pos || ' ' || n);
+    upto := LEAST(n, pos + {LOG_READ});
+    IF upto > pos THEN
+      SYS.DBMS_LOB.FILEOPEN(f, SYS.DBMS_LOB.FILE_READONLY);
+      opened := TRUE;
+      WHILE pos < upto LOOP
+        amount := LEAST(upto - pos, {LOG_PIECE});
+        SYS.DBMS_LOB.READ(f, amount, pos + 1, piece);
+        SYS.DBMS_OUTPUT.PUT_LINE('KERNO-LOG ' || RAWTOHEX(piece));
+        pos := pos + amount;
+      END LOOP;
+      SYS.DBMS_LOB.FILECLOSE(f);
+      opened := FALSE;
+    END IF;
+  END IF;
+EXCEPTION WHEN OTHERS THEN
+  IF opened THEN SYS.DBMS_LOB.FILECLOSE(f); END IF;
+  RAISE;
+END;",
+            directory = literal(directory),
+            log = literal(log),
+            offset = self.offset,
+            // An earlier job's file is read from its start until this
+            // job's head is seen.
+            follow = u8::from(self.ours),
+        )
+    }
+
+    /// Takes what [`Self::block`] printed (its notices' lines) and gives
+    /// the lines to pass on: the complete ones, and the last one too once
+    /// the job ended (`last`).
+    pub fn took<'a>(
+        &mut self,
+        printed: impl IntoIterator<Item = &'a str>,
+        job: &str,
+        last: bool,
+    ) -> Vec<String> {
+        let (mut at, mut bytes) = (None, Vec::new());
+        for line in printed {
+            if let Some(rest) = line.strip_prefix("KERNO-LOG-AT ") {
+                at = rest.split(' ').next().and_then(|at| at.parse::<u64>().ok());
+            } else if let Some(hex) = line.strip_prefix("KERNO-LOG ") {
+                bytes.extend(
+                    (0..hex.len() / 2)
+                        .filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()),
+                );
+            }
+        }
+        self.fetched += bytes.len() as u64;
+        let Some(mut at) = at else {
+            return Vec::new();
+        };
+        if !self.ours {
+            if at != 0 || !String::from_utf8_lossy(&bytes).contains(&format!("\"{job}\"")) {
+                return Vec::new();
+            }
+            self.ours = true;
+        }
+        let mut said = Vec::new();
+        let mut bytes = &bytes[..];
+        if at > self.offset {
+            // Followed at its end: the partial line it starts in goes too.
+            let cut = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |end| end + 1);
+            said.push(format!(
+                "… {} bytes of the log passed over to keep up with the job: the whole log is in \
+                 the file on the server.",
+                at + cut as u64 - self.offset
+            ));
+            bytes = &bytes[cut..];
+            at += cut as u64;
+        } else if at < self.offset {
+            // A file that shrank is read from its start: never this job's,
+            // which writes its log once, from its start.
+            return Vec::new();
+        }
+        let complete = match bytes.iter().rposition(|&b| b == b'\n') {
+            _ if last => bytes.len(),
+            Some(end) => end + 1,
+            // A whole read without a line's end: passed on cut.
+            None if bytes.len() as u64 >= LOG_READ => bytes.len(),
+            None => 0,
+        };
+        for line in String::from_utf8_lossy(&bytes[..complete]).split('\n') {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            said.push(match line.char_indices().nth(LOG_LINE) {
+                Some((cut, _)) => format!("{}…", &line[..cut]),
+                None => line.to_string(),
+            });
+        }
+        self.offset = at + complete as u64;
+        said
+    }
 }
 
 /// Stops this user's job `job` at once and drops its master table: an
@@ -1915,6 +2147,16 @@ pub async fn job_left(watch: &Arc<dyn Session>, job: &str) -> Option<String> {
 /// that runs is stopped, its table going with it.
 pub fn left_words(job: &str, state: &str) -> String {
     let state = state.trim().to_ascii_uppercase();
+    if state == "DEFINING" {
+        // Its session lost before it started: the server removes it, its
+        // table with it, after about half a minute (seen on 23.26, D-187).
+        return format!(
+            "The job {job} never started and is still on the server (defining): the server \
+             removes it within a minute. To remove it now (its master table goes with it), run \
+             “{}”.",
+            stop_sql(job)
+        );
+    }
     if matches!(state.as_str(), "UNDEFINED" | "NOT RUNNING" | "") {
         format!(
             "The job {job} never ran to its end and its master table, {job}, is left in your \
@@ -1968,54 +2210,34 @@ pub struct PumpRun {
     pub block: String,
     pub job: String,
     pub directory: String,
-    pub file: String,
+    /// The job's log file there ([`log_file`]).
+    pub log: String,
 }
 
 /// How often a running job's log is read again.
 const PUMP_POLL: Duration = Duration::from_secs(1);
 
-/// Reads the job's log; passes on the lines not passed yet (`shown` of
-/// them were), the last one only once the job ended (`last`): before, it
-/// may be a line still being written.
-async fn read_log(
+/// Reads the next part of the job's log ([`LogTail`]) on `watch` and
+/// passes its lines on, the last one only once the job ended (`last`):
+/// before, it may be a line still being written. A job refused before it
+/// started never writes its head: nothing is passed on.
+pub async fn read_log(
     watch: &Arc<dyn Session>,
-    sql: &str,
-    job: &str,
+    tail: &mut LogTail,
+    run: &PumpRun,
     last: bool,
-    shown: &mut usize,
     on_line: &(impl Fn(String) + Send),
 ) -> std::result::Result<(), String> {
-    let read = match crate::exec::collect(watch.clone(), sql).await {
-        Ok(read) => read,
-        // An empty file is an error for TO_CLOB (ORA-22994): nothing yet.
-        Err(error) if error.to_string().contains("ORA-22994") => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let text = read
-        .results
-        .first()
-        .and_then(|result| result.rows().into_iter().next())
-        .and_then(|row| row.into_iter().next().flatten())
-        .unwrap_or_default();
-    // An earlier job's log of the same name, until this job rewrites it
-    // (its first line names it: `Starting "USER"."JOB":`). A job refused
-    // before it started never does.
-    if !text.contains(&format!("\"{job}\"")) {
-        return Ok(());
+    let read = crate::exec::collect(watch.clone(), tail.block(&run.directory, &run.log))
+        .await
+        .map_err(|error| error.to_string())?;
+    let printed = read
+        .notices
+        .iter()
+        .flat_map(|notice| notice.message.lines());
+    for line in tail.took(printed, &run.job, last) {
+        on_line(line);
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let complete = if last {
-        lines.len()
-    } else {
-        lines.len().saturating_sub(1)
-    };
-    for line in lines.iter().take(complete).skip(*shown) {
-        let line = line.trim_end_matches('\r');
-        if !line.is_empty() {
-            on_line(line.to_string());
-        }
-    }
-    *shown = (*shown).max(complete);
     Ok(())
 }
 
@@ -2044,8 +2266,7 @@ pub async fn run_data_pump(
         tokio::spawn(async move { crate::exec::collect(work, block).await })
     };
     tokio::pin!(running);
-    let log = log_sql(&run.directory, &run.file);
-    let (mut shown, mut unread, mut stopped) = (0, None, false);
+    let (mut tail, mut unread, mut stopped) = (LogTail::default(), None, false);
     let mut tick = tokio::time::interval(PUMP_POLL);
     let done = loop {
         tokio::select! {
@@ -2063,14 +2284,14 @@ pub async fn run_data_pump(
                         .await
                         .is_ok();
                 }
-                unread = read_log(&watch, &log, &run.job, false, &mut shown, &on_line).await.err();
+                unread = read_log(&watch, &mut tail, run, false, &on_line).await.err();
             }
         }
     };
-    unread = read_log(&watch, &log, &run.job, true, &mut shown, &on_line)
+    unread = read_log(&watch, &mut tail, run, true, &on_line)
         .await
         .err()
-        .or(unread.filter(|_| shown == 0));
+        .or(unread.filter(|_| tail.offset == 0));
     let collected = done?;
     if stopped {
         return Err(Error::Cancelled);
@@ -2285,6 +2506,10 @@ mod tests {
                           (TRANSPORT_CONNECT_TIMEOUT=15)(ADDRESS=(PROTOCOL=TCP)\
                           (HOST=db.example.com)(PORT=51521))(CONNECT_DATA=\
                           (SERVICE_NAME=FREEPDB1)))";
+        let mark = match &command.stdin_parts[5] {
+            StdinPart::AwaitLine(mark) => mark.clone(),
+            part => panic!("{part:?}"),
+        };
         assert_eq!(
             fed(&command),
             [
@@ -2294,8 +2519,8 @@ mod tests {
                 format!("secret:CONNECT kerno/\"{PASSWORD}\"@\"{descriptor}\"\n"),
                 format!("text:{}", lines(AFTER_LOGIN)),
                 "file:/s/load.sql:0..:true".into(),
-                "closing:\n.\nPROMPT KERNO-END-OF-SCRIPT\n".into(),
-                "await:KERNO-END-OF-SCRIPT".into(),
+                format!("closing:\n.\nPROMPT {mark}\n"),
+                format!("await:{mark}"),
                 "closing:EXIT SUCCESS COMMIT\n".into(),
             ]
         );
@@ -2334,6 +2559,42 @@ mod tests {
         assert!(login.iter().all(|line| !line.contains(PASSWORD)));
         assert!(login[5].starts_with("CONNECT kerno/\"•••\"@"), "{login:?}");
         assert_eq!(login[6..6 + AFTER_LOGIN.len()], *AFTER_LOGIN);
+    }
+
+    /// D-187: the line that opens the closing `EXIT SUCCESS COMMIT` is
+    /// new at each run, with 128 random bits a script cannot know: one
+    /// that prints the fixed mark itself (`PROMPT KERNO-END-OF-SCRIPT`) no
+    /// longer opens it (the server test
+    /// `a_script_that_prints_the_end_mark_commits_nothing` shows what that
+    /// committed). Mutation: `end_mark` giving `END_MARK` (the same mark
+    /// twice, and the fixed one).
+    #[test]
+    fn each_run_ends_on_a_mark_of_its_own() {
+        let mark = |command: &ToolCommand| {
+            let awaited = command.stdin_parts.iter().find_map(|part| match part {
+                StdinPart::AwaitLine(line) => Some(line.clone()),
+                _ => None,
+            });
+            awaited.expect("an awaited line")
+        };
+        let (one, two) = (
+            sqlplus(&params(), &script()).unwrap(),
+            sqlplus(&params(), &script()).unwrap(),
+        );
+        let (first, second) = (mark(&one), mark(&two));
+        assert_ne!(first, second);
+        for mark in [&first, &second] {
+            let random = mark
+                .strip_prefix("KERNO-END-OF-SCRIPT-")
+                .unwrap_or_else(|| panic!("{mark}"));
+            assert_eq!(random.len(), 32, "{mark}");
+            assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{mark}");
+        }
+        // What sqlplus is asked to print is the line awaited.
+        assert!(
+            one.stdin_parts
+                .contains(&StdinPart::Closing(format!("\n.\nPROMPT {first}\n")))
+        );
     }
 
     /// D-185: after the login every setting the scan reads the script by is
@@ -3086,6 +3347,9 @@ mod tests {
             "{running}"
         );
         assert!(running.contains(&stop_sql("KERNO_EXP_1")), "{running}");
+        let defining = left_words("KERNO_EXP_1", "DEFINING");
+        assert!(defining.contains("never started"), "{defining}");
+        assert!(defining.contains(&stop_sql("KERNO_EXP_1")), "{defining}");
         for state in ["UNDEFINED", "NOT RUNNING", ""] {
             let left = left_words("KERNO_EXP_1", state);
             assert!(left.contains("DROP TABLE KERNO_EXP_1 PURGE"), "{left}");
@@ -3221,9 +3485,207 @@ mod tests {
         assert!(refused(&|o| o.file = "shop.log".into()));
         assert!(refused(&|o| o.version = "10.2".into()));
         assert!(!refused(&|o| o.schema = "KERNO$X#1".into()));
-        assert_eq!(log_file("shop.dmp"), "shop.log");
-        assert_eq!(log_file("shop"), "shop.log");
+        assert_eq!(log_file("shop.dmp", true), "shop.log");
+        assert_eq!(log_file("shop", true), "shop.log");
         assert!(stop_sql("KERNO_EXP_1").contains("ATTACH('KERNO_EXP_1', USER)"));
+    }
+
+    /// D-187: an import writes a log of its own, never the export's, and
+    /// says its name and that a file of that name is replaced before the
+    /// run. Mutation: the import's log named as the export's.
+    #[test]
+    fn an_import_writes_its_own_log() {
+        assert_eq!(log_file("shop.dmp", false), "shop-import.log");
+        assert_eq!(log_file("shop", false), "shop-import.log");
+        let options = DataPumpImport {
+            schema: "SHOP".into(),
+            directory: "KERNO_TEST_DIR".into(),
+            file: "shop.dmp".into(),
+            ..DataPumpImport::default()
+        };
+        let block = import_block(&options, "J").unwrap();
+        assert!(
+            block.contains("ADD_FILE(h, 'shop-import.log', 'KERNO_TEST_DIR', filetype"),
+            "{block}"
+        );
+        assert!(!block.contains("'shop.log'"), "{block}");
+        assert!(export_block(&export(), "J").unwrap().contains("'shop.log'"));
+        let said = log_words("KERNO_TEST_DIR", "shop-import.log", Some(true));
+        assert_eq!(
+            said,
+            "The job writes its log, shop-import.log, in the directory KERNO_TEST_DIR. A file \
+             of that name is there: Data Pump replaces it."
+        );
+        assert!(!log_words("D", "x.log", Some(false)).contains("replace"));
+        assert!(log_words("D", "x.log", None).contains("is replaced"));
+    }
+
+    /// D-187: `kerno task run` and the dialog say the same of an import
+    /// before it runs: what a table that exists becomes (its rows lost when
+    /// emptied or replaced), and, into another schema with its triggers
+    /// kept, where a trigger written on the source's table is made.
+    /// Mutation: the trigger sentence left out.
+    #[test]
+    fn an_import_says_what_it_will_do() {
+        let options = DataPumpImport {
+            schema: "SHOP".into(),
+            target_schema: "COPY".into(),
+            directory: "D".into(),
+            file: "shop.dmp".into(),
+            table_exists: TableExists::Truncate,
+            ..DataPumpImport::default()
+        };
+        let said = import_words(&options);
+        assert!(
+            said.starts_with(
+                "The server reads shop.dmp from its directory D and writes the objects and rows \
+                 of “SHOP” into “COPY”. A table that exists: empty it, then load the file's rows. \
+                 The rows those tables hold now are lost."
+            ),
+            "{said}"
+        );
+        assert!(said.contains("a trigger written ON the source"), "{said}");
+        let skipped = DataPumpImport {
+            skip_triggers: true,
+            table_exists: TableExists::Skip,
+            ..options.clone()
+        };
+        let said = import_words(&skipped);
+        assert!(
+            !said.contains("trigger") && !said.contains("lost"),
+            "{said}"
+        );
+        let own = DataPumpImport {
+            target_schema: String::new(),
+            ..options
+        };
+        assert!(!import_words(&own).contains("trigger"));
+    }
+
+    /// A synthetic log of fixed-width lines (`line 0000000001\n`, 16 bytes)
+    /// behind a job's head, served as [`LogTail::block`] serves it: from
+    /// the offset asked, at most [`LOG_READ`] bytes, followed at its end
+    /// once its head was seen.
+    struct FakeLog {
+        head: Vec<u8>,
+        length: u64,
+    }
+
+    const FAKE_LINE: u64 = 16;
+
+    impl FakeLog {
+        fn new(job: &str) -> Self {
+            let head = format!("Starting \"KERNO\".\"{job}\":\n").into_bytes();
+            Self {
+                length: head.len() as u64,
+                head,
+            }
+        }
+
+        fn byte(&self, at: u64) -> u8 {
+            let head = self.head.len() as u64;
+            if at < head {
+                return self.head[at as usize];
+            }
+            let (line, column) = ((at - head) / FAKE_LINE, (at - head) % FAKE_LINE);
+            format!("line {line:010}\n").as_bytes()[column as usize]
+        }
+
+        /// What the block prints for `tail`.
+        fn printed(&self, tail: &LogTail) -> Vec<String> {
+            let n = self.length;
+            let mut at = if tail.offset > n { 0 } else { tail.offset };
+            if tail.ours && n - at > LOG_READ {
+                at = n - LOG_READ;
+            }
+            let stop = n.min(at + LOG_READ);
+            let mut printed = vec![format!("KERNO-LOG-AT {at} {n}")];
+            let bytes: String = (at..stop)
+                .map(|i| format!("{:02X}", self.byte(i)))
+                .collect();
+            printed.extend(
+                bytes
+                    .as_bytes()
+                    .chunks(2 * LOG_PIECE as usize)
+                    .map(|piece| format!("KERNO-LOG {}", std::str::from_utf8(piece).unwrap())),
+            );
+            printed
+        }
+    }
+
+    /// D-187: the log is read from where the last read stopped, at most
+    /// [`LOG_READ`] bytes a read, so a job that writes 500 MiB of log costs
+    /// Kerno neither the file at each read nor its memory: counted in bytes
+    /// fetched, not timed. A log that grows slowly is passed on whole, each
+    /// line once; one that grows faster is followed at its end, the bytes
+    /// passed over said. An earlier job's log of that name is never read as
+    /// this one's. Mutation: the offset never kept (every read from the
+    /// start: the bytes fetched grow with the reads, lines come twice).
+    #[test]
+    fn the_log_is_read_from_where_the_last_read_stopped() {
+        let read = |log: &FakeLog, tail: &mut LogTail, last: bool| {
+            let printed = log.printed(tail);
+            tail.took(printed.iter().map(String::as_str), "KERNO_EXP_1", last)
+        };
+
+        // Slow: 2,000 lines a read, 20 reads.
+        let mut log = FakeLog::new("KERNO_EXP_1");
+        let mut tail = LogTail::default();
+        let mut lines = Vec::new();
+        for _ in 0..20 {
+            log.length += 2_000 * FAKE_LINE;
+            let before = tail.fetched;
+            lines.extend(read(&log, &mut tail, false));
+            assert!(tail.fetched - before <= LOG_READ);
+        }
+        lines.extend(read(&log, &mut tail, true));
+        assert_eq!(lines.len(), 1 + 40_000);
+        assert_eq!(lines[1], "line 0000000000");
+        assert_eq!(lines[40_000], "line 0000039999");
+        // Each byte fetched once, give or take a partial line per read.
+        assert!(
+            tail.fetched <= log.length + 21 * FAKE_LINE,
+            "{} fetched for {}",
+            tail.fetched,
+            log.length
+        );
+
+        // Fast: 50 MiB a read, ten reads: 500 MiB of log.
+        let mut log = FakeLog::new("KERNO_EXP_1");
+        let mut tail = LogTail::default();
+        let mut shown = std::collections::VecDeque::new();
+        let mut passed_over = 0;
+        for _ in 0..10 {
+            log.length += 50 << 20;
+            let before = tail.fetched;
+            let lines = read(&log, &mut tail, false);
+            passed_over += (lines.iter())
+                .filter(|line| line.contains("bytes of the log passed over"))
+                .count();
+            shown.extend(lines);
+            assert!(tail.fetched - before <= LOG_READ);
+            while shown.len() > 400 {
+                shown.pop_front();
+            }
+        }
+        shown.extend(read(&log, &mut tail, true));
+        assert!(tail.fetched <= 11 * LOG_READ, "{}", tail.fetched);
+        assert_eq!(tail.offset, log.length);
+        let last = (log.length - log.head.len() as u64) / FAKE_LINE - 1;
+        assert_eq!(shown.back(), Some(&format!("line {last:010}")));
+        assert_eq!(
+            passed_over, 9,
+            "each read after the head jumped and said so"
+        );
+
+        // An earlier job's log of that name: nothing, and nothing kept.
+        let log = FakeLog {
+            length: 10_000,
+            ..FakeLog::new("KERNO_EXP_0")
+        };
+        let mut tail = LogTail::default();
+        assert!(read(&log, &mut tail, false).is_empty());
+        assert_eq!(tail.offset, 0);
     }
 
     /// The server's refusals in Kerno's words first.

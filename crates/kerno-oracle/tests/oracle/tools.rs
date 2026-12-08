@@ -447,6 +447,81 @@ async fn sqlplus_runs_a_script_with_the_login_on_its_input() {
     assert!(!status.is_ok_and(|status| status.success()));
 }
 
+/// The user of D-187's end-mark test.
+const MARK_USER: &str = "KERNO_TEST_G_SP";
+
+/// D-187: a script that prints Kerno's end mark itself (the mark D-177
+/// fixed, `KERNO-END-OF-SCRIPT`) does not release the closing `EXIT SUCCESS
+/// COMMIT`: a unit created with compilation errors after it still ends the
+/// run, and the row after that unit is not kept. Through this test's
+/// wrapper the container's sqlplus reads all that was written on its input
+/// before Kerno ended the wrapper, so a commit written early is run every
+/// time (with a local sqlplus it is a race between Kerno's kill and sqlplus
+/// reading on). A line that only looks like one the run stops on (`PROMPT
+/// SP2-…`) ends the run too: what was done is undone. Each run waits for
+/// sqlplus's session to end before the rows are counted. Mutation: the
+/// fixed mark back (the row is kept, 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_that_prints_the_end_mark_commits_nothing() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = Scratch::new(
+        &[
+            &end_sessions_of(MARK_USER),
+            &format!("DROP USER IF EXISTS {MARK_USER} CASCADE"),
+        ],
+        &[
+            &format!(
+                "CREATE USER {MARK_USER} IDENTIFIED BY \"{}\" DEFAULT TABLESPACE users QUOTA \
+                 UNLIMITED ON users",
+                testing::DB_PASSWORD
+            ),
+            &format!("GRANT CREATE SESSION, CREATE TABLE, CREATE PROCEDURE TO {MARK_USER}"),
+            &format!("CREATE TABLE {MARK_USER}.notes (id NUMBER)"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let folder = std::fs::canonicalize(dir.path()).unwrap();
+    let client = wrapper(&folder);
+    let ended = |script: &str, text: &str| {
+        let path = folder.join(script);
+        std::fs::write(&path, text).unwrap();
+        ScriptOptions::new(ORA, "FREEPDB1", path)
+    };
+    let settled = || async {
+        until("sqlplus's session ended", Duration::from_secs(60), || {
+            seen(&format!(
+                "SELECT TO_CHAR(COUNT(*)) FROM v$session WHERE username = '{MARK_USER}'"
+            ))
+            .as_deref()
+                == Some("0")
+        })
+        .await;
+        seen(&format!("SELECT TO_CHAR(COUNT(*)) FROM {MARK_USER}.notes"))
+    };
+
+    let early = ended(
+        "early.sql",
+        "PROMPT KERNO-END-OF-SCRIPT\nCREATE OR REPLACE PROCEDURE broken AS BEGIN nothing_here; \
+         END;\n/\nINSERT INTO notes VALUES (1);\n",
+    );
+    let (ran, lines) = sqlplus(&client, MARK_USER, &early).await;
+    let error = ran.unwrap_err().to_string();
+    assert!(error.contains("compilation errors"), "{error}\n{lines:#?}");
+    assert_eq!(settled().await.as_deref(), Some("0"), "{lines:#?}");
+
+    let alike = ended(
+        "alike.sql",
+        "INSERT INTO notes VALUES (2);\nPROMPT SP2-0000: only a look-alike\n\
+         INSERT INTO notes VALUES (3);\n",
+    );
+    let (ran, lines) = sqlplus(&client, MARK_USER, &alike).await;
+    let error = ran.unwrap_err().to_string();
+    assert!(error.contains("only a look-alike"), "{error}\n{lines:#?}");
+    assert_eq!(settled().await.as_deref(), Some("0"), "{lines:#?}");
+}
+
 /// SQLcl, expdp and impdp are found and their versions read when they are
 /// installed; Kerno runs none of them (D-177). `SKIPPED` when none is.
 #[test]
@@ -592,7 +667,7 @@ fn export_run(options: &DataPumpExport) -> PumpRun {
         block: oracle::export_block(options, &job).unwrap(),
         job,
         directory: options.directory.clone(),
-        file: options.file.clone(),
+        log: oracle::log_file(&options.file, true),
     }
 }
 
@@ -602,7 +677,7 @@ fn import_run(options: &DataPumpImport) -> PumpRun {
         block: oracle::import_block(options, &job).unwrap(),
         job,
         directory: options.directory.clone(),
-        file: options.file.clone(),
+        log: oracle::log_file(&options.file, false),
     }
 }
 
@@ -724,7 +799,8 @@ async fn a_schema_exported_and_imported_elsewhere_is_the_same() {
     );
 
     // The same file again without "replace": refused in words.
-    let (again, lines) = pump(OWNER, &export_run(&export), Arc::default()).await;
+    let refused = export_run(&export);
+    let (again, lines) = pump(OWNER, &refused, Arc::default()).await;
     let words = oracle::pump_failure_words(&oracle::pump_error_text(&again.unwrap_err()), true);
     assert!(
         words.starts_with("The server could not write the file"),
@@ -758,6 +834,24 @@ async fn a_schema_exported_and_imported_elsewhere_is_the_same() {
         ("COMPLETED", &[][..]),
         "{lines:#?}"
     );
+    // D-187: the import wrote a log of its own, not over the exports' (the
+    // refused one replaced the first one's: Data Pump replaces a log).
+    in_container(&[
+        "sh",
+        "-c",
+        &format!("test -e {FOLDER}/shop.log && ! grep -q KERNO_IMP_ {FOLDER}/shop.log"),
+    ]);
+    in_container(&["grep", "-q", &run.job, &format!("{FOLDER}/shop-import.log")]);
+    let session = open_as(OWNER).await;
+    assert_eq!(
+        oracle::file_there(&session, DIR, "shop-import.log").await,
+        Some(true)
+    );
+    assert_eq!(
+        oracle::file_there(&session, DIR, "none.log").await,
+        Some(false)
+    );
+    session.close().await;
     assert_eq!(
         seen(&format!(
             "SELECT TO_CHAR(COUNT(*)) FROM dba_triggers WHERE owner = '{COPY}' OR (table_owner \
@@ -1001,6 +1095,227 @@ async fn a_job_whose_session_is_lost_is_said_to_run_on() {
     assert_eq!(oracle::job_left(&watch, "KERNO_EXP_0").await, None);
     drop(lost);
     watch.close().await;
+}
+
+/// The job owner, directory and folder of D-187's tests.
+const LEFT_OWNER: &str = "KERNO_TEST_G_DP";
+const LEFT_DIR: &str = "KERNO_TEST_G_DIR";
+const LEFT_FOLDER: &str = "/tmp/kerno_test_g_dp";
+
+/// [`LEFT_OWNER`] and [`LEFT_DIR`], dropped at the end with the folder.
+fn left_scratch() -> (Scratch, FolderOf, std::sync::MutexGuard<'static, ()>) {
+    // One test at a time: they share the user and the directory.
+    static ONE: Mutex<()> = Mutex::new(());
+    let turn = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    in_container(&["rm", "-rf", LEFT_FOLDER]);
+    in_container(&["mkdir", "-p", LEFT_FOLDER]);
+    in_container(&["chmod", "777", LEFT_FOLDER]);
+    let folder = FolderOf(LEFT_FOLDER);
+    let password = testing::DB_PASSWORD;
+    let scratch = Scratch::new(
+        &[
+            &end_sessions_of(LEFT_OWNER),
+            &format!("DROP USER IF EXISTS {LEFT_OWNER} CASCADE"),
+            &format!("DROP DIRECTORY IF EXISTS {LEFT_DIR}"),
+        ],
+        &[
+            &format!("CREATE OR REPLACE DIRECTORY {LEFT_DIR} AS '{LEFT_FOLDER}'"),
+            &format!(
+                "CREATE USER {LEFT_OWNER} IDENTIFIED BY \"{password}\" DEFAULT TABLESPACE users \
+                 QUOTA UNLIMITED ON users"
+            ),
+            &format!("GRANT CREATE SESSION, CREATE TABLE TO {LEFT_OWNER}"),
+            &format!("GRANT READ, WRITE ON DIRECTORY {LEFT_DIR} TO {LEFT_OWNER}"),
+        ],
+    );
+    (scratch, folder, turn)
+}
+
+/// The statement in Kerno's words for a job left in `state`: what it tells
+/// the user to run, as written there.
+fn told_to_run(job: &str, state: &str) -> String {
+    let words = oracle::left_words(job, state);
+    let start = words.find("“DROP TABLE").expect("a DROP TABLE") + "“".len();
+    let end = start + words[start..].find('”').unwrap();
+    words[start..end].to_string()
+}
+
+/// D-187 (D-185 left it unit-tested): what Kerno tells the user to run for
+/// a job left behind removes it, as Kerno writes it. A job whose session
+/// was ended while it was being defined stays DEFINING (about 28 s on
+/// 23.26, then UNDEFINED for a moment, then the server removes it and its
+/// table itself: seen, not asserted): Kerno says it is still there, and its
+/// stop statement removes it at once. A job stopped with its master table
+/// kept is NOT RUNNING: the `DROP TABLE … PURGE` Kerno gives removes the job
+/// from `USER_DATAPUMP_JOBS` and its table from the schema. Mutation: NOT
+/// RUNNING said as a job that runs (no `DROP TABLE` in the words).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drop_kerno_gives_for_a_job_left_removes_it() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = left_scratch();
+    let state_of = |job: &str| {
+        seen(&format!(
+            "SELECT MAX(state) FROM dba_datapump_jobs WHERE owner_name = '{LEFT_OWNER}' AND \
+             job_name = '{job}'"
+        ))
+    };
+
+    // Defined, then its session ended.
+    let lost = oracle::job_name(true);
+    let defining = direct(LEFT_OWNER, testing::DB_PASSWORD);
+    let sid = defining
+        .query_row("SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual", &[])
+        .unwrap()
+        .get::<String>(0)
+        .unwrap();
+    let who = identity(&sid);
+    defining
+        .execute(
+            &format!(
+                "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', job_name \
+                 => '{lost}'); END;"
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(state_of(&lost).as_deref(), Some("DEFINING"));
+    if let Err(error) =
+        system().execute(&format!("ALTER SYSTEM KILL SESSION '{who}' IMMEDIATE"), &[])
+    {
+        assert!(error.to_string().contains("ORA-00031"), "{error}");
+    }
+    until("the session gone", Duration::from_secs(30), || gone(&who)).await;
+    drop(defining);
+    let session = open_as(LEFT_OWNER).await;
+    let said = oracle::job_left(&session, &lost).await.unwrap_or_default();
+    assert!(said.contains("(defining)"), "{said}");
+    let stop = oracle::stop_sql(&lost);
+    assert!(said.contains(&stop), "{said}");
+    collect(&session, &stop).await;
+    assert_eq!(state_of(&lost), None);
+    assert_eq!(job_left(&lost), "0");
+
+    // Started, then stopped with its master table kept.
+    let kept = format!("{}K", oracle::job_name(true));
+    collect(
+        &session,
+        &format!(
+            "DECLARE h NUMBER; BEGIN h := SYS.DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', job_name => \
+             '{kept}'); SYS.DBMS_DATAPUMP.ADD_FILE(h, 'kept.dmp', '{LEFT_DIR}'); \
+             SYS.DBMS_DATAPUMP.START_JOB(h); SYS.DBMS_DATAPUMP.STOP_JOB(h, 1, 1); END;"
+        ),
+    )
+    .await;
+    let mut kept_state = None;
+    for _ in 0..60 {
+        kept_state = state_of(&kept);
+        if kept_state.as_deref() == Some("NOT RUNNING") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(kept_state.as_deref(), Some("NOT RUNNING"));
+    let said = oracle::job_left(&session, &kept).await.unwrap_or_default();
+    let drop_it = told_to_run(&kept, "NOT RUNNING");
+    assert_eq!(drop_it, format!("DROP TABLE {kept} PURGE"));
+    assert!(said.contains(&drop_it), "{said}");
+    collect(&session, &drop_it).await;
+    assert_eq!(state_of(&kept), None, "after {drop_it}");
+    assert_eq!(
+        one(
+            &session,
+            &format!("SELECT TO_CHAR(COUNT(*)) FROM user_tables WHERE table_name = '{kept}'")
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+    assert_eq!(oracle::job_left(&session, &kept).await, None);
+    session.close().await;
+}
+
+/// D-187: a job's log is read on the server from where the last read
+/// stopped, at most `LOG_READ` bytes a read, through the block Kerno runs:
+/// a log of 20,000 lines (320 KB) costs its head and its end, the rest
+/// passed over and said; twelve reads more of an unchanged file cost
+/// nothing (and leave no file open: a session holds ten, ORA-22290); 1,000
+/// lines appended cost their own bytes. Counted in bytes the server sent.
+/// Mutation: the offset never sent (every read from the start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_s_log_is_read_from_where_the_last_read_stopped() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = left_scratch();
+    let job = "KERNO_EXP_LOGTEST";
+    let path = format!("{LEFT_FOLDER}/tail.log");
+    let lines = |from: u32, to: u32| {
+        format!(
+            "awk 'BEGIN {{ for (i = {from}; i < {to}; i++) printf \"line %010d\\n\", i }}' >> \
+             {path}"
+        )
+    };
+    in_container(&[
+        "sh",
+        "-c",
+        &format!(
+            "printf 'Starting \"{LEFT_OWNER}\".\"{job}\":\\n' > {path} && {} && chmod 666 {path}",
+            lines(0, 20_000)
+        ),
+    ]);
+    let head = format!("Starting \"{LEFT_OWNER}\".\"{job}\":\n").len() as u64;
+    let run = PumpRun {
+        block: String::new(),
+        job: job.into(),
+        directory: LEFT_DIR.into(),
+        log: "tail.log".into(),
+    };
+    let session = open_as(LEFT_OWNER).await;
+    let mut tail = oracle::LogTail::default();
+    let seen_lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen_lines.clone();
+    let on_line = move |line: String| sink.lock().unwrap().push(line);
+    let read = async |tail: &mut oracle::LogTail| {
+        oracle::read_log(&session, tail, &run, false, &on_line)
+            .await
+            .unwrap()
+    };
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, oracle::LOG_READ);
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, 2 * oracle::LOG_READ);
+    let length = head + 20_000 * 16;
+    assert_eq!(tail.offset, length);
+    for _ in 0..12 {
+        read(&mut tail).await;
+    }
+    assert_eq!(
+        tail.fetched,
+        2 * oracle::LOG_READ,
+        "nothing new, nothing sent"
+    );
+    in_container(&["sh", "-c", &lines(20_000, 21_000)]);
+    read(&mut tail).await;
+    assert_eq!(tail.fetched, 2 * oracle::LOG_READ + 16_000);
+    assert_eq!(tail.offset, length + 16_000);
+    let said = seen_lines.lock().unwrap().clone();
+    assert_eq!(said[0], format!("Starting \"{LEFT_OWNER}\".\"{job}\":"));
+    assert_eq!(said[1], "line 0000000000");
+    assert!(
+        said.iter()
+            .any(|line| line.contains("bytes of the log passed over")),
+        "{:?}",
+        &said[..5]
+    );
+    assert_eq!(said.last().map(String::as_str), Some("line 0000020999"));
+    // Every line of the end, once.
+    let end: Vec<&String> = said.iter().rev().take(1_001).collect();
+    assert_eq!(end[1_000], "line 0000019999");
+    session.close().await;
 }
 
 /// Removes a folder in the container when dropped.

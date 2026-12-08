@@ -3020,3 +3020,19 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
   two `-production-*` pictures were drawn again. The Data Pump dialog's same defect and the script wizard's
   "mysql client" go to D-187; the `m14-oracle-tools-script-*` pictures show that sentence until they are drawn
   again after it.
+
+## 2026-12-08 — What D-185 left on Oracle's client tools (D-187)
+
+- Data Pump: an import writes its own `<file>-import.log`; the dialog, the task and `kerno task run` name the
+  log before the run and say when one of that name is there (Data Pump replaces it, whatever `REUSEFILE`).
+- The job's log is read from where the last read stopped, 64 KB at most a read, followed at its end; 400
+  lines shown, the earlier ones counted. Counted in bytes: 500 MiB of log cost 11 reads of 64 KB.
+- sqlplus: the end mark is random per run; on the old code a script printing the mark committed a row after a
+  failed compile (seen), now nothing.
+- `kerno task run` of an import says what the dialog says (tables that exist, triggers on a remapped schema).
+- Quit while a Data Pump job runs asks: stop it and quit, keep it running and quit, or cancel; a dialog
+  dropped mid-job stops its job (UI tests on the server). A job left DEFINING or NOT RUNNING: the words and the
+  statements Kerno gives tried on the server.
+- Found drawing the screens: the Data Pump confirmation named a connection by its id; Oracle's Execute script
+  said "run by the mysql client"; archives and folders given to Oracle or SQL Server were refused in other
+  engines' words. Fixed, each with its test.

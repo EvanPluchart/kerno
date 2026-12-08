@@ -3051,10 +3051,7 @@ pub fn guess_format(path: &Path, engine: Engine) -> std::result::Result<BackupFo
                 BackupFormat::Directory
             }
             Engine::MySql | Engine::MariaDb if path.join("toc.dat").is_file() => {
-                return Err(format!(
-                    "{} is a PostgreSQL archive: MySQL and MariaDB restore SQL files.",
-                    path.display()
-                ));
+                return Err(not_postgres_archive(path, engine));
             }
             Engine::MySql | Engine::MariaDb => {
                 return Err(format!(
@@ -3064,10 +3061,18 @@ pub fn guess_format(path: &Path, engine: Engine) -> std::result::Result<BackupFo
                     mysql_folder::MANIFEST
                 ));
             }
-            _ => {
+            Engine::Postgres => {
                 return Err(format!(
                     "{} is a folder without toc.dat: not a pg_dump directory archive.",
                     path.display()
+                ));
+            }
+            // Oracle, SQL Server: their client runs one SQL file (D-187).
+            _ => {
+                return Err(format!(
+                    "{} is a folder: {} runs one SQL file, choose the file.",
+                    path.display(),
+                    engine.label()
                 ));
             }
         }
@@ -3085,12 +3090,22 @@ pub fn guess_format(path: &Path, engine: Engine) -> std::result::Result<BackupFo
         }
     };
     if matches!(format, BackupFormat::Custom | BackupFormat::Tar) && engine != Engine::Postgres {
-        return Err(format!(
-            "{} is a PostgreSQL archive: MySQL and MariaDB restore SQL files.",
-            path.display()
-        ));
+        return Err(not_postgres_archive(path, engine));
     }
     Ok(format)
+}
+
+/// A PostgreSQL archive given to another engine, named in its words (D-187:
+/// Oracle and SQL Server were told MySQL's).
+fn not_postgres_archive(path: &Path, engine: Engine) -> String {
+    let restores = match engine {
+        Engine::MySql | Engine::MariaDb => "MySQL and MariaDB restore".to_string(),
+        _ => format!("{} runs", engine.label()),
+    };
+    format!(
+        "{} is a PostgreSQL archive: {restores} SQL files.",
+        path.display()
+    )
 }
 
 /// The program with the arguments and environment that say which server to
@@ -6539,6 +6554,23 @@ mod tests {
             );
         }
         assert_eq!(guess_format(&script, Engine::MySql), Ok(BackupFormat::Sql));
+        // D-187: Oracle and SQL Server are told in their own words, nothing
+        // of MySQL's nor of pg_dump's.
+        for (engine, label) in [
+            (Engine::Oracle, "Oracle"),
+            (Engine::SqlServer, "SQL Server"),
+        ] {
+            assert_eq!(guess_format(&script, engine), Ok(BackupFormat::Sql));
+            for path in [&custom, &tar, &archive, &empty] {
+                let refused = guess_format(path, engine).unwrap_err();
+                assert!(
+                    refused.contains(&format!("{label} runs"))
+                        && !refused.contains("MySQL")
+                        && !refused.contains("pg_dump"),
+                    "{refused}"
+                );
+            }
+        }
         // A MySQL / MariaDB folder backup is a folder with Kerno's manifest
         // (K63); another folder is not offered as one.
         let folder = dir.path().join("folder");

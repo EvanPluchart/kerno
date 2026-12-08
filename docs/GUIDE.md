@@ -574,14 +574,19 @@ tasks; on a table, the export of that table and Analyze.
   them a command could be spelt with bytes Kerno's check does not see. Before the run Kerno reads the file as
   `sqlplus` will: a line at the command level must be a statement, a block, a comment or a SQL*Plus command Kerno
   knows, else the file is refused ("is neither a statement nor a SQL*Plus command Kerno knows"). A command that
-  acts on this computer (`HOST`, `!`, `@`, `@@`, `START`, `SPOOL`, `GET`, `SAVE`, `STORE`, `EDIT`, `HISTORY`)
-  needs "Run it anyway", as psql's and mysql's client commands do, and then runs without restricted mode. Refused
+  acts on this computer (`HOST`, `!`, `@`, `@@`, `START`, `SPOOL`, `GET`, `SAVE`, `STORE`, `EDIT`, `HISTORY`,
+  and `PING` and `OERR`, which reach the network or this computer's files)
+  needs "Run it anyway", as psql's and mysql's client commands do, and then runs without restricted mode. A line
+  longer than 4,998 bytes is refused (2,498 when the client is older than 12.2 or its version unknown): `sqlplus`
+  skips such a line whole, and the lines after it would not mean what they say. Refused
   whatever is ticked: `EXIT` or `QUIT` before the end, `CONNECT`, `DISCONNECT` and `COPY` (another login),
   `ACCEPT`, `PAUSE`, `PASSWORD` (they would read the script's next line as the answer), `STARTUP`, `SHUTDOWN`,
   `RECOVER`, a `WHENEVER` other than `EXIT FAILURE`, `WARNING` or a number from 1 to 255, and the `SET` options
   that change how the file is read (`SQLTERMINATOR`, `BLOCKTERMINATOR`, `CMDSEP`, `ESCAPE`, `CONCAT`,
   `SQLBLANKLINES`, `SQLPREFIX`, `EXITCOMMIT`, `DEFINE` and `SCAN` other than `OFF`); so are a UTF-16 file, a file
   with a NUL byte and a block still open at its end. A run that waits for an answer is ended, never left hanging.
+  Kerno knows the script reached its end by a mark it prints after it, new at each run: a script that prints
+  Kerno's words cannot end the run early.
   Over TCPS `sqlplus` checks the server's certificate against an Oracle wallet only: the connection's wallet
   folder must also hold an auto-login wallet, `cwallet.sso` (Kerno's driver reads `ewallet.pem` there); TCPS
   through an SSH tunnel and a client certificate in files are refused in words. A password with a double quote
@@ -602,8 +607,19 @@ tasks; on a table, the export of that table and Analyze.
   system privileges, granted roles, default roles, quotas, password history or proxies: those of the file are
   left out. The PL/SQL block is shown,
   then asked; the job runs on a session of Kerno's own, its progress and log lines read from another; **Cancel**
-  stops the job (`STOP_JOB`) and deletes the dump file it began. The job's log is written beside the dump
-  (`.log`) and shown at the end. Export of another schema needs `DATAPUMP_EXP_FULL_DATABASE`, an import into
+  stops the job (`STOP_JOB`) and deletes the dump file it began. The job's log is written beside the dump: an
+  export's is `<file>.log`, an import's `<file>-import.log`, so an import never replaces the log of the export
+  that made its file. The dialog names it under the file and in the confirmation, and says when a file of that
+  name is there: Data Pump replaces it. The log is read as it grows, from where the last read stopped; the
+  dialog shows its newest 400 lines and says how many came before (the whole log stays in its file on the
+  server). The dialog stays open while its job runs (Close, Escape and a click beside it do nothing then);
+  a dialog closed anyway, with its window, stops its job. **Quit** while a job runs asks first: **Stop it and
+  quit** (Kerno stops the job and quits once it has stopped, waiting at most 30 seconds, else it stays and says
+  so), **Keep it running and quit** (the job goes on on the server without Kerno, and nothing shows its end
+  but its log), or **Cancel**. A run that fails otherwise (its session lost) asks the server what is left and
+  says it: a job still running, with the statement that stops it; one that never started, which the server
+  removes within a minute; one left stopped, with the `DROP TABLE … PURGE` of its job table that removes it.
+  Export of another schema needs `DATAPUMP_EXP_FULL_DATABASE`, an import into
   another `DATAPUMP_IMP_FULL_DATABASE`: their refusal is said in words. Both are refused on a read-only connection
   (an export has the server write a file and a job table in your schema); an import, and an export that replaces
   a file, are asked twice on production and on a SYSDBA or SYSOPER connection. Importing into another schema has limits of Oracle's own: code that names
@@ -622,6 +638,14 @@ computer, a copy between Oracle and SQLite (SQLite's mapping is still to come fo
 a `BLOB` value past 2,000 bytes into Oracle, `cwallet.sso` and `ewallet.p12` wallets (convert them to
 `ewallet.pem`), mutual TLS with a server whose certificate your own CA signed, TCPS through an SSH tunnel, a
 container switched by `ALTER SESSION SET CONTAINER` (the tab and the rights check stay on the connection's).
+
+**Tried less than the rest**: Execute script was run with `sqlplus` 23 only; an older client (19c, 21c Instant
+Client) may count a long line after `&` substitution rather than before, which was not tried. The refusals
+that only Windows makes are tested on macOS and Linux through the rule's Windows switch (a `\\host\share`
+folder in an imported DBeaver connection); the one for `sqlplus`'s TCPS wallet folder has a test that runs on
+Windows only, which was not run on Windows here. Quitting while a Data Pump job runs is tested
+through Kerno's own quit handler up to the moment the app would end; the end of the process itself (the job
+kept, Kerno's sessions closed with it) was imitated by ending those sessions on the server.
 
 ## Redis and Valkey (preview)
 

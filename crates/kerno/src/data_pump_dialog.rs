@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -24,9 +25,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px,
+    TestSupportExt as _, WeakEntity, Window, div, px,
 };
 use kerno_core::schema::TableRef;
 use kerno_core::sql::LexRules;
@@ -60,6 +61,193 @@ const TICK: Duration = Duration::from_millis(500);
 /// The log lines kept on screen.
 const LOG_LINES: usize = 400;
 
+/// The newest [`LOG_LINES`] lines of the job's log, and how many came
+/// before them (D-187: the whole log is in its file on the server).
+#[derive(Debug, Default, Clone)]
+struct ShownLog {
+    lines: std::collections::VecDeque<String>,
+    earlier: usize,
+}
+
+impl ShownLog {
+    fn push(&mut self, line: String) {
+        if self.lines.len() == LOG_LINES {
+            self.lines.pop_front();
+            self.earlier += 1;
+        }
+        self.lines.push_back(line);
+    }
+}
+
+/// The dialogs that ran a job, for Quit (D-187); the gone ones are left
+/// out at the next run.
+#[derive(Default)]
+struct Running(Vec<WeakEntity<DataPumpDialog>>);
+
+impl Global for Running {}
+
+/// The dialogs whose job runs on the server now.
+pub fn running(cx: &App) -> Vec<Entity<DataPumpDialog>> {
+    cx.try_global::<Running>()
+        .map(|running| {
+            running
+                .0
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .filter(|dialog| dialog.read(cx).is_running())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How long "Stop it and quit" waits for the jobs to stop.
+const QUIT_STOP_LIMIT: Duration = Duration::from_secs(30);
+
+/// What quitting goes on with once the question is answered.
+type Quit = dyn Fn(&mut Window, &mut App);
+
+/// Quit while a Data Pump job runs (D-187): the job goes on on the server
+/// without Kerno, which would only stop it while it runs (GPUI gives the
+/// quit handlers 200 ms, too short for `STOP_JOB`). Asks: stop it and quit
+/// (Kerno sends the stop and quits once the jobs ended, at most
+/// [`QUIT_STOP_LIMIT`]: past that it stays and says so), keep it running
+/// and quit, or cancel. `on_screen` lives while the question is asked or
+/// the stop awaited; `quit` goes on with the quit.
+pub fn ask_before_quit(
+    jobs: Vec<Entity<DataPumpDialog>>,
+    on_screen: Rc<()>,
+    quit: Rc<Quit>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let names: Vec<String> = jobs.iter().map(|job| job.read(cx).job.clone()).collect();
+    let text = SharedString::from(format!(
+        "{} on the server: {}. Quitting Kerno does not stop {}: the server goes on with {} \
+         without Kerno, and nothing shows {} end.",
+        if names.len() == 1 {
+            "A Data Pump job is running"
+        } else {
+            "Data Pump jobs are running"
+        },
+        names.join(", "),
+        if names.len() == 1 { "it" } else { "them" },
+        if names.len() == 1 { "it" } else { "them" },
+        if names.len() == 1 { "its" } else { "their" },
+    ));
+    let jobs = Rc::new(jobs);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (jobs, quit, text, on_screen) =
+            (jobs.clone(), quit.clone(), text.clone(), on_screen.clone());
+        dialog
+            .title("Quit Kerno")
+            .w(px(520.))
+            .on_ok(|_, _, _| false)
+            .content(move |content, _, _| {
+                let (stop_jobs, keep_jobs) = (jobs.clone(), jobs.clone());
+                let (stop_quit, keep_quit) = (quit.clone(), quit.clone());
+                let on_screen = on_screen.clone();
+                content.child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id("pump-quit-question")
+                                .test_support()
+                                .text_sm()
+                                .child(text.clone())
+                                .test_text(text.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("pump-quit-cancel")
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("pump-quit-keep")
+                                        .outline()
+                                        .label("Keep it running and quit")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            for job in keep_jobs.iter() {
+                                                job.update(cx, |job, _| job.keep_on_server = true);
+                                            }
+                                            keep_quit(window, cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("pump-quit-stop")
+                                        .outline()
+                                        .label("Stop it and quit")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            stop_then_quit(
+                                                stop_jobs.clone(),
+                                                on_screen.clone(),
+                                                stop_quit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        ),
+                )
+            })
+    });
+}
+
+/// Stops `jobs`, then quits once none runs, or says it did not.
+fn stop_then_quit(
+    jobs: Rc<Vec<Entity<DataPumpDialog>>>,
+    on_screen: Rc<()>,
+    quit: Rc<Quit>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for job in jobs.iter() {
+        job.update(cx, |job, cx| job.stop(cx));
+    }
+    window.push_notification(
+        gpui_kit::component::notification::Notification::info(SharedString::from(
+            "Stopping the Data Pump job on the server before quitting…",
+        )),
+        cx,
+    );
+    window
+        .spawn(cx, async move |cx| {
+            let _on_screen = on_screen;
+            let started = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let still = cx.update(|_, cx| jobs.iter().any(|job| job.read(cx).is_running()));
+                match still {
+                    Ok(false) => {
+                        let _ = cx.update(|window, cx| quit(window, cx));
+                        return;
+                    }
+                    Ok(true) if started.elapsed() < QUIT_STOP_LIMIT => {}
+                    _ => break,
+                }
+            }
+            let _ = cx.update(|window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::warning(SharedString::from(
+                        "The Data Pump job did not stop within 30 seconds: Kerno did not \
+                             quit. Its dialog says how it ends; quit again to keep it running.",
+                    )),
+                    cx,
+                )
+            });
+        })
+        .detach();
+}
+
 enum Step {
     Options,
     Running,
@@ -70,6 +258,9 @@ pub struct DataPumpDialog {
     mode: PumpMode,
     connections: Entity<Connections>,
     connection: String,
+    /// The connection's name, as the confirmation says it (the id above
+    /// opens its sessions).
+    name: String,
     host: String,
     environment: String,
     role: Option<String>,
@@ -89,7 +280,10 @@ pub struct DataPumpDialog {
     job: String,
     step: Step,
     started: Option<Instant>,
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<ShownLog>>,
+    /// Quit chose to keep the job running: closing the dialog no longer
+    /// stops it.
+    keep_on_server: bool,
     cancel: Arc<AtomicBool>,
     task: Option<SavedTask>,
     on_tasks_changed: Option<Rc<TasksChanged>>,
@@ -209,6 +403,7 @@ impl DataPumpDialog {
             mode,
             connections,
             connection,
+            name: config.name.clone(),
             host: config.host.clone(),
             environment: config.environment.clone(),
             role: config.role(),
@@ -227,6 +422,7 @@ impl DataPumpDialog {
             step: Step::Options,
             started: None,
             log: Arc::default(),
+            keep_on_server: false,
             cancel: Arc::new(AtomicBool::new(false)),
             task: None,
             on_tasks_changed: None,
@@ -340,24 +536,68 @@ impl DataPumpDialog {
         .map_err(|error| error.to_string())
     }
 
-    /// Asks, then runs.
+    /// The log the run writes, in the directory chosen ([`oracle::log_file`]).
+    fn log_name(&self, cx: &App) -> String {
+        oracle::log_file(&Self::text(&self.file, cx), self.mode == PumpMode::Export)
+    }
+
+    /// Asks the server whether a log of that name is there, then asks the
+    /// user, then runs.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.job = oracle::job_name(self.mode == PumpMode::Export);
         let Ok(sql) = self.statement(cx) else {
             return;
         };
+        let (directory, log) = (
+            self.directory.clone().unwrap_or_default(),
+            self.log_name(cx),
+        );
+        let opening =
+            self.connections
+                .read(cx)
+                .open_session(&self.connection, self.database.clone(), cx);
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let there = match opening.await {
+                Ok(session) => {
+                    let asking = cx.update(|_, cx| {
+                        bridge::spawn(cx, async move {
+                            let there = oracle::file_there(&session, &directory, &log).await;
+                            session.close().await;
+                            there
+                        })
+                    });
+                    match asking {
+                        Ok(asking) => asking.await,
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| this.confirm(sql, there, window, cx));
+        }));
+    }
+
+    /// The confirmation of `sql`, a log of its name `there` or not.
+    fn confirm(
+        &mut self,
+        sql: String,
+        there: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self.directory.clone().unwrap_or_default();
+        let log = oracle::log_words(&directory, &self.log_name(cx), there);
         let (title, explanation, action, destructive, writes) = match self.mode {
             PumpMode::Export => (
                 format!("Export {} on the server", Self::text(&self.schema, cx)),
                 format!(
-                    "The server ({}) writes {} and its log in its directory {}, with the \
-                     database's own account: not on this computer. The job's table is made in \
-                     your schema while it runs.{}",
+                    "The server ({}) writes {} in its directory {directory}, with the \
+                     database's own account: not on this computer. {log} The job's table is \
+                     made in your schema while it runs.{}",
                     self.host,
                     Self::text(&self.file, cx),
-                    self.directory.clone().unwrap_or_default(),
                     if self.export.reuse_file {
-                        " A file of that name there is replaced."
+                        " A dump file of that name there is replaced."
                     } else {
                         ""
                     }
@@ -367,37 +607,19 @@ impl DataPumpDialog {
                 self.export.reuse_file,
             ),
             PumpMode::Import => {
-                let target = match Self::text(&self.target, cx) {
-                    empty if empty.is_empty() => Self::text(&self.schema, cx),
-                    target => target,
+                let Ok(TaskSettings::DataPumpImport(options)) = self.task_settings(cx) else {
+                    return;
                 };
-                let exists = self.import.table_exists;
+                let destroys = options.table_exists.destroys();
                 (
-                    format!("Import into {target} on the server"),
-                    format!(
-                        "The server reads {} from its directory {} and writes the objects and \
-                         rows of “{}” into “{target}”. A table that exists: {}.{}",
-                        Self::text(&self.file, cx),
-                        self.directory.clone().unwrap_or_default(),
-                        Self::text(&self.schema, cx),
-                        exists.label().to_lowercase(),
-                        if exists.destroys() {
-                            " The rows those tables hold now are lost."
-                        } else {
-                            ""
-                        }
-                    ) + if target != Self::text(&self.schema, cx) && !self.import.skip_triggers {
-                        " Code that names its own schema keeps naming it: a trigger written \
-                         ON the source schema's table is made on that table, not on the copy's."
-                    } else {
-                        ""
-                    },
-                    if exists.destroys() {
+                    format!("Import into {} on the server", options.target()),
+                    format!("{} {log}", oracle::import_words(&options)),
+                    if destroys {
                         "Import and replace"
                     } else {
                         "Import"
                     },
-                    exists.destroys(),
+                    destroys,
                     true,
                 )
             }
@@ -410,7 +632,7 @@ impl DataPumpDialog {
                 statement: Statement::Fixed(sql),
                 action,
                 destructive,
-                connection: self.connection.clone(),
+                connection: self.name.clone(),
                 environment: self.environment.clone(),
                 role: self.role.clone(),
                 writes,
@@ -434,7 +656,7 @@ impl DataPumpDialog {
         self.started = Some(Instant::now());
         self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut log) = self.log.lock() {
-            log.clear();
+            *log = ShownLog::default();
         }
         let export = self.mode == PumpMode::Export;
         let (directory, file) = match &settings {
@@ -452,8 +674,13 @@ impl DataPumpDialog {
             block: block.clone(),
             job: self.job.clone(),
             directory: directory.clone(),
-            file: file.clone(),
+            log: oracle::log_file(&file, export),
         };
+        // Quit asks about it while it runs.
+        let me = cx.entity().downgrade();
+        let running = &mut cx.default_global::<Running>().0;
+        running.retain(|dialog| dialog.upgrade().is_some());
+        running.push(me);
         let (log, cancel) = (self.log.clone(), self.cancel.clone());
         self.tasks.push(cx.spawn(async move |this, cx| {
             let outcome = match (work.await, watch.await) {
@@ -462,9 +689,6 @@ impl DataPumpDialog {
                         bridge::spawn(cx, async move {
                             let on_line = move |line: String| {
                                 if let Ok(mut log) = log.lock() {
-                                    if log.len() == LOG_LINES {
-                                        log.remove(0);
-                                    }
                                     log.push(line);
                                 }
                             };
@@ -628,7 +852,12 @@ impl DataPumpDialog {
             return;
         };
         let mut lines = vec![format!("$ {block}")];
-        lines.extend(self.log.lock().map(|log| log.clone()).unwrap_or_default());
+        if let Ok(log) = self.log.lock() {
+            if log.earlier > 0 {
+                lines.push(format!("… {} earlier lines of the log", log.earlier));
+            }
+            lines.extend(log.lines.iter().cloned());
+        }
         lines.push(ended.to_string());
         let (storage, id) = (AppState::get(cx).storage.clone(), task.id);
         let recording = bridge::spawn_blocking(cx, move || {
@@ -661,6 +890,17 @@ impl DataPumpDialog {
             cx,
         );
         false
+    }
+
+    /// Whether its job runs on the server now.
+    pub fn is_running(&self) -> bool {
+        matches!(self.step, Step::Running)
+    }
+
+    /// The name of its last job; for tests.
+    #[cfg(test)]
+    pub fn job(&self) -> String {
+        self.job.clone()
     }
 
     /// Cancel while it runs.
@@ -725,7 +965,10 @@ impl DataPumpDialog {
     /// The log lines read so far; for tests.
     #[cfg(test)]
     pub fn log_lines(&self) -> Vec<String> {
-        self.log.lock().map(|log| log.clone()).unwrap_or_default()
+        self.log
+            .lock()
+            .map(|log| log.lines.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Sets the text fields; for tests.
@@ -735,13 +978,14 @@ impl DataPumpDialog {
         schema: &str,
         target: &str,
         file: &str,
+        directory: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         Self::set(&self.schema, schema.into(), window, cx);
         Self::set(&self.target, target.into(), window, cx);
         Self::set(&self.file, file.into(), window, cx);
-        self.directory = Some("KERNO_TEST_DIR".into());
+        self.directory = Some(directory.into());
     }
 
     fn check(
@@ -864,11 +1108,23 @@ impl Render for DataPumpDialog {
         let running = matches!(self.step, Step::Running);
         let mut options: Vec<AnyElement> =
             vec![Self::field("Directory", self.render_directories(cx), cx)];
+        let log_name = self.log_name(cx);
         options.push(Self::field(
             "File",
-            Input::new(&self.file)
-                .small()
-                .id("data-pump-file")
+            v_flex()
+                .gap_1()
+                .child(Input::new(&self.file).small().id("data-pump-file"))
+                .child(
+                    div()
+                        .id("data-pump-log-name")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!(
+                            "Its log: {log_name}, beside it"
+                        )))
+                        .test_text(format!("Its log: {log_name}, beside it")),
+                )
                 .into_any_element(),
             cx,
         ));
@@ -1017,6 +1273,10 @@ impl Render for DataPumpDialog {
         }
         let theme = cx.theme();
         let log = self.log.lock().map(|log| log.clone()).unwrap_or_default();
+        let earlier = format!(
+            "… {} earlier lines, not shown here: the whole log is in its file on the server.",
+            log.earlier
+        );
         let progress = match &self.step {
             Step::Options => None,
             Step::Running => Some((
@@ -1079,7 +1339,7 @@ impl Render for DataPumpDialog {
                                     .child(SharedString::from(reason.clone())),
                             }),
                     )
-                    .when(!log.is_empty(), |this| {
+                    .when(!log.lines.is_empty(), |this| {
                         this.child(
                             div()
                                 .id("data-pump-log")
@@ -1092,7 +1352,17 @@ impl Render for DataPumpDialog {
                                 .border_color(theme.border)
                                 .font_family(theme.mono_font_family.clone())
                                 .text_xs()
-                                .children(log.into_iter().map(SharedString::from)),
+                                .when(log.earlier > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .id("data-pump-log-earlier")
+                                            .test_support()
+                                            .text_color(theme.muted_foreground)
+                                            .child(SharedString::from(earlier.clone()))
+                                            .test_text(earlier.clone()),
+                                    )
+                                })
+                                .children(log.lines.into_iter().map(SharedString::from)),
                         )
                     }),
             )
@@ -1164,6 +1434,9 @@ impl Drop for DataPumpDialog {
     /// A dialog that goes while its job runs (its window closed) stops the
     /// job on the server: the run's watch session sends `STOP_JOB` (D-185).
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // Unless Quit was told to keep it running (D-187).
+        if !self.keep_on_server {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
