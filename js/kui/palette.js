@@ -16,7 +16,7 @@ const CMDS = [
   ['Explain Statement', 'Query', 'plan,query plan', () => R.inQuery('explain')], ['Explain Analyze (Runs the Statement)', 'Query', 'plan,timing,slow', () => R.inQuery('analyze')],
   ['Commit Transaction', 'Query', 'end,save', () => ACT.commit()], ['Roll Back Transaction', 'Query', 'rollback,undo,abort', () => ACT.rollback()], ['Transaction Log', 'Query', 'statements,pending,transaction monitor,commit', () => ACT.txlog()],
   ['Format SQL', 'Editor', 'beautify,pretty,indent', () => R.inQuery('format')], ['Toggle Comment', 'Editor', 'comment out,uncomment,--', () => R.inQuery('comment')],
-  ['Theme: Switch Light and Dark', 'View', 'appearance,toggle,dark mode,light mode,night,day', 'This page follows your system’s light or dark setting. In Kerno this switches the theme.'],
+  ['Theme: Switch Light and Dark', 'View', 'appearance,toggle,dark mode,light mode,night,day', () => document.dispatchEvent(new CustomEvent('kui:theme', { cancelable: true })) && R.note('In Kerno this switches the light and dark themes. Here the page around the window sets the theme.')],
   ['Export…', 'Data', 'csv,json,ndjson,markdown,insert,write rows,dump', () => R.exportHere()], ['Import CSV…', 'Data', 'load,csv,insert rows,spreadsheet', 'Import reads a CSV file from your disk: Kerno maps its columns, previews the rows and inserts them in one transaction.'],
   ['Reset Sample Data', 'Data', 'restore,demo,original,undo all', () => R.resetData()],
   ['Back Up Database…', 'Server', 'backup,dump,pg_dump,mysqldump,save database', () => R.backup(R.targetConn())], ['Restore Database…', 'Server', 'restore,load dump,pg_restore,psql,mysql', 'Restore reads a dump file from your disk: Kerno runs pg_restore or psql on it.'],

@@ -15,18 +15,21 @@
   --on-lime: #111111;
   --night: #0E1116;
 
-  --bg: #0E1116;
-  --bg-2: #161B22;
-  --bg-3: #1E242D;
-  --ink: #F3F5EE;
-  --muted: #A3ABB6;
-  --link: #C8F03C;
-  --focus: #C8F03C;
-  --ring: rgba(255, 255, 255, .12);
-  --danger: #E5484D;
-  --glow: .3;
-  --tint: 5%;
-  --shadow: 0 30px 90px rgba(0, 0, 0, .5);
+  /* Light is the default, as in the app: the surfaces, text and accents of its "Kerno Light" theme
+     (crates/kerno/assets/themes/kerno.json on main). Dark is the visitor's choice (data-theme on
+     <html>, set by the switch in the navigation and remembered). */
+  --bg: #FFFFFF;
+  --bg-2: #EFF1F3;
+  --bg-3: #E4E7EB;
+  --ink: #16191D;
+  --muted: #505965;
+  --link: #4D6B00;
+  --focus: #4D6B00;
+  --ring: rgba(22, 25, 29, .14);
+  --danger: #C62F3D;
+  --glow: .55;
+  --tint: 10%;
+  --shadow: 0 30px 80px rgba(22, 25, 29, .14);
 
   /* Six sizes: small, body, lead, title, heading, display. */
   --t-small: 15px;
@@ -41,24 +44,22 @@
   --gutter: clamp(20px, 5vw, 80px);
   --section: clamp(52px, 6vw, 88px);
   --ease: cubic-bezier(.2, .7, .1, 1);
-  color-scheme: dark;
+  color-scheme: light;
 }
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #FAFBF6;
-    --bg-2: #EEF1E6;
-    --bg-3: #E3E7D9;
-    --ink: #111111;
-    --muted: #4E5560;
-    --link: #4D6B00;
-    --focus: #4D6B00;
-    --ring: rgba(17, 17, 17, .14);
-    --danger: #D13438;
-    --glow: .55;
-    --tint: 10%;
-    --shadow: 0 30px 80px rgba(40, 50, 10, .16);
-    color-scheme: light;
-  }
+:root[data-theme='dark'] {
+  --bg: #0E1116;
+  --bg-2: #161B22;
+  --bg-3: #1E242D;
+  --ink: #F3F5EE;
+  --muted: #A3ABB6;
+  --link: #C8F03C;
+  --focus: #C8F03C;
+  --ring: rgba(255, 255, 255, .12);
+  --danger: #E5484D;
+  --glow: .3;
+  --tint: 5%;
+  --shadow: 0 30px 90px rgba(0, 0, 0, .5);
+  color-scheme: dark;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -145,7 +146,14 @@ main a:not(.btn):hover { text-decoration-thickness: .16em; }
 .nav nav a:hover::after, .foot nav a:hover::after { scale: 1 1; }
 .nav nav a { font-size: var(--t-small); color: var(--muted); transition: color .2s; }
 .nav nav a:hover { color: var(--ink); }
-@media (max-width: 860px) { .nav nav a:not(.nav-gh) { display: none; } .nav-row { gap: 20px; } }
+/* The theme switch shows the theme it leads to: a moon on the light page, a sun on the dark one. */
+.theme { display: none; flex: none; width: 40px; height: 40px; margin-right: -16px; padding: 0; border: 0; border-radius: 10px; background: none; color: var(--muted); cursor: pointer; place-items: center; transition: background-color .2s, color .2s, scale .15s; }
+.js .theme { display: grid; }
+.theme:hover { background: var(--bg-2); color: var(--ink); }
+.theme:active { scale: .94; }
+.theme .sun, [data-theme='dark'] .theme .moon { display: none; }
+[data-theme='dark'] .theme .sun { display: block; }
+@media (max-width: 860px) { .nav nav a:not(.nav-gh) { display: none; } .nav-row { gap: 20px; } .theme { margin-right: -8px; } }
 
 /* What the live window adds or replaces. site.js sets has-demo on <html> once js/kui.js is
    mounted (wide screens only); without it the page shows captures. */
@@ -335,7 +343,7 @@ section { padding-block: var(--section); overflow-x: clip; }
 /* 6. Final call */
 .final { position: relative; z-index: 0; text-align: center; overflow: clip; }
 .final .light { inset: -6% 0 46%; }
-@media (prefers-color-scheme: light) { .final .light { opacity: .45; animation: none; } }
+:root:not([data-theme='dark']) .final .light { opacity: .45; animation: none; }
 .final .wrap { display: grid; justify-items: center; }
 .final-icon { border-radius: 22.6%; box-shadow: var(--shadow); }
 .final h2 { margin-top: 36px; max-width: 12em; }

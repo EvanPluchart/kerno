@@ -6,6 +6,30 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const root = document.documentElement;
 
+// ---------------------------------------------------------------- Theme
+// Light by default, as the app. The switch in the navigation (and the live window's "Theme"
+// command) turns the page dark; the choice is kept in this browser. Captures and the recording
+// follow: each <source data-dark> is on only in the dark theme.
+const themeBtn = $('.theme'), themeColor = $('meta[name="theme-color"]');
+const isDark = () => root.dataset.theme === 'dark';
+let onTheme = () => {};
+const applyTheme = () => {
+  const dark = isDark();
+  $$('source[data-dark]').forEach((s) => { s.media = dark ? s.dataset.dark || 'all' : 'not all'; });
+  themeBtn.setAttribute('aria-label', dark ? 'Switch to the light theme' : 'Switch to the dark theme');
+  themeColor.content = dark ? '#0E1116' : '#FFFFFF';
+  onTheme();
+};
+const toggleTheme = () => {
+  if (isDark()) delete root.dataset.theme; else root.dataset.theme = 'dark';
+  try { localStorage.setItem('kerno-theme', isDark() ? 'dark' : 'light'); } catch { /* private mode: the choice lasts for this page */ }
+  applyTheme();
+};
+themeBtn.addEventListener('click', toggleTheme);
+// The window's palette command: handled here, so the window does not explain it instead.
+document.addEventListener('kui:theme', (e) => { e.preventDefault(); toggleTheme(); });
+applyTheme();
+
 // docs/BENCH.md: 264 ms from launch to a usable window, median of 30 cold starts.
 const START_MS = 264;
 
@@ -176,11 +200,18 @@ else {
   once.observe(clock);
 }
 
-// The recording of the million-row scroll: the poster of the visitor's theme, and it plays while
-// it is on screen. Without this script, or with reduced motion, it keeps its controls.
+// The recording of the million-row scroll, in the page's theme; it plays while it is on screen.
+// Without this script it is the light one; with reduced motion it keeps its controls.
 const reel = $('.reel video');
-const theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-reel.poster = `img/video/scroll-${matchMedia('(max-width: 720px)').matches ? '' : 'wide-'}${theme}.webp`;
+onTheme = () => {
+  const name = `img/video/scroll-${matchMedia('(max-width: 720px)').matches ? '' : 'wide-'}${isDark() ? 'dark' : 'light'}`;
+  if (reel.getAttribute('src') === `${name}.mp4`) return;
+  const playing = !reel.paused;
+  reel.poster = `${name}.webp`;
+  reel.src = `${name}.mp4`;
+  if (playing) reel.play().catch(() => {});
+};
+onTheme();
 if (!still) {
   reel.controls = false;
   new IntersectionObserver(([e]) => { if (e.isIntersecting) reel.play().catch(() => { reel.controls = true; }); else reel.pause(); }, { threshold: 0.5 }).observe(reel);

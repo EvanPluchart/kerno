@@ -4,7 +4,27 @@
    with one zoom factor to fit its box. Every rule is scoped under .kui. */
 
 .kui {
-  --k-bg: #14171A; --k-fg: #E6E9ED; --k-bd: #2A2F36; --k-mbg: #1E2227; --k-mfg: #9AA4B0;
+  --k-bg: #FFFFFF; --k-fg: #16191D; --k-bd: #DDE1E6; --k-mbg: #EEF0F2; --k-mfg: #505965;
+  --k-pri: #4D6B00; --k-btn: #C8F03C; --k-btnh: #BBE52C; --k-onbtn: #111111;
+  --k-sech: #E4E7EB; --k-dan: #C62F3D; --k-suc: #1B7F4B; --k-war: #A84C08;
+  --k-ring: #4D6B00; --k-sel: #D8F477; --k-ibd: #878F9B; --k-ibg: #FFFFFF; --k-pop: #FFFFFF;
+  --k-hov: #F3F5F7; --k-act: #F1F8D6; --k-even: #F4F6F8; --k-head: #E4E8EC; --k-side: #F6F7F8;
+  --k-sacc: #E5F2BC; --k-title: #EFF1F3; --k-tfg: #5B6470; --k-rowbd: #D3D8DE; --k-thumb: #B8C0CA;
+  --k-ov: #16191D26; --k-al: #F3F6F7; --k-ln: #68727E;
+  --k-envb: #C62F3D; --k-envt: #FFFFFF; --k-envf: #C62F3D; --k-envw: #F6DEE0; --k-ondan: #FFFFFF;
+  --k-kw: #4D6B00; --k-fn: #1D6FB8; --k-nu: #7445C7; --k-st: #9A4A00; --k-ty: #B8327F; --k-cm: #68727E;
+  --k-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --k-lh: 19px;
+  position: relative; display: flex; flex-direction: column; overflow: clip;
+  width: 100%; height: 100%; border-radius: 10px;
+  background: var(--k-bg); color: var(--k-fg); color-scheme: light;
+  box-shadow: 0 0 0 1px var(--k-bd), 0 24px 60px rgba(22, 25, 29, .14);
+  font: 400 13px/1.35 Inter, system-ui, sans-serif; font-feature-settings: normal; letter-spacing: 0;
+  text-align: left; -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none;
+}
+/* The page's theme (data-theme on <html>): light unless the visitor switched to dark. */
+[data-theme='dark'] .kui {
+  --k-bg: #14171A; --k-fg: #E6E9ED; --k-bd: #2A2F36; --k-mbg: #1E2227; --k-mfg: #A3ADB9;
   --k-pri: #C8F03C; --k-btn: #C8F03C; --k-btnh: #D4F55E; --k-onbtn: #111111;
   --k-sech: #262B31; --k-dan: #F26D78; --k-suc: #4CC38A; --k-war: #F2B84B;
   --k-ring: #C8F03C; --k-sel: #465424; --k-ibd: #646D78; --k-ibg: #1E2227; --k-pop: #1A1E22;
@@ -13,28 +33,7 @@
   --k-ov: #00000099; --k-al: #1A1E22; --k-ln: #7E8894;
   --k-envb: #970E19; --k-envt: #E6E9ED; --k-envf: #F26D78; --k-envw: #382529; --k-ondan: #111111;
   --k-kw: #C8F03C; --k-fn: #6FB3F2; --k-nu: #B79CF2; --k-st: #F2B880; --k-ty: #EE8FC2; --k-cm: #7E8894;
-  --k-mono: 'JetBrains Mono', ui-monospace, monospace;
-  --k-lh: 19px;
-  position: relative; display: flex; flex-direction: column; overflow: clip;
-  width: 100%; height: 100%; border-radius: 10px;
-  background: var(--k-bg); color: var(--k-fg); color-scheme: dark;
-  box-shadow: 0 0 0 1px var(--k-bd), 0 24px 70px rgba(0, 0, 0, .45);
-  font: 400 13px/1.35 Inter, system-ui, sans-serif; font-feature-settings: normal; letter-spacing: 0;
-  text-align: left; -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none;
-}
-@media (prefers-color-scheme: light) {
-  .kui {
-    --k-bg: #FFFFFF; --k-fg: #16191D; --k-bd: #DDE1E6; --k-mbg: #EEF0F2; --k-mfg: #5B6470;
-    --k-pri: #4D6B00; --k-btn: #C8F03C; --k-btnh: #BBE52C; --k-onbtn: #111111;
-    --k-sech: #E4E7EB; --k-dan: #C62F3D; --k-suc: #1B7F4B; --k-war: #A84C08;
-    --k-ring: #4D6B00; --k-sel: #D8F477; --k-ibd: #878F9B; --k-ibg: #FFFFFF; --k-pop: #FFFFFF;
-    --k-hov: #F3F5F7; --k-act: #F1F8D6; --k-even: #FAFBFC; --k-head: #F6F7F8; --k-side: #F6F7F8;
-    --k-sacc: #E5F2BC; --k-title: #EFF1F3; --k-tfg: #5B6470; --k-rowbd: #E8EBEF; --k-thumb: #B8C0CA;
-    --k-ov: #16191D26; --k-al: #F3F6F7; --k-ln: #68727E;
-    --k-envb: #C62F3D; --k-envt: #FFFFFF; --k-envf: #C62F3D; --k-envw: #F6DEE0; --k-ondan: #FFFFFF;
-    --k-kw: #4D6B00; --k-fn: #1D6FB8; --k-nu: #7445C7; --k-st: #9A4A00; --k-ty: #B8327F; --k-cm: #68727E;
-    color-scheme: light; box-shadow: 0 0 0 1px var(--k-bd), 0 24px 60px rgba(40, 50, 10, .14);
-  }
+  color-scheme: dark; box-shadow: 0 0 0 1px var(--k-bd), 0 24px 70px rgba(0, 0, 0, .45);
 }
 .kui *, .kui *::before, .kui *::after { box-sizing: border-box; }
 .kui button, .kui input, .kui textarea, .kui select { font: inherit; color: inherit; letter-spacing: inherit; margin: 0; }
@@ -196,8 +195,8 @@
 .kui .k-src { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 8px 12px; font: 12.5px/var(--k-lh) var(--k-mono); white-space: pre; tab-size: 4; user-select: text; -webkit-user-select: text; }
 .kui .k-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 20px; text-align: center; }
 .kui .k-empty img { width: 64px; height: 64px; margin-bottom: 12px; }
-.kui .k-empty .lt { display: none; }
-@media (prefers-color-scheme: light) { .kui .k-empty .lt { display: block; } .kui .k-empty .dk { display: none; } }
+.kui .k-empty .dk, [data-theme='dark'] .kui .k-empty .lt { display: none; }
+[data-theme='dark'] .kui .k-empty .dk { display: block; }
 .kui .k-empty h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .kui .k-empty p { margin: 0 0 10px; color: var(--k-mfg); }
 .kui .k-grid { flex: 1; min-height: 0; overflow: auto; font: 12.5px var(--k-mono); }
@@ -336,8 +335,7 @@
 .kui .k-eng input { position: absolute; opacity: 0; inset: 0; margin: 0; }
 .kui .k-eng img { width: 22px; height: 22px; object-fit: contain; }
 /* MariaDB's and SQLite's marks are one flat colour: light on dark surfaces, dark on light ones. */
-.kui .k-eng-mariadb, .kui .k-eng-sqlite { filter: invert(1); }
-@media (prefers-color-scheme: light) { .kui .k-eng-mariadb, .kui .k-eng-sqlite { filter: none; } }
+[data-theme='dark'] .kui .k-eng-mariadb, [data-theme='dark'] .kui .k-eng-sqlite { filter: invert(1); }
 .kui .k-dtabs { display: flex; gap: 16px; border-bottom: 1px solid var(--k-bd); margin-bottom: 10px; }
 .kui .k-dtabs button { padding: 4px 0 7px; color: var(--k-mfg); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .kui .k-dtabs button[aria-selected='true'] { color: var(--k-fg); border-color: var(--k-btn); }
