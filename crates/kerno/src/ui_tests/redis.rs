@@ -50,8 +50,8 @@ pub(super) fn connected_redis(
 }
 
 /// [`connected_redis`]; with `keys`, the Keys tab a connect by hand opens
-/// (K90 R7) is let open, else the connect is no longer marked by hand once
-/// started, so the tests written before it see the app as it was.
+/// (K90 R7) is let open, else the connect is started as one that is not by
+/// hand, so the tests written before it see the app as it was.
 pub(super) fn connected_redis_by_hand(
     cx: &mut TestAppContext,
     config: ConnectionConfig,
@@ -67,13 +67,18 @@ pub(super) fn connected_redis_by_hand(
         ..Secrets::default()
     };
     kerno_core::secrets::save_secrets(secrets.as_ref(), &id, &typed).unwrap();
-    app.step(cx, |window, cx| {
-        window.double_click(("connection", 0usize), cx)
-    });
-    if !keys {
+    if keys {
+        app.step(cx, |window, cx| {
+            window.double_click(("connection", 0usize), cx)
+        });
+    } else {
+        // Started as a connect that is not by hand. (Marked by a double
+        // click, then unmarked, the mark was taken back too late when the
+        // server answered at once: a Keys tab of db0 opened, seen on
+        // GitHub's Linux runner.)
         cx.update(|cx| {
             app.connections
-                .update(cx, |connections, _| connections.take_by_hand(&id))
+                .update(cx, |connections, cx| connections.connect(&id, cx))
         });
     }
     app.wait_until(cx, "the connection", |app, cx| {

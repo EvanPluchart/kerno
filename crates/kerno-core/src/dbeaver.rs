@@ -51,9 +51,13 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     let cannot = |error: std::io::Error| format!("It cannot be read: {error}.");
     // Asked of the path first: opening a pipe would wait for a writer.
-    let named = std::fs::metadata(path).map_err(cannot)?;
+    // Said before it is opened too: Windows refuses to open a folder
+    // ("Access is denied"), which would be said in place of this.
+    if !std::fs::metadata(path).map_err(cannot)?.is_file() {
+        return Err("It is not a file.".into());
+    }
     let file = std::fs::File::open(path).map_err(cannot)?;
-    if !named.is_file() || !file.metadata().map_err(cannot)?.is_file() {
+    if !file.metadata().map_err(cannot)?.is_file() {
         return Err("It is not a file.".into());
     }
     let mut bytes = Vec::new();
@@ -1629,7 +1633,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(tns.path().join("ewallet.pem"), "").unwrap();
-        let folder = tns.path().display().to_string();
+        // On Windows the temporary folder is a folder of this computer,
+        // which the rule lets through: a share stands for the other
+        // computer's there (nothing is at it to read, as nothing may be).
+        let folder = if cfg!(windows) {
+            r"\\host\share\tns".to_string()
+        } else {
+            tns.path().display().to_string()
+        };
         for (cfg, what) in [
             (
                 serde_json::json!({"host": "kept", "port": "1521", "database": "ERP",
@@ -1856,9 +1867,11 @@ mod tests {
         assert!(os[1].contains("OS authentication"), "{os:?}");
         assert_eq!(config("Os").role(), None);
 
+        // A Unix folder: taken on Unix, another computer's on Windows
+        // (D-185), where it is left out and said.
         assert_eq!(
             config("Wallet").options.get("wallet").map(String::as_str),
-            Some("/keys/w")
+            (!cfg!(windows)).then_some("/keys/w")
         );
     }
 

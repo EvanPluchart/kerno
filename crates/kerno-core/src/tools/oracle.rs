@@ -2292,10 +2292,13 @@ pub async fn run_data_pump(
         .await
         .err()
         .or(unread.filter(|_| tail.offset == 0));
-    let collected = done?;
+    // Stopped by this cancel: cancelled, whatever the block said of it. A
+    // job stopped while the block was still defining it makes the block
+    // fail with ORA-31626, "job does not exist" (seen on a slow server).
     if stopped {
         return Err(Error::Cancelled);
     }
+    let collected = done?;
     let mut outcome = PumpOutcome {
         log_unread: unread,
         ..PumpOutcome::default()

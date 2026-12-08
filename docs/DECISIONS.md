@@ -10138,3 +10138,26 @@ recorded plans read by the parser's tests, not compared with the server.
 
 **What this teaches.** A digest is not forever at a vendor's registry. When a pull fails with "manifest unknown",
 look at the registry's tags before the code.
+
+## D-195 — What GitHub's first check of 2026.12.1 found: one fault and five tests of one system (2026-12-08)
+
+The check of `5e98d1e5` on GitHub's runners failed six tests that pass on the Mac this was written on.
+
+- **A fault: a Data Pump job cancelled while it is still being defined ended as an error.** The stop reached the
+  job before the block had started it; the block then failed with ORA-31626 ("job does not exist"), and
+  `run_data_pump` returned that error before it looked at the stop. A cancel that stopped the job now ends as
+  `Cancelled`, whatever the block said. Seen on the Linux runner, where the test's three seconds were not enough
+  for the job to start. `a_cancel_asked_at_once_ends_as_cancelled_too` asks the cancel before the job exists; on a
+  fast server it passes with or without the fix (seen here), so the runner's slow server is its proof.
+- **Words: a folder picked as a DBeaver export is said "not a file" on Windows too.** Windows refuses to open a
+  folder ("Access is denied"), which was said in place of it: the kind is now checked before the file is opened,
+  and again on the open handle.
+- **Three tests that named Unix paths** (`/ca.pem`, `/keys/w`, a temporary folder standing for another
+  computer's): on Windows the rule of D-185 refuses the first two as another computer's and lets the third
+  through as this computer's. Each now names a path of the system it runs on; nothing changes in the app.
+- **A test helper that raced the server**: a Redis connect was marked "by hand" by a double click and unmarked
+  right after; when the server answered at once, the Keys tab of the default database had opened in between
+  (D-192). A connect that is not by hand is now started as one.
+
+**What this teaches.** A local check on one Mac proves one system. Push earlier in a wave: the three engines'
+last 178 commits met Windows and a slow Linux server for the first time on the day of the release.

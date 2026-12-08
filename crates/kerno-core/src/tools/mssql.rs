@@ -1593,15 +1593,27 @@ mod tests {
             assert_eq!(command.args[4..6], ["-Nm", "-X1"]);
             assert!(!command.args.contains(&"-C".to_string()));
         }
-        connection.tls.ca_file = Some("/ca.pem".into());
+        // A file of this computer on each system: on Windows `/ca.pem` is
+        // refused earlier, as another computer's.
+        let ca = if cfg!(windows) {
+            r"C:\ca.pem"
+        } else {
+            "/ca.pem"
+        };
+        connection.tls.ca_file = Some(ca.into());
         let refused = sqlcmd(&connection, &script(None)).unwrap_err().to_string();
         assert!(
             refused.contains("cannot take this connection's CA file"),
             "{refused}"
         );
         connection.tls = TlsConfig::default();
-        connection.tls.cert_file = Some("/c.pem".into());
-        connection.tls.key_file = Some("/k.pem".into());
+        let (cert, key) = if cfg!(windows) {
+            (r"C:\c.pem", r"C:\k.pem")
+        } else {
+            ("/c.pem", "/k.pem")
+        };
+        connection.tls.cert_file = Some(cert.into());
+        connection.tls.key_file = Some(key.into());
         let refused = sqlcmd(&connection, &script(None)).unwrap_err().to_string();
         assert!(refused.contains("client certificate"), "{refused}");
     }

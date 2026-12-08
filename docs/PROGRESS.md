@@ -3154,3 +3154,13 @@ the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it cover
 - Version 2026.12.1 in `Cargo.toml`, the four READMEs and `docs/release-notes/v2026.12.1.md` (no longer a
   draft: the Preview tags are gone, D-193; what was not tried is said there). The tag and the release follow
   GitHub's check of this commit, at the owner's word of this day.
+
+## 2026-12-08 — GitHub's check of the version commit: six tests, one fault (D-195)
+
+- `5e98d1e5` on GitHub: lint, the dmg and the Windows packages green; Linux failed two tests, Windows four; the
+  macOS tests were given no runner.
+- Fixed: a cancelled Data Pump job stopped while being defined ends as cancelled; a folder picked as a DBeaver
+  export says "not a file" on Windows; three tests name paths of their system; the Redis test helper no longer
+  races the connect.
+- Local: fmt, clippy, `kerno-core`'s lib (977 passed), the `kerno` bin's `ui_tests::redis` (70 passed), Oracle's
+  two cancel tests. The Windows fixes are proved by GitHub's runner only.

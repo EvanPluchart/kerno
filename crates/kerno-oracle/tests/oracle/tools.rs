@@ -945,6 +945,36 @@ async fn a_cancelled_export_stops_the_job_on_the_server() {
     in_container(&["test", "-s", &format!("{FOLDER}/big.log")]);
 }
 
+/// A cancel asked before the block has started its job ends as cancelled
+/// too, nothing left: the stop reaches the job while the block still
+/// defines it, and the block then fails with ORA-31626, "job does not
+/// exist" (seen on GitHub's Linux runner, where the three seconds of the
+/// test above were not enough for the job to start). Mutation: the block's
+/// error returned before the stop is looked at; it shows only where the
+/// stop lands while the job is defined, so on a fast server this test
+/// passes either way (seen here), and GitHub's runner is its proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_asked_at_once_ends_as_cancelled_too() {
+    if !ready() || !container_exec() {
+        return;
+    }
+    let _scratch = pump_scratch();
+    let export = DataPumpExport {
+        schema: "ANALYTICS".into(),
+        directory: DIR.into(),
+        file: "early.dmp".into(),
+        ..DataPumpExport::default()
+    };
+    let run = export_run(&export);
+    let (outcome, lines) = pump(OWNER, &run, Arc::new(AtomicBool::new(true))).await;
+    assert!(
+        matches!(outcome, Err(Error::Cancelled)),
+        "{outcome:?}\n{lines:#?}"
+    );
+    assert_eq!(job_left(&run.job), "0");
+    in_container(&["test", "!", "-e", &format!("{FOLDER}/early.dmp")]);
+}
+
 /// The review's own job owner, directory and folder (D-185).
 const LOST_OWNER: &str = "KERNO_TEST_T_DP";
 const LOST_DIR: &str = "KERNO_TEST_T_DIR";
