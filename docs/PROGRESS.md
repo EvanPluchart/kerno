@@ -3049,3 +3049,14 @@ workspace is green there: 2,101 passed, 3 ignored (the three measurements ignore
 - Not done, the owner's: the push and the check on GitHub's three systems, a pass by hand in the real app on each
   engine, lifting the tags, the version and the release. No test runs the Go `sqlcmd` against a server (D-182's
   condition for SQL Server's tag): it is not installed on this computer.
+
+## 2026-12-08 — The Go sqlcmd, run against a server at last (D-188)
+
+- The owner had the Go `sqlcmd` installed on this computer (`brew install sqlcmd`, 1.11.0). A server test runs
+  it against `kerno-mssql` where one is found (`execute_script_runs_through_the_go_sqlcmd_where_it_is_installed`),
+  sharing its script checks with the ODBC one's test.
+- Its first run failed: under `-X1` the Go one reads no password from its environment and asks a terminal for
+  it ("liner: function not supported in this terminal"). Execute script never worked with it. Fixed: no `-X` for
+  the Go one; its client commands are refused before anything runs, also when allowed (nothing else would stop
+  a `!!`). Two mutations run. Release notes and known limits say it.
+- Owed: an adversarial review of D-188; the whole check; CI.

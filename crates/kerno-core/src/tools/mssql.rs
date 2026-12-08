@@ -9,6 +9,14 @@
 //! The password goes to `sqlcmd` through `SQLCMDPASSWORD`, never `-P`
 //! (checked with ODBC sqlcmd 18.7 under `-X1`: it still reads it for the
 //! login, while `$(SQLCMDPASSWORD)` in a script is no longer substituted).
+//! The Go one under `-X` reads no environment variable at all, the password
+//! included (go-sqlcmd 1.11.0: it then asks a terminal for it, and a run
+//! without one ends on "liner: function not supported in this terminal"), so
+//! it is run without `-X`, and what `-X1` kept from a script Kerno keeps
+//! from it (D-188): its client commands are refused before anything runs,
+//! with no opt-in ([`super::script_command`]), and no `SQLCMD…` variable of
+//! Kerno's own environment reaches it (its startup script is `SQLCMDINI`).
+//! The password is no scripting variable of the Go one.
 //! `sqlpackage` takes a password only on its command line (`/SourcePassword`,
 //! `/TargetPassword`, a connection string, or `/AccessToken`), where any local
 //! user reads it in the process list: [`bacpac_command`] refuses a connection
@@ -176,8 +184,10 @@ fn tls_args(params: &ConnectParams, go: bool, args: &mut Vec<String>) -> Result<
 
 /// `sqlcmd` with the server, the login and TLS of `params` and the flags of
 /// every run: `-X1` (no `!!`, no `ED`, no startup script, no environment
-/// variables in the script), `-b` (stop at the first error with its exit
-/// code), `-I` (quoted identifiers, as SSMS; the Go one has them always).
+/// variables in the script; not for the Go one, which would not read the
+/// password under it: see the module's words), `-b` (stop at the first
+/// error with its exit code), `-I` (quoted identifiers, as SSMS; the Go one
+/// has them always).
 pub(super) fn sqlcmd_command(
     tool_path: &Path,
     params: &ConnectParams,
@@ -217,7 +227,10 @@ pub(super) fn sqlcmd_command(
     let mut args = vec!["-S".to_string(), server, "-U".into(), params.user.clone()];
     let port_arg = 1;
     tls_args(params, go, &mut args)?;
-    args.extend(["-X1".into(), "-b".into(), "-I".into()]);
+    if !go {
+        args.push("-X1".into());
+    }
+    args.extend(["-b".into(), "-I".into()]);
     Ok(ToolCommand {
         program: tool_path.to_path_buf(),
         args,
@@ -1403,8 +1416,9 @@ mod tests {
     }
 
     /// The whole command of each program, for each TLS level: the password
-    /// only in the environment, `-X1 -b -I` always, the ODBC one fed the file
-    /// with its code page, the Go one given `-i` and the path as two words.
+    /// only in the environment, `-b -I` always and `-X1` for the ODBC one,
+    /// which is fed the file with its code page; the Go one given `-i` and
+    /// the path as two words, its client commands refused whatever is asked.
     #[test]
     fn sqlcmd_s_command_for_each_program_and_tls_level() {
         let mut connection = params();
@@ -1447,7 +1461,6 @@ mod tests {
                 "-U",
                 "ada",
                 "-Ndisable",
-                "-X1",
                 "-b",
                 "-I",
                 "-d",
@@ -1458,6 +1471,16 @@ mod tests {
         );
         assert_eq!(command.stdin, None);
         password_kept_out(&command);
+        // The Go one has no `-X1` (it would not read the password): its
+        // client commands are refused even when the user allows them.
+        let mut allowed = script(Some(go()));
+        allowed.allow_client_commands = true;
+        let check = sqlcmd(&connection, &allowed).unwrap().script_check.unwrap();
+        assert!(check.client_commands);
+        let mut allowed = script(Some(odbc()));
+        allowed.allow_client_commands = true;
+        let check = sqlcmd(&connection, &allowed).unwrap().script_check.unwrap();
+        assert!(!check.client_commands);
         let odbc_off = sqlcmd(&connection, &script(Some(odbc()))).unwrap();
         assert_eq!(odbc_off.args[4], "-No");
 

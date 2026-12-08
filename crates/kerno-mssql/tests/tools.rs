@@ -10,6 +10,9 @@
 //! - The server's own backup and restore: T-SQL run by the server, no client;
 //!   the files are written under a scratch folder inside the container,
 //!   removed at the end.
+//! - The Go sqlcmd (go-sqlcmd) is not in the container either: where one
+//!   is installed on this computer, the same script checks run with it
+//!   against `kerno-mssql`'s port; `SKIPPED` otherwise.
 //! - sqlpackage is not in the container: its test runs only where the
 //!   program is found (GitHub's Ubuntu runner has it) and prints `SKIPPED`
 //!   otherwise.
@@ -29,7 +32,7 @@ use kerno_core::config::{ConnectParams, Secret};
 use kerno_core::tools::mssql::{self, ServerBackupOptions, ServerRestoreOptions};
 use kerno_core::tools::{self, Tool};
 #[cfg(unix)]
-use kerno_core::tools::{ClientFamily, ScriptOptions};
+use kerno_core::tools::{ClientFamily, ScriptOptions, ToolVersion};
 use kerno_core::{Driver, Engine, Session, exec, testing};
 use kerno_mssql::MssqlDriver;
 
@@ -185,14 +188,90 @@ async fn run_script(
 
 #[cfg(unix)]
 const SCRIPT_DB: &str = "kerno_test_sqlcmd";
+#[cfg(unix)]
+const GO_SCRIPT_DB: &str = "kerno_test_sqlcmd_go";
 
-/// A script runs to its end in the database chosen, non-ASCII text intact
-/// (`-f 65001`), a `:setvar` variable substituted; a failed statement stops
-/// the run with sqlcmd's exit status (`-b`) and nothing after it runs; a
-/// file that reads another file (`:r`) is refused before anything runs; the
-/// password never appears in sqlcmd's arguments. Mutations: `-b` left out
-/// (the run goes on past the failure and exits 0), `-f 65001` left out
-/// (the text arrives mangled under the container's default code page).
+/// What both sqlcmds are asked, in `database`, with the `sqlcmd` of `dir`:
+/// a script runs to its end in the database chosen, non-ASCII text intact,
+/// a `:setvar` variable substituted; a failed statement stops the run with
+/// sqlcmd's exit status (`-b`) and nothing after it runs; a file that reads
+/// another file (`:r`) is refused before anything runs.
+#[cfg(unix)]
+async fn script_checks(dir: &Path, sqlcmd: &Path, version: ToolVersion, database: &str) {
+    let params = as_sa(database);
+    let script = dir.join("load.sql");
+    std::fs::write(
+        &script,
+        "CREATE TABLE t (id int PRIMARY KEY, name nvarchar(20));\nGO\n\
+         INSERT INTO t VALUES (1, N'café €');\nGO\n:setvar Two 2\n\
+         INSERT INTO t VALUES ($(Two), N'deux');\nGO\n",
+    )
+    .unwrap();
+    // The ODBC one is fed the file, counted; the Go one opens it itself.
+    let fed = if version.go {
+        0
+    } else {
+        std::fs::metadata(&script).unwrap().len()
+    };
+    let mut options = ScriptOptions::new(MS, database, &script);
+    options.tool_version = Some(version);
+    let (status, lines, sent) = run_script(sqlcmd, &params, &options).await.unwrap();
+    assert!(status.success(), "{lines:?}");
+    assert_eq!(sent, fed);
+    let session = open(as_sa(database)).await;
+    assert_eq!(
+        rows(&session, "SELECT id, name FROM t ORDER BY id").await,
+        [
+            [Some("1".into()), Some("café €".into())],
+            [Some("2".into()), Some("deux".into())]
+        ]
+    );
+
+    // The first error stops the run, with sqlcmd's status.
+    let failing = dir.join("failing.sql");
+    std::fs::write(
+        &failing,
+        "INSERT INTO t VALUES (3, N'x');\nGO\nSELECT 1/0;\nGO\nINSERT INTO t VALUES (4, \
+         N'y');\nGO\n",
+    )
+    .unwrap();
+    options.input = failing;
+    let (status, lines, _) = run_script(sqlcmd, &params, &options).await.unwrap();
+    assert!(!status.success(), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("Divide by zero")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        rows(&session, "SELECT id FROM t WHERE id > 2").await,
+        [[Some("3".into())]]
+    );
+
+    // A client command: refused before anything runs.
+    let reading = dir.join("reading.sql");
+    std::fs::write(
+        &reading,
+        "INSERT INTO t VALUES (5, N'z');\nGO\n:r /etc/hosts\n",
+    )
+    .unwrap();
+    options.input = reading;
+    let refused = run_script(sqlcmd, &params, &options).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("is a sqlcmd client command"),
+        "{refused}"
+    );
+    assert!(
+        rows(&session, "SELECT id FROM t WHERE id = 5")
+            .await
+            .is_empty()
+    );
+    session.close().await;
+}
+
+/// The ODBC sqlcmd: [`script_checks`], and the password never in sqlcmd's
+/// arguments. Mutations: `-b` left out (the run goes on past the failure
+/// and exits 0), `-f 65001` left out (the text arrives mangled under the
+/// container's default code page).
 #[cfg(unix)]
 #[tokio::test]
 async fn execute_script_runs_through_sqlcmd() {
@@ -208,65 +287,93 @@ async fn execute_script_runs_through_sqlcmd() {
         assert!(version.text.starts_with("sqlcmd (ODBC) 18."), "{version:?}");
         assert!(!version.go);
         let sqlcmd = install.path(Tool::Sqlcmd).unwrap().to_path_buf();
+        script_checks(&dir.0, &sqlcmd, version, SCRIPT_DB).await;
 
-        let params = as_sa(SCRIPT_DB);
-        let script = dir.0.join("load.sql");
-        std::fs::write(
-            &script,
-            "CREATE TABLE t (id int PRIMARY KEY, name nvarchar(20));\nGO\n\
-             INSERT INTO t VALUES (1, N'café €');\nGO\n:setvar Two 2\n\
-             INSERT INTO t VALUES ($(Two), N'deux');\nGO\n",
-        )
-        .unwrap();
-        let mut options = ScriptOptions::new(MS, SCRIPT_DB, &script);
-        options.tool_version = Some(version.clone());
-        let (status, lines, sent) = run_script(&sqlcmd, &params, &options).await.unwrap();
-        assert!(status.success(), "{lines:?}");
-        assert_eq!(sent, std::fs::metadata(&script).unwrap().len());
-        let session = open(as_sa(SCRIPT_DB)).await;
-        assert_eq!(
-            rows(&session, "SELECT id, name FROM t ORDER BY id").await,
-            [
-                [Some("1".into()), Some("café €".into())],
-                [Some("2".into()), Some("deux".into())]
-            ]
-        );
-
-        // The first error stops the run, with sqlcmd's status.
-        let failing = dir.0.join("failing.sql");
-        std::fs::write(
-            &failing,
-            "INSERT INTO t VALUES (3, N'x');\nGO\nSELECT 1/0;\nGO\nINSERT INTO t VALUES (4, \
-             N'y');\nGO\n",
-        )
-        .unwrap();
-        options.input = failing;
-        let (status, lines, _) = run_script(&sqlcmd, &params, &options).await.unwrap();
-        assert!(!status.success(), "{lines:?}");
+        // No password in any argument sqlcmd was given.
+        let log = std::fs::read_to_string(dir.0.join("args.log")).unwrap();
+        assert!(!log.contains(SA_PASSWORD), "{log}");
         assert!(
-            lines.iter().any(|line| line.contains("Divide by zero")),
-            "{lines:?}"
+            log.contains("-X1 -b -I -d kerno_test_sqlcmd -f 65001"),
+            "{log}"
         );
-        assert_eq!(
-            rows(&session, "SELECT id FROM t WHERE id > 2").await,
-            [[Some("3".into())]]
-        );
+    })
+    .await;
+}
 
-        // A client command: refused before anything runs.
-        let reading = dir.0.join("reading.sql");
+/// The Go sqlcmd (go-sqlcmd, what Homebrew installs), where one is
+/// installed: the program itself, run on this computer against
+/// `kerno-mssql`'s port, behind a wrapper that only writes its arguments
+/// down. [`script_checks`], the script given by `-i` and no code page, no
+/// `-X` (under it the Go one reads no password from its environment and
+/// asks a terminal for it, D-188), the password never in its arguments;
+/// then a `!!` line, refused before anything runs even with client commands
+/// allowed, nothing but Kerno's check standing between it and this
+/// computer. Mutations: `-X1` given to the Go one too (the run ends on
+/// "liner: function not supported in this terminal"); the allowance
+/// followed (the `!!` line runs and its file appears).
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_script_runs_through_the_go_sqlcmd_where_it_is_installed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !testing::available(MS) {
+        return;
+    }
+    let Some(real) = tools::find_all(Tool::Sqlcmd)
+        .into_iter()
+        .find(|path| tools::version(path).is_some_and(|version| version.go))
+    else {
+        eprintln!("SKIPPED: no Go sqlcmd on this computer (“brew install sqlcmd” installs one)");
+        return;
+    };
+    in_scratch(&[GO_SCRIPT_DB], &[GO_SCRIPT_DB], async move {
+        let dir = Scratch::new("kerno_test_sqlcmd_go");
+        let path = dir.0.join("sqlcmd");
         std::fs::write(
-            &reading,
-            "INSERT INTO t VALUES (5, N'z');\nGO\n:r /etc/hosts\n",
+            &path,
+            format!(
+                "#!/bin/sh\n# Kerno's test wrapper: the Go sqlcmd, its arguments written down.\n\
+                 echo \"$@\" >> '{log}'\nexec '{real}' \"$@\"\n",
+                log = dir.0.join("args.log").display(),
+                real = real.display()
+            ),
         )
         .unwrap();
-        options.input = reading;
-        let refused = run_script(&sqlcmd, &params, &options).await.unwrap_err();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Found and read as a local client, version and all.
+        let install = tools::probe_client(&dir.0, ClientFamily::SqlServer).expect("the wrapper");
+        let version = install.version.clone().expect("its version");
+        assert!(version.text.starts_with("sqlcmd (Go) 1."), "{version:?}");
+        assert!(version.go);
+        let sqlcmd = install.path(Tool::Sqlcmd).unwrap().to_path_buf();
+        script_checks(&dir.0, &sqlcmd, version.clone(), GO_SCRIPT_DB).await;
+
+        // A program started from the script: refused, the allowance or not.
+        let started = dir.0.join("started");
+        let starting = dir.0.join("starting.sql");
+        std::fs::write(
+            &starting,
+            format!(
+                "INSERT INTO t VALUES (6, N'w');\nGO\n!!touch {}\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        let mut options = ScriptOptions::new(MS, GO_SCRIPT_DB, &starting);
+        options.tool_version = Some(version);
+        options.allow_client_commands = true;
+        let refused = run_script(&sqlcmd, &as_sa(GO_SCRIPT_DB), &options)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            refused.to_string().contains("is a sqlcmd client command"),
+            refused.contains("!! is a sqlcmd client command")
+                && refused.contains("The Go sqlcmd runs no client command here"),
             "{refused}"
         );
+        assert!(!started.exists());
+        let session = open(as_sa(GO_SCRIPT_DB)).await;
         assert!(
-            rows(&session, "SELECT id FROM t WHERE id = 5")
+            rows(&session, "SELECT id FROM t WHERE id = 6")
                 .await
                 .is_empty()
         );
@@ -275,8 +382,12 @@ async fn execute_script_runs_through_sqlcmd() {
         // No password in any argument sqlcmd was given.
         let log = std::fs::read_to_string(dir.0.join("args.log")).unwrap();
         assert!(!log.contains(SA_PASSWORD), "{log}");
+        let script = dir.0.join("load.sql");
         assert!(
-            log.contains("-X1 -b -I -d kerno_test_sqlcmd -f 65001"),
+            log.contains(&format!(
+                "-b -I -d kerno_test_sqlcmd_go -i {}",
+                script.display()
+            )) && !log.contains("-X"),
             "{log}"
         );
     })

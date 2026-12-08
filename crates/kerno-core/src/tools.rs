@@ -2919,7 +2919,9 @@ fn script_command_for(
             tool: Tool::Sqlcmd,
             path: options.input.clone(),
             version: options.tool_version.clone(),
-            client_commands: !options.allow_client_commands,
+            // The Go one runs without `-X1`: nothing but this check keeps
+            // a `!!` from running, in the script or in a file it reads.
+            client_commands: go || !options.allow_client_commands,
             stops: true,
             substitution: false,
         });
@@ -3754,11 +3756,18 @@ pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
         }));
     }
     if let Some(found) = found.command {
+        let go = check.tool == Tool::Sqlcmd && check.version.as_ref().is_some_and(|v| v.go);
+        let next = if go {
+            "The Go sqlcmd runs no client command here: it cannot be told to refuse the programs \
+             a script starts without the password being kept from it too. To run this file with \
+             client commands allowed, choose Microsoft's ODBC sqlcmd with “Local client…”."
+        } else {
+            "Restore this file only if you trust it, with client commands allowed."
+        };
         return Err(Error::Config(format!(
             "{}, line {}: {} is a {client} client command, run on this computer rather than on \
              the server (it can start programs, read or write files, or connect elsewhere). \
-             Nothing was run. Restore this file only if you trust it, with client commands \
-             allowed.",
+             Nothing was run. {next}",
             path.display(),
             found.line,
             found.command,

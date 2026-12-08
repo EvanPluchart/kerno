@@ -9808,3 +9808,50 @@ behaviour, said before the run); a fast log is followed at its end, its middle n
 job.
 
 Commits: 79a6a069 (3, the jobs left), 15c142dd (1, 2, 4, quit, drop, the drawn defects).
+
+## D-188 — The Go sqlcmd run against a server: no `-X` for it, its client commands always refused (2026-12-08)
+
+D-182 kept SQL Server's Preview tag until the Go `sqlcmd` had run; D-186 found that no test ran it against a
+server. The owner had it installed (`brew install sqlcmd`, go-sqlcmd 1.11.0), and a server test now runs it:
+`kerno-mssql` `tests/tools.rs`, `execute_script_runs_through_the_go_sqlcmd_where_it_is_installed` (the program
+itself against `kerno-mssql`'s port, behind a wrapper that only writes its arguments down; `SKIPPED` where no Go
+`sqlcmd` is found).
+
+**What its first run found.** Execute script never worked with the Go `sqlcmd` and a password. Kerno gave both
+programs `-X1`. Under `-X` the Go one reads no environment variable, `SQLCMDPASSWORD` included (its source,
+`cmd/sqlcmd/sqlcmd.go` at v1.11.0: `useEnvVars()` is `DisableCmd == nil`, and the password is taken from `-P`
+or from the environment only then); it then asks a terminal for the password, and a run with none ends on
+"liner: function not supported in this terminal", exit 1, nothing run. The ODBC one under `-X1` still reads
+the password (D-176, verified then). The unit tests could not see it: they check the words of the command.
+
+**Decided.** The Go one is run without `-X` (the password stays in the environment, never `-P`), and what
+`-X1` kept from a script is kept by Kerno:
+- `!!` and `ED` (a program started on this computer): with the Go one, the script check refuses every client
+  command before anything runs, **also when the user allows client commands**. The allowance cannot be kept for
+  it: an allowed `:r` reads a file Kerno does not check, and nothing would stop a `!!` there. The refusal says
+  so and names the way out (Microsoft's ODBC `sqlcmd`, chosen with "Local client…"), where `-X1` stays and the
+  allowance with it.
+- The startup script (`SQLCMDINI`) and the other `SQLCMD…` variables: `tools::run` already removes every
+  inherited `SQLCMD…` and `OSQL…` variable from the child (D-176); Kerno sets `SQLCMDPASSWORD` alone.
+- The password as a scripting variable: `$(SQLCMDPASSWORD)` is not one of the Go one's (its
+  `InitializeVariables` reads a fixed list from the environment, the password not in it; read, not attacked).
+
+**Not chosen.** Refusing the Go `sqlcmd` whole: it is what Homebrew installs and what Kerno's own "not found"
+words name, so Execute script would have had no client on most Macs. `-P`: the password in the list of running
+programs. A pseudo-terminal to answer its question: one more `unsafe` or a new dependency.
+
+**Proved** (go-sqlcmd 1.11.0 on macOS against SQL Server 2022): a script runs to its end in the database
+chosen, non-ASCII text intact, a `:setvar` variable substituted; a failed statement stops the run with its exit
+status and nothing after it runs; a `:r` is refused before anything runs; a `!!touch` line is refused with
+client commands allowed, its file never made and nothing of the script run; the password is in no argument and
+no `-X` is given. Mutations run: `-X1` given to the Go one (the run ends on liner's words); the allowance
+followed for the Go one (the script runs, exit 0). Unit: the Go command's words, and its check's
+`client_commands` whatever is asked.
+
+**Not tried**: the Go `sqlcmd` on Linux and on Windows (CI's runners run the test where they have one); a
+version of it other than 1.11.0; TLS levels other than the test server's (`-Nm -C`); the script check against
+the Go one's own reading of a line (its command expressions were read, `commands.go`: a superset is refused, as
+for the ODBC one; no attack was run on it). An adversarial review of this by an agent that wrote none of it is
+owed before SQL Server's tag goes.
+
+**Choice the owner may undo:** with the Go `sqlcmd`, a script with client commands is never run.
