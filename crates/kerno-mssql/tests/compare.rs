@@ -416,3 +416,342 @@ async fn the_rows_of_two_sql_server_tables_are_compared_and_synced() {
     })
     .await;
 }
+
+// D-186: case-sensitive databases, NUL and uniqueidentifier keys --------------------
+
+const CS_A: &str = "kerno_test_f_cs_a";
+const CS_B: &str = "kerno_test_f_cs_b";
+
+/// One test at a time in `CS_A` and `CS_B`: two tests share the names, and
+/// the test threads run them together.
+static CASE_SENSITIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Makes `CS_A` and `CS_B` case sensitive (`_CS_`), then runs `checks`.
+async fn in_case_sensitive(checks: impl Future<Output = ()> + Send + 'static) {
+    let _one_at_a_time = CASE_SENSITIVE.lock().await;
+    in_scratch(&[CS_A, CS_B], async {
+        let admin = open_on("kerno").await;
+        for name in [CS_A, CS_B] {
+            let sql = format!("ALTER DATABASE [{name}] COLLATE Latin1_General_100_CS_AS");
+            run(&admin, &sql).await;
+        }
+        admin.close().await;
+        checks.await;
+    })
+    .await;
+}
+
+/// D-186: in a case-sensitive database (`_CS_`) `Item` and `ITEM` are two
+/// tables: the compare reads the database's collation and matches names as
+/// written there, so `ITEM` is only in the source and the target's `Item`,
+/// the same on both sides, keeps its column and its row. Mutation: names
+/// matched without case whatever the collation (D-172's rule).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_case_sensitive_database_keeps_names_that_differ_by_case_apart() {
+    if !testing::available(MS) {
+        return;
+    }
+    in_case_sensitive(async {
+        let (source, target) = (open_on(CS_A).await, open_on(CS_B).await);
+        run(&source, "CREATE TABLE dbo.Item (a int NOT NULL)").await;
+        run(&source, "CREATE TABLE dbo.ITEM (b int NOT NULL)").await;
+        run(&target, "CREATE TABLE dbo.Item (a int NOT NULL)").await;
+        run(&target, "INSERT INTO dbo.Item VALUES (1)").await;
+        let items = compared(&source, &target).await;
+        let mut found = states(&items);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            found,
+            [
+                ("ITEM".into(), State::OnlyInSource),
+                ("Item".into(), State::Same)
+            ],
+            "{items:#?}"
+        );
+        let script = compare::script(&items, |_| true, true);
+        run_script(&target, &script).await;
+        let left: Vec<_> = compared(&source, &target)
+            .await
+            .into_iter()
+            .filter(|item| item.state != State::Same)
+            .map(|item| item.name)
+            .collect();
+        assert!(left.is_empty(), "{left:?}\n{script}");
+        let kept = exec::collect(target.clone(), "SELECT a FROM dbo.Item").await;
+        assert_eq!(kept.unwrap().results[0].row_count(), 1, "{script}");
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}
+
+/// D-186: keys are matched by their exact characters, then as the target's
+/// collation holds them: a source key in `_CS_` holding `a` and `A` into a
+/// target key without case holding `A` (`a` is held: no statement, said),
+/// and one with a NUL, which every collation but a binary one ignores
+/// (`a<NUL>b` is the target's `ab`: updated to the source's spelling, NUL
+/// kept); a uniqueidentifier key, which SQL Server sorts by its last bytes
+/// first, compared in the order of its text. The script runs whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_are_matched_by_their_characters_whatever_the_collation() {
+    if !testing::available(MS) {
+        return;
+    }
+    in_case_sensitive(async {
+        let (source, target) = (open_on(CS_A).await, open_on(CS_B).await);
+        let k = |collation: &str| {
+            format!(
+                "CREATE TABLE dbo.k (k nvarchar(10) COLLATE {collation} NOT NULL PRIMARY KEY, \
+                 n int NOT NULL)"
+            )
+        };
+        let g = "CREATE TABLE dbo.g (id uniqueidentifier NOT NULL PRIMARY KEY, n int NOT NULL)";
+        let guids = [
+            "00000000-0000-0000-0000-000000000002",
+            "00000000-0000-0000-0001-000000000000",
+            "00000000-0000-0001-0000-000000000000",
+            "00000001-0000-0000-0000-000000000000",
+            "FFFFFFFF-0000-0000-0000-000000000001",
+        ];
+        let all: Vec<String> = guids.iter().map(|id| format!("('{id}', 1)")).collect();
+        let theirs = format!(
+            "('{}', 1), ('{}', 1), ('{}', 2), ('{}', 1)",
+            guids[0], guids[2], guids[3], guids[4]
+        );
+        for sql in [
+            k("Latin1_General_100_CS_AS"),
+            "INSERT INTO dbo.k VALUES (N'a', 1), (N'A', 2), (N'a' + NCHAR(0) + N'b', 3), \
+             (N'z', 4)"
+                .into(),
+            g.into(),
+            format!("INSERT INTO dbo.g VALUES {}", all.join(", ")),
+        ] {
+            run(&source, &sql).await;
+        }
+        for sql in [
+            k("Latin1_General_100_CI_AS"),
+            "INSERT INTO dbo.k VALUES (N'A', 2), (N'ab', 3), (N'z', 5)".into(),
+            g.into(),
+            format!("INSERT INTO dbo.g VALUES {theirs}"),
+        ] {
+            run(&target, &sql).await;
+        }
+        let plan_of = |table: &'static str| {
+            let (source, target) = (source.clone(), target.clone());
+            async move {
+                let at = TableRef::new("dbo", table);
+                let a = source.table_structure(&at).await.unwrap();
+                let b = target.table_structure(&at).await.unwrap();
+                let shape = Shape::of(&a, &b).unwrap();
+                let request = Request {
+                    source: at.clone(),
+                    target: at,
+                    key: shape.keys[0].clone(),
+                    columns: shape.shared.iter().map(|c| c.name.clone()).collect(),
+                };
+                data_compare::Plan::new(&request, &a, &b).unwrap()
+            }
+        };
+        let rows_of = |plan: &data_compare::Plan| {
+            let plan = plan.clone();
+            async move {
+                let sessions = [open_on(CS_A).await, open_on(CS_B).await];
+                let outcome = data_compare::run(
+                    sessions.clone(),
+                    &plan,
+                    Limits::default(),
+                    |_| {},
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error}", plan.source.name));
+                for session in sessions {
+                    session.close().await;
+                }
+                outcome
+            }
+        };
+
+        let g = plan_of("g").await;
+        let found = rows_of(&g).await;
+        let lines: Vec<String> = summary(&g, &found)
+            .iter()
+            .map(|l| l.to_lowercase())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "+ 00000000-0000-0000-0001-000000000000",
+                "≠ 00000001-0000-0000-0000-000000000000 n"
+            ]
+        );
+        let script = data_compare::script(&g, &found, target.dialect(), true).unwrap();
+        run_script(&target, &script).await;
+        assert!(rows_of(&g).await.rows.is_empty(), "{script}");
+
+        let k = plan_of("k").await;
+        let found = rows_of(&k).await;
+        assert_eq!(summary(&k, &found), ["+ a", "≠ a\u{0}b", "≠ z n"]);
+        let flags: Vec<(bool, bool)> = found.rows.iter().map(|r| (r.held, r.respelled)).collect();
+        assert_eq!(flags, [(true, false), (false, true), (false, false)]);
+        let script = data_compare::script(&k, &found, target.dialect(), true).unwrap();
+        run_script(&target, &script).await;
+        let held = exec::collect(target.clone(), "SELECT k, n FROM dbo.k ORDER BY n").await;
+        let held = held.unwrap().results[0].rows();
+        let text = |k: &str, n: &str| vec![Some(k.to_string()), Some(n.to_string())];
+        assert_eq!(
+            held,
+            [text("A", "2"), text("a\u{0}b", "3"), text("z", "4")],
+            "{script}"
+        );
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}
+
+const LOB_A: &str = "kerno_test_f_lob_a";
+const LOB_B: &str = "kerno_test_f_lob_b";
+
+/// `body`'s value and the most this process's resident memory grew while
+/// it ran, in MiB (sampled every 100 ms).
+async fn peak_growth_mib<T>(body: impl Future<Output = T>) -> (T, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let before = testing::resident_kb();
+    let peak = Arc::new(AtomicU64::new(before));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = std::thread::spawn({
+        let (peak, done) = (peak.clone(), done.clone());
+        move || {
+            while !done.load(Ordering::Acquire) {
+                peak.fetch_max(testing::resident_kb(), Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    let value = body.await;
+    done.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    (
+        value,
+        peak.load(Ordering::Acquire).saturating_sub(before) / 1024,
+    )
+}
+
+/// D-186: a value of 64 MiB (`varbinary(max)`). The copy to another SQL
+/// Server database refuses it in words: its INSERT would be 256 MiB of
+/// UTF-16 text, past the server's batch size, which closed the connection
+/// ("No more packets in the wire"); the row of 32 MiB before it is in that
+/// refused batch (batches are written at 16 MiB of text), the first row is
+/// written. The compare reads it whole: the same on both sides, then
+/// differing in its last byte, which it finds and does not keep (past its
+/// 64 MiB of kept rows; the script says so). The memory each costs is
+/// printed (`--nocapture`) and bounded. Mutation: the batch-size check off
+/// (the connection closed, a raw message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_of_64_mib_is_copied_and_compared_within_a_bound() {
+    use kerno_core::transfer::{self, TableStatus, TableTransfer, TransferPlan};
+    if !testing::available(MS) {
+        return;
+    }
+    in_scratch(&[LOB_A, LOB_B], async {
+        let (source, target) = (open_on(LOB_A).await, open_on(LOB_B).await);
+        let big = |byte: &str, size: u32| {
+            format!("CAST(REPLICATE(CAST('{byte}' AS varchar(max)), {size}) AS varbinary(max))")
+        };
+        run(
+            &source,
+            "CREATE TABLE dbo.big (id int NOT NULL PRIMARY KEY, v varbinary(max) NULL)",
+        )
+        .await;
+        run(
+            &source,
+            &format!(
+                "INSERT INTO dbo.big VALUES (1, 0x01), (2, {}), (3, {})",
+                big("b", 32 << 20),
+                big("a", 64 << 20)
+            ),
+        )
+        .await;
+        let at = TableRef::new("dbo", "big");
+        // The target's table made by the server itself.
+        let made = format!(
+            "SELECT * INTO dbo.big FROM {LOB_A}.dbo.big; \
+             ALTER TABLE dbo.big ADD PRIMARY KEY (id)"
+        );
+        run(&target, &made).await;
+        let a = source.table_structure(&at).await.unwrap();
+        let b = target.table_structure(&at).await.unwrap();
+        let shape = Shape::of(&a, &b).unwrap();
+        let request = Request {
+            source: at.clone(),
+            target: at.clone(),
+            key: shape.keys[0].clone(),
+            columns: vec!["v".into()],
+        };
+        let plan = data_compare::Plan::new(&request, &a, &b).unwrap();
+        let cancel = AtomicBool::new(false);
+        let compare = || {
+            data_compare::run(
+                [source.clone(), target.clone()],
+                &plan,
+                Limits::default(),
+                |_| {},
+                &cancel,
+            )
+        };
+        run(
+            &target,
+            "UPDATE dbo.big SET v = SUBSTRING(v, 1, 67108863) + 0x62 WHERE id = 3",
+        )
+        .await;
+        let (differing, compare_mib) = peak_growth_mib(compare()).await;
+        let differing = differing.unwrap();
+        assert_eq!(differing.counts.differences(), 1);
+        assert!(differing.rows.is_empty() && !differing.complete);
+        let script = data_compare::script(&plan, &differing, target.dialect(), true).unwrap();
+        assert!(
+            script.contains("The 1 differences found were not kept"),
+            "{script}"
+        );
+        run(
+            &target,
+            &format!(
+                "UPDATE dbo.big SET v = (SELECT v FROM {LOB_A}.dbo.big WHERE id = 3) WHERE id = 3"
+            ),
+        )
+        .await;
+        let same = compare().await.unwrap();
+        assert!(same.rows.is_empty() && same.complete);
+
+        // The copy, into a schema of its own.
+        run(&target, "CREATE SCHEMA copied").await;
+        let structure = source.table_structure(&at).await.unwrap();
+        let table = TableTransfer::new(MS, MS, at, &structure);
+        let (report, copy_mib) = peak_growth_mib(transfer::run(
+            source.clone(),
+            target.clone(),
+            TransferPlan::new(vec![table], "copied"),
+            |_| {},
+            Arc::default(),
+        ))
+        .await;
+        let report = report.unwrap();
+        let outcome = &report.tables[0];
+        let refused = matches!(
+            &outcome.status,
+            TableStatus::Failed { error, .. } if error.contains("too large to send to SQL Server")
+        );
+        assert!(refused && outcome.written == 1, "{report:?}");
+        // The target session is still usable.
+        run(&target, "SELECT COUNT(*) FROM copied.big").await;
+        eprintln!("64 MiB value: compare grew {compare_mib} MiB, copy grew {copy_mib} MiB");
+        assert!(
+            copy_mib < 1024 && compare_mib < 1024,
+            "{copy_mib} {compare_mib}"
+        );
+        source.close().await;
+        target.close().await;
+    })
+    .await;
+}

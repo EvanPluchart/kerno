@@ -2461,6 +2461,87 @@ fn the_guide_s_task_files_import_and_build_their_commands() {
                     "{name}: {refused:?}"
                 );
             }
+            // D-186: copy only and added, it runs without --write on a local
+            // connection (the server then fails to open the path: past the
+            // gate), and on production only with --write, the one write D-165
+            // lets run there: a backup that is not copy only and a restore
+            // stay refused with --write. Mutations: `server_file_on_production`
+            // always false (production ran it without --write); the
+            // exception dropped (refused with --write).
+            let restore_task = json["tasks"][2].clone();
+            let base_task = json["tasks"][1].clone();
+            let mut task = backup.clone();
+            task["name"] = "Back up shop, copy only".into();
+            task["settings"]["settings"]["path"] = "/kerno_test_missing/shop.bak".into();
+            json["tasks"] = Value::Array(vec![task]);
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            let local = home.run(&["task", "run", "Back up shop, copy only"]);
+            assert!(
+                local.code != 0
+                    && !local.stderr.contains("add --write")
+                    && local.stderr.contains("backs up"),
+                "{local:?}"
+            );
+            // The same task on a production connection of its own (an
+            // import never replaces a saved connection).
+            let production = "0c3d8a52-6c1e-4e7a-9f30-5b2a71d40099";
+            let connection = &mut json["connections"][0];
+            connection["id"] = production.into();
+            connection["name"] = "Production SQL Server".into();
+            connection["environment"] = "production".into();
+            json["tasks"][0]["name"] = "Back up shop on production".into();
+            let mut base = base_task;
+            base["name"] = "Back up production, the chain's base".into();
+            let mut restore = restore_task;
+            restore["name"] = "Restore on production".into();
+            json["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .extend([base, restore]);
+            for task in json["tasks"].as_array_mut().unwrap() {
+                task["connection_id"] = production.into();
+            }
+            std::fs::write(&path, json.to_string()).unwrap();
+            home.run(&["tasks", "import", path.to_str().unwrap()]).ok();
+            save_secrets(
+                &FileSecretStore::new(&home.paths().data_dir),
+                production,
+                &Secrets {
+                    password: Some(Secret::new(DB_PASSWORD)),
+                    ..Secrets::default()
+                },
+            )
+            .unwrap();
+            let asked = home.run(&["task", "run", "Back up shop on production"]);
+            assert!(
+                asked.code != 0
+                    && asked.stderr.contains("add --write")
+                    && asked.stderr.contains("on a production connection"),
+                "{asked:?}"
+            );
+            let ran = home.run(&["task", "run", "Back up shop on production", "--write"]);
+            assert!(
+                ran.code != 0
+                    && !ran.stderr.contains("asks for a confirmation")
+                    && ran
+                        .stderr
+                        .contains("the file grows with each backup added to it")
+                    && ran
+                        .stdout
+                        .contains("BACKUP DATABASE [kerno] TO DISK = N'/kerno_test_missing"),
+                "{ran:?}"
+            );
+            for name in [
+                "Back up production, the chain's base",
+                "Restore on production",
+            ] {
+                let refused = home.run(&["task", "run", name, "--write"]);
+                assert!(
+                    refused.code != 0 && refused.stderr.contains("asks for a confirmation"),
+                    "{name}: {refused:?}"
+                );
+            }
         }
     }
 }

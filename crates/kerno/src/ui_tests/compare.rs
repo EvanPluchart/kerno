@@ -762,6 +762,93 @@ fn an_oracle_module_with_a_slash_line_in_its_code_is_not_written(cx: &mut TestAp
     assert_eq!(state(cx, "MARK"), None, "{script}");
 }
 
+/// D-186 (the main session's question on 911aecc): package specs whose
+/// stored text, INVALID, holds a `/` line and a body of their own. P2 also
+/// has a real body: two bodies, said in the script, not written. P3 has
+/// none: its fake body is written as its body, one CREATE of the same
+/// package a part. P4's fake body goes on after its `END;` with `CREATE
+/// TABLE` and `GRANT`: the query tab sends the part whole, Oracle stores it
+/// as the body's source and runs neither. Mutation: the Oracle splitter
+/// ending a unit at its `END;` (MARK2 made on the target, the grant given).
+#[gpui_kit::test]
+fn a_fake_body_in_an_oracle_package_spec_runs_nothing_on_the_target(cx: &mut TestAppContext) {
+    if !testing::available(Engine::Oracle) {
+        return;
+    }
+    let (a, b) = ("KERNO_TEST_F_CMP_A", "KERNO_TEST_F_CMP_B");
+    let spec = |name: &str, tail: &str| {
+        format!(
+            "BEGIN EXECUTE IMMEDIATE 'CREATE PACKAGE {a}.{name} AS FUNCTION F RETURN NUMBER; \
+             END;' || CHR(10) || '/' || CHR(10) || 'CREATE PACKAGE BODY \"{a}\".\"{name}\" AS \
+             FUNCTION F RETURN NUMBER IS BEGIN RETURN 2; END; END;{tail}'; EXCEPTION WHEN \
+             OTHERS THEN NULL; END;"
+        )
+    };
+    let tail = format!(
+        "' || CHR(10) || 'CREATE TABLE \"{a}\".MARK2 (X NUMBER);' || CHR(10) || 'GRANT SELECT \
+         ON \"{b}\".LINES TO PUBLIC;"
+    );
+    let _schemas = oracle_schemas(
+        &[a, b],
+        &[
+            format!("CREATE TABLE {a}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            format!("CREATE TABLE {b}.LINES (ID NUMBER(10) CONSTRAINT LINES_PK PRIMARY KEY)"),
+            spec("P2", ""),
+            format!(
+                "BEGIN EXECUTE IMMEDIATE 'CREATE PACKAGE BODY {a}.P2 AS FUNCTION F RETURN NUMBER \
+                 IS BEGIN RETURN 1; END; END;'; EXCEPTION WHEN OTHERS THEN NULL; END;"
+            ),
+            spec("P3", ""),
+            spec("P4", &tail),
+        ],
+    );
+    let app = connected_as(cx, oracle_system());
+    let connection = cx.update(|cx| app.connections.read(cx).saved()[0].id.clone());
+    let side = |schema: &str| Target {
+        connection: connection.clone(),
+        database: Some(testing::ORACLE_SERVICE.into()),
+        schema: Some(schema.into()),
+    };
+    let tab = app.compare_tab(
+        cx,
+        Sides {
+            source: side(a),
+            target: side(b),
+        },
+    );
+    let script = app.script_of(cx, &tab);
+    assert!(script.contains("a / line inside its text"), "{script}");
+    assert!(!script.contains("RETURN 1"), "P2's real body: {script}");
+    assert!(script.contains("\"P3\""), "{script}");
+    assert!(script.contains("MARK2"), "P4's tail, in its body: {script}");
+    run_script_confirmed(&app, cx);
+    let read = |sql: &str| super::oracle::as_system(sql).unwrap_or_else(|error| error);
+    assert_eq!(
+        read(&format!(
+            "SELECT COUNT(*) FROM dba_objects WHERE owner IN ('{a}', '{b}') AND object_name = \
+             'MARK2'"
+        )),
+        "0",
+        "{script}"
+    );
+    assert_eq!(
+        read(&format!(
+            "SELECT COUNT(*) FROM dba_tab_privs WHERE owner = '{b}' AND grantee = 'PUBLIC'"
+        )),
+        "0",
+        "{script}"
+    );
+    assert_eq!(
+        read(&format!(
+            "SELECT LISTAGG(object_name || ' ' || object_type, ', ') WITHIN GROUP (ORDER BY \
+             object_name, object_type) FROM dba_objects WHERE owner = '{b}' AND object_name \
+             LIKE 'P_'"
+        )),
+        "P3 PACKAGE, P3 PACKAGE BODY, P4 PACKAGE, P4 PACKAGE BODY",
+        "{script}"
+    );
+}
+
 /// Runs the compare tab's script in a query tab on its target, confirming each
 /// ask (a production connection asks twice), and waits for it to end.
 fn run_script_confirmed(app: &Fixture, cx: &mut TestAppContext) {

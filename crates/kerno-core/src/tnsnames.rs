@@ -183,10 +183,15 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     // Asked of the path first: opening a pipe would wait for a writer.
     // ponytail: a pipe put in the file's place between this and the open
     // still blocks the open; `O_NONBLOCK` would need a new dependency.
+    // D-186: refused BEFORE the open (the open came first: a pipe given as
+    // the file, or included, held the read without end).
     let named = std::fs::metadata(path).map_err(|error| format!(": {error}"))?;
+    if !named.is_file() {
+        return Err(" is not a file".into());
+    }
     let file = std::fs::File::open(path).map_err(|error| format!(": {error}"))?;
     let opened = file.metadata().map_err(|error| format!(": {error}"))?;
-    if !named.is_file() || !opened.is_file() {
+    if !opened.is_file() {
         return Err(" is not a file".into());
     }
     read_limited(file)
@@ -506,6 +511,45 @@ mod tests {
                 read(&ora).unwrap_err().contains("is not a file"),
                 "{device}"
             );
+        }
+        // D-186 (the other review's question): the file itself, not only an
+        // include, goes through the same open: a device or a pipe given as
+        // the top-level file is refused at once, before any read or wait.
+        // Found here: the open came before the kind check, and a pipe held
+        // the read without end (the mutation: that order back).
+        #[cfg(unix)]
+        {
+            for device in ["/dev/null", "/dev/zero"] {
+                assert!(
+                    read(Path::new(device))
+                        .unwrap_err()
+                        .contains("is not a file"),
+                    "{device}"
+                );
+            }
+            let pipe = dir.path().join("pipe.ora");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            if made.is_ok_and(|status| status.success()) {
+                let include = write(dir.path(), "via.ora", "IFILE = pipe.ora\n");
+                for file in [pipe.clone(), include] {
+                    let (sent, got) = std::sync::mpsc::channel();
+                    let reading = file.clone();
+                    std::thread::spawn(move || {
+                        let _ = sent.send(read(&reading));
+                    });
+                    let outcome = got.recv_timeout(std::time::Duration::from_secs(5));
+                    if outcome.is_err() {
+                        // Free the blocked reader before failing.
+                        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+                    }
+                    let outcome = outcome.expect("the pipe was opened and waited on");
+                    assert!(
+                        outcome.unwrap_err().contains("is not a file"),
+                        "{}",
+                        file.display()
+                    );
+                }
+            }
         }
         let longer = std::io::Read::take(std::io::repeat(b'#'), MAX_FILE + 10);
         assert!(read_limited(longer).unwrap_err().contains("not read"));

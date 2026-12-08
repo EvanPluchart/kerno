@@ -49,6 +49,10 @@ pub enum ServerMode {
 /// Called once a task was saved or ran: the Tasks view reads them again.
 type TasksChanged = dyn Fn(&mut App);
 
+/// Under the backup's options (D-186): what adding to a file does.
+const GROWS: &str = "Each backup added to the file makes it grow on the server's disk: Kerno \
+     never replaces the backups it holds on its own, only when the box above is ticked.";
+
 /// How often the progress is drawn again while the server works.
 const TICK: Duration = Duration::from_millis(500);
 
@@ -370,6 +374,7 @@ impl ServerBackupDialog {
                         ..self.restore.clone()
                     },
                     set.position,
+                    plan.exists,
                 )
                 .map_err(|error| error.to_string())
             }
@@ -417,8 +422,59 @@ impl ServerBackupDialog {
         cx.notify();
     }
 
-    /// Asks, then runs.
+    /// Asks, then runs. A restore first reads again whether its database
+    /// exists (D-186): `REPLACE` is written only over a database the server
+    /// holds at the confirmation, not when the file was read, and the
+    /// statement shown is the one sent.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == ServerMode::Backup {
+            self.ask(window, cx);
+            return;
+        }
+        if self.statement(cx).is_err() || self.reading {
+            return;
+        }
+        let database = Self::text(&self.target, cx);
+        let opening =
+            self.connections
+                .read(cx)
+                .open_session(&self.connection, Some("master".into()), cx);
+        self.reading = true;
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let read = match opening.await {
+                Ok(session) => {
+                    let reading = cx.update(|_, cx| {
+                        bridge::spawn(cx, async move {
+                            let exists = mssql::database_exists(&session, &database).await;
+                            session.close().await;
+                            exists
+                        })
+                    });
+                    match reading {
+                        Ok(reading) => reading.await,
+                        Err(_) => return,
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.reading = false;
+                match (read, &mut this.plan) {
+                    (Ok(exists), Some(Ok(plan))) => {
+                        plan.exists = exists;
+                        this.ask(window, cx);
+                    }
+                    (Err(error), _) => this.plan = Some(Err(describe(&error).to_string())),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Shows the statement as it stands and asks; runs it after the yes.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(sql) = self.statement(cx) else {
             return;
         };
@@ -442,8 +498,10 @@ impl ServerBackupDialog {
                 ),
                 "Back up",
                 self.backup.replace_sets,
-                // Copy only and added: no chain changed, nothing replaced.
-                !self.backup.copy_only || self.backup.replace_sets,
+                // Every server backup writes a file on the server's disk
+                // (D-186): asked twice where writes are (production, a role),
+                // once elsewhere, copy only or not.
+                true,
             ),
             ServerMode::Restore => {
                 let database = Self::text(&self.target, cx);
@@ -943,6 +1001,14 @@ impl Render for ServerBackupDialog {
                         |this, on| this.backup.replace_sets = on,
                         cx,
                     ),
+                    div()
+                        .id("server-backup-grows")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(GROWS)
+                        .test_text(GROWS)
+                        .into_any_element(),
                 ]);
             }
             ServerMode::Restore => {

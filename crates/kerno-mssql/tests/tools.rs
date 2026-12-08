@@ -368,7 +368,7 @@ async fn the_server_s_own_backup_and_restore() {
             checksum: false,
             moves: moves.clone(),
         };
-        let sql = mssql::server_restore_sql(&restore, set.position).unwrap();
+        let sql = mssql::server_restore_sql(&restore, set.position, plan.exists).unwrap();
         mssql::run_on_server(
             open(as_sa("master")).await,
             open(as_sa("master")).await,
@@ -399,7 +399,7 @@ async fn the_server_s_own_backup_and_restore() {
         let refused = mssql::run_on_server(
             open(as_sa("master")).await,
             open(as_sa("master")).await,
-            mssql::server_restore_sql(&first, 1).unwrap(),
+            mssql::server_restore_sql(&first, 1, plan.exists).unwrap(),
             |_| {},
             Arc::new(AtomicBool::new(false)),
         )
@@ -412,7 +412,7 @@ async fn the_server_s_own_backup_and_restore() {
         mssql::run_on_server(
             open(as_sa("master")).await,
             open(as_sa("master")).await,
-            mssql::server_restore_sql(&replace, 1).unwrap(),
+            mssql::server_restore_sql(&replace, 1, plan.exists).unwrap(),
             |_| {},
             Arc::new(AtomicBool::new(false)),
         )

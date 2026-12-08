@@ -49,6 +49,36 @@ const SQL_SERVER_ROWS: usize = 1_000;
 /// Oracle takes one row a `VALUES`).
 const ORACLE_ROWS: usize = 1_000;
 
+/// Bytes of literals a batch gathers before it is written, short of its
+/// rows (D-186): what a copy holds at once, whatever its values' size.
+const BATCH_TEXT: usize = 16 * 1024 * 1024;
+
+/// The most SQL text SQL Server takes in one batch, in UTF-16 code units:
+/// 65,536 network packets of 4,096 bytes (D-186). Past it the server
+/// closes the connection ("No more packets in the wire").
+const SQL_SERVER_BATCH_UNITS: usize = 65_536 * 4_096 / 2;
+
+/// Why the row written as `tuple`, after an `INSERT` head of `head` bytes,
+/// cannot go to SQL Server: one `INSERT` of it alone would pass the
+/// server's batch size. A value of 64 MiB of bytes is 128 Mi hexadecimal
+/// characters, which is past it.
+fn past_sql_server_batch(head: usize, tuple: &str) -> Option<String> {
+    // UTF-8 bytes never count fewer than UTF-16 units: counted only then.
+    if head + tuple.len() <= SQL_SERVER_BATCH_UNITS {
+        return None;
+    }
+    let units = head + tuple.encode_utf16().count();
+    (units > SQL_SERVER_BATCH_UNITS).then(|| {
+        format!(
+            "a row is too large to send to SQL Server: its INSERT is {} MiB of SQL text, and \
+             SQL Server takes at most 256 MiB in one batch (a value of bytes takes twice its \
+             size, written in hexadecimal). Copy this table another way: a backup and \
+             restore, or bcp.",
+            units * 2 / (1024 * 1024)
+        )
+    })
+}
+
 /// The most of one LOB the Oracle driver reads into a cell (its
 /// `CELL_LIMIT`): past it the value is cut.
 pub(crate) const ORACLE_CELL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -330,7 +360,7 @@ fn mysql_to_postgres(column: &ColumnInfo) -> Result<Mapped, Unmapped> {
         TypeKind::Time => mapped(format!("time({})", precision(0))),
         TypeKind::DateTime if name == "timestamp" => noted(
             format!("timestamp({})", precision(0)),
-            "the wall-clock time in the source session's time zone",
+            "its time in UTC (a TIMESTAMP is an instant)",
         ),
         TypeKind::DateTime => mapped(format!("timestamp({})", precision(0))),
         TypeKind::Uuid => mapped("uuid"),
@@ -644,7 +674,7 @@ fn to_sql_server(from: Engine, column: &ColumnInfo) -> Result<Mapped, Unmapped> 
         ),
         TypeKind::DateTime if name == "timestamp" && !postgres => noted(
             format!("datetime2({precision})"),
-            "the wall-clock time in the source session's time zone",
+            "its time in UTC (a TIMESTAMP is an instant)",
         ),
         TypeKind::DateTime => mapped(format!("datetime2({precision})")),
         TypeKind::DateTimeTz => noted(
@@ -1380,6 +1410,17 @@ pub async fn run(
             "a transaction is already open in the target session".into(),
         ));
     }
+    // D-186: MySQL reads and writes a TIMESTAMP in the session's time zone,
+    // which a connection's `time_zone` or init SQL sets: the copy's own
+    // sessions are put in UTC, so that an instant moves as itself between
+    // connections of other zones, and leaves for another engine as its time
+    // in UTC, as every other zoned value does. (Oracle's local time zone and
+    // the other engines' zoned types hold under any session zone: tested.)
+    for session in [&source, &target] {
+        if matches!(session.engine(), Engine::MySql | Engine::MariaDb) {
+            run_sql(session, "SET time_zone = '+00:00'").await?;
+        }
+    }
     let existing: Vec<String> = target
         .objects(&plan.target_schema)
         .await?
@@ -1822,6 +1863,10 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
         );
         let mut binary: Vec<bool> = Vec::new();
         let mut rows: Vec<String> = Vec::with_capacity(plan.batch_rows);
+        // The bytes of `rows` (D-186): a batch is written once it holds
+        // `BATCH_TEXT`, short of `batch_rows`, so that large values do not
+        // pile up a batch's worth in memory.
+        let mut text = 0;
         while let Some(event) = execution.next().await {
             if self.cancel.load(Ordering::Acquire) {
                 return Some((TableStatus::Cancelled, true));
@@ -1837,12 +1882,42 @@ impl<P: Fn(TransferEvent)> Job<'_, P> {
                     for row in 0..batch.row_count() {
                         outcome.read += 1;
                         let sides = (source_dialect, dialect);
-                        match tuple(&batch, row, &binary, &columns, sides, fits, emptied) {
-                            Ok(tuple) => rows.push(tuple),
-                            // Refused before it is written: the batches
-                            // before it stay, as after a failed batch.
-                            Err(error) => return Some((failed(error), false)),
+                        let tuple =
+                            match tuple(&batch, row, &binary, &columns, sides, fits, emptied) {
+                                Ok(tuple) => tuple,
+                                // Refused before it is written: the batches
+                                // before it stay, as after a failed batch.
+                                Err(error) => return Some((failed(error), false)),
+                            };
+                        if to == Engine::SqlServer
+                            && let Some(why) = past_sql_server_batch(head.len(), &tuple)
+                        {
+                            return Some((failed(why), false));
                         }
+                        // D-186: a literal is the only place a raw NUL can
+                        // be (bytes are hexadecimal); PostgreSQL's driver
+                        // refused it by closing the connection.
+                        if to == Engine::Postgres && tuple.contains('\0') {
+                            return Some((
+                                failed(
+                                    "a text value holds the NUL character (U+0000), which \
+                                     PostgreSQL's text cannot hold: remove it in the source, or \
+                                     copy that column to a bytea column.",
+                                ),
+                                false,
+                            ));
+                        }
+                        if !rows.is_empty()
+                            && text + tuple.len() > BATCH_TEXT
+                            && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
+                        {
+                            return Some(ended);
+                        }
+                        if rows.is_empty() {
+                            text = 0;
+                        }
+                        text += tuple.len();
+                        rows.push(tuple);
                         if rows.len() >= plan.batch_rows
                             && let Some(ended) = self.write(&head, &mut rows, index, outcome).await
                         {
@@ -3368,7 +3443,7 @@ mod tests {
                 "UTC",
             ),
             (Postgres, "numeric", TypeKind::Decimal, "10 after it"),
-            (MySql, "timestamp", TypeKind::DateTime, "wall-clock"),
+            (MySql, "timestamp", TypeKind::DateTime, "time in UTC"),
         ] {
             let note = map_type(from, SqlServer, &column("c", data_type, kind))
                 .unwrap()

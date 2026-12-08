@@ -4442,7 +4442,7 @@ impl TaskSettings {
                 return mssql::server_backup_sql(options).map(drop);
             }
             Self::ServerRestore(options) => {
-                return mssql::server_restore_sql(options, 1).map(drop);
+                return mssql::server_restore_sql(options, 1, options.replace).map(drop);
             }
             Self::DataPumpExport(options) => {
                 return oracle::export_block(options, "KERNO_EXP_CHECK").map(drop);

@@ -550,6 +550,25 @@ impl Render for ConfirmView {
                 )
             })
             .when_some(self.twice.as_ref(), |this, twice| {
+                let line = match (twice, self.armed) {
+                    (Twice::Environment(environment), true) => format!(
+                        "“{}” is a {environment} connection. Click again to run this on \
+                         {environment}.",
+                        self.confirmation.connection
+                    ),
+                    (Twice::Environment(environment), false) => format!(
+                        "“{}” is a {environment} connection: you will be asked twice.",
+                        self.confirmation.connection
+                    ),
+                    (Twice::Role(role), true) => format!(
+                        "This connection is AS {role}: every right on this database. \
+                         Click again to run this AS {role}.",
+                    ),
+                    (Twice::Role(role), false) => format!(
+                        "This connection is AS {role}: every right on this database, so \
+                         you will be asked twice.",
+                    ),
+                };
                 // The id names the rule's oldest case, production.
                 this.child(
                     div()
@@ -565,25 +584,8 @@ impl Render for ConfirmView {
                             Twice::Environment(environment) => environment.clone(),
                             Twice::Role(role) => format!("AS {role}"),
                         }))
-                        .child(SharedString::from(match (twice, self.armed) {
-                            (Twice::Environment(environment), true) => format!(
-                                "“{}” is a {environment} connection. Click again to run this on \
-                                 {environment}.",
-                                self.confirmation.connection
-                            ),
-                            (Twice::Environment(environment), false) => format!(
-                                "“{}” is a {environment} connection: you will be asked twice.",
-                                self.confirmation.connection
-                            ),
-                            (Twice::Role(role), true) => format!(
-                                "This connection is AS {role}: every right on this database. \
-                                 Click again to run this AS {role}.",
-                            ),
-                            (Twice::Role(role), false) => format!(
-                                "This connection is AS {role}: every right on this database, so \
-                                 you will be asked twice.",
-                            ),
-                        })),
+                        .child(SharedString::from(line.clone()))
+                        .test_text(line),
                 )
             })
             .child(

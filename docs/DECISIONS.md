@@ -4590,7 +4590,9 @@ repository), and a request for the command line.
   shape and exit codes). The rules, decided for the owner: a backup reads and runs on any connection, production
   included, and never replaces a file without `--overwrite` (a folder never). A restore, a script, or a MySQL
   folder backup holding the read lock (the window confirms it as a write) needs `--write`, and is refused on a
-  read-only connection and wherever the environment asks first; no flag lifts that. Standard error says what a
+  read-only connection and wherever the environment asks first; no flag lifts that (one named exception since
+  D-186: SQL Server's copy-only server backup added to its file runs on production with `--write`, as it changes
+  no database and no backup chain; every other write stays refused there). Standard error says what a
   write changes and reads before it runs. `--dry-run` prints the command and runs nothing (it connects: the
   server's version picks the client). The client is picked as the window does (Settings ▸ Local clients, the
   connection's client), the older-client refusal, the script scan, the folder backup and restore of K63/K78 (a
@@ -8623,7 +8625,9 @@ installed here and are written from their documentation only.
   full backup would become the base of the server's own differential backups), checksum, added after the file's
   sets (`NOINIT`). **A copy-only backup that adds its set changes no backup chain and destroys nothing: it runs as
   a backup does; one that is not copy only, or replaces the file's sets, is a write** (confirmed as one, twice on
-  production or under D-168's role; `--write` on the command line). Every server backup is refused on a read-only
+  production or under D-168's role; `--write` on the command line). Changed by D-186: every server backup is
+  asked as a write (twice on production or under a role), and a copy-only one on production needs `--write` on
+  the command line, where it then runs (D-165's one exception). Every server backup is refused on a read-only
   connection (it writes on the server): allowing the copy-only kind there is an option the owner could take, not
   taken. The restore reads `RESTORE HEADERONLY` (the newest full set taken, the others pickable), `FILELISTONLY`
   and the server's `InstanceDefaultDataPath`/`LogPath`; under another name than the set's database every file is
@@ -9392,12 +9396,17 @@ values meet the scale checks.
   server for its length), writes a file on the server's disk the size of the data (less with compression), and
   each run adds a set to the file (`NOINIT`): a scheduled task fills the disk. By Microsoft's documentation it
   takes no lock that blocks writers (not measured). Options: keep; ask `--write` on production; refuse `NOINIT` growth past a size.
+  **D-186**: asked as a write in the window (twice on production); `--write` on production from the command line,
+  where it then runs (D-165's one exception); the growth is said, `INIT` never chosen by Kerno.
 - A restore with "Replace" ticked into a database that does not exist writes `REPLACE`, which also lifts SQL
   Server's check against overwriting files that are not the database's (a detached database's files at the same
-  path). Options: write `REPLACE` only when the database exists (recommended); keep.
+  path). Options: write `REPLACE` only when the database exists (recommended); keep. **D-186**: only when it
+  exists, read on the server at Start.
 - A SQL Server source is read at the default isolation: while the copy writes a batch, the server stays blocked
   sending the next rows and keeps the lock of the row or page it stopped at; a writer of that page waits for the
-  next batch. Not measured.
+  next batch. Not measured. **D-186**: measured; a writer of that page waits for one batch, a change of the
+  table's structure for the whole read (with `READ_COMMITTED_SNAPSHOT`, only the latter); no change, the guide says
+  it.
 - A schema-compare script's narrowed type is said, not asked as destructive: the query tab asks as for any write.
 - Other source text pasted into a compare script as written (Oracle's `CHECK` conditions and column defaults keep
   their line breaks) can hold a `/` line too, but only as a division in an expression that must be valid: what
@@ -9406,7 +9415,8 @@ values meet the scale checks.
 
 **Not tried**: D-177 (`sqlplus`, Data Pump: not in the base); the Go `sqlcmd` (the scan's fix was proved with ODBC
 18.7 only); a Windows server (the path rules are read, not run); a session time zone other than UTC, NUL bytes in
-text and LOBs past 16 MiB in a copy; a case-sensitive (`_CS_`) SQL Server collation in the data compare.
+text and LOBs past 16 MiB in a copy; a case-sensitive (`_CS_`) SQL Server collation in the data compare. (Tried in
+D-186.)
 
 **Checks run** (2026-12-07, at 8a5b536): `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`
 and `cargo deny check` clean; `kerno-core` unit 939/939 (2 ignored) and its integration tests (ai 7, openssh 15,
@@ -9629,3 +9639,107 @@ headless renderer, a dev-dependency never committed). The older `m13-mssql-picke
 connection has 4 since D-178 added `wallet-password` (main's test at f4b92656 still expects 3; not run there). Not run, at the
 coordinator's word: `ui_tests::oracle*` and the Oracle driver suite (another agent held the shared Data Pump
 names). The three new tests' mutations were each seen failing.
+
+## D-186 — D-182's open questions decided and built, and the attacks it left (2026-12-08)
+
+Decided under the owner's delegation (he can veto), on D-182's base (183bfa2e). Every fix has its test, seen
+failing before the fix or under the named mutation.
+
+**The three questions.**
+
+- **`REPLACE` only over a database the server holds** (`tools/mssql.rs::server_restore_sql`,
+  `database_exists`). Seen on `kerno-mssql`: restoring into a new name with `MOVE` onto a detached database's files
+  fails with error 3142 without `REPLACE`, and overwrites them with it. Whether the database exists is read on the
+  server again when Start is pressed (not when the file was read), so the statement the confirmation shows is the
+  one sent; `kerno task run` reads it the same way. Tests: the unit test (mutation: `options.replace` alone), and
+  `ui_tests::mssql_tools::sql_server_backs_up_and_restores_on_its_own_disk` (the copy dropped, then made, behind
+  the open dialog).
+- **Every server backup is a write** (`server_backup_dialog.rs`; D-176 changed): the window asks it as one, twice
+  on production or under a role, copy only or not; it says under the "replace" box that each backup added makes
+  the file grow on the server's disk and that Kerno never replaces the sets on its own. From the command line a
+  copy-only backup added to its file needs `--write` on production and then runs there: **the one exception to
+  D-165's refusal of writes on production** (the coordinator's decision, the owner can veto it), because it
+  changes no database and no backup chain, and backing production up from a scheduled command is the task's main
+  use. A restore, a backup that is not copy only (it resets the differential base) or that replaces its file's
+  sets, and every other write stay refused on production with `--write`. Its announcement says the statement, the
+  server path and that the file grows. Tests: `ui_tests::mssql_tools::a_copy_only_server_backup_asks_twice_on_production`
+  (mutation: the old `writes`), `tests/cli.rs::the_guide_s_task_files_import_and_build_their_commands` (mutations:
+  `server_file_on_production` always false, the exception dropped).
+- **What a copy holds on a SQL Server source**, measured on `kerno-mssql` (a throwaway probe, not kept): a cross
+  join read with `MAXDOP 1` and the client paused 4 s, as while a batch is written. Under READ COMMITTED (locking)
+  the server waits in `ASYNC_NETWORK_IO` holding a shared `PAGE` lock on the page it reached and the table's
+  `OBJECT IS`: a write on another page went through in 70 ms, one on the held page timed out after 2 s (1222)
+  until the client read on (then 60 ms), `ALTER TABLE` timed out. With `READ_COMMITTED_SNAPSHOT` on, only the
+  `OBJECT Sch-S` is held: every write went through, `ALTER TABLE` timed out. A copy of 100,000 rows in batches of
+  1,000 saw the same locks (the slowest writer 341 ms; Docker's proxy buffered about 10 MB, so the stalls were
+  short). A writer waits for one batch, never for the whole copy; a change of the table's structure waits for its
+  whole read. No change; the guide says it.
+
+**The main session's question on `breaks_inside`**, proved on `kerno-oracle` (23ai; `split.rs` unit test and
+`ui_tests::compare::a_fake_body_in_an_oracle_package_spec_runs_nothing_on_the_target`, mutation `depth = 0`): a
+package spec whose stored text holds a `/` line and a body of its own, then the real body, is a note (two bodies);
+without a real body the fake one is written as the package's body, one `CREATE` of the same package per part (the
+target then has a valid body where the source's spec is INVALID: separate `PACKAGE_SPEC` and `PACKAGE_BODY` reads
+would avoid it, not done); a body part that goes on after its `END;` (`CREATE TABLE`, `GRANT`) stays one statement
+up to the next `/` line, which Oracle stores as the body's source, INVALID (ORA-24344), running neither.
+
+**The attacks D-182 did not try.**
+
+- **Session time zones: broke, fixed** (`transfer::run`). A MySQL `TIMESTAMP` is read and written in the
+  session's zone, which a connection's `time_zone` option or init SQL sets: copied from +05:30 to -03:00, 12:00 UTC
+  arrived as 20:30 UTC (MySQL 8.4 and MariaDB 11). The copy's own MySQL and MariaDB sessions are put in UTC; a
+  `TIMESTAMP` now leaves for another engine as its time in UTC (it was the source session's wall clock: the note
+  and the guide changed). Test: `kerno-mysql` `transfer::a_timestamp_keeps_its_instant_between_sessions_of_other_zones`.
+  Held: Oracle's `WITH LOCAL TIME ZONE` through a copy and a data compare whose sessions sit at +05:30 and -03:00,
+  the script run at +09:00 (`oracle::compare::a_local_time_zone_keeps_its_instant_between_sessions_of_other_zones`);
+  the MySQL data compare forces UTC and writes it in its script (D-126's test at +05:00). PostgreSQL's
+  `timestamptz` is read `AT TIME ZONE 'UTC'` across engines and with its offset to PostgreSQL, and SQL Server has
+  no session zone: held by construction, not run under other zones.
+- **NUL in text**: held, one message fixed. SQL Server's collations, all but the binary ones, ignore NUL
+  (`a<NUL>b` is `ab`): the data compare's matching, then the target's own reading of the keys, updates the
+  target's `ab` to the source's spelling with its NUL (`kerno-mssql`
+  `compare::keys_are_matched_by_their_characters_whatever_the_collation`). To MySQL a NUL is kept (hexadecimal
+  literal). PostgreSQL's text cannot hold one: nothing was written, but the copy said only "connection closed:
+  error encoding message to server: string contains embedded null" (the driver's refusal); it now refuses the
+  batch in words before sending it, and says to remove the character or copy the column to `bytea`
+  (`ui_tests::transfer::a_nul_in_text_reaches_mysql_and_is_refused_by_postgresql`, mutation: the check removed).
+- **`_CS_` collations: broke, fixed** (`compare::read`, `Side::names_with_case`). D-172 compared every SQL Server
+  name without case: in a case-sensitive database, where `Item` and `ITEM` are two tables, the source's `ITEM` was
+  taken for the target's `Item`, so the script's changes for one went onto the other. The compare reads each
+  side's database collation; `_CS` or `_BIN` on either side matches names as written (D-172's `ponytail:` gone).
+  Test: `kerno-mssql` `compare::a_case_sensitive_database_keeps_names_that_differ_by_case_apart` (failed before).
+  Held: the data compare in a `_CS_` key into a target key without case (`a` beside `A`: held and said).
+- **A LOB of 64 MiB: broke, fixed** (`transfer.rs::past_sql_server_batch`, `BATCH_TEXT`; `data_compare::script`).
+  Copied to SQL Server a 64 MiB `varbinary` is 128 Mi hexadecimal characters, 256 MiB of UTF-16, past SQL
+  Server's batch size (65,536 packets of 4 KiB): the server closed the connection ("No more packets in the wire").
+  Such a row is now refused in words before it is sent, with its batch: the bound is an `INSERT` of more than
+  134,217,728 UTF-16 code units (268,435,456 bytes, 65,536 packets of 4,096 bytes), so a `varbinary` value of
+  about 64 MiB (67,108,864 bytes less the statement's other characters) or an `nvarchar(max)` of 128 Mi
+  characters. The copy's report says it and names what to use instead (a backup and restore, or `bcp`); the
+  guide's SQL Server copy paragraph says the same. A batch is also written once its literals reach 16 MiB,
+  so large values do not gather a batch's worth in memory. The data compare reads the value whole; a difference in
+  its last byte is found and not kept (past its 64 MiB of rows), and its script said "Nothing to change: the rows
+  compared are the same on both sides": it now says the differences were found and not kept. Measured (debug
+  build): the compare grew 325 MiB, the copy 381 MiB. Test: `kerno-mssql`
+  `compare::a_value_of_64_mib_is_copied_and_compared_within_a_bound`.
+- **`uniqueidentifier` key order**: held. SQL Server sorts a GUID by its last six bytes first; the compare orders
+  it by its text on both sides (`keys_are_matched_by_their_characters_whatever_the_collation`, five GUIDs that
+  differ in each group).
+- **`tnsnames.ora` given as a pipe** (the other review's question): broke, fixed. The top-level file goes through
+  the same `read_bounded` as an include, which opened the path before it looked at its kind: a FIFO held the read
+  without end. The kind is asked of the path first, then of the open handle (`/dev/null`, `/dev/zero` and a FIFO,
+  top-level and included; the test fails in 5 s instead of hanging when the old order comes back).
+
+**The Go sqlcmd in CI.** No test runs the Go `sqlcmd` against a server: every server test of the tools
+(`kerno-mssql` `tests/tools.rs`, `ui_tests::mssql_tools`) runs the container's ODBC `sqlcmd` 18.7 through a wrapper,
+on every runner with the container. What CI's Ubuntu runner runs that concerns the Go one is unit tests of what
+Kerno builds for it (`tools::mssql::tests::each_tool_s_version_is_read_and_the_two_sqlcmds_told_apart`,
+`sql_server_s_clients_are_found_in_their_own_folders`, `sqlcmd_s_command_for_each_program_and_tls_level`,
+`a_named_instance_a_code_page_and_what_is_refused`, `nothing_of_the_user_s_is_split_by_the_tool`), and the one
+installed-client test, `sqlpackage_where_it_is_installed` (sqlpackage, not sqlcmd).
+
+**Not done**: D-177's tools and a Windows server (not this review's); PostgreSQL's and SQL Server's zoned types
+under non-UTC sessions (by construction above); LOBs into MySQL past `max_allowed_packet` (the server's refusal);
+separate Oracle `PACKAGE_SPEC`/`PACKAGE_BODY` reads; the headless captures of the server backup dialog's new
+sentence (no capture harness is kept in the repository and the dialog needs a connected app; the sentence is
+checked painted by `ui_tests::mssql_tools::a_copy_only_server_backup_asks_twice_on_production`).
