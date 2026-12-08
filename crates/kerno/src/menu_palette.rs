@@ -186,6 +186,7 @@ fn sidebar_entry(subject: &Subject, action: &SidebarAction) -> Palette {
         A::DisconnectAll => Command("disconnect_all"),
         A::ReadOnly(_) => Command("toggle_read_only"),
         A::NewSqlEditor => Command("new_query_on_object"),
+        A::BrowseKeys => Command("browse_redis_keys"),
         A::Tool(entry) => tool_entry(false, entry),
         A::Edit => Command("edit_connection"),
         A::Duplicate => Command("duplicate_connection"),

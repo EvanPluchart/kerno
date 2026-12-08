@@ -76,6 +76,8 @@ pub enum SidebarAction {
     /// The connection's read-only flag, as it is now (a checked entry).
     ReadOnly(bool),
     NewSqlEditor,
+    /// The Keys tab of a Redis connection's own database (K90 R7).
+    BrowseKeys,
     /// An entry of the connection's Tools ▸ (the administration, its locks
     /// and sessions, the tool wizards, the tasks).
     Tool(ToolEntry),
@@ -135,6 +137,7 @@ impl SidebarAction {
             Self::DisconnectAll => "Disconnect all",
             Self::ReadOnly(_) => "Read-only",
             Self::NewSqlEditor => "New SQL editor",
+            Self::BrowseKeys => "Browse keys",
             Self::Tool(entry) => return entry.label(),
             Self::Edit => "Edit…",
             Self::Duplicate => "Duplicate",
@@ -416,6 +419,8 @@ pub fn file_names(files: &[PathBuf]) -> Vec<String> {
 pub enum SidebarEvent {
     /// Open a query tab on this connection, which is open.
     NewEditor(String),
+    /// Open the Keys tab of this Redis connection's database (K90 R7).
+    BrowseKeys(String),
     /// Open a Tools ▸ entry on this connection's default database.
     Tool(String, ToolEntry),
     /// Ask for a connections file to import.
@@ -581,6 +586,14 @@ impl Sidebar {
                 .position(|entry| matches!(entry, Entry::Separator))
                 .map_or(entries.len(), |at| at + 1);
             entries.splice(at..at, [dashboard, Entry::Separator]);
+            // K90 R7: its keys first, connected first when it is not.
+            entries.splice(
+                0..0,
+                [
+                    Entry::Item(SidebarAction::BrowseKeys, None),
+                    Entry::Separator,
+                ],
+            );
             return entries;
         }
         let connected = matches!(status, Status::Connected { .. });
@@ -716,7 +729,9 @@ impl Sidebar {
             (Subject::Folder(path), Delete) => {
                 Self::confirm_delete_folder(connections, path.clone(), window, cx)
             }
-            (Subject::Connection(_), Connect) => connections.update(cx, |c, cx| c.connect(&id, cx)),
+            (Subject::Connection(_), Connect) => {
+                connections.update(cx, |c, cx| c.connect_by_hand(&id, cx))
+            }
             // What closes a session goes through the window, which asks
             // about the transactions and pending changes it would end.
             (Subject::Connection(_), Disconnect) => {
@@ -746,6 +761,7 @@ impl Sidebar {
                 action: "Disconnect all connections".into(),
             }),
             (Subject::Connection(_), NewSqlEditor) => cx.emit(SidebarEvent::NewEditor(id)),
+            (Subject::Connection(_), BrowseKeys) => cx.emit(SidebarEvent::BrowseKeys(id)),
             (Subject::Connection(_), Tool(entry)) => cx.emit(SidebarEvent::Tool(id, entry)),
             (Subject::Connection(_), OpenScript(script)) => {
                 cx.emit(SidebarEvent::OpenScript(id, script))

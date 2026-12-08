@@ -147,6 +147,10 @@ gpui_kit::actions!(
         NewQueryTab,
         /// Opens a command console on a Redis connection (D-171).
         NewConsole,
+        /// Opens the Keys tab of a Redis connection's database (K90 R7).
+        BrowseKeys,
+        /// Puts the keyboard in a Keys tab's search (K90 R7).
+        SearchKeys,
         /// Closes the active tab.
         CloseTab,
         /// Closes every tab but the active one.
@@ -894,6 +898,26 @@ pub const COMMANDS: &[Command] = &[
         [],
         ["redis", "valkey", "command", "cli", "redis-cli"],
         NewConsole
+    ),
+    // K90 R7: a Redis connection's, as the console; its keys in a tab.
+    command!(
+        "browse_redis_keys",
+        "Browse Keys",
+        "Tabs",
+        [],
+        ["redis", "valkey", "keys", "scan", "browser", "search"],
+        BrowseKeys
+    ),
+    // ⌘F while a Keys tab has the keyboard; from the palette, the active
+    // Keys tab's search.
+    command!(
+        "search_redis_keys",
+        "Search Keys",
+        "Tabs",
+        ["secondary-f"],
+        ["redis", "valkey", "keys", "find", "match", "filter"],
+        SearchKeys,
+        "RedisKeys"
     ),
     command!(
         "open_sql_file",

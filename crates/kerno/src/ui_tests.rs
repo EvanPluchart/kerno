@@ -97,6 +97,7 @@ mod password_sources;
 mod portability;
 mod reconnect;
 mod redis;
+mod redis_keys;
 mod reorder;
 mod restore_extensions;
 mod restore_roles;

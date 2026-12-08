@@ -117,7 +117,10 @@ impl Navigator {
                     let database = tree.database(db)?;
                     let pattern = database.filter.as_ref().map(KeyFilter::pattern);
                     let cursor = database.scan.cursor;
-                    Some(bridge::spawn(cx, reader.scan(db, cursor, pattern, PAGE)))
+                    Some(bridge::spawn(
+                        cx,
+                        reader.scan(db, cursor, pattern, None, PAGE),
+                    ))
                 });
                 let Some(page) = next.ok().flatten() else {
                     return;
@@ -175,7 +178,8 @@ impl Navigator {
     }
 
     /// What a double click or Enter does on a row of the key browser: a key
-    /// opens in its tab, "Load more" reads more; the others open or close.
+    /// opens in its tab, a database its Keys tab, "Load more" reads more;
+    /// the others open or close.
     /// Returns whether it handled the row.
     pub(crate) fn redis_open_row(
         &mut self,
@@ -192,11 +196,34 @@ impl Navigator {
                 self.redis_load_more(connection, db, cx);
                 true
             }
+            // K90 R7: a database opens its Keys tab; its chevron and the
+            // arrows still open and close it.
+            Some(Row::Database(db)) => {
+                self.redis_browse_keys(connection, db, cx);
+                true
+            }
             _ => false,
         }
     }
 
-    fn redis_open_key(&mut self, connection: &str, db: u32, name: Vec<u8>, cx: &mut Context<Self>) {
+    /// Opens the Keys tab of database `db` (K90 R7, D-192).
+    pub(crate) fn redis_browse_keys(&mut self, connection: &str, db: u32, cx: &mut Context<Self>) {
+        cx.emit(NavigatorEvent::OpenKeys {
+            target: Target {
+                connection: connection.to_string(),
+                database: Some(db.to_string()),
+                schema: None,
+            },
+        });
+    }
+
+    pub(crate) fn redis_open_key(
+        &mut self,
+        connection: &str,
+        db: u32,
+        name: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
         let kind = self
             .redis_tree(connection)
             .and_then(|tree| tree.key(db, &name))
@@ -367,7 +394,17 @@ impl Navigator {
         match tree::parse(local) {
             Some(Row::Database(db)) => {
                 let filtered = tree.database(db).and_then(|d| d.filter.clone());
+                let browse = {
+                    let connection = connection.clone();
+                    Box::new(
+                        move |this: &mut Navigator, _: &mut Window, cx: &mut Context<Navigator>| {
+                            this.redis_browse_keys(&connection, db, cx)
+                        },
+                    ) as Act
+                };
                 menu = menu
+                    .item(item("Browse keys", browse))
+                    .separator()
                     .item(item("Refresh", refresh(db, connection.clone())))
                     .item({
                         let (view, connection, filtered) =
@@ -505,7 +542,7 @@ impl Navigator {
 
     /// Copies a string key's value, read whole when it is at most 1 MiB:
     /// a larger one is never read here (its tab pages it).
-    fn redis_copy_value(
+    pub(crate) fn redis_copy_value(
         &mut self,
         connection: &str,
         db: u32,
@@ -642,7 +679,7 @@ impl Navigator {
                 let empty = database.is_none_or(|database| database.is_empty());
                 let hint = database.and_then(|database| database.keys).map_or_else(
                     || "empty".to_string(),
-                    |keys| format!("{} keys", thousands(keys)),
+                    |keys| super::keys_tab::keys(keys as usize),
                 );
                 Self::clicks(view, base, index).child(node(
                     Glyph::Database,
@@ -776,7 +813,7 @@ pub enum KeyEdit {
 }
 
 impl KeyEdit {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Rename => "Rename…",
             Self::Ttl => "Set or remove the expiry…",
@@ -794,12 +831,13 @@ enum Next {
     /// `RENAMENX` from the first name to the second: 0 asks whether to
     /// replace that key.
     Rename(Vec<u8>, Vec<u8>),
-    /// A new key: opened in its tab once written.
-    Open(Vec<u8>),
+    /// A new key: opened in its tab once written when `true` (from the
+    /// Keys tab, it is chosen in its list instead).
+    Open(Vec<u8>, bool),
 }
 
 impl Navigator {
-    fn redis_where(&self, connection: &str, db: u32) -> Where {
+    pub(crate) fn redis_where(&self, connection: &str, db: u32) -> Where {
         Where {
             connections: self.connections().clone(),
             connection: connection.to_string(),
@@ -810,7 +848,12 @@ impl Navigator {
     /// The reply of a write made from the tree: said when it failed or did
     /// nothing, the database read again, and the key tabs of that database
     /// told (a renamed or deleted key's tab says it is gone).
-    fn redis_written(view: WeakEntity<Self>, at: Where, next: Next) -> After {
+    fn redis_written(
+        view: WeakEntity<Self>,
+        at: Where,
+        next: Next,
+        command: Vec<Vec<u8>>,
+    ) -> After {
         Rc::new(move |reply, window, cx| {
             let reply = match reply {
                 Ok(reply) => reply,
@@ -818,7 +861,7 @@ impl Navigator {
             };
             let nothing = matches!(reply, RespValue::Int(0) | RespValue::Nil);
             match &next {
-                Next::Refresh(Some(_)) | Next::Open(_) if nothing => {
+                Next::Refresh(Some(_)) | Next::Open(..) if nothing => {
                     let said = match &next {
                         Next::Refresh(Some(said)) => said.clone(),
                         _ => "A key with that name exists: nothing was written.".into(),
@@ -826,32 +869,54 @@ impl Navigator {
                     window.push_notification(Notification::warning(SharedString::from(said)), cx);
                 }
                 Next::Rename(from, to) if nothing => {
-                    let after = Self::redis_written(view.clone(), at.clone(), Next::Refresh(None));
                     // Both keys watched; the one renamed still there (D-180).
                     let exists = edit::check(&[b"EXISTS", from], Expect::Int(1));
                     let mut guard = edit::guard(from, None, vec![exists]);
                     guard.keys.push(to.clone());
                     let plan = edit::rename_over(from, to).guarded(guard);
+                    let after = Self::redis_written(
+                        view.clone(),
+                        at.clone(),
+                        Next::Refresh(None),
+                        plan.command.clone(),
+                    );
                     edit::ask_and_write(plan, &at, window, cx, after);
                     return;
                 }
                 _ => {}
             }
+            let change = match &next {
+                Next::Open(..) => super::keys_tab::created(&command, &reply),
+                _ => super::keys_tab::change_of(&command, &reply),
+            };
             let _ = view.update(cx, |this, cx| {
-                this.redis_refresh(&at.connection, at.db, cx);
-                let target = Target {
-                    connection: at.connection.clone(),
-                    database: Some(at.db.to_string()),
-                    schema: None,
-                };
-                if let Next::Open(name) = &next
+                if let Next::Open(name, true) = &next
                     && !nothing
                 {
                     this.redis_open_key(&at.connection, at.db, name.clone(), cx);
                 }
-                cx.emit(NavigatorEvent::RedisChanged { target });
+                this.redis_key_changed(&at.connection, at.db, change, cx);
             });
         })
+    }
+
+    /// A key of `db` was written (`change`, when known): the tree reads the
+    /// database again, and the window tells the key tabs and the Keys tabs
+    /// of that database (D-173, K90 R7).
+    pub(crate) fn redis_key_changed(
+        &mut self,
+        connection: &str,
+        db: u32,
+        change: Option<super::keys_tab::KeyChange>,
+        cx: &mut Context<Self>,
+    ) {
+        self.redis_refresh(connection, db, cx);
+        let target = Target {
+            connection: connection.to_string(),
+            database: Some(db.to_string()),
+            schema: None,
+        };
+        cx.emit(NavigatorEvent::RedisChanged { target, change });
     }
 
     /// Starts an edit of a key from its menu: its form (returned, for the
@@ -865,13 +930,29 @@ impl Navigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditForm>> {
+        let key = (self.redis_tree(connection)).and_then(|tree| tree.key(db, &name).cloned());
         let at = self.redis_where(connection, db);
+        self.redis_edit_known_key(at, (name, key), what, window, cx)
+    }
+
+    /// [`Navigator::redis_edit_key`] of a key whose type and TTL were read
+    /// elsewhere (the Keys tab's list, K90 R7): `key` is its name and what
+    /// was read of it.
+    pub(crate) fn redis_edit_known_key(
+        &mut self,
+        at: Where,
+        key: (Vec<u8>, Option<tree::Key>),
+        what: KeyEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditForm>> {
+        let (name, key) = key;
         if let Some(why) = at.read_only_reason(cx) {
             window.push_notification(Notification::warning(SharedString::from(why)), cx);
             return None;
         }
         let view = cx.entity().downgrade();
-        let key = (self.redis_tree(connection)).and_then(|tree| tree.key(db, &name));
+        let key = key.as_ref();
         let ttl = key.and_then(|key| key.ttl_ms);
         // Sent only if the key is still of the type the tree read (D-180).
         let kind = key.map(|key| key.kind.clone());
@@ -884,15 +965,17 @@ impl Navigator {
                         "A key with that name exists: nothing was written.".into(),
                     )),
                 };
-                let after = Self::redis_written(view.clone(), at.clone(), next);
+                let command = plan.command.clone();
+                let after = Self::redis_written(view.clone(), at.clone(), next, command);
                 let plan = plan.guarded(guard.clone());
                 edit::ask_and_write(plan, &at, window, cx, after)
             }
         };
         match what {
             KeyEdit::Delete => {
-                let after = Self::redis_written(view, at.clone(), Next::Refresh(None));
                 let plan = edit::delete(&name).guarded(guard);
+                let command = plan.command.clone();
+                let after = Self::redis_written(view, at.clone(), Next::Refresh(None), command);
                 edit::ask_and_write(plan, &at, window, cx, after);
                 None
             }
@@ -951,6 +1034,20 @@ impl Navigator {
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditForm>> {
         let at = self.redis_where(connection, db);
+        self.redis_new_key_then(at, prefix, true, window, cx)
+    }
+
+    /// [`Navigator::redis_new_key`], the new key opened in its tab or not
+    /// (`open`: the Keys tab chooses it in its list instead, K90 R7).
+    pub(crate) fn redis_new_key_then(
+        &mut self,
+        at: Where,
+        prefix: Vec<u8>,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditForm>> {
+        let db = at.db;
         if let Some(why) = at.read_only_reason(cx) {
             window.push_notification(Notification::warning(SharedString::from(why)), cx);
             return None;
@@ -977,7 +1074,13 @@ impl Navigator {
                         let taken = exists.await;
                         let _ = cx.update(|window, cx| match taken {
                             Ok(RespValue::Int(0)) => {
-                                let after = Self::redis_written(view, at.clone(), Next::Open(name));
+                                let command = plan.command.clone();
+                                let after = Self::redis_written(
+                                    view,
+                                    at.clone(),
+                                    Next::Open(name, open),
+                                    command,
+                                );
                                 edit::ask_and_write(plan, &at, window, cx, after)
                             }
                             Ok(_) => window.push_notification(
