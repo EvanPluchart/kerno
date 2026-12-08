@@ -3082,3 +3082,20 @@ three engines still show the cylinder.
   connection without a password is refused for both `sqlcmd`s.
 - Eleven new tests (six unit, five on the server), each seen failing under its mutation. Verdict: the Go
   `sqlcmd` (1.11.0, the version run) may ship as D-188 left it, with these fixes.
+
+## 2026-12-08 — Two Redis key browsers one under the other (the owner's report, D-190)
+
+- The owner saw, with Valkey and Redis 8 open one under the other in the sidebar (named alike), an empty gap
+  under "… keys seen so far" and the second connection gone. The gap: the "Load more" row's id was built by hand
+  without its database's `rdb:` (`line:more␟0`), which `tree::parse` cannot read, so the row was drawn empty, on
+  every Redis connection, one alone too. It is built by the same helper as the other lines now; the Load more
+  button shows where the gap was.
+- The second connection is in the tree and painted in both orders the owner could have used, closed and opened
+  again (UI test over every row, scrolled to). What can make it leave the view: a key browser read again
+  (Refresh, a reconnection) put the user back where he was (K77) for ever, so each change of the sidebar, a page
+  of a scan among them, scrolled the tree back there. The put-back now ends once the databases are listed (D-190).
+  Not proved that this is what happened in the owner's session.
+- Tests: `every_row_shown_reads_back_from_its_id` (unit),
+  `two_key_browsers_one_under_the_other_paint_every_row` and
+  `a_key_browser_read_again_leaves_the_scroll_to_the_user` (UI, both servers); each seen failing under its
+  mutation. Captures: `m14-redis-two-connections-{light,dark}.png`.

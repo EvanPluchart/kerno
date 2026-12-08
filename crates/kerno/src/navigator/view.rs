@@ -561,18 +561,24 @@ impl Navigator {
     }
 
     /// The databases of a Redis connection were read.
-    pub(crate) fn set_redis_loaded(&mut self, connection: &str) {
+    /// Where the user was (K77) is put back once, as for a SQL tree: a key
+    /// browser has no node to open again, so the put-back ends here, or it
+    /// would scroll the tree back at every change of the sidebar.
+    pub(crate) fn set_redis_loaded(&mut self, connection: &str, cx: &mut Context<Self>) {
         if let Some(browse) = self.browse.get_mut(connection)
             && browse.root == Root::Loading
         {
             browse.root = Root::Loaded;
         }
+        self.advance_restore(connection, cx);
     }
 
-    /// The databases of a Redis connection could not be read: why.
+    /// The databases of a Redis connection could not be read: why. Where
+    /// the user was waits for the next try, without the scroll (K80).
     pub(crate) fn set_redis_failed(&mut self, connection: &str, why: String) {
         if let Some(browse) = self.browse.get_mut(connection) {
             browse.root = Root::Failed(why);
+            keep_for_retry(&mut browse.restoring);
         }
     }
 
@@ -3812,6 +3818,47 @@ impl Navigator {
     #[cfg(test)]
     pub fn selected_row(&self, cx: &App) -> Option<usize> {
         self.tree_state.read(cx).selected_index()
+    }
+
+    /// Every row of the tree widget, in order: id, depth, label; for tests.
+    #[cfg(test)]
+    pub fn entries(&self, cx: &App) -> Vec<(String, usize, String)> {
+        let state = self.tree_state.read(cx);
+        (0..)
+            .map_while(|index| state.entry(index))
+            .map(|entry| {
+                let item = entry.item();
+                (item.id.to_string(), entry.depth(), item.label.to_string())
+            })
+            .collect()
+    }
+
+    /// Scrolls the tree so that the row at `row` is shown (at the top when
+    /// it was not); for tests.
+    #[cfg(test)]
+    pub fn scroll_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.tree_state.update(cx, |state, _| {
+            state.scroll_to_item(row, gpui_kit::ScrollStrategy::Top)
+        });
+    }
+
+    /// The tree's scroll offset, as a wheel moves it; for tests.
+    #[cfg(test)]
+    pub fn scroll_offset(&self, cx: &App) -> gpui_kit::Point<gpui_kit::Pixels> {
+        let state = self.tree_state.read(cx);
+        state.scroll_handle().0.borrow().base_handle.offset()
+    }
+
+    /// Moves the tree's scroll offset as a wheel does; for tests.
+    #[cfg(test)]
+    pub fn set_scroll_offset(&self, offset: gpui_kit::Point<gpui_kit::Pixels>, cx: &App) {
+        let state = self.tree_state.read(cx);
+        state
+            .scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(offset);
     }
 
     /// The rows under the row of `connection` (absolute index, depth below

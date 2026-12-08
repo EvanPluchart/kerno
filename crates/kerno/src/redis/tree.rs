@@ -520,12 +520,7 @@ impl RedisTree {
             rows.push(line(&id, "error", error));
         }
         if !scan.done && scan.running.is_none() && scan.pages > 0 {
-            rows.push(Item {
-                id: format!("line:more{SEP}{}", db.index),
-                label: "Load more".into(),
-                expanded: false,
-                children: Vec::new(),
-            });
+            rows.push(line(&id, "more", "Load more"));
         }
         rows
     }
@@ -971,6 +966,44 @@ mod tests {
         );
         assert!(scan.running.is_none());
         assert_eq!(tree.database(2).unwrap().seen(), 1);
+    }
+
+    /// Every row shown reads back as what it is (K90 follow-up, the owner's
+    /// gap under "… keys seen so far"): the sidebar draws a row from its
+    /// id, and one `parse` cannot read is drawn empty. Seen failing with the
+    /// "Load more" row's id built by hand again (`line:more␟0`, no `rdb:`).
+    #[test]
+    fn every_row_shown_reads_back_from_its_id() {
+        fn shown(items: &[Item], out: &mut Vec<Item>) {
+            for item in items {
+                out.push(item.clone());
+                if item.expanded {
+                    shown(&item.children, out);
+                }
+            }
+        }
+        let mut tree = tree();
+        let generation = tree.restart(2);
+        tree.begin(2);
+        tree.page(2, generation, 9, vec![key(b"cache:a", KeyKind::Set)], 1);
+        tree.set_open("rdb:2", true);
+        tree.set_open(&group_id(2, b"cache:"), true);
+        tree.failed(2, generation, "the server closed the connection".into());
+        tree.database_mut(2).unwrap().filter = Some(KeyFilter {
+            text: "a".into(),
+            pattern: false,
+        });
+        let mut rows = Vec::new();
+        shown(&tree.items(), &mut rows);
+        for row in &rows {
+            assert!(parse(&row.id).is_some(), "{row:?}");
+        }
+        let more = rows.iter().find(|row| row.label == "Load more").unwrap();
+        assert_eq!(parse(&more.id), Some(Row::More(2)));
+        let lines = rows
+            .iter()
+            .filter(|row| parse(&row.id) == Some(Row::Line(2)));
+        assert_eq!(lines.count(), 3, "the filter, what was seen, the error");
     }
 
     #[test]
