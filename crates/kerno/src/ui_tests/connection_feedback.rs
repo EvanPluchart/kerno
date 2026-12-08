@@ -319,3 +319,36 @@ fn a_postgres_user_without_a_database_of_its_name_lists_through_postgres(cx: &mu
     assert!(app.shows_label(cx, "kerno"));
     app.press(cx, &["escape"]);
 }
+
+/// D-183: SQL Server, Oracle, and Redis and Valkey are offered as every
+/// other engine: every card is drawn, none carries D-158's tag
+/// (`engine-preview-<engine>`), and no text the window records says
+/// "Preview". Mutation: D-158's tag drawn again on Oracle's card (as
+/// `preview_tag` drew it, with its id); a plain "Preview" string without
+/// its id is not seen here, only in the `m14-engines` capture.
+#[gpui_kit::test]
+fn no_engine_is_offered_as_a_preview(cx: &mut TestAppContext) {
+    let app = open(cx, memory_storage());
+    app.press(cx, &["secondary-n"]);
+    for engine in Engine::ALL {
+        let key = match engine {
+            Engine::Postgres => "postgres",
+            Engine::MySql => "mysql",
+            Engine::MariaDb => "mariadb",
+            Engine::Sqlite => "sqlite",
+            Engine::SqlServer => "sqlserver",
+            Engine::Oracle => "oracle",
+            Engine::Redis => "redis",
+        };
+        let card = gpui_kit::SharedString::from(format!("engine-{key}"));
+        assert!(app.has(cx, card), "{key}: no card");
+        let tag = gpui_kit::SharedString::from(format!("engine-preview-{key}"));
+        assert!(!app.has(cx, tag), "{key}");
+    }
+    assert!(paints(&app, cx, "Redis and Valkey"));
+    let painted = painted(&app, cx);
+    assert!(
+        !painted.iter().any(|text| text.contains("Preview")),
+        "{painted:?}"
+    );
+}

@@ -3128,3 +3128,13 @@ the pointer is on it (`ScrollbarMode::Hover`), drawn over the rows, and it cover
   its mutation. Captures `m14-redis-keys-*` (7 screens, light and dark).
 - Not built, as decided: a prefix-grouped view in the tab, several keys at once, bulk delete, a memory chart,
   Cluster and Sentinel.
+
+## 2026-12-08 — The Preview tags go (the owner's word, D-193)
+
+- The owner, after his pass by hand on macOS: push, remove the Preview tags, release. `996d92e5` (which held
+  D-183's removal) reverted; five conflicts with D-191 resolved by keeping the logos (no cylinder, no tooltip
+  test) and both FEATURES rows.
+- `m14-engines-*` drawn again headless (logos, no tag), looked at in both themes; `m14-engines-held-*` removed.
+- Checks: fmt, clippy `-D warnings` on the workspace, the `kerno` bin's `connection_feedback`, `engine_logo`,
+  `ui_tests::mssql`, `ui_tests::oracle`, `ui_tests::redis` (133 passed).
+- Not tried, said in D-193 and the release notes: a SQL Server on Windows; a pass by hand on Linux or Windows.

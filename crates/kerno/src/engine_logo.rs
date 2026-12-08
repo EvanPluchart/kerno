@@ -207,12 +207,6 @@ pub fn engine_logo(engine: Engine, size: Pixels, cx: &App) -> AnyElement {
     }
 }
 
-/// Whether `engine` is offered as a preview: part of what a user expects
-/// of it is still to come, and the engine picker says so (D-158).
-pub fn is_preview(engine: Engine) -> bool {
-    matches!(engine, Engine::SqlServer | Engine::Oracle | Engine::Redis)
-}
-
 /// A single-colour mark, drawn in `color`.
 fn mark(path: &'static str, size: Pixels, color: Hsla) -> AnyElement {
     svg()

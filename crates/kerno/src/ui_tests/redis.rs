@@ -1,5 +1,5 @@
-//! Redis and Valkey in the app, as a preview that browses (K90, part R2,
-//! D-164): the dialog, the key browser of the tree, a tab per key, and the
+//! Redis and Valkey in the app (K90, part R2, D-164; out of preview in
+//! D-183): the dialog, the key browser of the tree, a tab per key, and the
 //! SQL surfaces a Redis connection hides. Every test runs on both test
 //! servers, `kerno-redis` (Valkey 9.2.1) and `kerno-redis8` (Redis 8.12.0),
 //! each named in what it asserts; a server that is down is skipped with its
@@ -1205,9 +1205,9 @@ fn sql_surfaces_are_hidden_for_a_redis_connection(cx: &mut TestAppContext) {
     }
 }
 
-/// The dialog: the Redis card says Preview and "Redis and Valkey" (and is
+/// The dialog: the Redis card says "Redis and Valkey" (and is
 /// found by typing "valkey"); a URL fills the fields; the user may be left
-/// empty; the read-only and TLS words say what this preview and Redis's
+/// empty; the read-only and TLS words say what a read-only connection and Redis's
 /// TLS are; the test names the server; saving connects it. Seen failing:
 /// the card's subtitle left out of the engine filter (no card for
 /// "valkey").
@@ -1218,7 +1218,7 @@ fn a_redis_connection_is_made_in_the_dialog(cx: &mut TestAppContext) {
         let name = target.name;
         let app = open(cx, memory_storage());
         app.press(cx, &["secondary-n"]);
-        assert!(app.has(cx, "engine-preview-redis"), "{name}");
+        assert!(app.has(cx, "engine-redis"), "{name}");
         app.click(cx, "engine-filter");
         app.type_text(cx, "valkey");
         assert!(

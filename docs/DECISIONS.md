@@ -10093,3 +10093,29 @@ keys at once, bulk delete, a chart of memory by prefix, Cluster and Sentinel.
 **Not proved**: the Tab order through the chips and the value pane (only the search and the list are tested); a
 narrow window, never drawn; the tab driven by hand in the real app (no window was opened: the owner was using the
 Mac).
+
+## D-193 — The Preview tags go from SQL Server, Oracle, and Redis and Valkey (the owner, 2026-12-08)
+
+**Decision (the owner's, in so many words, after his own pass by hand in a test build on macOS):** the three
+engines lose their Preview tag in 2026.12.1. The commit that held the removal (D-183) is reverted: the engine
+picker draws their cards as every other engine's, the READMEs and the guide lose "(preview)" (the old
+`#…-preview` anchors stay for the 2026.11.7 notes' links), `no_engine_is_offered_as_a_preview` is back.
+
+**D-183's three conditions, as they stand on this day**
+
+1. *The reviews' verdicts.* Oracle: D-185 judged it fit. Redis and Valkey: D-181 judged them fit once a person
+   had tried them by hand, which the owner did. SQL Server: D-182 kept its tag until the Go `sqlcmd` and a Windows
+   server had run. The Go `sqlcmd` has (D-188, D-189); **a SQL Server on Windows has not**. The owner lifts the tag
+   knowing it; the release notes say what was not tried.
+2. *The whole check on GitHub's three systems*: run on the commit that holds this decision before anything is
+   tagged; the release notes are written from its result.
+3. *A pass by hand in the real app*: the owner's, on macOS, on the seven test servers, in the test builds of
+   2026-12-08. It found the logos missing (D-191), the Redis tree's two faults (D-190), the scrollbar over the
+   tree's hints, and that the tree alone was a poor way into Redis (D-192). No pass by hand on Linux or Windows.
+
+**Merged since D-183 was written, and part of what loses the tag:** D-191 (the vendors' logos: the plain
+cylinder and its tooltip are gone, so the revert keeps D-191's `engine_logo.rs` and drops the test of that
+tooltip), D-192 (the Keys tab).
+
+**Captures.** `m14-engines-light.png` and `-dark.png` drawn again headless: the picker with the three logos and
+no tag. `m14-engines-held-*` (the picker with the tags) removed.
