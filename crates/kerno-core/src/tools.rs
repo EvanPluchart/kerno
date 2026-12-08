@@ -3333,6 +3333,50 @@ pub fn no_console(command: &mut std::process::Command) {
     let _ = command;
 }
 
+/// A copy of a script in a folder of its own under the temporary folder,
+/// only this user may read (see [`crate::private`]); the folder is removed
+/// on drop.
+struct PrivateCopy {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl PrivateCopy {
+    fn of(path: &Path) -> Result<Self> {
+        let failed = |error| Error::io(format!("could not copy {}", path.display()), error);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let dir = std::env::temp_dir().join(format!("kerno-script-{}-{stamp}", std::process::id()));
+        crate::private::create_dir(&dir).map_err(failed)?;
+        let copy = Self {
+            file: dir.join("script.sql"),
+            dir,
+        };
+        let mut from = std::fs::File::open(path).map_err(failed)?;
+        // A device or a pipe would be read without end.
+        if !from.metadata().map_err(failed)?.is_file() {
+            return Err(Error::Unsupported(format!(
+                "{} is not a file",
+                path.display()
+            )));
+        }
+        let mut to = crate::private::file_options()
+            .write(true)
+            .create_new(true)
+            .open(&copy.file)
+            .map_err(failed)?;
+        std::io::copy(&mut from, &mut to).map_err(failed)?;
+        Ok(copy)
+    }
+}
+
+impl Drop for PrivateCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// How often [`run`] looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -3348,7 +3392,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// that ends well with the last bytes written to the pipe still unread
 /// is taken at its word.
 pub async fn run(
-    command: ToolCommand,
+    mut command: ToolCommand,
     on_line: impl Fn(String) + Send + 'static,
     cancel: Arc<AtomicBool>,
 ) -> Result<ExitStatus> {
@@ -3357,12 +3401,44 @@ pub async fn run(
     for file in &command.files {
         crate::local_path::check(file, "task's file")?;
     }
-    if let Some(check) = command.script_check.clone() {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || check_script(&check, &cancel))
+    // Removed when the run ends, however it ends.
+    let _copy = match command.script_check.clone() {
+        Some(check) => {
+            let original = check.path.clone();
+            let cancel = cancel.clone();
+            let copy = tokio::task::spawn_blocking(move || -> Result<Option<PrivateCopy>> {
+                // sqlcmd reads a copy only this user can read, made before
+                // the check: the file at the user's path can be changed or
+                // swapped between the check and the tool's read, and the Go
+                // one has nothing of its own against what it would then run
+                // (D-189).
+                let copy = (check.tool == Tool::Sqlcmd)
+                    .then(|| PrivateCopy::of(&check.path))
+                    .transpose()?;
+                let open = copy
+                    .as_ref()
+                    .map_or(check.path.as_path(), |copy| copy.file.as_path());
+                check_script_at(&check, open, &cancel)?;
+                Ok(copy)
+            })
             .await
             .map_err(|error| Error::io("checking the script", std::io::Error::other(error)))??;
-    }
+            if let Some(copy) = &copy {
+                if command.stdin.as_ref() == Some(&original) {
+                    command.stdin = Some(copy.file.clone());
+                }
+                let original = original.display().to_string();
+                for arg in &mut command.args {
+                    if *arg == original {
+                        mssql::check_go_input(&copy.file)?;
+                        *arg = copy.file.display().to_string();
+                    }
+                }
+            }
+            copy
+        }
+        None => None,
+    };
     let mut args = command.args;
     let mut stdin_parts = command.stdin_parts;
     if let Some(hop) = &command.tunnel {
@@ -3741,6 +3817,12 @@ fn emit(read: std::io::Result<usize>, line: &mut Vec<u8>, on_line: &impl Fn(Stri
 /// run unasked. The stop scan does follow quoting, the other way round: a
 /// miss leaves the old hole, a false refusal would block a good backup.
 pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
+    check_script_at(check, &check.path, cancel)
+}
+
+/// [`check_script`] reading the bytes at `open` (a private copy of
+/// `check.path`, which its words still name).
+fn check_script_at(check: &ScriptCheck, open: &Path, cancel: &AtomicBool) -> Result<()> {
     let path = &check.path;
     let client = match check.tool {
         Tool::Psql => "psql",
@@ -3748,7 +3830,7 @@ pub fn check_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<()> {
         Tool::Sqlplus => "sqlplus",
         _ => "mysql",
     };
-    let found = examine_script(check, cancel)?;
+    let found = examine_script_at(check, open, cancel)?;
     if let Some(never) = &found.never {
         return Err(Error::Config(match check.tool {
             Tool::Sqlplus => oracle::never_text(path, never),
@@ -3808,6 +3890,14 @@ pub struct ScriptFindings {
 /// stop is looked for), in constant memory. Blocking: call it off the UI
 /// thread. The dialog shows both findings before the run.
 pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<ScriptFindings> {
+    examine_script_at(check, &check.path, cancel)
+}
+
+fn examine_script_at(
+    check: &ScriptCheck,
+    open: &Path,
+    cancel: &AtomicBool,
+) -> Result<ScriptFindings> {
     let path = &check.path;
     // sqlcmd's file is always read: what it never lets through is refused
     // with or without the opt-in.
@@ -3815,7 +3905,7 @@ pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<Script
     {
         return Ok(ScriptFindings::default());
     }
-    let file = std::fs::File::open(path)
+    let file = std::fs::File::open(open)
         .map_err(|error| Error::io(format!("could not open {}", path.display()), error))?;
     // sqlplus's file too is always read (D-177).
     if check.tool == Tool::Sqlplus {
@@ -3835,6 +3925,8 @@ pub fn examine_script(check: &ScriptCheck, cancel: &AtomicBool) -> Result<Script
             path,
             check.client_commands,
             check.stops,
+            // The Go one runs with `-x` (D-189).
+            check.version.as_ref().is_some_and(|version| version.go),
             cancel,
         );
     }
